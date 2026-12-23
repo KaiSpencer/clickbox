@@ -20,6 +20,7 @@ import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
 import { params, type Checked } from "./ranges.ts";
+import { checkFindsAll, rowsOf } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
@@ -227,6 +228,8 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             verify: job.verify,
             spec,
             comparesDefinitions: !!context.checked,
+            // A run reads this column of the whole table.
+            readsAll: `${spec.source}.${spec.range.column}`,
           }
         : {}),
     };
@@ -283,6 +286,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
+  if (unwritten) yield* checkFindsAll(name, rowsOf(job), "start");
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)
       yield* journal.append({
@@ -430,6 +434,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   };
   if (stopped || status.completed < total) return result;
   if (yield* pauseRequested) return { ...result, pauseRequested: true };
+  // An index can be built again during a pause, with the values of another time
+  // zone. Compare before the final check: as long as the time zone stays, rows
+  // that ClickHouse finds now are also found by that check.
+  yield* checkFindsAll(
+    name,
+    rowsOf(job),
+    action === "reverify" ? action : "resume",
+  );
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,

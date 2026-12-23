@@ -290,12 +290,15 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
       ? quote(c.name)
       : `CAST(${quote(c.name)}, ${literal(c.type)})`;
   });
+  // A skip index can hold days from before the time zone changed. A batch and its
+  // check would then miss the same rows. Every row is read anyway.
+  const all = "use_skip_indexes = 0";
   const same = (range: { source: string; target: string }) =>
-    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok`;
+    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok SETTINGS ${all}`;
   const batches = ranges.map((range) => ({
     // The settings keep values and rows that ClickHouse would otherwise compute
     // again, refuse or leave out as duplicates.
-    sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0`,
+    sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0, ${all}`,
     verify: same(range),
   }));
   return {

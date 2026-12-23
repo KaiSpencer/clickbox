@@ -34,6 +34,30 @@ Version 2 records insert attempts under `v2/insert/<index>` and checks under `v2
 
 Check `requires` against the project's journal on the selected target before running. If the migration is missing or incomplete, show the prerequisite and block the job. Applying the migration never starts the job. Standalone corrections can omit `requires`.
 
+## Stored values
+
+ClickHouse stores values that it computed when a row was written or a part was merged, such as `toDate(ts)` in a partition key, a sorting key, a skip index or a projection. If the time zone changes later, those days are old. A batch and its check would then agree on a wrong result, because both read through them. The rule is that nothing stored earlier may decide which rows count, or which day they have.
+
+**Rows that ClickHouse skips.** `checkFindsAll` counts the rows of the whole job with and without `WHERE`, before the first batch and right before the final check. This needs no list of features: whatever skips rows makes the count with `WHERE` smaller. That includes the files of a dropped index that a new one with the same name reads. It runs for every type of range, because a source can also turn an integer into a day. Skip indexes therefore stay on, and batches stay fast. The order at the end matters: compare the counts, then run the final check. As long as the time zone stays, merges only repair stored days, so rows that the comparison finds are found by the final check too. That check then finds every row that an earlier batch missed. A comparison that did not finish proves nothing, so the job stops and never becomes `verified`. It only reads, so it leaves no attempt in the journal and can always run again, whatever stopped it.
+
+**Answers and values that ClickHouse kept.** These settings are off for every query of a job, in `safeSettings`:
+
+| Setting | Why |
+| --- | --- |
+| `use_query_condition_cache` | The cache remembers which rows of a part match a filter, also after their values changed. |
+| `optimize_use_projections` | A projection can answer a query with days that it stored. |
+| `optimize_use_implicit_projections` | The same for the values of the partition key. The first setting turns these off too, so this one is a precaution. |
+| `optimize_aggregation_in_order` | Grouping in the order of `(toDate(ts), id)` puts rows on a wrong day if the order comes from old days. |
+| `allow_aggregate_partitions_independently` | It assumes that one day lies in one partition. No wrong result is known. |
+
+This part is a list, so look at it for every new ClickHouse version: search `system.settings_changes` for new optimizations that use stored keys, projections or statistics to replace or group values.
+
+The condition cache keeps the old answer for an added column whose default changed on 26.8 and 26.12, but not on 26.3. It gave correct answers in all three versions for a filter on `ts` after a new time zone, and after an `UPDATE`, a new type, another `ALIAS`, a replaced SQL function or a reloaded dictionary.
+
+**Rebuilds** use the same settings. They also turn skip indexes off, because they read every row anyway: a batch and its check would otherwise both miss rows that an index hides. The final check of a rebuild compares both tables without a filter, so it finds rows that any batch missed.
+
+**Not covered:** a time zone that changes and changes back within one insert, or between the comparison and the final check.
+
 ## Deployment dependencies
 
 A job can require a migration, and a later migration can require verified completion of that job. For example, add a replacement column, backfill and verify it, then allow the migration that removes the old column.

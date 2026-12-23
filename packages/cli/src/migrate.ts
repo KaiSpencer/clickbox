@@ -616,6 +616,10 @@ const execute = Effect.fn("CLI.execute")(function* (
           ? "This plan does not compare the view and its tables with the definitions that the job was created for. run and resume do, before they copy rows."
           : 'This job has no "checked" definitions, so run cannot tell whether the view or its tables changed after the job was created.',
       );
+    if ("readsAll" in data && data.readsAll)
+      lines.push(
+        `run reads ${data.readsAll} of the whole table twice, before the first batch and before the final check, to make sure that ClickHouse finds every row of the range.`,
+      );
     if ("sql" in data && "verify" in data)
       lines.push(String(data.sql), String(data.verify));
     return { data, text: lines.join("\n") };
