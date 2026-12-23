@@ -561,6 +561,27 @@ it.live(
   30_000,
 );
 
+it.live("a byte that is not UTF-8 can be in rows but not in the result", () =>
+  Effect.gen(function* () {
+    const byte = (hex: string) =>
+      events.replace("a String", `a String DEFAULT '\\x${hex}'`);
+    const row = "INSERT INTO events (id) VALUES (1)";
+    const text = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
+    expect(
+      yield* changes([byte("FF"), row, text], [byte("FE"), row, text]),
+    ).toMatchObject({
+      safe: false,
+      reasons: [expect.stringContaining("bytes that are not UTF-8: " + row)],
+    });
+    // A new statement runs as written, so nothing is compared.
+    const add = "ALTER TABLE events ADD COLUMN b String DEFAULT '\\xFF'";
+    expect(yield* changes([events], [events, add])).toMatchObject({
+      safe: true,
+      statements: [add],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live(
   "a new view that a later migration changed still runs at once",
   () =>

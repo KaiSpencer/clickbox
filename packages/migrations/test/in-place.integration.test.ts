@@ -102,6 +102,33 @@ it.live("a new view runs as written and says what it misses", () =>
   }),
 );
 
+it.live("refuses a changed definition with bytes that are not UTF-8", () =>
+  Effect.gen(function* () {
+    // ClickHouse returns both as the same character.
+    const byte = (hex: string) =>
+      events(`id UInt64, name String DEFAULT '\\x${hex}'`);
+    const rename = "RENAME TABLE events TO renamed;";
+    for (const [before, after, name] of [
+      [[byte("FF")], [byte("FE")], "events"],
+      // The planned statement would have another byte.
+      [[events()], [byte("FF")], "events"],
+      [[byte("FF"), rename], [byte("FE"), rename], "renamed"],
+    ] as const)
+      expect(yield* plan([...before], [...after])).toEqual({
+        safe: false,
+        reasons: [
+          name +
+            ": Clickbox cannot compare its definition, because it has bytes that are not UTF-8.",
+        ],
+      });
+    // Other tables can still change.
+    expect(yield* plan([byte("FF")], [byte("FF"), totals])).toMatchObject({
+      safe: true,
+      statements: [expect.stringContaining("CREATE TABLE totals")],
+    });
+  }),
+);
+
 it.live("refuses what loses or rewrites rows, and says why", () =>
   Effect.gen(function* () {
     const reasons = Effect.fnUntraced(function* (

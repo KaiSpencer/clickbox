@@ -2,7 +2,13 @@ import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { parseSql, upperKeywords } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import { eagerView, replacedIn, splice, viewParts } from "./definition.ts";
+import {
+  eagerView,
+  losesBytes,
+  replacedIn,
+  splice,
+  viewParts,
+} from "./definition.ts";
 import { declaredColumns, names, storedColumns } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
 import { activeTables, classify } from "./model.ts";
@@ -78,6 +84,34 @@ function reasons(
   return [...losses, ...dropped, ...others];
 }
 
+const notText = (name: string) =>
+  name +
+  ": Clickbox cannot compare its definition, because it has bytes that are not UTF-8.";
+
+/**
+ * Tables and views whose statements changed and whose definition has bytes that
+ * ClickHouse does not return as they are. A plan could miss a change to them or
+ * write other bytes. After a rename, a table has statements under another name.
+ */
+const unreadable = Effect.fn("Schema.unreadable")(function* (
+  before: MigrationSteps,
+  after: MigrationSteps,
+  tables: Snapshot,
+) {
+  const found = new Set<string>();
+  const renamed = [...before, ...after].some(renames);
+  for (const { name, sql } of tables) {
+    if (!losesBytes(sql)) continue;
+    const written = (steps: MigrationSteps) =>
+      Effect.forEach(
+        steps.filter((step) => renamed || step.target === name),
+        (step) => signature(step.sql),
+      ).pipe(Effect.map((list) => list.join()));
+    if ((yield* written(before)) !== (yield* written(after))) found.add(name);
+  }
+  return [...found];
+});
+
 type Planned = readonly Pick<
   ReturnType<typeof classify>,
   "kind" | "target" | "sql" | "actions"
@@ -150,6 +184,9 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     const replay = yield* openReplay();
     const from = yield* replay.at(history);
     const to = yield* replay.at(wanted);
+    const unclear = yield* unreadable(history, wanted, [...from, ...to]);
+    if (unclear.length)
+      return { safe: false as const, reasons: unclear.map(notText) };
     const gone = from.filter((t) => !to.some((next) => next.name === t.name));
     const result = yield* verifiedChanges(
       history,
@@ -403,6 +440,16 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       const effects = (list: typeof old) =>
         JSON.stringify(list.map(({ key, on }) => [key, on]));
       if (effects(old) === effects(next)) {
+        // The bytes can also be gone from the result, but still be in rows.
+        const unclear = next.filter(({ on }) => losesBytes(on));
+        if (unclear.length)
+          return {
+            safe: false as const,
+            reasons: unclear.map(
+              ({ path, sql }) =>
+                `${file(path)}: Clickbox cannot compare the tables before this, because a definition has bytes that are not UTF-8: ${firstLine(sql)}`,
+            ),
+          };
         const plan = yield* inPlaceChanges(before, after);
         if (!plan.safe) return plan;
         // The same kinds need a reset here as in a new migration.
