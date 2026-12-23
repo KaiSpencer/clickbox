@@ -87,7 +87,7 @@ const live = Effect.fn("CLI.migrate")(function* (
         paths.length ? "Applied\n" + paths.join("\n") : "Up to date",
         ...swapped.map(
           (r) =>
-            `${r.table} has its new layout. Writes to it are safe again. The old rows are in ${r.old}.`,
+            `${r.table} has its new layout. Writes to it are safe again. The rebuild kept the old rows in ${r.old}.`,
         ),
       ].join("\n"),
     };

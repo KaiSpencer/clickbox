@@ -129,6 +129,7 @@ test("the record of a command can arrive after migrate resolve", () => {
     [start, verified, failed],
     [start, start, verified],
     [verified, success],
+    [start, { ...verified, table_ids: "a" }, { ...success, table_ids: "b" }],
     [start, verified, { ...success, attempt: "b" }],
   ])
     expect(Result.isFailure(plan([step], events))).toBe(true);

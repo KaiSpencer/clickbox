@@ -730,12 +730,19 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   // Before the plan, which fails if a later statement has an unknown outcome.
   // The error of that apply does not say this.
   const last = rebuildsIn(steps).findLast((r) => r.table === table);
-  // A migration that is not in this checkout can be a newer rebuild, which needs
-  // writes to stay paused. Then the plan fails.
+  // A migration that is missing or different in this checkout can be a newer
+  // rebuild, which needs writes to stay paused. Then the plan fails.
   const directories = new Set(steps.map((s) => s.path.split("/")[0]));
   if (
     last &&
-    events.every((e) => directories.has(e.path.split("/")[0])) &&
+    withoutRejections(events).every((e) =>
+      steps.some(
+        (s) =>
+          s.digest === e.digest &&
+          // One record can cover a whole migration.
+          (s.path === e.path || s.path.startsWith(e.path + "/")),
+      ),
+    ) &&
     events.some(
       (e) =>
         e.path === last.rename.path &&
@@ -744,7 +751,7 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   )
     return yield* fault(
       table,
-      `This rebuild is done. Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in ${last.old}. The old rows are in that table.`,
+      `This rebuild is done. Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in the old table. The rebuild kept it as ${last.old}.`,
     );
   const pending = yield* Effect.fromResult(plan(steps, events)).pipe(
     Effect.catch((error) => {

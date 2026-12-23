@@ -1878,18 +1878,26 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     step.kind === "dropView" &&
     replacedBy(steps.slice(0, index)).get(step.target);
   if (replaced) yield* dropEnded(attempt, path);
+  const kept = replaced || step.target;
+  const uuid =
+    id && (step.kind === "create" || replaced)
+      ? yield* createdIdentity(kept)
+      : undefined;
+  // No later statement runs before this one is resolved. So if it still is not,
+  // the UUID above is of the table that it left, and not of a newer one.
+  const now = plan(steps, yield* journal.read);
+  if (
+    !Result.isFailure(now) ||
+    !(now.failure instanceof UnresolvedAttempt) ||
+    now.failure.attempt !== attempt
+  )
+    return yield* fault(
+      path,
+      "Another command ended this attempt first. Nothing more was recorded. Check migrate status.",
+    );
   yield* journal.append({
     ...resolved,
-    ...(id && (step.kind === "create" || replaced)
-      ? {
-          table_ids: tableIds([
-            {
-              name: replaced || step.target,
-              uuid: yield* createdIdentity(replaced || step.target),
-            },
-          ]),
-        }
-      : {}),
+    ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
     ...(id && step.kind === "exchangeTables"
       ? {
           table_ids: tableIds([

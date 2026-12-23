@@ -182,6 +182,8 @@ export function plan<S extends Step>(
     const attempt = events[0]!.attempt;
     if (
       events.every((e) => e.attempt === attempt) &&
+      // Two proofs that name different tables cannot both be right.
+      new Set(events.flatMap((e) => e.table_ids || [])).size < 2 &&
       ended(events, "verified", ["unknown", "succeeded"])
     )
       continue;

@@ -1,4 +1,4 @@
-import { rename } from "node:fs/promises";
+import { cp, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { Effect, Option, Schedule } from "effect";
 import { expect } from "@effect/vitest";
@@ -694,7 +694,19 @@ serverTests("Rebuild", (it) => {
         [],
         new RegExp(second + ".*not in this checkout"),
       );
-      yield* Effect.promise(() => rename(away, here));
+      // Another branch has something else under the same name.
+      yield* Effect.promise(async () => {
+        await cp(away, here, { recursive: true });
+        await writeFile(
+          join(here, "migration.sql"),
+          "DROP TABLE events_old_1;\nCREATE TABLE u (id UInt8) ENGINE=MergeTree ORDER BY id",
+        );
+      });
+      yield* p.rebuild("status", [], /History differs/);
+      yield* Effect.promise(async () => {
+        await rm(here, { recursive: true });
+        await rename(away, here);
+      });
       yield* p.rebuild("run", paused);
       yield* p.apply();
       expect(yield* p.count("events_old_2")).toBe(4);
@@ -1106,6 +1118,36 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("does not record a newer table when two commands resolve", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      yield* Effect.promise(() =>
+        rm(join(p.migrations, p.rebuilds), { recursive: true }),
+      );
+      const create = "CREATE TABLE t (id UInt8) ENGINE=MergeTree ORDER BY id";
+      yield* p.addMigration("made", create);
+      const net = yield* faulty(p.url, {
+        match: /^\s*CREATE TABLE t /,
+        fault: "loseResponse",
+      });
+      yield* p.apply(net.url, /Unknown outcome/);
+      const attempt = net.sent(/^\s*CREATE TABLE t /)[0]!.queryId!;
+      const slow = yield* hold(p.url, (sql) =>
+        sql.startsWith("SELECT toString(uuid) AS uuid"),
+      );
+      const late = start(p, slow.url, ["migrate", "resolve", attempt]);
+      yield* slow.waiting;
+      yield* p.cmd(["migrate", "resolve", attempt]);
+      yield* p.addMigration("moved", "RENAME TABLE t TO archive;\n" + create);
+      yield* p.apply();
+      slow.release();
+      expect(yield* Effect.promise(() => late)).toContain(
+        "Another command ended this attempt first",
+      );
+      expect(yield* p.cmd(["migrate", "status"])).toMatchObject({ pending: 0 });
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  );
   it.effect("does not restart after a swap that may have run", () =>
     Effect.gen(function* () {
       const p = yield* created();
