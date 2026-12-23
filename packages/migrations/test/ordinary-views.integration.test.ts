@@ -387,7 +387,32 @@ const pair = "CREATE VIEW v AS SELECT 1 AS a, 2 AS b";
 const reversed = "CREATE OR REPLACE VIEW v AS SELECT 2 AS b, 1 AS a";
 const union =
   "CREATE VIEW w AS SELECT 0 AS a, 0 AS b UNION ALL SELECT * FROM v";
+// DESCRIBE prints these over several lines.
+const named =
+  "Tuple(a UInt8, b Tuple(c Array(Tuple(d UInt8, e String)), `x,\\n  (y` LowCardinality(String)))";
 it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
+  [
+    "a tuple with named fields",
+    [
+      [
+        `CREATE TABLE n (id UInt8, t ${named}, m Map(String, ${named})) ENGINE=MergeTree ORDER BY id`,
+        "CREATE VIEW v AS SELECT * FROM n",
+        `CREATE VIEW w (t ${named}) AS SELECT t FROM v`,
+      ],
+      ["ALTER TABLE n ADD COLUMN z UInt8"],
+    ],
+    true,
+  ],
+  [
+    "another type in such a tuple",
+    [
+      [
+        `CREATE TABLE n (id UInt8, t ${named}) ENGINE=MergeTree ORDER BY id`,
+        `CREATE VIEW v (t ${named.replace("d UInt8", "d UInt16")}) AS SELECT t FROM n`,
+      ],
+    ],
+    "View v has t as",
+  ],
   ["the view alone", [[v]], true],
   [
     "a wider column",

@@ -374,6 +374,14 @@ export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
     ),
   );
 });
+// DESCRIBE prints a Tuple with named fields over several lines, and definitions
+// have it in one. A setting would change that, but not every account may set it.
+const oneLine = (type: string) =>
+  type.replace(
+    /('(?:[^'\\]|\\[^])*'|`(?:[^`\\]|\\[^])*`)|([(,])\n */g,
+    (_, quoted?: string, before?: string) =>
+      quoted ?? (before === "," ? ", " : "("),
+  );
 // The columns that a view with this query gets on the target. It runs nothing.
 // The WITH items stand in for objects. CREATE VIEW lets nested queries see the
 // WITH clause, also if the user or the query has switched that off. DESCRIBE does
@@ -392,7 +400,9 @@ export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
     .rows(`DESCRIBE TABLE (${source})`)
     .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)));
   const returned: (readonly [string, string])[] = [];
-  for (const { name, type } of rows) {
+  for (const row of rows) {
+    const { name } = row;
+    const type = oneLine(row.type);
     if (!(name + type).includes("\uFFFD")) {
       returned.push([name, type]);
       continue;
