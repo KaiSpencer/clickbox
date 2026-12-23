@@ -140,7 +140,7 @@ const live = Effect.fn("CLI.migrate")(function* (
     );
   for (const job of report.jobsWithoutFiles ?? [])
     lines.push(
-      `! Backfill ${job} has started and was never verified, and backfills/${job} is not in this checkout. The swap can put a table in place that it filled only in part, also through a view. Check that neither table holds a part of its rows and that it is not running anywhere. The approval covers this.`,
+      `! Backfill ${job} has started and is not verified, or its history shows inserts that overlap or have no outcome, and backfills/${job} is not in this checkout. The swap can put a table in place that holds only a part of its rows, or rows twice, also through a view. Check both tables and that it is not running anywhere. The approval covers this.`,
     );
   if (report.confirmation)
     lines.push(

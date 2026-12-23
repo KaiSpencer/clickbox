@@ -213,7 +213,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The account lacks permission on the destination | Grant what the error names, then run the job again. |
 | The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
 | The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
-| The error says that a migration has run or started since the backfill began | The batch was not sent. Wait for the migration, then run the job again. If the migration swapped one of the job's tables, create a new job under another name. |
+| The error says that a migration has run or started since the backfill began | The batch was not sent. Wait for the migration, then run the job again. If the migration changed or swapped one of the job's tables, first check that the job still copies what you want. It starts from the beginning if it has copied nothing yet. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |
@@ -265,7 +265,7 @@ npx clickbox migrate apply
 
 Any change counts, even a comment or a new column that the job doesn't use.
 
-- **Before the first batch,** delete the job's directory and create the job again. Use another name if you already tried to run it. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
+- **Before the first batch,** delete the job's directory and create the job again. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
 - **After a batch,** restore the view that the job was created for and `resume`. Otherwise inspect the destination and start over with an empty table and a new job. Don't remove `checked` to get past the error: some rows would then follow the old query and some the new one. Don't edit the definitions in it either, because Clickbox can only compare what they say.
 
 On a new database, all migrations run before a job that none of them waits for. If a later one changes the view, the old job stops there too. A migration that [waits for the job](#make-a-migration-wait-for-a-backfill) prevents this, because the job then runs before the later changes.

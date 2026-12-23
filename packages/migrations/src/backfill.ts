@@ -41,7 +41,7 @@ import {
   planDefinition,
   type Planned,
 } from "./backfill/planner.ts";
-import { reduceBatches, unfinished } from "./backfill/progress.ts";
+import { reduceBatches } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -314,7 +314,8 @@ export function progress(
 // Preserve evidence of acknowledged batches across schema-only changes.
 function jobStatus(records: Event[], digest: string, total: number) {
   const batches = records.filter((e) => !e.path.startsWith("reverified/"));
-  const original = batches[0]?.digest ?? digest;
+  // Rejected batches wrote nothing, so they do not tie the job to a schema.
+  const original = withoutRejections(batches)[0]?.digest ?? digest;
   const state = progress(batches, original, total);
   const [revision, identity] = digest.split(":");
   const [oldRevision, oldIdentity] = original.split(":");
@@ -520,6 +521,35 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
   );
 });
 
+// Jobs that have started and that the journal does not show as finished. That
+// includes a job whose only batch was rejected. A verified row alone is not
+// enough: another run of the same job can still insert, or have inserted twice.
+// This reads the same rules as the status of a job, but not its files or tables,
+// because a verified job stays finished when those change.
+export function unfinished(events: readonly Event[]) {
+  const names = events.flatMap((e) =>
+    e.path.includes("/") ? e.path.split("/")[0]! : [],
+  );
+  return [...new Set(names)]
+    .filter((name) => {
+      const records = eventsFor(events, name);
+      const base = records.filter((e) => !e.path.startsWith("reverified/"));
+      const digest = withoutRejections(base)[0]?.digest ?? "";
+      const indexes = base.flatMap(
+        (e) => /^(?:v2\/(?:insert|check)\/)?(\d+)$/.exec(e.path)?.[1] ?? [],
+      );
+      const total = Math.max(-1, ...indexes.map(Number)) + 1;
+      const { state } = base.some((e) => e.path.startsWith("v2/"))
+        ? reduceBatches(
+            records,
+            digest,
+            Array.from({ length: total }, () => ({ from: "", to: "" })),
+          )
+        : progress(base, digest, total);
+      return state !== "verified";
+    })
+    .sort();
+}
 const withFiles = Effect.fn("Backfill.withFiles")(function* (
   root: string,
   names: readonly string[],
@@ -581,7 +611,11 @@ export const checkUnfinished = Effect.fn("Backfill.checkUnfinished")(function* (
   const { present, missing } = yield* startedJobs(root, id, pending);
   for (const name of present) {
     // From the first statement that waits for it, the job is verified.
-    const waiting = pending.findIndex((s) => s.requires === name);
+    // Right before the swap is sent, that no longer holds by itself: another run
+    // of the job can have started since.
+    const waiting = approved
+      ? -1
+      : pending.findIndex((s) => s.requires === name);
     const before = waiting < 0 ? pending : pending.slice(0, waiting);
     if (waiting >= 0) {
       const { spec } = yield* readJob(root, name);
@@ -593,14 +627,14 @@ export const checkUnfinished = Effect.fn("Backfill.checkUnfinished")(function* (
     if (swap)
       return yield* fault(
         swap.path,
-        `Backfill ${name} has started and is not verified. No swap can run until it is, because the job can have filled a table only in part, also through a view. Finish and verify it first. If you no longer need it and neither swapped table holds a part of its rows, delete backfills/${name}.`,
+        `Backfill ${name} has started and is not verified, or its history shows inserts that overlap or have no outcome. No swap can run, because a table can hold only a part of its rows, or rows twice, also through a view. Check clickbox backfill status ${name}, then finish and verify it. If you no longer need it and neither swapped table holds such rows, delete backfills/${name}.`,
       );
   }
   const unapproved = missing.find((name) => !approved?.includes(name));
   if (approved && unapproved)
     return yield* fault(
       pending.find((s) => s.kind === "exchangeTables")!.path,
-      `Backfill ${unapproved} has started and is not verified, and the approval does not cover it, because backfills/${unapproved} is not in this checkout. Review migrate plan again.`,
+      `Backfill ${unapproved} has started and is not verified, or has overlapping inserts, and the approval does not cover it, because backfills/${unapproved} is not in this checkout. Review migrate plan again.`,
     );
 });
 
@@ -916,11 +950,10 @@ const runAction = Effect.fn("Backfill.action")(function* (
           expected,
           applied,
           status.completed > 0,
-          records.length > 0,
         )
       : undefined;
   if (
-    !records.length &&
+    !withoutRejections(records).length &&
     // Another replica may hold rows this one has not fetched yet.
     (yield* db.rows("SELECT 1 FROM " + destination + " LIMIT 1" + consistent))
       .length

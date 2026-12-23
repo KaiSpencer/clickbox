@@ -1,5 +1,6 @@
 import { test, expect } from "vitest";
-import { reduceBatches, timing, unfinished, type Detail } from "./progress.ts";
+import { reduceBatches, timing, type Detail } from "./progress.ts";
+import { unfinished } from "../backfill.ts";
 import type { Event } from "../plan.ts";
 const batches = [
   { from: "1", to: "2" },
@@ -110,8 +111,56 @@ test("lists every started job until its final verification", () => {
     ).toEqual([]);
   }
   expect(unfinished([row("job.pause", "pause")])).toEqual([]);
-  // The rejected batch keeps the old schema, so a change strands the job.
+  // A rejected batch wrote nothing, so the next run starts afresh.
   const rejected: Event[] = [start, { ...start, phase: "failed" }];
   expect(reduceBatches(rejected, start.digest, batches).state).toBe("paused");
-  expect(reduceBatches(rejected, "job:id:new", batches).state).toBe("blocked");
+  expect(reduceBatches(rejected, "job:id:new", batches).state).toBe("paused");
+  const again = { ...start, attempt: "again", digest: "job:id:new" };
+  expect(
+    reduceBatches(
+      [...rejected, again, { ...again, phase: "succeeded" }],
+      "job:id:new",
+      batches,
+    ).state,
+  ).toBe("paused");
+});
+
+test("does not call a job finished while its journal shows another run", () => {
+  for (const [insert, check] of [
+    ["job/", undefined],
+    ["job/v2/insert/", "job/v2/check/"],
+  ] as const) {
+    const row = (
+      path: string,
+      attempt: string,
+      phase: Event["phase"],
+      digest = start.digest,
+    ): Event => ({ path, attempt, phase, digest });
+    const batch = (index: number, attempt = "a" + index) => [
+      row(insert + index, attempt, "started"),
+      row(insert + index, attempt, "succeeded"),
+      ...(check ? [row(check + index, "c" + attempt, "verified")] : []),
+    ];
+    const verified = row("job/verified", "end", "verified");
+    const done = [...batch(0), ...batch(1), verified];
+    const finished = (events: Event[]) => !unfinished(events).length;
+    expect(finished(done)).toBe(true);
+    const other = (phase: Event["phase"]) => row(insert + 1, "other", phase);
+    expect(finished([...done, other("started")])).toBe(false);
+    expect(finished([...done, other("started"), other("succeeded")])).toBe(
+      false,
+    );
+    // It sent nothing.
+    expect(finished([...done, other("started"), other("failed")])).toBe(true);
+    // The verified row of another run arrives first.
+    expect(finished([...batch(0), other("started"), verified])).toBe(false);
+    expect(finished([...batch(1), verified])).toBe(false);
+    expect(finished([...done, { ...verified, attempt: "end2" }])).toBe(false);
+    expect(
+      finished([
+        ...done,
+        row("job/reverified/job:id:new", "r", "verified", "job:id:new"),
+      ]),
+    ).toBe(true);
+  }
 });

@@ -41,7 +41,6 @@ const project = Effect.fn(function* (sql: string) {
     checked: Checked = job.checked!,
     started = false,
     edit: (expected: Snapshot) => Snapshot = (expected) => expected,
-    attempted = started,
   ) {
     const steps = yield* load(root);
     const expected = edit(yield* reconstruct(steps, undefined, root));
@@ -52,7 +51,6 @@ const project = Effect.fn(function* (sql: string) {
       expected,
       steps,
       started,
-      attempted,
     ).pipe(
       Effect.catch((e) => Effect.succeed("reason" in e ? e.reason : String(e))),
     );
@@ -309,9 +307,6 @@ it.layer(platform)((it) => {
       );
       expect(yield* p.compare()).toMatch(
         /Delete backfills\/job and create the job again/,
-      );
-      expect(yield* p.compare(undefined, false, undefined, true)).toMatch(
-        /Create a new job with another name/,
       );
     }),
   );
