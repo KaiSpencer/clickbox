@@ -176,6 +176,18 @@ serverTests("Rebuild create", (it) => {
       expect(yield* p.cmd(["schema", "push"])).toMatchObject({ sql: [] });
       expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
       yield* p.cmd(["migrate", "check"]);
+      // So does a rebase of a branch from before the rebuilds.
+      const branch = "20200101000000_branch";
+      const notes =
+        "CREATE TABLE notes (id UInt32) ENGINE=MergeTree ORDER BY id;\n";
+      yield* p.fs.makeDirectory(join(p.migrations, branch));
+      yield* p.file(`migrations/${branch}/migration.sql`, notes);
+      yield* p.file("schema/notes.sql", notes);
+      const rebase = ["migrate", "rebase", branch];
+      const { confirmation } = yield* p.cmd(rebase);
+      yield* p.cmd([...rebase, "--confirm", confirmation]);
+      yield* p.apply;
+      expect(yield* p.count("notes")).toBe(0);
       // A change to the rebuilt table still works.
       yield* p.file(
         "schema/events.sql",

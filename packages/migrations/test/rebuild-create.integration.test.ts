@@ -139,6 +139,18 @@ live("treats a kept table that somebody renamed like any other", () =>
     expect(String(error)).toContain(
       "archive: Refusing automatic table deletion",
     );
+    // Nor is another table kept because it has the name now.
+    yield* p.save({
+      archive: change(["TABLE events", "TABLE archive"]),
+    });
+    yield* createMigration(
+      p.root,
+      "again",
+      `CREATE TABLE ${old} (id UInt32) ENGINE=MergeTree ORDER BY id;\n`,
+    );
+    expect(String(yield* Effect.flip(p.rest()))).toContain(
+      old + ": Refusing automatic table deletion",
+    );
   }),
 );
 

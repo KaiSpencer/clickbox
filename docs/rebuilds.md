@@ -71,7 +71,7 @@ EXCHANGE TABLES events AND events_new;
 RENAME TABLE events_new TO events_old_20261223150000;
 ```
 
-The new table keeps everything else: codecs, comments, defaults, constraints, settings and indexes. Clickbox replays the migration offline and writes it only if the result is exactly what `schema/` defines.
+The new table keeps everything else: codecs, comments, defaults, constraints, settings, indexes and projections. Clickbox replays the migration offline and writes it only if the result is exactly what `schema/` defines.
 
 If `CLICKBOX_URL` is set, `create` also asks that database for everything that would stop the rebuild later, such as missing grants, row policies, or a dictionary that reads the table. It changes nothing there.
 
