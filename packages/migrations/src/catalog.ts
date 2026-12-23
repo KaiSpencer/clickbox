@@ -379,7 +379,7 @@ export const outdatedColumn = Effect.fn("Schema.outdatedColumn")(function* (
   return undefined;
 });
 // Both sides come from one server here, or from a query without types.
-const exact: Rendering = { replayed: "first", versions: "declared" };
+export const exact: Rendering = { replayed: "first", versions: "declared" };
 const described = Schema.Array(
   Schema.Struct({ name: Schema.String, type: Schema.String }),
 );

@@ -544,7 +544,11 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   // IF NOT EXISTS keeps a view that somebody created after the last check, and
   // nothing else would report it.
   const views = pending.some((step) => step.kind === "ordinaryView");
-  if (pending.length && (id || sensitive || views)) {
+  // An earlier run can have stopped right before this check.
+  if (
+    approved.views?.kept.size ||
+    (pending.length && (id || sensitive || views))
+  ) {
     // Compare the target as it is now with the schema validated before the
     // first statement. The inputs of that schema were read once.
     const result = yield* drift(
@@ -554,12 +558,14 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       history,
       approved.proposed,
     );
+    // It can also be drift, but this says how to fix it.
+    if (approved.views && approved.proposed)
+      yield* checkAppliedViews(approved.views.kept, approved.proposed.expected);
     if (result.changes.length)
       return yield* new InvalidMigration({
         path: "apply",
         reason: "Target verification failed after apply. Inspect schema diff.",
       });
-    if (approved.views) yield* checkAppliedViews(approved.views.kept);
   }
   return completed;
 });
@@ -642,7 +648,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 missingJobs,
               )
             : undefined;
-          const unclear = approved?.views?.unclear ?? new Map<string, string>();
+          const viewWarnings =
+            approved?.views?.warnings ?? new Map<string, string>();
           const applied = steps.length - pending.length;
           const older = preview
             ? yield* olderServer(pending)
@@ -667,7 +674,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 path,
                 kind,
                 warning:
-                  [...warnings, older.get(path), unclear.get(path)]
+                  [...warnings, older.get(path), viewWarnings.get(path)]
                     .filter(Boolean)
                     .join(" ") || undefined,
                 target,

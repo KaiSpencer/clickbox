@@ -1255,37 +1255,147 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
-  it.effect.skipIf(!createUsers)(
-    "looks again after the last statement if the target cannot tell before",
-    () =>
-      Effect.gen(function* () {
-        // Nothing can stand in for a table that is read with FINAL.
-        const sql = [
-          "CREATE TABLE r (ts DateTime64(3)) ENGINE=ReplacingMergeTree ORDER BY ts",
-          "CREATE OR REPLACE VIEW v AS SELECT ts FROM r FINAL",
-        ].join(";\n");
-        for (const setting of [false, true]) {
+  it.effect("does not refuse views that are right at every point", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "columns",
+        [
+          // A wildcard leaves out n, and y needs it.
+          "CREATE TABLE t (x UInt8, k UInt8, n UInt8 ALIAS k) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE VIEW v AS SELECT * FROM t",
+          "CREATE VIEW y AS SELECT n FROM t",
+          "CREATE VIEW a AS SELECT * FROM v",
+          "CREATE VIEW b AS SELECT * FROM y",
+          // The views above never had this column.
+          "ALTER TABLE t ADD COLUMN m UInt8",
+          "CREATE OR REPLACE VIEW v AS SELECT x, k FROM t",
+          "CREATE OR REPLACE VIEW y AS SELECT n FROM t WHERE k > 1",
+          // Both views keep UInt8, although the column gets another type.
+          "ALTER TABLE t MODIFY COLUMN x UInt32",
+          "CREATE OR REPLACE VIEW v AS SELECT toUInt8(x) AS x, k FROM t",
+        ].join(";\n"),
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      for (const { warning } of plan.statements)
+        expect(warning ?? "").not.toMatch(/on the target|The target/);
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+
+  // Nothing can stand in for a table that is read with FINAL.
+  const final = (columns: string) =>
+    [
+      "CREATE TABLE r (ts DateTime64(3)) ENGINE=ReplacingMergeTree ORDER BY ts",
+      `CREATE OR REPLACE VIEW v AS SELECT ${columns} FROM r FINAL`,
+    ].join(";\n");
+  const undecided =
+    /The target cannot tell yet whether a keeps the right types/;
+  for (const [name, setting, v, columns, failure] of [
+    ["the default settings", false, dates.v, "ts", undefined],
+    [
+      "a wider type on the target",
+      true,
+      dates.v,
+      "ts",
+      /a: The migrations ran, but this view needs another one. It has x as Date, but on the target its query returns Date32/,
+    ],
+    [
+      // Drift also finds this one, but cannot say what to do.
+      "a narrower type on the target",
+      true,
+      "VIEW v AS SELECT ts FROM t",
+      "toDate(ts) AS ts",
+      /a: The migrations ran, but this view needs another one. It has x as Date32, but on the target its query returns Date\./,
+    ],
+  ] as const)
+    it.effect.skipIf(setting && !createUsers)(
+      "looks again after the last statement, with " + name,
+      () =>
+        Effect.gen(function* () {
           const p = yield* project;
           const url = setting ? yield* extended(p) : p.url;
           yield* p.addMigration(
             "base",
-            [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+            [dates.table, "CREATE " + v, "CREATE " + dates.a].join(";\n"),
           );
           yield* p.at(url)(["migrate", "apply"]);
-          yield* p.addMigration("change", sql);
+          yield* p.addMigration("change", final(columns));
           const plan = yield* p.at(url)(["migrate", "plan"]);
-          expect(plan.statements.at(-1).warning).toMatch(
-            /The target cannot tell yet whether a keeps the right types/,
-          );
-          yield* p.apply(
-            url,
-            setting
-              ? /a: All statements ran, but this view needs another migration. It has x as Date, but on the target its query returns Date32/
-              : undefined,
+          expect(plan.statements.at(-1).warning).toMatch(undecided);
+          yield* p.at(url)(
+            ["migrate", "apply", "--confirm", plan.confirmation],
+            failure,
           );
           expect((yield* p.at(url)(["migrate", "status"])).pending).toBe(0);
-        }
+        }),
+    );
+
+  it.effect.skipIf(!createUsers)(
+    "still looks at the views after a run that stopped halfway",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration(
+          "change",
+          final("ts") + ";\nCREATE VIEW z AS SELECT ts FROM t",
+        );
+        const faulty = yield* proxy(url, {
+          rules: [{ match: /^\s*CREATE VIEW z/, fault: memory, once: true }],
+        });
+        yield* p.apply(
+          faulty.url,
+          /rejected this statement .* created nothing/,
+        );
+        // The rest of the migration can run, but the view is not forgotten.
+        const plan = yield* at(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning).toMatch(
+          /View a needs another migration. It has x as Date, but on the target its query returns Date32/,
+        );
+        const failure =
+          /a: The migrations ran, but this view needs another one/;
+        yield* at(["migrate", "apply"], failure);
+        expect((yield* at(["migrate", "status"])).pending).toBe(0);
+        // Nor when nothing is left to run.
+        yield* at(["migrate", "apply"], failure);
+        yield* p.addMigration("fix", "CREATE OR REPLACE " + dates.a);
+        yield* p.apply(url);
+        yield* at(["migrate", "apply"]);
       }),
+  );
+
+  it.effect("only asks the target about queries that it replayed", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "base",
+        [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+      );
+      yield* p.apply();
+      yield* p.addMigration("change", dates.change);
+      const other =
+        "CREATE OR REPLACE VIEW a AS SELECT toString(ts) AS x FROM v";
+      const client = yield* connect(p.url);
+      const slow = yield* proxy(p.url, {
+        rules: [
+          {
+            match: REPLACE,
+            fault: { holdRequest: () => client.command({ query: other }) },
+            once: true,
+          },
+        ],
+      });
+      yield* p.apply(slow.url, /Target verification failed after apply/);
+      expect(slow.sent(/DESCRIBE TABLE .*toString/)).toHaveLength(0);
+    }),
   );
 
   it.effect.skipIf(!createUsers)(

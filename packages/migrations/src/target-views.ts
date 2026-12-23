@@ -1,32 +1,39 @@
 import * as Effect from "effect/Effect";
 import { Database } from "@clickbox/core";
+import { parseSql } from "@clickbox/core/parser";
 import {
+  exact,
   isView,
   outdatedColumn,
-  outdatedColumns,
   returnedColumns,
   type Snapshot,
 } from "./catalog.ts";
 import { fault, readsOf } from "./changes.ts";
-import { ordinaryParts } from "./definition.ts";
-import { inspectSchema } from "./schema.ts";
+import { ordinaryParts, sameViewQuery } from "./definition.ts";
+import { declarations } from "./facts.ts";
+import { inspectSchema, type Replay } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { quoteIdentifier, quoteString } from "./view-writes.ts";
 
 type Columns = Snapshot[number]["columns"];
 type View = Pick<Snapshot[number], "name" | "sql">;
-
-const viewsOf = (state: Snapshot) => state.filter((t) => t.engine === "View");
+// What a query will find under a name that is not on the target yet, or not like
+// this. A wildcard does not return the hidden columns.
+type Later = {
+  readonly columns: Columns;
+  readonly hidden: ReadonlySet<unknown>;
+};
+type Names = ReadonlyMap<string, Later | undefined>;
 
 // The views that keep their columns although a view that they read is replaced,
-// each with the path of the last statement that does that.
+// each with the path of the last statement that does that. A run can stop after
+// that statement, so this looks at the whole history.
 const keptReaders = Effect.fn("Schema.keptReaders")(function* (
-  pending: MigrationSteps,
-  current: Snapshot,
+  steps: MigrationSteps,
 ) {
-  const views = new Map<string, View>(viewsOf(current).map((v) => [v.name, v]));
+  const views = new Map<string, View>();
   const kept = new Map<string, string>();
-  for (const step of pending) {
+  for (const step of steps) {
     if (step.kind === "dropView") {
       views.delete(step.target);
       kept.delete(step.target);
@@ -38,112 +45,206 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
     views.set(step.target, { name: step.target, sql: step.sql });
     kept.delete(step.target);
   }
-  return { kept, views };
+  return kept;
 });
 
-// Asks the target which types a query will return once the pending statements
-// have run. A WITH clause stands in for what does not exist yet. Nothing is
-// created and no row is read. Undefined means that the target cannot tell.
+// Asks the target which types a query will return. A WITH clause stands in for
+// what is not there yet. Nothing is created and no row is read. Undefined means
+// that the target cannot tell.
 const returns = Effect.fn("Schema.returns")(function* (
   view: View,
-  later: ReadonlyMap<string, Columns | undefined>,
+  later: Names,
 ) {
   const db = yield* Database;
   const parts = yield* ordinaryParts(view.sql);
   if (!parts) return undefined;
-  const standIns: string[] = [];
+  const found: (readonly [string, Later])[] = [];
   for (const name of (yield* readsOf(view)).tables) {
     if (!later.has(name)) continue;
-    const columns = later.get(name);
-    if (!columns?.length) return undefined;
-    // materialize() because a function can return another type for a constant.
-    const values = columns.map(
-      ([column, type]) =>
-        `materialize(defaultValueOfTypeName(${quoteString(type)})) AS ${quoteIdentifier(column)}`,
-    );
-    standIns.push(`${quoteIdentifier(name)} AS (SELECT ${values.join(", ")})`);
+    const source = later.get(name);
+    if (!source) return undefined;
+    found.push([name, source]);
   }
-  return yield* returnedColumns(
-    db,
-    standIns.length
-      ? `WITH ${standIns.join(", ")} SELECT * FROM (${parts.select}\n)`
-      : parts.select,
-  ).pipe(Effect.orElseSucceed(() => undefined));
+  const ask = (withHidden: boolean) => {
+    const standIns = found.map(([name, { columns, hidden }]) => {
+      // materialize() because a function can return another type for a constant.
+      const values = columns
+        .filter(([column]) => withHidden || !hidden.has(column))
+        .map(
+          ([column, type]) =>
+            `materialize(defaultValueOfTypeName(${quoteString(type)})) AS ${quoteIdentifier(column)}`,
+        );
+      return `${quoteIdentifier(name)} AS (SELECT ${values.join(", ")})`;
+    });
+    return returnedColumns(
+      db,
+      standIns.length
+        ? `WITH ${standIns.join(", ")} SELECT * FROM (${parts.select}\n)`
+        : parts.select,
+    );
+  };
+  // Only a query that names a hidden column needs it.
+  return yield* ask(false).pipe(
+    Effect.catch((error) =>
+      found.some(([, source]) => source.hidden.size)
+        ? ask(true)
+        : Effect.fail(error),
+    ),
+    Effect.orElseSucceed(() => undefined),
+  );
+});
+
+const tablesIn = Effect.fn("Schema.tablesIn")(function* (
+  state: Snapshot,
+  current: Snapshot,
+) {
+  const later = new Map<string, Later>();
+  for (const { name, engine, sql, columns } of state) {
+    // A view cannot read a materialized view by its name.
+    if (isView(engine)) continue;
+    const before = current.find((t) => t.name === name);
+    if (JSON.stringify(before?.columns) === JSON.stringify(columns)) continue;
+    const hidden = declarations(yield* parseSql(sql))
+      .filter((c) =>
+        /^(ALIAS|MATERIALIZED|EPHEMERAL)$/.test(String(c.default_specifier)),
+      )
+      .map((c) => c.name);
+    later.set(name, { columns, hidden: new Set(hidden) });
+  }
+  return later;
+});
+
+// The pending views in groups, each with the number of pending statements after
+// which local replay still has every view of the group as it was created.
+const createdViews = (pending: MigrationSteps) => {
+  const groups: { views: MigrationSteps; end: number }[] = [];
+  let open: MigrationSteps[number][] = [];
+  const close = (end: number) => {
+    if (open.length) groups.push({ views: open, end });
+    open = [];
+  };
+  for (const [i, step] of pending.entries()) {
+    if (step.kind === "insert") continue;
+    if (
+      step.kind !== "ordinaryView" ||
+      open.some((view) => view.target === step.target)
+    )
+      close(i);
+    if (step.kind === "ordinaryView") open.push(step);
+  }
+  close(pending.length);
+  return groups;
+};
+
+const problem = Effect.fn("Schema.problem")(function* (
+  frozen: Columns,
+  now: Columns,
+) {
+  // Local replay already refuses a view with a column that is gone.
+  const names = new Set(now.map(([name]) => name));
+  return yield* outdatedColumn(
+    frozen.filter(([name]) => names.has(name)),
+    now,
+  );
 });
 
 // Local replay judges views by its own settings. The target can have others, and
 // then a view can keep types there that its query no longer returns. Refuses
 // that before the first statement. Returns the views to look at again after the
-// last one, and a warning for each statement that the target cannot judge yet.
+// last one, and warnings about those that cannot be judged or fixed before.
 export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
+  steps: MigrationSteps,
   pending: MigrationSteps,
   current: Snapshot,
   proposed: Snapshot,
+  replay: Pick<Replay, "at">,
 ) {
-  const { kept, views } = yield* keptReaders(pending, current);
-  const unclear = new Map<string, string>();
-  if (!kept.size) return { kept, unclear };
+  const kept = yield* keptReaders(steps);
+  const warnings = new Map<string, string>();
+  const [first] = pending;
+  if (!kept.size || !first) return { kept, warnings };
   const frozen = new Map<string, Columns | undefined>(
-    (yield* inspectSchema(new Set(viewsOf(current).map((v) => v.name)))).map(
-      (view) => [view.name, view.columns],
-    ),
+    (yield* inspectSchema(
+      new Set(current.filter((t) => t.engine === "View").map((t) => t.name)),
+    )).map((view) => [view.name, view.columns]),
   );
-  // A table declares its types, so they are the same everywhere. A view cannot
-  // read a materialized view.
-  const later = new Map<string, Columns | undefined>();
-  for (const { name, engine, columns } of proposed) {
-    if (isView(engine)) continue;
-    const before = current.find((t) => t.name === name);
-    if (JSON.stringify(before?.columns) !== JSON.stringify(columns))
-      later.set(name, columns);
-  }
-  for (const step of pending) {
-    if (step.kind !== "ordinaryView") continue;
-    const declared = (yield* ordinaryParts(step.sql))?.columns ?? [];
-    const columns = declared.length
-      ? declared.map(({ name, type }) => [name, type] as const)
-      : yield* returns({ name: step.target, sql: step.sql }, later);
-    later.set(step.target, columns);
-    frozen.set(step.target, columns);
-  }
-  for (const [name, path] of kept) {
-    const columns = frozen.get(name);
-    const now = yield* returns(views.get(name)!, later);
-    if (!columns || !now) {
-      unclear.set(
-        path,
-        [
-          unclear.get(path),
-          `The target cannot tell yet whether ${name} keeps the right types. Apply looks again after the last statement.`,
-        ]
-          .filter(Boolean)
-          .join(" "),
-      );
-      continue;
+  const views = new Map<string, Later | undefined>();
+  const applied = steps.length - pending.length;
+  for (const group of createdViews(pending)) {
+    const state =
+      group.end === pending.length
+        ? proposed
+        : yield* replay.at(steps.slice(0, applied + group.end));
+    const tables = yield* tablesIn(state, current);
+    for (const { target: name, sql } of group.views) {
+      // The names are the same everywhere, and so are declared types.
+      const local = state.find((t) => t.name === name)?.columns ?? [];
+      const types = (yield* ordinaryParts(sql))?.columns.length
+        ? new Map(local)
+        : new Map(
+            yield* returns({ name, sql }, new Map([...tables, ...views])),
+          );
+      const columns = local.flatMap(([column]) => {
+        const type = types.get(column);
+        return type === undefined ? [] : [[column, type] as const];
+      });
+      const known = columns.length > 0 && columns.length === local.length;
+      views.set(name, known ? { columns, hidden: new Set() } : undefined);
+      frozen.set(name, known ? columns : undefined);
     }
-    const outdated = yield* outdatedColumn(columns, now);
-    if (outdated)
+  }
+  const later = new Map([...(yield* tablesIn(proposed, current)), ...views]);
+  const paths = new Set(pending.map((step) => step.path));
+  const warn = (path: string, text: string) =>
+    warnings.set(path, [warnings.get(path), text].filter(Boolean).join(" "));
+  for (const [name, path] of kept) {
+    const view = proposed.find((t) => t.name === name);
+    if (!view) continue;
+    const columns = frozen.get(name);
+    const now = yield* returns(view, later);
+    const outdated = columns && now && (yield* problem(columns, now));
+    if (outdated && paths.has(path))
       return yield* fault(
         path,
         `View ${name} reads what this statement replaces. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.`,
       );
+    // An earlier run did this. Let the rest of its migration run.
+    if (outdated)
+      warn(
+        first.path,
+        `View ${name} needs another migration. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
+      );
+    else if (!columns || !now)
+      warn(
+        paths.has(path) ? path : first.path,
+        `The target cannot tell yet whether ${name} keeps the right types. Apply looks again after the last statement.`,
+      );
   }
-  return { kept, unclear };
+  return { kept, warnings };
 });
 
 // The same question after the last statement, when every object exists.
 export const checkAppliedViews = Effect.fn("Schema.checkAppliedViews")(
-  function* (kept: ReadonlyMap<string, string>) {
+  function* (kept: ReadonlyMap<string, string>, proposed: Snapshot) {
     if (!kept.size) return;
     const db = yield* Database;
-    for (const { name, sql } of yield* inspectSchema(new Set(kept.keys()))) {
-      const outdated = yield* outdatedColumns(db, sql).pipe(
-        Effect.orElseSucceed(() => undefined),
+    for (const { name, sql, columns } of yield* inspectSchema(
+      new Set(kept.keys()),
+    )) {
+      const view = proposed.find((t) => t.name === name);
+      const wanted = view && (yield* ordinaryParts(view.sql));
+      const live = yield* ordinaryParts(sql);
+      // Only describe SQL that was replayed. Another query is drift.
+      if (!wanted || !live || !(yield* sameViewQuery(wanted, live, exact)))
+        continue;
+      const now = yield* returnedColumns(db, wanted.select).pipe(
+        Effect.orElseSucceed(() => []),
       );
+      const outdated = yield* problem(columns, now);
       if (outdated)
         return yield* fault(
           name,
-          `All statements ran, but this view needs another migration. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
+          `The migrations ran, but this view needs another one. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
         );
     }
   },

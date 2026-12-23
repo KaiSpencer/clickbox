@@ -1587,7 +1587,13 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     expected,
   );
   yield* checkReplacedTables(pending, expected);
-  const views = yield* checkKeptViews(pending, expected, proposed.expected);
+  const views = yield* checkKeptViews(
+    steps,
+    pending,
+    expected,
+    proposed.expected,
+    replay,
+  );
   return { ...(yield* approve(expected)), proposed, views };
 }, Effect.scoped);
 
