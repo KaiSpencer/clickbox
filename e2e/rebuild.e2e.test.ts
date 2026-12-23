@@ -1301,6 +1301,25 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("applies only what the plan with these settings showed", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.finish();
+      // Nothing is pending. Every later answer has no history at all.
+      let reads = 0;
+      const net = yield* faulty(p.url, {
+        match: ({ sql }) =>
+          sql.startsWith("SELECT COLUMNS(") &&
+          !sql.includes("_backfills") &&
+          ++reads > 1,
+        fault: { status: 200, body: "" },
+      });
+      expect(yield* p.at(net.url)(["migrate", "apply"])).toEqual({
+        applied: [],
+      });
+      expect(net.sent(STARTED)).toHaveLength(0);
+    }),
+  );
   it.effect("stops if an open attempt ends while apply starts", () =>
     Effect.gen(function* () {
       const p = yield* project();

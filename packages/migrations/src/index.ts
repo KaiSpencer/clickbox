@@ -496,30 +496,31 @@ export const applySteps = Effect.fn("Migrator.applySteps")(function* (
 // job, another table or a late write, so everything around it runs without them.
 const forSwaps = Effect.fnUntraced(function* <A, E, R>(
   steps: MigrationSteps,
-  operation: Effect.Effect<A, E, R>,
+  operation: (history: readonly Event[]) => Effect.Effect<A, E, R>,
 ) {
-  // A history that blocks now can be settled before the operation reads it, so
-  // stop here. Otherwise the operation finds no swap that is not pending here:
-  // what is done stays done, and an incomplete or old answer only shows less.
-  const pending = yield* pendingSteps(steps);
-  const swaps =
-    pending.some((step) => step.kind === "exchangeTables") ||
-    rebuildsIn(steps).some((r) => pending.includes(r.rename));
-  return yield* operation.pipe(
-    Effect.provideService(
-      Database,
-      swaps ? yield* safely("migrate") : yield* Database,
-    ),
+  const journal = yield* MigrationJournal;
+  const history = yield* journal.read;
+  const planned = plan(steps, history);
+  const pending = planned._tag === "Success" ? planned.success : [];
+  if (
+    !pending.some((step) => step.kind === "exchangeTables") &&
+    !rebuildsIn(steps).some((r) => pending.includes(r.rename))
+  )
+    // Do not read again. Another answer could show a swap as pending.
+    return yield* operation(history);
+  const safe = yield* safely("migrate");
+  return yield* Effect.flatMap(journal.read, operation).pipe(
+    Effect.provideService(Database, safe),
   );
 });
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
   steps: MigrationSteps,
   reviewed: Reviewed,
+  history: readonly Event[],
   id?: string,
   confirm?: string,
 ) {
-  const history = yield* (yield* MigrationJournal).read;
   const pending = yield* Effect.fromResult(plan(steps, history));
   yield* (pending.length ? checkReplicas : adviseReplicas)({
     project: !!id,
@@ -667,8 +668,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
   return {
     report: (root: string, preview = false) =>
       run(root, (steps, views, id) => {
-        const report = Effect.gen(function* () {
-          const history = yield* (yield* MigrationJournal).read;
+        const report = Effect.fnUntraced(function* (history: readonly Event[]) {
           const result = plan(steps, history);
           const blocked =
             !preview &&
@@ -751,12 +751,19 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             }),
           };
         });
-        return preview ? forSwaps(steps, report) : report;
+        return preview
+          ? forSwaps(steps, report)
+          : Effect.flatMap(
+              Effect.flatMap(MigrationJournal, (journal) => journal.read),
+              report,
+            );
       }),
     inspect: (root: string) => run(root, pendingSteps),
     apply: (root: string, confirm?: string) =>
       run(root, (steps, views, id) =>
-        forSwaps(steps, applyLive(root, steps, views, id, confirm)),
+        forSwaps(steps, (history) =>
+          applyLive(root, steps, views, history, id, confirm),
+        ),
       ),
   };
 }
