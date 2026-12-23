@@ -58,7 +58,7 @@ const project = Effect.fnUntraced(function* (add = ADD) {
   const sent = Effect.gen(function* () {
     yield* p.command("SYSTEM FLUSH LOGS query_log");
     const rows = yield* p.rows(
-      "SELECT toUInt32(uniqExact(query_id)) AS n FROM system.query_log WHERE current_database = currentDatabase() AND match(query, '^ALTER TABLE t (MATERIALIZE|CLEAR) PROJECTION')",
+      "SELECT toUInt32(count()) AS n FROM system.query_log WHERE type IN ('QueryStart', 'ExceptionBeforeStart') AND current_database = currentDatabase() AND match(query, '^ALTER TABLE t (MATERIALIZE|CLEAR) PROJECTION')",
     );
     return (rows as { n: number }[])[0]!.n;
   });

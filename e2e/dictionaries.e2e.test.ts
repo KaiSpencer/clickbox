@@ -243,6 +243,11 @@ serverTests("Dictionaries", (it) => {
       /other uses d/,
     ],
     [
+      "an attribute of another dictionary",
+      "CREATE DICTIONARY other (id UInt64, x String EXPRESSION dictGet('DB.d', 'name', id)) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src')) LAYOUT(FLAT()) LIFETIME(1)",
+      /other uses d/,
+    ],
+    [
       "a view with a computed name",
       "CREATE VIEW other AS SELECT dictGet(concat('', 'd'), 'name', id) AS x FROM src",
       /Cannot tell whether .*other .*uses d/,

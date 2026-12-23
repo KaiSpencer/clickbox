@@ -1100,11 +1100,14 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
           ast._tag === "None"
             ? "unclear"
             : dictionary(ast.value)
-              ? yield* queriesDictionary(
-                  ast.value.dictionary.source,
-                  row.local,
-                  target,
-                )
+              ? either([
+                  callsDictionary(ast.value, row.local, target),
+                  yield* queriesDictionary(
+                    ast.value.dictionary.source,
+                    row.local,
+                    target,
+                  ),
+                ])
               : callsDictionary(ast.value, row.local, target);
         if (use)
           return yield* fault(

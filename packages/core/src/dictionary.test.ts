@@ -250,15 +250,28 @@ it.effect.each<readonly [string, string]>([
       .replace("DICTIONARY", "DICTIONRY")
       .replace("SOURCE", "SORCE"),
   ],
+  [
+    "a URL without the parenthesis",
+    `CREATE DICTIONRY d (id UInt64) PRIMARY KEY id SOURCE HTTP(URL 'https://u:${secret}@h')`,
+  ],
+  [
+    "a URL after a name that is a keyword",
+    `CREATE DICTIONRY d (view UInt64) PRIMARY KEY view SOURCE(HTTP(URL 'https://u:${secret}@h'))`,
+  ],
+  ["a wrong first word", inline.replace("CREATE", "CRAETE")],
+  ["a comment before it", `-- SELECT\n${inline.replace("CREATE", "CRAETE")}`],
+  [
+    "a query before one with several mistakes",
+    `SELECT 1;\n${inline.replace("CREATE", "CEATE").replace("SOURCE(", "SOURCE ) ")}`,
+  ],
   ["a query before it", `SELECT 1\n${inline}`],
 ])("keeps %s out of a syntax error", ([, sql]) =>
   Effect.gen(function* () {
     const { message } = (yield* Effect.flip(parseSql(sql))) as SqlSyntaxError;
-    expect(message).toMatch(/^Syntax error\. Clickbox does not show/);
-    const other = yield* Effect.flip(
-      parseSql("SELECT source FROM (dictionary"),
-    );
-    expect(String(other)).toContain("dictionary");
+    expect(message).toMatch(/Syntax error.*Clickbox does not show this SQL/);
+    expect(message).not.toContain(secret);
+    const other = yield* Effect.flip(parseSql("SELECT source FROM (events"));
+    expect(String(other)).toContain("(events");
   }),
 );
 

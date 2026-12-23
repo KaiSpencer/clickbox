@@ -35,17 +35,6 @@ const otherKeys = new Set(
     " ",
   ),
 );
-const gap = String.raw`["\`]?(?:\s|/\*[^]*?\*/|(?:--|#)[^\n]*(?:\n|$))*`;
-// Any SQL that may hold a source, whatever is wrong with the rest of it. After
-// one of these words, SOURCE is the name of a table.
-const mayHold = [
-  /\b(create|replace|attach)\b[^]*\bdictionary\b/i,
-  new RegExp(
-    String.raw`(?<!\b(?:into|table|view|exists)\s+)\bsource\b${gap}\(`,
-    "i",
-  ),
-  new RegExp(String.raw`\bpassword\b${gap}['$]`, "i"),
-];
 const layouts =
   /^(FLAT|(COMPLEX_KEY_)?((SPARSE_)?HASHED|HASHED_ARRAY|RANGE_HASHED)|IP_TRIE)$/;
 const otherLayouts =
@@ -334,12 +323,36 @@ export const hidesSource = (tokens: readonly Token[]) =>
     );
   });
 
+const gap = String.raw`(?:\s|/\*[^]*?\*/|(?:--|#)[^\n]*(?:\n|$))*`;
+const query = new RegExp(
+  String.raw`^${gap}(?:\(${gap})*(?:SELECT|WITH|FROM|INSERT|EXPLAIN)\b`,
+  "i",
+);
+// A definition can follow a query, and can have several mistakes. So one of its
+// words is enough. A query that has one of them only loses its text in the error.
+const definition =
+  /\b(create|attach|dictionary|layout|lifetime|password|credentials|headers)\b/i;
 /**
- * A parser repeats the statement in its error. This leaves it out if it may hold
- * the source of a dictionary. The SQL may not even have valid tokens, so this
- * can match other statements too.
+ * A parser repeats the SQL in its error. SQL that is no query can be a broken
+ * definition of a dictionary with a password, so this keeps only the position,
+ * the cause and what the parser expected.
  */
-export const syntaxMessage = (sql: string, message: string) =>
-  mayHold.some((pattern) => pattern.test(sql))
-    ? "Syntax error. Clickbox does not show the statement, because the definition of a dictionary can hold a password."
-    : message;
+export function syntaxMessage(sql: string, message: string) {
+  if (query.test(sql) && !definition.test(sql)) return message;
+  // Any other error is about the syntax tree and has no SQL.
+  if (!message.includes("Syntax error")) return message;
+  const part = (pattern: RegExp) => pattern.exec(message)?.[0] ?? "";
+  const place = /failed at position (\d+)/.exec(message)?.[1];
+  return (
+    part(
+      /^([A-Z][a-z -]+ is not closed|Unrecognized token): (?=Syntax error)/,
+    ) +
+    "Syntax error" +
+    (place ? ` at position ${place}` : "") +
+    ". Clickbox does not show this SQL, because it can hold a password." +
+    (part(/ Unmatched parentheses: '.' at position \d+ [a-z ]+\.$/) ||
+      (sql.includes("Expected one of")
+        ? ""
+        : part(/ Expected one of: [\w ,-]+$/)))
+  );
+}
