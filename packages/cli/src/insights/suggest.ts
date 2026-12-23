@@ -20,8 +20,8 @@ import type { TableInfo, Usage } from "./log.ts";
 // Our own numbers. They only decide what is worth a trial.
 const minRuns = 20;
 const minShare = 0.5;
-/** Ten granules. An index cannot skip much of a table with fewer. */
-export const minRows = 10 * 8192;
+/** An index cannot skip much of a table with fewer. */
+const minGranules = 10;
 const mostCandidates = 3;
 
 export type Benchmark = {
@@ -147,7 +147,15 @@ const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
     storage?: Record<string, unknown>;
   };
   const key = storage?.["order_by"];
+  const setting = [...nodes(storage?.["settings"])]
+    .flatMap((n) => (n as { changes?: unknown[] }).changes ?? [])
+    .find((c) => isNode(c) && c.name === "index_granularity") as
+    | { value?: { value?: unknown } }
+    | undefined;
+  // The rows of a granule, with the default of ClickHouse.
+  const granularity = Number(setting?.value?.value ?? 8192);
   return {
+    granularity,
     names: [...nodes(list?.indices)]
       .filter((n) => n.type === "IndexDeclaration")
       .map((n) => String(n.name)),
@@ -157,6 +165,7 @@ const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
       ["partition key", storage?.["partition_by"]],
       ["indexes", list?.indices],
       ["projections", list?.projections],
+      ["index_granularity", granularity],
     ].map(([name, part]) => [name as string, JSON.stringify(part)] as const),
   };
 });
@@ -320,10 +329,15 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `${name} is a ${info.engine} table on the server, and Clickbox can only judge a MergeTree table.`,
     );
+  // A definition that Clickbox cannot read stops at the comparison below.
+  const { granularity } = yield* layout(info.ddl).pipe(
+    Effect.catch(() => Effect.succeed({ granularity: 8192 })),
+  );
+  const minRows = minGranules * granularity;
   if (info.rows < minRows)
     return answer(
       "none",
-      `${name} has ${number(info.rows)} rows on the server. An index cannot save much on a table with fewer than ${number(minRows)}.`,
+      `${name} has ${number(info.rows)} rows on the server. An index cannot save much on a table with fewer than ${number(minRows)} (${minGranules} granules).`,
     );
   const share = usage.readRows / started / info.rows;
   if (share < minShare)
@@ -335,7 +349,8 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   // The same choice as `clickbox bench`.
   const desired = resolve(dirname(target.migrations), "schema");
   const saved = existsSync(desired);
-  const mode = saved ? "desired" : "offline";
+  // Not "offline", which can read another schema from CLICKBOX_SCHEMA.
+  const mode = saved ? "desired" : "history";
   const local = yield* Effect.gen(function* () {
     yield* openProject(
       target.root,

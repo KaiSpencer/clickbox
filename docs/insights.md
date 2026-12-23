@@ -135,7 +135,7 @@ Clickbox answers in three steps, and stops as soon as it can tell that an index 
 2. **The query** has to read one `MergeTree` table and compare a column with a value: with `=`, `IN` or `has()`, or with a range such as `>=`. Your schema has to show that no key or index of the table helps it already.
 3. **A trial** runs your [benchmarks](benchmarks.md) with and without the index, in a temporary ClickHouse server on your machine. Clickbox suggests the index only if the query plan shows that it skipped data, the query returned the same rows, it read clearly fewer rows (the [threshold](benchmarks.md) of `clickbox bench`, 25% by default), and its median time did not go up. It tries up to three indexes, one at a time.
 
-You need Docker, a benchmark that runs the file and compares its results, and at least 81,920 rows of sample data for the table. The account needs one more grant, which shows the definitions and sizes of tables but not their rows:
+You need Docker, a benchmark that runs the file and compares its results, and sample data with at least ten granules for the table, which is 81,920 rows unless you set `index_granularity`. The account needs one more grant, which shows the definitions and sizes of tables but not their rows:
 
 ```sql
 GRANT SHOW TABLES ON app.* TO insights;
@@ -153,9 +153,9 @@ Clickbox changes nothing. It does not add the index to the server, write a migra
 Keep these limits in mind:
 
 - **Your sample data decides the result.** An index depends on how the values are spread over the sorting key, and on which value the benchmark asks for. The output names the sample files and the values. On the server, the same index can do better or worse.
-- **Half of the table** is a threshold that Clickbox chose, not one from ClickHouse, and a table with fewer than 81,920 rows (ten granules) never gets a suggestion.
+- **Half of the table** is a threshold that Clickbox chose, not one from ClickHouse, and a table with fewer than ten granules (81,920 rows, unless you set `index_granularity`) never gets a suggestion.
 - The size of the table is from today and the runs are from the whole period. For a table that grows fast, the share comes out too low.
-- If the keys, indexes or projections of the table on the server differ from your project, Clickbox does not try anything.
+- If the keys, indexes, projections or `index_granularity` of the table on the server differ from your project, Clickbox does not try anything.
 - Other queries, inserts and storage can get worse. The trial shows all your benchmarks, not only those of this file. Insert speed varies between runs, so treat small differences with care.
 
 ## Read every server of a cluster

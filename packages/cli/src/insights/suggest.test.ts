@@ -93,6 +93,10 @@ it.effect("compares what decides how much of a table is read", () =>
       [table(""), "indexes"],
       [table(index.replace("1", "2")), "indexes"],
       [table(index + ", PROJECTION p (SELECT id)"), "projections"],
+      [
+        table(index, "ORDER BY id SETTINGS index_granularity = 1024"),
+        "index_granularity",
+      ],
     ] as const)
       expect(yield* difference(table(index), other), other).toBe(expected);
   }),

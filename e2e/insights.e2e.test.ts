@@ -437,6 +437,12 @@ export default [
         expect(yield* files).toEqual(before);
 
         // Without schema/, the statement goes into a new migration.
+        // Another schema for the analysis does not change what is compared.
+        yield* p.file("other.sql", users().replace("BY id", "BY email"));
+        process.env.CLICKBOX_SCHEMA = join(p.dir, "other.sql");
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => delete process.env.CLICKBOX_SCHEMA),
+        );
         const schema = join(p.dir, "schema");
         yield* p.fs.rename(schema, schema + "-off");
         yield* p.addMigration("users", users());
@@ -448,6 +454,19 @@ export default [
           ),
         });
         yield* p.fs.rename(schema + "-off", schema);
+
+        delete process.env.CLICKBOX_SCHEMA;
+
+        // 200,000 rows are few granules here.
+        yield* p.command("RENAME TABLE users TO kept");
+        yield* p.command(users() + " SETTINGS index_granularity = 32768");
+        yield* p.command("INSERT INTO users SELECT * FROM kept");
+        expect(suggest()).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("fewer than 327,680 (10 granules)"),
+        });
+        yield* p.command("DROP TABLE users");
+        yield* p.command("RENAME TABLE kept TO users");
 
         // The project is ahead of the server.
         yield* p.file("schema/users.sql", users(", " + definition) + ";\n");
