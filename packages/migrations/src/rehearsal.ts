@@ -46,13 +46,18 @@ export const declared = Effect.fn("Rebuild.declared")(function* (sql: string) {
 type Part = { readonly what: string; readonly sql: string };
 // Splits tokens before each clause that starts with one of these words outside
 // of brackets. A clause has at least one more token, so a name cannot be one.
+// What comes before the first clause can be shorter.
 const clauses = (tokens: readonly EditorToken[], starts: RegExp) => {
   const found: EditorToken[][] = [[]];
   let depth = 0;
   for (const [i, token] of tokens.entries()) {
     if (/^[)\]}]$/.test(token.text)) depth--;
     const words = `${token.text} ${tokens[i + 1]?.text ?? ""}`;
-    if (!depth && starts.test(words) && found.at(-1)!.length !== 2)
+    if (
+      !depth &&
+      starts.test(words) &&
+      (found.length === 1 || found.at(-1)!.length !== 2)
+    )
       found.push([]);
     found.at(-1)!.push(token);
     if (/^[([{]$/.test(token.text)) depth++;
@@ -151,11 +156,16 @@ const unfit =
 const row = Schema.decodeUnknownEffect(
   Schema.Tuple([
     Schema.Struct({
-      broken: Schema.Array(Schema.Literals([0, 1])),
-      partitions: Schema.String,
-      most: Schema.String,
+      found: Schema.Struct({
+        broken: Schema.Array(Schema.Literals([0, 1])),
+        partitions: Schema.String,
+        most: Schema.String,
+      }),
     }),
   ]),
+);
+const limits = Schema.decodeUnknownEffect(
+  Schema.Tuple([Schema.Record(Schema.String, Schema.String)]),
 );
 
 /**
@@ -169,25 +179,62 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
   rows: string,
   // Hashes every value of every row, as the last check of the copy does.
   hashed: string,
-  settings: string,
+  // How much larger the values get with the types of the new table.
+  growth: bigint,
+  reads: string,
 ) {
   const db = yield* Database;
   const { projections, partition } = definition;
   const skipped = [...definition.unknown];
+  // ClickHouse prefers an alias to a column with the same name.
+  const used = [
+    rows,
+    ...definition.expressions,
+    ...definition.checks,
+    ...projections,
+  ].map((part) => (typeof part === "string" ? part : part.sql));
+  let own = "_clickbox";
+  while (used.some((sql) => sql.includes(own))) own += "_";
+  let settings = reads;
+  // The last check of the copy reads the larger values, and this only the old
+  // ones, so leave room for the difference.
+  if (growth) {
+    const names = ["max_bytes_to_read", "max_bytes_to_read_leaf"];
+    const [set] = yield* limits(
+      yield* db.rows(
+        `SELECT ${names.map((name) => `toString(getSetting('${name}')) AS ${name}`).join(", ")}`,
+      ),
+    );
+    let lower = "";
+    for (const name of names) {
+      const most = BigInt(set[name]!);
+      if (most) lower += `, ${name} = ${most > growth ? most - growth : 1n}`;
+    }
+    // Not every account may change a limit.
+    const allowed = yield* Effect.result(
+      db.rows(`SELECT 1 AS ok SETTINGS ${reads}${lower}`),
+    );
+    if (allowed._tag === "Success") settings += lower;
+    else if (serverException(allowed.failure))
+      skipped.push("whether max_bytes_to_read is high enough");
+    else return yield* allowed.failure;
+  }
   const main = (expressions: readonly Part[], checks: readonly Part[]) =>
     // Two reads in one statement, because that check reads both tables at once.
     // A limit that stops it then stops this one too.
-    `SELECT ${hashed} AS _clickbox_hash, broken, partitions, toString(getSetting('max_partitions_to_read')) AS most FROM (SELECT [${[
+    `SELECT ${hashed} AS ${own}_hash, CAST((${own}_broken, ${own}_partitions, toString(getSetting('max_partitions_to_read'))), 'Tuple(broken Array(UInt8), partitions String, most String)') AS found FROM (SELECT [${[
       "toUInt8(0)",
       ...checks.map((c) => `toUInt8(max(ifNull((${c.sql}), 0) = 0))`),
-    ].join(", ")}] AS broken, toString(${
-      partition ? `uniqExact(${partition})` : "1"
-    }) AS partitions, sum(ignore(${[
-      "1",
+    ].join(", ")}] AS ${own}_broken, toString(${
+      // uniqExact() leaves out NULL, which is a partition too.
+      partition ? `uniqExact(tuple(${partition}))` : "1"
+    }) AS ${own}_partitions, sum(ignore(${[
+      // Every column, also those that no expression uses.
+      "*",
       ...expressions.map((e) => `(${e.sql})`),
     ].join(
       ", ",
-    )})) AS _clickbox_computed FROM ${rows}) WHERE _clickbox_computed = 0 SETTINGS ${settings}`;
+    )})) AS ${own}_computed FROM ${rows}) WHERE ${own}_computed = 0 SETTINGS ${settings}`;
   const answered = <A>(effect: Effect.Effect<A, DatabaseError>) =>
     Effect.flatMap(Effect.result(effect), (result) =>
       result._tag === "Success"
@@ -218,7 +265,7 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     const each = (e: Part) =>
       answered(
         db.rows(
-          `SELECT sum(ignore((${e.sql}))) AS computed FROM ${rows} SETTINGS ${settings}`,
+          `SELECT sum(ignore((${e.sql}))) AS ${own}_computed FROM ${rows} SETTINGS ${settings}`,
         ),
       );
     const kept = new Set<Part>();
@@ -239,7 +286,11 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     found = yield* Effect.result(db.rows(main(expressions, checks)));
     if (found._tag === "Failure") return yield* found.failure;
   }
-  const [{ broken, partitions, most }] = yield* row(found.success);
+  const [
+    {
+      found: { broken, partitions, most },
+    },
+  ] = yield* row(found.success);
   const check = checks[broken.indexOf(1) - 1];
   if (check)
     return {

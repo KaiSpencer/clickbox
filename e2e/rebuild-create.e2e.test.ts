@@ -728,8 +728,8 @@ serverTests("Rebuild create", (it) => {
     ],
     [
       "a default that older rows do not store",
-      "ADD COLUMN n UInt64 DEFAULT toUInt64(tenant)",
-      `(${strings}, n UInt64 DEFAULT toUInt64(tenant)) ENGINE=MergeTree ORDER BY (tenant, id)`,
+      "ADD COLUMN n UInt64 DEFAULT tenant",
+      `(${strings}, n UInt64 DEFAULT tenant) ENGINE=MergeTree ORDER BY (tenant, id)`,
       /cannot read every row of events.*CANNOT_PARSE_TEXT/,
     ],
     ...(
@@ -777,7 +777,7 @@ serverTests("Rebuild create", (it) => {
   );
   it.effect("checks the rows after earlier migrations have changed them", () =>
     Effect.gen(function* () {
-      const column = "n UInt64 DEFAULT toUInt64(tenant)";
+      const column = "n UInt64 DEFAULT tenant";
       const p = yield* project(
         plain,
         {
@@ -867,6 +867,51 @@ serverTests("Rebuild create", (it) => {
         }
         yield* p.cmd(["rebuild", "create", "events", "--preview"]);
       }),
+  );
+  it.effect("counts the bytes of a larger column type", () =>
+    Effect.gen(function* () {
+      const layout = (id: string, key: string) =>
+        `CREATE TABLE events (id ${id}, day Date) ENGINE=MergeTree ORDER BY ${key}`;
+      const p = yield* project(
+        layout("UInt32", "id"),
+        { events: layout("UInt64", "(day, id)") },
+        "INSERT INTO events SELECT number, toDate('2026-01-01') + number % 60 FROM numbers(1000000)",
+      );
+      // Two reads of the old table have 12 MB. One of each table has 16 MB.
+      const create = (url: string, failure?: RegExp) =>
+        run(
+          [
+            process.execPath,
+            cli,
+            "rebuild",
+            "create",
+            "events",
+            "--preview",
+            "--json",
+            p.migrations,
+          ],
+          url,
+          failure,
+          p.cwd,
+        );
+      const url = new URL(p.url);
+      const setting = "clickhouse_setting_max_bytes_to_read";
+      url.searchParams.set(setting, "14000000");
+      yield* create(url.href, /did not finish: .*TOO_MANY_BYTES/);
+      url.searchParams.set(setting, "20000000");
+      yield* create(url.href);
+      const fixed = yield* role(p.url, [
+        `ALL ON ${p.database}.*`,
+        "SELECT ON system.*",
+        "SELECT, INSERT, CREATE TABLE ON clickbox.*",
+      ]);
+      yield* p.command(
+        `ALTER USER ${fixed.name} SETTINGS max_bytes_to_read = 14000000 CONST`,
+      );
+      expect((yield* create(fixed.url))!.stdout).toMatch(
+        /cannot check whether max_bytes_to_read is high enough before the copy/,
+      );
+    }),
   );
   // The new table has partitions and the old one has none, so only reads of the
   // new one need more than the primary key.

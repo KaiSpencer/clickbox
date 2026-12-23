@@ -633,6 +633,14 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
       ? `CAST(${quote(c.name)}, ${literal(type)})`
       : quote(c.name);
   });
+  const bits = (type: string) => Number(/\d+$/.exec(type)![0]);
+  const growth = source.columns.reduce(
+    (sum, c, i) =>
+      values[i] === quote(c.name)
+        ? sum
+        : sum + (bits(definition.types.get(c.name)!) - bits(c.type)) / 8,
+    0,
+  );
   yield* Console.error(
     `Clickbox: Checking all ${number(content.rows)} rows (${size(content.bytes)}) of ${r.table} against the new table. Nothing is written, and writes do not need to be paused yet.`,
   );
@@ -641,6 +649,7 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
     definition,
     `(SELECT ${source.columns.map((c, i) => `${values[i]} AS ${quote(c.name)}`).join(", ")} FROM ${r.table})`,
     checksum(r.table, values, "1"),
+    BigInt(content.rows) * BigInt(growth),
     allRows,
   );
   if (refused) return yield* fault(r.copy.path, refused);
