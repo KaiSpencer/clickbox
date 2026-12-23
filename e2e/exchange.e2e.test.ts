@@ -116,36 +116,48 @@ const backfill = (p: Effect.Success<ReturnType<typeof project>>) =>
     );
   });
 
-// Holds each request that matches until it is released. The matcher knows
-// whether a start came through before.
-const hold = Effect.fn("Exchange.hold")(function* (
+type At = (sql: string, started: boolean) => boolean;
+// Holds the requests that match, for each matcher until that one is released.
+// A matcher knows whether a start came through before.
+const holdAt = Effect.fn("Exchange.holdAt")(function* (
   url: string,
-  match: (sql: string, started: boolean) => boolean,
+  matchers: readonly At[],
 ) {
-  let release = () => {};
-  const gate = new Promise<void>((done) => (release = done));
-  let arrived = () => {};
-  const waiting = new Promise<void>((done) => (arrived = done));
+  const points = matchers.map(() => {
+    const gate = Promise.withResolvers<void>();
+    const arrived = Promise.withResolvers<void>();
+    return { gate, arrived };
+  });
   let started = false;
   const slow = yield* proxy(url, {
-    rules: [
-      {
-        match: ({ sql }) => {
-          const hit = match(sql, started);
-          started ||= STARTED.test(sql);
-          return hit;
-        },
-        fault: {
-          holdRequest: () => {
-            arrived();
-            return gate;
-          },
+    rules: matchers.map((match, i) => ({
+      match: ({ sql }) => {
+        const hit = match(sql, started);
+        // The rules of one request run in order, and the last one ends it.
+        if (hit || i === matchers.length - 1) started ||= STARTED.test(sql);
+        return hit;
+      },
+      fault: {
+        holdRequest: () => {
+          points[i]!.arrived.resolve();
+          return points[i]!.gate.promise;
         },
       },
-    ],
+    })),
   });
-  return { ...slow, release, waiting: Effect.promise(() => waiting) };
+  return {
+    ...slow,
+    points: points.map(({ gate, arrived }) => ({
+      release: () => gate.resolve(),
+      waiting: Effect.promise(() => arrived.promise),
+    })),
+  };
 });
+const hold = (url: string, match: At) =>
+  Effect.map(holdAt(url, [match]), ({ points, ...slow }) => ({
+    ...slow,
+    ...points[0]!,
+  }));
 const STARTED = /"phase":"started"/;
 const run = "backfill run copy --ingestion-paused".split(" ");
 const resume = "backfill resume copy --ingestion-paused".split(" ");
@@ -1378,114 +1390,164 @@ serverTests("EXCHANGE TABLES", (it) => {
   const runFill = "backfill run fill --ingestion-paused".split(" ");
   const refused = /history shows inserts that overlap or have no outcome/;
 
-  it.effect.each([
-    ["has inserted twice", true],
-    ["is still inserting", false],
-  ] as const)(
-    "refuses a swap if a second run of a verified job %s",
-    ([, landed]) =>
-      Effect.gen(function* () {
-        const p = yield* halfFilled();
-        // Neither run sees the other, and the slow one inserts last.
-        const second = yield* hold(p.url, (sql) => STARTED.test(sql));
-        const secondOutput = start(p, second.url, run);
-        yield* second.waiting;
-        const slow = yield* hold(p.url, (sql) =>
-          sql.startsWith("INSERT INTO filled"),
-        );
-        const slowOutput = start(p, slow.url, run);
-        yield* slow.waiting;
-        second.release();
-        expect(yield* Effect.promise(() => secondOutput)).toContain("verified");
-        const finish = Effect.promise(() => {
-          slow.release();
-          return slowOutput;
-        });
-        if (landed) yield* finish;
-        expect((yield* p.exec(["backfill", "status", "copy"])).state).toBe(
-          "blocked",
-        );
-        yield* p.addMigration("swap", "EXCHANGE TABLES events AND filled");
-        yield* p.exec(["migrate", "plan"], refused);
-        yield* p.exec(["migrate", "apply"], /./);
-        expect(yield* p.ids("events")).toEqual([1]);
-        // Without its files, only an approval can let the swap through.
-        yield* p.fs.remove(join(p.dir, "backfills/copy"), { recursive: true });
-        expect((yield* p.exec(["migrate", "plan"])).jobsWithoutFiles).toEqual([
-          "copy",
-        ]);
-        if (!landed) yield* finish;
-      }),
-  );
+  const versions = [
+    ["version 1", 1],
+    ["version 2", 2],
+  ] as const;
+  // The job of either version that copies raw, and a swap of its destination.
+  const jobOf = Effect.fn("Exchange.jobOf")(function* (version: 1 | 2) {
+    const p = yield* version === 1 ? halfFilled() : secondVersion();
+    const [name, table, original, write] =
+      version === 1
+        ? (["copy", "filled", "events", "copy/"] as const)
+        : (["fill", "copied", "totals", "fill/v2/insert/"] as const);
+    return {
+      ...p,
+      table,
+      original,
+      args: ["backfill", "run", name, "--ingestion-paused"],
+      status: Effect.map(
+        p.exec(["backfill", "status", name]),
+        (status) => status.state as string,
+      ),
+      exchange: `EXCHANGE TABLES ${original} AND ${table}`,
+      inserts: (sql: string) => sql.startsWith("INSERT INTO " + table),
+      // What a version without checkOtherRuns can leave behind.
+      other: (phases: string) =>
+        p.command(
+          `INSERT INTO ${p.journal}_backfills (project, path, digest, attempt, phase) SELECT project, path, digest, 'other', arrayJoin([${phases}]) FROM ${p.journal}_backfills WHERE database_name = currentDatabase() AND path = '${write}1' AND phase = 'succeeded'`,
+        ),
+    };
+  });
+  const looks = (sql: string, started: boolean) =>
+    started && sql.includes("path IN ({batch:String}");
+  const another = /Another run is or was working on this backfill.*not sent/;
 
-  it.effect.each([
-    ["has inserted twice", true],
-    ["is still inserting", false],
-  ] as const)(
-    "refuses a swap if a second run of a verified version 2 job %s",
-    ([, landed]) =>
+  it.effect.each(versions)(
+    "refuses a swap if a verified job has another insert: %s",
+    ([, version]) =>
       Effect.gen(function* () {
-        const p = yield* secondVersion();
-        // The second run enters while the first one checks its first batch.
-        const first = yield* hold(
-          p.url,
-          (sql, started) =>
-            started && sql.startsWith("SELECT") && /\bcopied\b/.test(sql),
-        );
-        const firstOutput = start(p, first.url, runFill);
-        yield* first.waiting;
-        const second = yield* hold(p.url, (sql) =>
-          sql.startsWith("INSERT INTO copied"),
-        );
-        const secondOutput = start(p, second.url, runFill);
-        yield* second.waiting;
-        first.release();
-        expect(yield* Effect.promise(() => firstOutput)).toContain("verified");
-        const finish = Effect.promise(() => {
-          second.release();
-          return secondOutput;
-        });
-        if (landed) yield* finish;
-        yield* p.addMigration(
-          "swap",
-          "DROP VIEW mv;\nEXCHANGE TABLES totals AND copied",
-        );
-        yield* p.exec(["migrate", "plan"], refused);
-        yield* p.exec(["migrate", "apply"], /./);
-        expect(yield* p.ids("totals")).toEqual([]);
-        if (!landed) yield* finish;
+        const p = yield* jobOf(version);
+        yield* p.exec(p.args);
+        yield* p.addMigration("swap", p.exchange);
+        yield* p.exec(["migrate", "plan"]);
+        for (const phases of ["'started'", "'succeeded'"]) {
+          yield* p.other(phases);
+          expect(yield* p.status).toBe("blocked");
+          yield* p.exec(["migrate", "plan"], refused);
+          yield* p.exec(["migrate", "apply"], /./);
+        }
+        // Without its files, only an approval can let the swap through.
+        yield* p.fs.remove(join(p.dir, "backfills"), { recursive: true });
+        expect(
+          (yield* p.exec(["migrate", "plan"])).jobsWithoutFiles,
+        ).toHaveLength(1);
       }),
   );
 
   it.effect("stops a swap if the job it waited for is running again", () =>
     Effect.gen(function* () {
-      const p = yield* halfFilled();
-      const dir = yield* p.addMigration(
-        "swap",
-        "EXCHANGE TABLES events AND filled",
-      );
+      const p = yield* jobOf(1);
+      const dir = yield* p.addMigration("swap", p.exchange);
       yield* p.file(`migrations/${dir}/requires.json`, '{"backfill":"copy"}');
-      const second = yield* hold(p.url, (sql) => STARTED.test(sql));
-      const secondOutput = start(p, second.url, run);
-      yield* second.waiting;
-      expect((yield* p.exec(run)).state).toBe("verified");
+      yield* p.exec(p.args);
       const { confirmation } = yield* p.exec(["migrate", "plan"]);
       const swapping = yield* hold(p.url, (sql) => STARTED.test(sql));
-      const swapOutput = start(p, swapping.url, [
+      const output = start(p, swapping.url, [
         "migrate",
         "apply",
         "--confirm",
         confirmation,
       ]);
       yield* swapping.waiting;
-      second.release();
-      yield* Effect.promise(() => secondOutput);
-      expect(yield* p.ids("filled")).not.toEqual([1, 2, 3]);
+      yield* p.other("'started'");
       swapping.release();
-      expect(yield* Effect.promise(() => swapOutput)).toMatch(refused);
+      expect(yield* Effect.promise(() => output)).toMatch(refused);
       expect(swapping.sent(EXCHANGE)).toEqual([]);
       expect(yield* p.ids("events")).toEqual([1]);
     }),
+  );
+
+  it.effect.each(versions)(
+    "inserts nothing if a run wakes up after another finished and a swap: %s",
+    ([, version]) =>
+      Effect.gen(function* () {
+        const p = yield* jobOf(version);
+        let starts = 0;
+        const stalled = yield* hold(
+          p.url,
+          (sql) => STARTED.test(sql) && ++starts === 2,
+        );
+        const output = start(p, stalled.url, p.args);
+        yield* stalled.waiting;
+        expect((yield* p.exec(p.args)).state).toBe("verified");
+        yield* p.addMigration("swap", p.exchange);
+        yield* p.apply(p.url);
+        const before = yield* p.ids(p.table);
+        stalled.release();
+        expect(yield* Effect.promise(() => output)).toMatch(another);
+        expect(stalled.sent(({ sql }) => p.inserts(sql))).toHaveLength(1);
+        expect(yield* p.ids(p.table)).toEqual(before);
+        expect(yield* p.ids(p.original)).toEqual([1, 2, 3]);
+        // The stopped batch does not make the job unfinished again.
+        yield* p.addMigration("back", p.exchange);
+        yield* p.apply(p.url);
+      }),
+  );
+
+  it.effect.each(versions)(
+    "writes no rows twice if two runs overlap: %s",
+    ([, version]) =>
+      Effect.gen(function* () {
+        const p = yield* jobOf(version);
+        const second = yield* hold(p.url, (sql) => STARTED.test(sql));
+        const secondOutput = start(p, second.url, p.args);
+        yield* second.waiting;
+        const slow = yield* hold(p.url, p.inserts);
+        const slowOutput = start(p, slow.url, p.args);
+        yield* slow.waiting;
+        second.release();
+        expect(yield* Effect.promise(() => secondOutput)).toMatch(another);
+        slow.release();
+        expect(yield* Effect.promise(() => slowOutput)).toContain("verified");
+        expect(yield* p.ids(p.table)).toEqual([1, 2, 3]);
+        expect(yield* p.status).toBe("verified");
+      }),
+  );
+
+  it.effect.each(versions)(
+    "continues a job after two runs that stopped each other: %s",
+    ([, version]) =>
+      Effect.gen(function* () {
+        const p = yield* jobOf(version);
+        // Both record their start before either looks, and the first one records
+        // that it stopped only after the second one has looked.
+        const second = yield* holdAt(p.url, [
+          (sql) => STARTED.test(sql),
+          looks,
+        ]);
+        const secondOutput = start(p, second.url, p.args);
+        const [secondStarts, secondLooks] = second.points;
+        yield* secondStarts!.waiting;
+        const first = yield* holdAt(p.url, [
+          looks,
+          (sql) => sql.includes('"phase":"failed"'),
+        ]);
+        const firstOutput = start(p, first.url, p.args);
+        const [firstLooks, firstStops] = first.points;
+        yield* firstLooks!.waiting;
+        secondStarts!.release();
+        yield* secondLooks!.waiting;
+        firstLooks!.release();
+        yield* firstStops!.waiting;
+        secondLooks!.release();
+        expect(yield* Effect.promise(() => secondOutput)).toMatch(another);
+        firstStops!.release();
+        expect(yield* Effect.promise(() => firstOutput)).toMatch(another);
+        expect(yield* p.ids(p.table)).toEqual([]);
+        expect((yield* p.exec(p.args)).state).toBe("verified");
+        expect(yield* p.ids(p.table)).toEqual([1, 2, 3]);
+      }),
   );
 
   it.effect.each([
@@ -1555,11 +1617,18 @@ serverTests("EXCHANGE TABLES", (it) => {
   );
 
   it.effect.each([
-    ["and says so", false],
-    ["and leaves the batch uncertain if it cannot say so", true],
+    ["migrations", "EXISTS TABLE", memory, false],
+    ["migrations, or say that it stopped", "EXISTS TABLE", memory, true],
+    ["other runs", "SELECT path, digest, attempt", memory, false],
+    [
+      "other runs because the answer is old",
+      "SELECT path, digest, attempt",
+      { status: 200, body: "" },
+      false,
+    ],
   ] as const)(
-    "sends no batch if it cannot look for migrations, %s",
-    ([, silent]) =>
+    "sends no batch if it cannot look for %s",
+    ([, read, fault, silent]) =>
       Effect.gen(function* () {
         const p = yield* halfFilled();
         let started = false;
@@ -1567,18 +1636,20 @@ serverTests("EXCHANGE TABLES", (it) => {
           rules: [
             {
               match: ({ sql }) => {
-                const hit = started && sql.startsWith("EXISTS TABLE");
+                const hit = started && sql.startsWith(read);
                 started ||= STARTED.test(sql);
                 return hit;
               },
-              fault: memory,
+              fault,
             },
             ...(silent ? [{ match: /"phase":"failed"/, fault: memory }] : []),
           ],
         });
         yield* p.at(faulty.url)(
           run,
-          silent ? /stays uncertain/ : /Cannot read the migration journal/,
+          silent
+            ? /stays uncertain/
+            : /Cannot read the (migration journal|history of this backfill) again.*not sent/,
         );
         expect(faulty.sent(/^INSERT INTO filled/)).toEqual([]);
         expect(yield* phasesOf(p)).toEqual(

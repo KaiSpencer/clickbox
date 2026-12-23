@@ -2,8 +2,14 @@ import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
-import { type jobJournal, MigrationJournal } from "./journal.ts";
-import { type Event, newAttempts } from "./plan.ts";
+import {
+  backfillTable,
+  consistent,
+  type jobJournal,
+  JournalName,
+  MigrationJournal,
+} from "./journal.ts";
+import { Event, newAttempts, withoutRejections } from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
 // If either reconciliation request fails, leave the attempt unresolved.
@@ -29,10 +35,73 @@ export const startAttempt = Effect.fn("Attempt.start")(function* (
   );
 });
 
-// A backfill reads the migrations before it records its first batch, so a swap
-// can start in between and miss it. Both record their start and only then read
-// the journal of the other, so at least one of them sees the other and stops.
-// Call this after the start is recorded and before the insert is sent.
+// Stop a batch whose start is recorded and whose insert was never sent. Only the
+// process that made the attempt can know that.
+const unsent = Effect.fn("Attempt.unsent")(function* (
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+  reason: string,
+  advice: string,
+) {
+  const recorded = yield* Effect.isSuccess(
+    journal.append({ ...event, phase: "failed" }),
+  );
+  return yield* fault(
+    event.path,
+    reason +
+      " This batch was not sent. " +
+      (recorded
+        ? advice
+        : `Clickbox could not record that, so attempt ${event.attempt} stays uncertain and the job stays blocked.`),
+  );
+});
+
+const sameJob = Schema.decodeUnknownEffect(Schema.Array(Event));
+// Call this after the start of every batch is recorded and before its insert is
+// sent. Another run may have written the batch, or have finished the job, after
+// which a swap can have given the name of the destination to another table. The
+// argument is in docs/contributing/migration-design.md.
+export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
+  id: string,
+  job: string,
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+) {
+  const db = yield* Database;
+  const verified = job + "/verified";
+  // Only the rows that matter, by the sorting key: this runs for every batch.
+  const found = yield* db
+    .rows(
+      "SELECT path, digest, attempt, phase FROM " +
+        backfillTable(yield* JournalName) +
+        " WHERE project={id:UUID} AND database_name=currentDatabase() AND path IN ({batch:String},{verified:String})" +
+        consistent,
+      { id, batch: event.path, verified },
+    )
+    .pipe(Effect.flatMap(sameJob), Effect.result);
+  if (
+    found._tag === "Failure" ||
+    // An answer without this attempt is too old to show the others.
+    !found.success.some((e) => e.attempt === event.attempt)
+  )
+    return yield* unsent(
+      journal,
+      event,
+      "Cannot read the history of this backfill again.",
+      "Run the backfill again.",
+    );
+  if (withoutRejections(found.success).some((e) => e.attempt !== event.attempt))
+    return yield* unsent(
+      journal,
+      event,
+      "Another run is or was working on this backfill.",
+      `Make sure that no other run is active, then check clickbox backfill status ${job}.`,
+    );
+});
+
+// A swap can start after a backfill has read the migrations and before it records
+// its first batch, and would not see the job. So the job looks again, after that
+// first start and before its insert. Later batches need only checkOtherRuns.
 export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
   id: string,
   known: readonly Event[],
@@ -43,24 +112,20 @@ export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
   const history = yield* Effect.result(migrations.read);
-  if (
-    history._tag === "Success" &&
-    !newAttempts(history.success, new Set(known.map((e) => e.attempt)))
-  )
-    return;
-  const recorded = yield* Effect.isSuccess(
-    journal.append({ ...event, phase: "failed" }),
-  );
-  return yield* fault(
-    event.path,
-    (history._tag === "Success"
-      ? "A migration has run or started since this backfill began. "
-      : "Cannot read the migration journal again. ") +
-      "This batch was not sent. " +
-      (recorded
-        ? "Check migrate status, then run the backfill again."
-        : `Clickbox could not record that, so attempt ${event.attempt} stays uncertain and the job stays blocked.`),
-  );
+  if (history._tag === "Failure")
+    return yield* unsent(
+      journal,
+      event,
+      "Cannot read the migration journal again.",
+      "Check migrate status, then run the backfill again.",
+    );
+  if (newAttempts(history.success, new Set(known.map((e) => e.attempt))))
+    return yield* unsent(
+      journal,
+      event,
+      "A migration has run or started since this backfill began.",
+      "Check migrate status, then run the backfill again.",
+    );
 });
 
 // Which limit stopped a write, for the end of a message. ClickHouse can have

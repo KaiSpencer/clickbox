@@ -185,6 +185,8 @@ Parallel jobs have two extra rules, which Clickbox checks before it starts.
 - The job copies matching columns including the range column, or groups by that column and writes its count.
 - The destination is a `Memory` or `MergeTree` table that no other view reads from.
 
+Use `--concurrency` for this, not several `run` commands. If two runs of one job overlap, each one checks before every insert that no other run has written that batch or finished the job, and stops if so. Version 0.8.0 and earlier do not check this and can write rows twice.
+
 ## Follow progress
 
 `status` shows each batch with its range, state and attempt ID. Add `--json` for counts per state, estimates and timings.
@@ -214,6 +216,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
 | The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
 | The error says that a migration has run or started since the backfill began | The batch was not sent. Wait for the migration, then run the job again. If the migration changed or swapped one of the job's tables, first check that the job still copies what you want. It starts from the beginning if it has copied nothing yet. |
+| The error says that another run is or was working on the backfill | The batch was not sent, so no rows are written twice. Make sure that no other run is active, then check `status`. If the job is not verified, run it again. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |

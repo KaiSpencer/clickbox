@@ -1,5 +1,6 @@
 import {
   checkMigrations,
+  checkOtherRuns,
   insertOutcome,
   running,
   startAttempt,
@@ -534,12 +535,13 @@ export function unfinished(events: readonly Event[]) {
     .filter((name) => {
       const records = eventsFor(events, name);
       const base = records.filter((e) => !e.path.startsWith("reverified/"));
-      const digest = withoutRejections(base)[0]?.digest ?? "";
-      const indexes = base.flatMap(
+      const sent = withoutRejections(base);
+      const digest = sent[0]?.digest ?? "";
+      const indexes = sent.flatMap(
         (e) => /^(?:v2\/(?:insert|check)\/)?(\d+)$/.exec(e.path)?.[1] ?? [],
       );
       const total = Math.max(-1, ...indexes.map(Number)) + 1;
-      const { state } = base.some((e) => e.path.startsWith("v2/"))
+      const { state } = sent.some((e) => e.path.startsWith("v2/"))
         ? reduceBatches(
             records,
             digest,
@@ -999,6 +1001,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     };
     const event = { path: name + "/" + completed, attempt, digest };
     yield* startAttempt(journal, event);
+    yield* checkOtherRuns(id, name, journal, event);
     if (completed === status.completed)
       yield* checkMigrations(id, migrationEvents, journal, event);
     const grant = yield* db.command(job.sql, attempt, params).pipe(

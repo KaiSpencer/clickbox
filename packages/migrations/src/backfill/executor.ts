@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
   checkMigrations,
+  checkOtherRuns,
   insertOutcome,
   startAttempt,
   stoppedBy,
@@ -323,6 +324,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       const start = performance.now();
       const event = { path: name + "/" + path, digest, attempt };
       yield* startAttempt(journal, event);
+      yield* checkOtherRuns(id, name, journal, event);
       if (!checked)
         yield* checkMigrations(id, context.migrationEvents, journal, event);
       checked = true;

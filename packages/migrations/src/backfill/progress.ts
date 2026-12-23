@@ -99,6 +99,10 @@ export function reduceBatches(
     if (ack.duration_ms !== undefined && passed[0]?.duration_ms !== undefined)
       b.durationMs = Number(ack.duration_ms) + Number(passed[0].duration_ms);
   }
+  // A job that sent nothing can be created again with fewer batches or in the
+  // other format. Its rejected batches then belong to none of these.
+  for (const [path, rows] of groups)
+    if (!withoutRejections(rows).length) groups.delete(path);
   const final = groups.get("verified");
   groups.delete("verified");
   if (

@@ -1,6 +1,6 @@
 import { test, expect } from "vitest";
 import { reduceBatches, timing, type Detail } from "./progress.ts";
-import { unfinished } from "../backfill.ts";
+import { progress, unfinished } from "../backfill.ts";
 import type { Event } from "../plan.ts";
 const batches = [
   { from: "1", to: "2" },
@@ -162,5 +162,45 @@ test("does not call a job finished while its journal shows another run", () => {
         row("job/reverified/job:id:new", "r", "verified", "job:id:new"),
       ]),
     ).toBe(true);
+  }
+});
+
+test("ignores rejected batches that a recreated job does not have", () => {
+  const row = (path: string, phase: Event["phase"], digest: string): Event => ({
+    path,
+    phase,
+    attempt: path + digest,
+    digest,
+  });
+  const rejected = (path: string) => [
+    row(path, "started", "old:id:s"),
+    row(path, "failed", "old:id:s"),
+  ];
+  const done = (version: 1 | 2) =>
+    [0, 1].flatMap((i) => {
+      const path = version === 1 ? String(i) : "v2/insert/" + i;
+      return [
+        row(path, "started", "job:id:s"),
+        row(path, "succeeded", "job:id:s"),
+        ...(version === 2
+          ? [row("v2/check/" + i, "verified", "job:id:s")]
+          : []),
+      ];
+    });
+  const verified = row("verified", "verified", "job:id:s");
+  const inJob = (events: Event[]) =>
+    events.map((e) => ({ ...e, path: "job/" + e.path }));
+  for (const old of [
+    ["0", "1", "2"].flatMap(rejected),
+    ["0", "1", "2"].flatMap((i) => rejected("v2/insert/" + i)),
+  ]) {
+    expect(reduceBatches(old, "job:id:s", batches).state).toBe("paused");
+    expect(unfinished(inJob(old))).toEqual(["job"]);
+    const second = [...old, ...done(2), verified];
+    expect(reduceBatches(second, "job:id:s", batches).state).toBe("verified");
+    const first = [...old, ...done(1), verified];
+    expect(progress(first, "job:id:s", 2).state).toBe("verified");
+    for (const events of [first, second])
+      expect(unfinished(inJob(events))).toEqual([]);
   }
 });
