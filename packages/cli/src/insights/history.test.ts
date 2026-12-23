@@ -327,7 +327,7 @@ test("drops a record that Git did not finish", () => {
   const full = record + "\0" + record;
   expect(parseLog(full)).toHaveLength(2);
   expect(parseLog(full.slice(0, -3))).toEqual([
-    { blob: "b".repeat(40), path: "q/a.sql" },
+    { old: "a".repeat(40), blob: "b".repeat(40), path: "q/a.sql" },
   ]);
 });
 
@@ -373,6 +373,42 @@ test("leaves out files that are not queries of the project", () => {
     ["queries/moved in.sql"],
     ["queries/moved out.sql"],
   ]);
+});
+
+test("follows a file that was deleted and put back", () => {
+  const { dir, git, write, commit } = repository();
+  for (const name of ["one", "two"]) {
+    write("queries/a.sql", sql(name));
+    commit();
+  }
+  git("rm", "-q", "queries/a.sql");
+  commit();
+  git("revert", "--no-edit", "HEAD");
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  const { versions } = read(dir);
+  for (const name of ["one", "two"])
+    expect(versions.get(sourceHash(sql(name)))?.files).toEqual([
+      "queries/b.sql",
+    ]);
+});
+
+test("keeps a file together that was renamed and then left the project", () => {
+  const { dir, git, write, commit } = repository();
+  write("queries/a.sql", sql("one"));
+  commit();
+  git("mv", "queries/a.sql", "queries/b.sql");
+  commit();
+  write("queries/b.sql", sql("two"));
+  commit();
+  write("fixtures/other.sql", "SELECT 0\n");
+  git("mv", "queries/b.sql", "fixtures/b.sql");
+  commit();
+  const { versions } = read(dir);
+  for (const name of ["one", "two"])
+    expect(versions.get(sourceHash(sql(name)))?.files).toEqual([
+      "queries/b.sql",
+    ]);
 });
 
 test("does not mix up a deleted file with one that took its name", () => {

@@ -104,7 +104,7 @@ function change(by: Order, now: Previous, before: Previous) {
   const each = (u: Previous) => orders[by](u) / (by === "memory" ? 1 : u.runs);
   if (each(before) === 0) return each(now) === 0 ? 0 : null;
   // Rounded, because 0.9 - 1 is not quite -0.1.
-  return Number((each(now) / each(before) - 1).toFixed(6));
+  return Number((each(now) / each(before) - 1).toFixed(12));
 }
 
 /**

@@ -58,7 +58,8 @@ const git = (root: string, deadline: number, args: string[], input?: string) =>
     },
   );
 
-type Change = { blob: string; from?: string; path: string };
+type Change = { old: string; blob: string; from?: string; path: string };
+const isNone = (blob: string) => /^0+$/.test(blob);
 /** Reads `git log --raw -z`, which can end in the middle of a record. */
 export function parseLog(output: string): Change[] {
   const tokens = output.split("\0").slice(0, -1);
@@ -66,14 +67,14 @@ export function parseLog(output: string): Change[] {
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]!.trimStart();
     if (!token.startsWith(":")) continue;
-    const [, , , blob, status] = token.split(" ");
+    const [, , old, blob, status] = token.split(" ");
     const first = tokens[++i];
     const second = status!.startsWith("R") ? tokens[++i] : first;
     if (first === undefined || second === undefined) break;
     changes.push(
       first === second
-        ? { blob: blob!, path: first }
-        : { blob: blob!, from: first, path: second },
+        ? { old: old!, blob: blob!, path: first }
+        : { old: old!, blob: blob!, from: first, path: second },
     );
   }
   return changes;
@@ -81,14 +82,19 @@ export function parseLog(output: string): Change[] {
 
 /**
  * The current name of the file in each change. The changes come newest first,
- * so a name means the file that had it at that point.
+ * so a name means the file that had it at that point. A file that moved out of
+ * the project keeps the last name that it had there.
  */
-function currentNames(changes: Change[]) {
+function currentNames(changes: Change[], isQuery: (name: string) => boolean) {
   const at = new Map<string, string>();
-  return changes.map(({ blob, from, path }) => {
-    // Whatever has the name of a deleted file later is another file.
-    if (/^0+$/.test(blob)) at.delete(path);
-    const name = at.get(path) ?? path;
+  const added = new Map<string, string>();
+  return changes.map(({ old, blob, from, path }) => {
+    // Whatever has the name of a deleted file later is another file, unless it
+    // is the same text that was put back.
+    if (isNone(blob) && added.get(path) !== old) at.delete(path);
+    if (isNone(old)) added.set(path, blob);
+    let name = at.get(path) ?? path;
+    if (!isQuery(name) && isQuery(path)) name = path;
     if (from !== undefined) {
       at.set(from, name);
       at.delete(path);
@@ -219,19 +225,15 @@ export function history(
       selected.set(name, known);
       return known;
     };
-    const current = currentNames(log.changes);
-    const changes = log.changes.flatMap((change, i) => {
-      // Also a text from a directory that is not included now. Only imports
-      // send tags, so if the log has it, the application used it. A file that
-      // moved out of the project keeps the name that it had there.
-      const file = [current[i]!, change.path].find(isQuery);
-      return file === undefined ? [] : [{ ...change, file }];
-    });
+    const current = currentNames(log.changes, isQuery);
+    // Also a text from a directory that is not included now. Only imports send
+    // tags, so if the log has it, the application used it.
+    const changes = log.changes
+      .map((change, i) => ({ ...change, file: current[i]! }))
+      .filter(({ file }) => isQuery(file));
     // A deletion has no new blob.
     const blobs = [
-      ...new Set(
-        changes.flatMap(({ blob }) => (/^0+$/.test(blob) ? [] : [blob])),
-      ),
+      ...new Set(changes.flatMap(({ blob }) => (isNone(blob) ? [] : [blob]))),
     ];
     if (blobs.length > maxVersions)
       missing.push(

@@ -77,7 +77,9 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
   }
   for (const file of found) {
     const hash = sourceHash(readFileSync(file, "utf8"));
-    files.set(hash, [...(files.get(hash) ?? []), display(target.root, file)]);
+    const same = files.get(hash);
+    if (same) same.push(display(target.root, file));
+    else files.set(hash, [display(target.root, file)]);
   }
   const log = yield* readLog(values.seconds);
   // The connection worked, so the URL is valid. Leave out its credentials.

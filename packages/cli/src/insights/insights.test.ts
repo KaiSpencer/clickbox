@@ -354,6 +354,8 @@ test("compares the cost of a run, not the traffic", () => {
     ).split("\n")[3]!;
   expect(label(900, before(100, 1000))).toMatch(/ -10%$/);
   expect(label(901, before(100, 1000))).toMatch(/ same$/);
+  expect(label(10_999_996, before(100, 10_000_000))).toMatch(/ same$/);
+  expect(label(11_000_000, before(100, 10_000_000))).toMatch(/ \+10%$/);
   expect(label(900, before(100, 0))).toMatch(/ was 0$/);
   expect(label(0, before(100, 0))).toMatch(/ same$/);
   expect(label(900, before(19, 1000))).toMatch(/ too few runs$/);
