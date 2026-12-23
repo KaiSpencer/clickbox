@@ -252,5 +252,6 @@ it.effect("reads what a server returns, and nothing with a hidden value", () =>
       "HTTP(URL 'http://[HIDDEN]@h/x' FORMAT 'TSV')",
     ])
       expect(yield* read(live(source))).toHaveProperty("refused");
+    expect(yield* read(`${local}; ${password}`)).toHaveProperty("refused");
   }),
 );
