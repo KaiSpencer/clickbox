@@ -1301,6 +1301,36 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("stops if an open attempt ends while apply starts", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const net = yield* faulty(p.url, {
+        match: CREATE,
+        fault: "loseResponse",
+      });
+      yield* p.apply(net.url, /Unknown outcome/);
+      const attempt = net.sent(CREATE)[0]!.queryId!;
+      // The first read decides which settings the rest needs.
+      let reads = 0;
+      const slow = yield* hold(
+        p.url,
+        (sql) => sql.startsWith("SELECT COLUMNS(") && ++reads === 2,
+      );
+      const apply = start(p, slow.url, ["migrate", "apply"]);
+      const second = yield* Effect.raceFirst(
+        Effect.as(slow.waiting, true),
+        Effect.as(
+          Effect.promise(() => apply),
+          false,
+        ),
+      );
+      if (second) {
+        yield* p.cmd(["migrate", "resolve", attempt]);
+        slow.release();
+      }
+      expect(yield* Effect.promise(() => apply)).toContain("Unknown outcome");
+    }),
+  );
   it.effect("does not record a newer table when apply stalls", () =>
     Effect.gen(function* () {
       const p = yield* project();

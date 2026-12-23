@@ -498,11 +498,13 @@ const forSwaps = Effect.fnUntraced(function* <A, E, R>(
   steps: MigrationSteps,
   operation: Effect.Effect<A, E, R>,
 ) {
-  const pending = plan(steps, yield* (yield* MigrationJournal).read);
+  // A history that blocks now can be settled before the operation reads it, so
+  // stop here. Otherwise the operation finds no swap that is not pending here:
+  // what is done stays done, and an incomplete or old answer only shows less.
+  const pending = yield* pendingSteps(steps);
   const swaps =
-    pending._tag === "Success" &&
-    (pending.success.some((step) => step.kind === "exchangeTables") ||
-      rebuildsIn(steps).some((r) => pending.success.includes(r.rename)));
+    pending.some((step) => step.kind === "exchangeTables") ||
+    rebuildsIn(steps).some((r) => pending.includes(r.rename));
   return yield* operation.pipe(
     Effect.provideService(
       Database,
