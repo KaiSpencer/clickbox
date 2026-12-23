@@ -332,9 +332,12 @@ type State = ReturnType<typeof summarize> & {
 const copyState = Effect.fn("Rebuild.state")(function* (
   r: Rebuild,
   history: readonly Event[],
+  // Until the migration has created it, the name can belong to the new table of
+  // an earlier rebuild that still waits for its rename.
+  created = true,
 ) {
   const source = yield* inspect(r.table);
-  const target = yield* inspect(r.fresh);
+  const target = created ? yield* inspect(r.fresh) : undefined;
   const job = target && rebuildJob(r.migration, target.uuid);
   const records = job ? eventsFor(history, job) : [];
   const is = (
@@ -538,9 +541,10 @@ const checkQuiet = Effect.fn("Rebuild.checkQuiet")(function* (
     );
   // These end after the copy has read the table. Views can also write to it,
   // which only the check for late writes sees.
+  // An insert from another database names this one.
   const word = `(^|\\W)${r.table}(\\W|$)`;
   const writing = yield* db.rows(
-    "SELECT 1 FROM system.processes WHERE query_kind='Insert' AND current_database=currentDatabase() AND match(query,{word:String}) LIMIT 1",
+    "SELECT 1 FROM system.processes WHERE query_kind='Insert' AND match(query,{word:String}) AND (current_database=currentDatabase() OR match(query,concat('(^|\\\\W)',regexpQuoteMeta(currentDatabase()),'(\\\\W|$)'))) LIMIT 1",
     { word },
   );
   const queued = writing.length
@@ -609,7 +613,7 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
           `clickbox rebuild restart ${r.table} did not finish. Run it again.`,
         );
     }
-    const state = yield* copyState(r, history);
+    const state = yield* copyState(r, history, !pending.includes(r.create));
     if (state.state === "empty" || state.state === "verified") continue;
     const path = pending.includes(r.copy) ? r.copy.path : r.swap.path;
     const at = { index: pending.findIndex((s) => s.path === path), path };
@@ -702,6 +706,16 @@ export const checkLateWrites = Effect.fn("Rebuild.checkLateWrites")(function* (
   );
 });
 
+/** `migrate resolve` can end a rebuild too, and then `migrate apply` does not look. */
+export const checkResolved = Effect.fn("Rebuild.checkResolved")(function* (
+  root: string,
+  path: string,
+) {
+  const steps = yield* load(root);
+  const step = steps.find((s) => s.path === path);
+  if (step) yield* checkLateWrites(yield* projectId(root), steps, step);
+});
+
 const pick = Effect.fn("Rebuild.pick")(function* (
   root: string,
   id: string,
@@ -718,11 +732,15 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   const last = rebuildsIn(steps).findLast((r) => r.table === table);
   if (
     last &&
-    events.some((e) => e.path === last.rename.path && e.phase === "succeeded")
+    events.some(
+      (e) =>
+        e.path === last.rename.path &&
+        (e.phase === "succeeded" || e.phase === "verified"),
+    )
   )
     return yield* fault(
       table,
-      `This rebuild is done, and writes are safe again. The old rows are in ${last.old}.`,
+      `This rebuild is done. Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in ${last.old}. The old rows are in that table.`,
     );
   const pending = yield* Effect.fromResult(plan(steps, events)).pipe(
     Effect.catch((error) => {

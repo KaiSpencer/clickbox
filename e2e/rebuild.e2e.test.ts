@@ -217,7 +217,7 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild(
         "status",
         [],
-        /rebuild is done, and writes are safe again/,
+        /rebuild is done\. Writes are safe again, unless/,
       );
     }),
   );
@@ -286,7 +286,7 @@ serverTests("Rebuild", (it) => {
         fault: "loseResponse",
       });
       yield* p.apply(net.url, /Unknown outcome/);
-      yield* p.rebuild("status", [], /writes are safe again.*events_old_1/);
+      yield* p.rebuild("status", [], /Writes are safe again.*events_old_1/);
       const attempt = net.sent(/^\s*CREATE VIEW/)[0]!.queryId!;
       yield* p.cmd(["migrate", "resolve", attempt]);
       expect(
@@ -599,17 +599,22 @@ serverTests("Rebuild", (it) => {
         yield* p.rebuild("run", paused, undefined, user.url);
       }),
   );
-  it.effect("waits for a running insert", () =>
+  it.effect.each([
+    ["this database", false],
+    ["another database", true],
+  ] as const)("waits for a running insert from %s", ([, elsewhere]) =>
     Effect.gen(function* () {
       const p = yield* created();
       yield* p.command(
         "CREATE TABLE staging_backfills ENGINE=Memory AS SELECT number FROM numbers(60)",
       );
-      const other = yield* connect(p.url);
+      const url = new URL(p.url);
+      if (elsewhere) url.pathname = "/default";
+      const at = elsewhere ? p.database + "." : "";
+      const other = yield* connect(url.href);
       const running = other
         .command({
-          query:
-            "INSERT INTO events SELECT 1, '2026-01-01', toString(sleepEachRow(1)) FROM staging_backfills WHERE 0 = sleepEachRow(1) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0",
+          query: `INSERT INTO ${at}events SELECT 1, '2026-01-01', toString(sleepEachRow(1)) FROM ${at}staging_backfills WHERE 0 = sleepEachRow(1) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0`,
           query_id: p.database + "-slow",
         })
         .catch(() => {});
@@ -1008,6 +1013,65 @@ serverTests("Rebuild", (it) => {
       );
       yield* p.finish();
       expect(net.sent(COPY).length).toBeLessThanOrEqual(2);
+    }),
+  );
+
+  it.effect("continues before a rename whose name the next rebuild uses", () =>
+    Effect.gen(function* () {
+      const p = yield* project({
+        rows: "",
+        before:
+          "CREATE TABLE other (n UInt8) ENGINE=MergeTree ORDER BY n;\nINSERT INTO other (n) VALUES (1), (2), (3)",
+      });
+      const net = yield* faulty(p.url, {
+        match: (r) =>
+          STARTED.test(r.sql) &&
+          r.sql.includes(p.rebuilds + "/migration.sql#00000004"),
+        fault: { status: 503, body: "Service Unavailable" },
+      });
+      yield* p.apply(net.url, /./);
+      expect(net.sent(/^RENAME/)).toHaveLength(0);
+      yield* p.addMigration(
+        "next",
+        [
+          "CREATE TABLE events_new (n UInt8) ENGINE=MergeTree ORDER BY (n, n + 1)",
+          "INSERT INTO events_new (n) SELECT n FROM other",
+          "EXCHANGE TABLES other AND events_new",
+          "RENAME TABLE events_new TO other_old",
+        ].join(";\n"),
+      );
+      yield* p.apply(p.url, /other holds 3 rows/);
+      expect(yield* p.uuid("events_old_1")).toBeDefined();
+      yield* p.cmd(["rebuild", "run", "other", ...paused]);
+      yield* p.apply();
+      expect(yield* p.count("other")).toBe(3);
+      expect(yield* p.count("other_old")).toBe(3);
+      expect(yield* p.cmd(["migrate", "status"])).toMatchObject({ pending: 0 });
+    }),
+  );
+  it.effect.each([
+    ["nothing", false],
+    ["a late write", true],
+  ] as const)("finds %s after a rename with an unknown outcome", ([, late]) =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      const net = yield* faulty(p.url, {
+        match: /^\s*RENAME/,
+        fault: "loseResponse",
+      });
+      yield* p.apply(net.url, /Unknown outcome/);
+      if (late)
+        yield* p.command(
+          "INSERT INTO events_old_1 VALUES (9, '2026-01-01', 'late')",
+        );
+      const attempt = net.sent(/^\s*RENAME/)[0]!.queryId!;
+      yield* p.cmd(
+        ["migrate", "resolve", attempt],
+        late ? /events was written to right before it/ : undefined,
+      );
+      expect(yield* p.cmd(["migrate", "status"])).toMatchObject({ pending: 0 });
+      yield* p.rebuild("status", [], /This rebuild is done/);
     }),
   );
 

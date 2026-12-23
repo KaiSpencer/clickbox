@@ -18,7 +18,7 @@ import {
   ExecutionUncertain,
 } from "@clickbox/migrations";
 import { reconcile, rebase } from "@clickbox/migrations/reconcile";
-import { runRebuild } from "@clickbox/migrations/rebuild";
+import { checkResolved, runRebuild } from "@clickbox/migrations/rebuild";
 import { jobLabel, rebuildsIn } from "@clickbox/migrations/model";
 import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
@@ -735,6 +735,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "resolve" && name) {
     const data = yield* resolveAttempt(root, name).pipe(
+      Effect.tap(({ path }) => checkResolved(root, path)),
       Effect.provide(Database.connection(true, undefined, "read")),
     );
     return {

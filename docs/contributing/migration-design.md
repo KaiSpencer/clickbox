@@ -176,9 +176,9 @@ The copy is a job in the backfill journal with the name `rebuild:<migration>:<UU
 
 The last part of the digest describes what the old table stores: the highest block number of each partition and the last mutation. Any insert, mutation, lightweight update or dropped partition changes it, and a merge does not. Clickbox compares it on every run, before the job is verified, right before the swap and after it. The `verified` row also holds this description of the new table, read before the last comparison. The swap stops if it has changed. This finds most writes during a pause. It is not proof:
 
-- An insert that ends after the last check goes to the old table and is not copied. Clickbox reports it only if it was there when `migrate apply` looked right after the rename. If the process ends between the rename and that look, nobody looks again.
+- An insert that ends after the last check goes to the old table and is not copied. Clickbox reports it only if it was there when `migrate apply` looked right after the rename, or `migrate resolve` after it proved the rename. If the process ends between the rename and that look, nobody looks again.
 - Dropping one part of several in a partition leaves the highest block number as it was. The swap also compares the number of rows, but a drop during the copy can go unnoticed.
-- The check for running inserts before the copy sees only the queries that the user may see, and only those that name the table. An insert through a view is found once it has ended.
+- The check for running inserts before the copy sees only the queries that the user may see, and only those that name the table. An insert from another database counts if it also names this database. An insert through a view is found once it has ended.
 
 #### Copies that were given up
 
@@ -210,7 +210,7 @@ A late rename can still move another table away from `t_new`. No rows are lost, 
 
 #### Rebuilds and backfills together
 
-No backfill can use `t_new` until the migration of the rebuild is applied, because `restart` would drop its rows. No other table may have had the name before either, only the new table of an earlier rebuild. Otherwise a backfill that stalled before a rename could write to the new table, or read it as if it were its source.
+No backfill can use `t_new` until the migration of the rebuild is applied, because `restart` would drop its rows. No other table may have had the name before either, only the new table of an earlier rebuild. That table can still have the name if `migrate apply` stopped before its rename, so `t_new` is not read as the copy until the `CREATE TABLE` of this rebuild is applied. Otherwise a backfill that stalled before a rename could write to the new table, or read it as if it were its source.
 
 `rebuild run` does not start while another job is unfinished, because the swap would wait for it. It looks before it asks the user to pause writes, and again after that. For jobs without files in the checkout, it asks for an approval. A backfill without any record does not start while a copy is unfinished. Jobs with a record, even of a refused batch, can always continue, or both would wait for each other.
 
