@@ -342,6 +342,9 @@ export function syntaxMessage(sql: string, message: string) {
   // Any other error is about the syntax tree and has no SQL.
   if (!message.includes("Syntax error")) return message;
   const part = (pattern: RegExp) => pattern.exec(message)?.[0] ?? "";
+  // Without the number, which can be a password without quotes.
+  const number = part(/^Syntax error: Not a valid unsigned integer/);
+  if (number) return number + ".";
   const place = /failed at position (\d+)/.exec(message)?.[1];
   return (
     part(

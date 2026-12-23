@@ -42,6 +42,8 @@ import {
   preflight,
   provenAbsent,
   asPlanned,
+  checkDictionaryUses,
+  dictionariesAfter,
   nothingCreated,
   tableIdentity,
   tableUuid,
@@ -99,6 +101,8 @@ type Live = {
   cleared: Effect.Success<ReturnType<typeof clearedLater>>;
   // The statements that ran before this run.
   earlier: ReadonlySet<string>;
+  // The dictionaries from migrations that exist before a statement.
+  dictionaries: (step: MigrationSteps[number]) => ReadonlySet<string>;
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
@@ -193,8 +197,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Before the attempt is recorded. So if its outcome is lost, nothing had this
   // name when it started, and a dictionary with the same definition is its own.
   if (live && step.kind === "dictionary") yield* asPlanned(step, undefined);
-  if (live && step.kind === "dropDictionary" && !live.absent.has(step.path))
+  if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
     yield* asPlanned(step, approved, "Dictionary");
+    // Something can use it since the plan.
+    const unseen = yield* checkDictionaryUses(
+      new Map([[step.target, step.path]]),
+      live.dictionaries(step),
+    );
+    if (unseen) yield* Console.error("Clickbox: " + unseen);
+  }
   const identified = !!live?.fresh.has(step.path);
   if (identified) yield* recordsTables(step.path);
   const nothing = live?.absent.has(step.path);
@@ -685,6 +696,13 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     earlier: new Set(
       steps.slice(0, steps.length - pending.length).map((step) => step.path),
     ),
+    dictionaries: (step: MigrationSteps[number]) =>
+      dictionariesAfter(
+        steps.slice(
+          0,
+          steps.findIndex((s) => s.path === step.path),
+        ),
+      ),
     ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
@@ -932,6 +950,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     old.get(path),
                     older.get(path),
                     viewWarnings.get(path),
+                    approved?.unseen?.get(path),
                   ]
                     .filter(Boolean)
                     .join(" ") || undefined,

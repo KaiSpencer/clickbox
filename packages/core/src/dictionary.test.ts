@@ -275,6 +275,17 @@ it.effect.each<readonly [string, string]>([
   }),
 );
 
+it.effect("names a number that is too large without the number", () =>
+  Effect.gen(function* () {
+    const { message } = (yield* Effect.flip(
+      parseSql(
+        "CREATE TABLE t (n UInt64 DEFAULT 18446744073709551616) ENGINE=Memory",
+      ),
+    )) as SqlSyntaxError;
+    expect(message).toBe("Syntax error: Not a valid unsigned integer.");
+  }),
+);
+
 it.effect("reads what a server returns, and nothing with a hidden value", () =>
   Effect.gen(function* () {
     const read = (sql: string) =>

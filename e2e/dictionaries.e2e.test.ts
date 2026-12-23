@@ -9,7 +9,9 @@ import {
   baseUrl,
   connect,
   createUsers,
+  database,
   emptyProject,
+  role,
   serverTests,
 } from "./server.ts";
 import { userName } from "./setup.ts";
@@ -19,29 +21,43 @@ const src =
 const dictionary = (source: string) =>
   `CREATE DICTIONARY d (id UInt64, name String) PRIMARY KEY id SOURCE(${source}) LAYOUT(HASHED()) LIFETIME(300)`;
 const d = dictionary("CLICKHOUSE(TABLE 'src')");
+const other = (source: string, column = "x String") =>
+  `CREATE DICTIONARY other (id UInt64, ${column}) PRIMARY KEY id SOURCE(CLICKHOUSE(${source})) LAYOUT(FLAT()) LIFETIME(1)`;
 const CREATE = /^CREATE DICTIONARY/;
 const DROP = /^DROP DICTIONARY/;
 
 const project = Effect.gen(function* () {
   const p = yield* emptyProject;
   yield* p.fs.remove(p.dir + "/schema/events.sql");
-  const run = (args: string[], failure?: RegExp, url = p.url) =>
+  // Clickbox looks for the name in every dictionary that the account can see,
+  // and other tests on this server have some with the same name.
+  const { url } = createUsers
+    ? yield* role(p.url, [
+        `ALL ON ${p.database}.*`,
+        `ALL ON ${p.journal}`,
+        `ALL ON ${p.backfills}`,
+        "CREATE DATABASE ON clickbox.*",
+      ])
+    : p;
+  const run = (args: string[], failure?: RegExp, on = url) =>
     clickboxJson(
       [...args, p.migrations],
-      url,
+      on,
       failure,
       p.cwd,
     ) as Effect.Effect<any>;
-  const apply = (failure?: RegExp, url = p.url) =>
+  const apply = (failure?: RegExp, on = url) =>
     Effect.gen(function* () {
       const { confirmation } = yield* run(["migrate", "plan"]);
       const confirm = confirmation ? ["--confirm", confirmation] : [];
-      return yield* run(["migrate", "apply", ...confirm], failure, url);
+      return yield* run(["migrate", "apply", ...confirm], failure, on);
     });
   yield* p.addMigration("src", src);
   yield* apply();
   return {
     ...p,
+    admin: p.url,
+    url,
     run,
     apply,
     add: (name: string, sql: string) =>
@@ -177,6 +193,13 @@ serverTests("Dictionaries", (it) => {
       ["DROP DICTIONARY d", T],
       /d is not the dictionary that was planned/,
     ],
+    [
+      "DROP of one that another dictionary uses since the plan",
+      d,
+      "DROP DICTIONARY d",
+      [other("QUERY 'SELECT id FROM d'")],
+      /Dictionary other .*may use d: it contains/,
+    ],
   ] as const)("does not send %s", ([, before, sql, changes, reason]) =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -239,13 +262,25 @@ serverTests("Dictionaries", (it) => {
     ],
     [
       "the query of another dictionary",
-      "CREATE DICTIONARY other (id UInt64, x String) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id, dictGet(''DB.d'', ''name'', id) AS x FROM DB.src')) LAYOUT(FLAT()) LIFETIME(1)",
-      /other uses d/,
+      other(
+        "QUERY 'SELECT id, dictGet(''DB.d'', ''name'', id) AS x FROM DB.src'",
+      ),
+      /other .*may use d: it contains/,
+    ],
+    [
+      "the query of another dictionary, without a database,",
+      other("QUERY 'SELECT id, name AS x FROM\\nd'"),
+      /other .*may use d: it contains/,
+    ],
+    [
+      "the query of another dictionary, by pattern,",
+      other("QUERY 'SELECT id, name AS x FROM merge(''^[c-e]$'')'"),
+      /other .*may use d: it calls the table function merge/,
     ],
     [
       "an attribute of another dictionary",
-      "CREATE DICTIONARY other (id UInt64, x String EXPRESSION dictGet('DB.d', 'name', id)) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'src')) LAYOUT(FLAT()) LIFETIME(1)",
-      /other uses d/,
+      other("TABLE 'src'", "x String EXPRESSION dictGet('DB.d', 'name', id)"),
+      /other .*may use d: it contains/,
     ],
     [
       "a view with a computed name",
@@ -272,6 +307,59 @@ serverTests("Dictionaries", (it) => {
           yield* p.clean;
         }),
     );
+
+  it.effect.runIf(createUsers)(
+    "says that an account may not see what uses a dictionary",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.add("d", d);
+        yield* p.apply();
+        const elsewhere = yield* database;
+        // The server itself reports a use by name, also to such an account.
+        yield* p.command(
+          other(
+            `QUERY 'SELECT id FROM merge(''${p.database}'', ''^d$'')'`,
+          ).replace("other", elsewhere.name + ".other"),
+        );
+        yield* p.add("drop", "DROP DICTIONARY d");
+        yield* p.run(["migrate", "plan"], /uses? d/, p.admin);
+        const plan = yield* p.run(["migrate", "plan"]);
+        expect(plan.statements[0].warning).toContain(
+          "may not see every database and dictionary",
+        );
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect("keeps one if the server has a dictionary in a file", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.add("drop", "DROP DICTIONARY d");
+      const configured = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /FROM system\.dictionaries/,
+            fault: {
+              rewrite: (body) =>
+                body.replace(
+                  /^[^]* ORDER BY db,name/,
+                  "SELECT '' AS db,'cfg' AS name",
+                ),
+            },
+          },
+        ],
+      });
+      yield* p.run(
+        ["migrate", "plan"],
+        /Dictionary cfg may use d: .*configuration file/,
+        configured.url,
+      );
+    }),
+  );
 
   it.effect("finds a name that is taken, and a changed source", () =>
     Effect.gen(function* () {
@@ -354,7 +442,7 @@ serverTests("Dictionaries", (it) => {
               execFile(
                 process.execPath,
                 [cli, ...args],
-                { cwd: p.cwd, env: { ...process.env, CLICKBOX_URL: p.url } },
+                { cwd: p.cwd, env: { ...process.env, CLICKBOX_URL: p.admin } },
                 (_, stdout, stderr) => done(stdout + stderr),
               ),
             ),

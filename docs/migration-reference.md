@@ -442,7 +442,21 @@ With `SOURCE(CLICKHOUSE(…))`, the dictionary reads the table as the user in `U
 
 **The table that it reads.** A dictionary can read a table that Clickbox manages, but not a view, an external table or another dictionary. Clickbox refuses to drop, rename or swap that table, and to drop, rename or change the type of a column that the dictionary has. Drop the dictionary first and create it again afterwards.
 
-**Objects that use it.** `plan` and `apply` stop before a dictionary is dropped if a default, a view or anything else in a database that your account can see uses it, or if Clickbox cannot tell. They name that object. They do not see queries in applications.
+**Objects that use it.** `plan` checks this before a dictionary is dropped, and `apply` checks it again right before the statement. Both stop if a default, a view or another table uses the dictionary, or if Clickbox cannot tell. They name that object.
+
+For another dictionary that no migration created, Clickbox does not work out what its query reads. It stops if the name of the dropped dictionary is anywhere in the definition, also as the name of a column. It also stops if something can hide the name:
+
+- a named collection, or a part that the server does not show, such as the address of an `HTTP` source
+- a source that runs a program, such as `EXECUTABLE`
+- a function such as `dictGet`, or `dictionary()`, whose first argument is not plain text
+- any table function, such as `merge()` or `remote()`
+- an SQL function that somebody created, if its own definition has one of these, or a function that is a program
+
+A dictionary from a configuration file of the server also stops every `DROP DICTIONARY`, because Clickbox cannot read its definition.
+
+There is no option to skip this check. Look at the definition of the dictionary that Clickbox names. To continue, drop that dictionary before the migration and create it again afterwards, or take it out of the configuration file for that time. Until it is back, inserts and queries that use it can fail.
+
+Clickbox can only check what your account can see. If the account does not have `SHOW TABLES` and `SHOW DICTIONARIES` on `*.*` and `SELECT` on `system.dictionaries`, `plan` and `apply` say that something else may use the dictionary. They never see queries in applications or on other servers, and nothing that starts to use the dictionary between the last check and the statement.
 
 **Not supported yet.** Clickbox refuses these and names them where it can:
 
