@@ -1,10 +1,9 @@
-import { clickbox } from "./fixtures.ts";
 import { Effect, Schema } from "effect";
 import { expect } from "@effect/vitest";
 import { Database, type DatabaseShape } from "@clickbox/core";
 import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { join } from "node:path";
-import { clickboxJson } from "./fixtures.ts";
+import { clickbox, clickboxJson } from "./fixtures.ts";
 import { database, emptyProject, serverTests } from "./server.ts";
 
 // The server prints a byte that is not UTF-8 as it is. Text cannot hold it, so
