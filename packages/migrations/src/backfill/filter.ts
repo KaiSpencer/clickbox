@@ -114,8 +114,17 @@ export const kinds: readonly Kind[] = [
   {
     type: /^Enum(8|16)\(/,
     operators: { ...equality, ...sets },
-    accepts: (value, _, labels) => labels.includes(text(value) ?? "\0"),
-    values: "labels of the enum",
+    // Before 26.12, input_format_tsv_enum_as_number makes `e = '1'` find the
+    // label with the number 1.
+    accepts: (value, _, labels) => {
+      const label = text(value);
+      return (
+        label !== undefined &&
+        labels.includes(label) &&
+        !/^[+-]?\d+$/.test(label)
+      );
+    },
+    values: "labels of the enum that are not whole numbers",
   },
   {
     type: /^Date$/,

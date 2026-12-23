@@ -91,6 +91,7 @@ A view filters with the settings of whoever inserts, and a job with its own. So 
 
 - `transform_null_in` changes `IN` and `NOT IN` for `Nullable` columns, so they are refused.
 - `date_time_overflow_behavior` and the settings for enum labels change what values outside a type do, so these are refused too.
+- `input_format_tsv_enum_as_number` makes 26.3 and 26.8 read `e = '1'` as the label with the number 1. The filter then finds other rows without an error, so labels that are whole numbers are refused. Other labels fail with an error.
 - The parser returns numbers as JSON, which rounds those above 2^53. Two filters that differ would look the same.
 - `BETWEEN` gives the same tree as two comparisons, so it is written as two.
 

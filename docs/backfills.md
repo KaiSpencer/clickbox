@@ -132,7 +132,7 @@ The filter can compare a column with fixed values. Combine comparisons with `AND
 | `String` | The same, `LIKE` and `NOT LIKE` | Strings |
 | `Date` | As for numbers | Days such as `'2026-01-31'` |
 | `DateTime` with a time zone in its type | As for numbers | Times such as `'2026-01-31 08:00:00'` |
-| `Enum` | `=`, `!=`, `IN`, `NOT IN` | Its labels |
+| `Enum` | `=`, `!=`, `IN`, `NOT IN` | Its labels, except whole numbers such as `'1'` |
 | `Bool` | `=`, `!=`, or the column alone, as in `WHERE paid` | `true`, `false`, 1 and 0 |
 
 Every column can also use `IS NULL` and `IS NOT NULL`, and can be `LowCardinality`. `IN` and `NOT IN` don't work for a `Nullable` column, because the setting `transform_null_in` changes which rows they find. Use `=` with `OR`, or `!=` with `AND`.
