@@ -635,6 +635,12 @@ it.live(
           "This INSERT is into users, but the file is named after events.",
           "INSERT INTO users VALUES (1)",
         ],
+        // Also with an error after the name.
+        [
+          "events.sql",
+          "This INSERT is into users, but the file is named after events.",
+          "INSERT INTO users SELECT 1 FRM numbers(1)",
+        ],
         [
           "events.sql",
           "This INSERT is into `dev.events`, but",

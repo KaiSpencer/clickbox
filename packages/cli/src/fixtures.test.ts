@@ -95,7 +95,13 @@ it.effect("reads the table that an INSERT names", () =>
       ["INSERT INTO `dev.events` VALUES (1)", ["dev.events"]],
       ["INSERT INTO events (select, b) VALUES (1, 2)", ["events"]],
       ["INSERT INTO events FROM INFILE 'a.csv' FORMAT CSV", ["events"]],
-      ["INSERT INTO table VALUES (1)", undefined],
+      // The parser takes VALUES for the name here, and then finds an error.
+      ["INSERT INTO table VALUES (1)", ["VALUES"]],
+      // An error after the name does not hide it.
+      ["INSERT INTO events SELECT 1 FRM numbers(1)", ["events"]],
+      ["INSERT INTO dev.events (a b) SELECT 1", ["dev", "events"]],
+      ["INSERT INTO dev.{t:Identifier} SELECT 1 FRM a", undefined],
+      ["INSERT INTO FUNCTION file('a.csv') SELECT 1 FRM a", undefined],
       ["INSERT INTO FUNCTION file('a.csv') SELECT 1", undefined],
       ["INSERT INTO TABLE FUNCTION null('a Int8') VALUES (1)", undefined],
       ["INSERT INTO {t:Identifier} VALUES (1)", undefined],
@@ -116,24 +122,46 @@ it.effect("looks for no header in the rows of an INSERT", () =>
       const [insert] = yield* from(source);
       return insert && "sql" in insert ? insert.settings : undefined;
     });
-    for (const source of [
-      "INSERT INTO events FORMAT CSV\nv\nhello",
-      "INSERT INTO events (select) FORMAT CSV\nselect\nhello",
-      "INSERT INTO events SELECT v FROM input('v String') FORMAT CSV\nv",
-      "INSERT INTO events SELECT v FROM \"input\"('v String') FORMAT CSV\nv",
-      "INSERT INTO events SELECT v FROM `input`('v String') FORMAT CSV\nv",
-      "INSERT INTO events SELECT v FROM input('v String') AS i FORMAT CSV\nv",
-      "INSERT INTO events SELECT v FROM `i\\x6eput`('v String') FORMAT CSV\nv",
-      "INSERT INTO events SELECT 1e20, v FROM input('v String') FORMAT CSV\nv",
+    const csv = { input_format_csv_detect_header: "0" };
+    const tsv = { input_format_tsv_detect_header: "0" };
+    const custom = { input_format_custom_detect_header: "0" };
+    // Only for the format of the rows, as the query can read others.
+    for (const [source, expected] of [
+      ["INSERT INTO events FORMAT CSV\nv\nhello", csv],
+      ["INSERT INTO events FORMAT csv\nv\nhello", csv],
+      ["INSERT INTO events FORMAT `C\\x53V`\nv\nhello", csv],
+      ["INSERT INTO events FORMAT TabSeparated\nv\nhello", tsv],
+      ["INSERT INTO events FORMAT TSVRaw\nv\nhello", tsv],
+      ["INSERT INTO events FORMAT Raw\nv\nhello", tsv],
+      ["INSERT INTO events FORMAT CustomSeparated\nv\nhello", custom],
+      ["INSERT INTO events FORMAT CustomSeparatedIgnoreSpaces\nv", custom],
+      ["INSERT INTO events (select) FORMAT CSV\nselect\nhello", csv],
+      ["INSERT INTO events SELECT v FROM input('v String') FORMAT CSV\nv", csv],
+      [
+        "INSERT INTO events SELECT v FROM \"input\"('v String') FORMAT CSV\nv",
+        csv,
+      ],
+      [
+        "INSERT INTO events SELECT v FROM input('v String') AS i FORMAT CSV\nv",
+        csv,
+      ],
+      [
+        "INSERT INTO events SELECT v FROM `i\\x6eput`('v String') FORMAT CSV\nv",
+        csv,
+      ],
+      [
+        "INSERT INTO events SELECT 1e20, v FROM input('v String') FORMAT CSV\nv",
+        csv,
+      ],
       // These rows are not SQL either.
-      "SELECT v FROM input('v String') FORMAT `TSV`\n{size:UInt64}",
-      "SELECT v FROM input('v String') FORMAT TSV\n{size:UInt64}",
-      "INSERT INTO events (v) SETTINGS async_insert = 0 FORMAT TSV\nv\n'",
-    ])
-      expect(yield* settings(source), source).toMatchObject({
-        input_format_csv_detect_header: "0",
-        input_format_tsv_detect_header: "0",
-      });
+      ["SELECT v FROM input('v String') FORMAT `TSV`\n{size:UInt64}", tsv],
+      ["SELECT v FROM input('v String') FORMAT TSV\n{size:UInt64}", tsv],
+      [
+        "INSERT INTO events (v) SETTINGS async_insert = 0 FORMAT TSV\nv\n'",
+        tsv,
+      ],
+    ] as const)
+      expect(yield* settings(source), source).toEqual(expected);
     // These can read files with headers.
     for (const source of [
       "INSERT INTO events SELECT v FROM file('a.csv') FORMAT CSV",
@@ -144,6 +172,8 @@ it.effect("looks for no header in the rows of an INSERT", () =>
       "INSERT INTO events WITH input (v) AS (SELECT 1) SELECT v FROM input",
       "WITH a AS (SELECT * FROM file('a.csv')) SELECT * FROM a input (v)",
       "INSERT INTO events VALUES (1)",
+      "INSERT INTO events SELECT v FROM input('v String') UNION ALL SELECT v FROM file('a.csv') FORMAT JSONEachRow\n{\"v\":\"a\"}",
+      "INSERT INTO events FORMAT CSVWithNames\nv\nhello",
       "SELECT v FROM file('a.csv')",
     ])
       expect(yield* settings(source), source).toBe(undefined);
