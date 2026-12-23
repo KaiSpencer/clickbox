@@ -535,23 +535,54 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   // A change to another object can replace a view that has the right definition.
   for (const [name, problem] of taken)
     if (changing.has(name)) return yield* fault(name, problem);
-  for (const { kind, target } of verified.changes) {
-    if (kind !== "ordinaryView" || (!accept && !listed.has(target))) continue;
+  const affected = new Set(
+    verified.changes.flatMap(({ kind, target }) =>
+      kind === "ordinaryView" ? [target] : [],
+    ),
+  );
+  if (accept && views.length) {
+    // A view keeps its types when something that it reads gets others. Local
+    // replay cannot always tell, so look at every reader of what is recorded.
+    for (const { name, columns } of desired)
+      if (
+        JSON.stringify(columns) !==
+        JSON.stringify(expected.find((t) => t.name === name)?.columns)
+      )
+        affected.add(name);
+    // Drift gave the unchanged ones the recorded types. Use the real ones.
+    const frozen = yield* inspectSchema(new Set(views));
+    for (const view of yield* creationOrder(
+      desired.filter((t) => t.engine === "View"),
+      ordered,
+    )) {
+      if (
+        !affected.has(view.name) &&
+        ![...(yield* readsOf(view)).tables].some((name) => affected.has(name))
+      )
+        continue;
+      affected.add(view.name);
+      const { sql } = frozen.find((t) => t.name === view.name) ?? view;
+      const outdated = yield* outdatedColumns(db, sql);
+      if (outdated)
+        return yield* fault(
+          view.name,
+          outdated +
+            " Create the view again on the target without a column list, then accept it.",
+        );
+    }
+  }
+  for (const target of accept ? [] : affected) {
+    if (!listed.has(target)) continue;
     const view = desired.find((t) => t.name === target)!;
     // What it reads is not in its final state yet. Look again before creating it.
-    if (
-      !accept &&
-      [...(yield* readsOf(view)).tables].some((name) => changing.has(name))
-    )
+    if ([...(yield* readsOf(view)).tables].some((name) => changing.has(name)))
       continue;
     const outdated = yield* outdatedColumns(db, view.sql);
     if (outdated)
       return yield* fault(
         target,
         outdated +
-          (accept
-            ? " Create the view again on the target without a column list, then accept it."
-            : " Restore cannot create it safely. Write a migration that replaces the view."),
+          " Restore cannot create it safely. Write a migration that replaces the view.",
       );
   }
   // Such a setting may decide what a TTL deletes, so neither order is safe.

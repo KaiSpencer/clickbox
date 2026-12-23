@@ -1180,6 +1180,41 @@ serverTests("ordinary views", (it) => {
   );
 
   it.effect.skipIf(!createUsers)(
+    "accept checks the views that read a changed view",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        const at = p.at(url);
+        const month = "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM v";
+        yield* p.addMigration(
+          "views",
+          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW v AS SELECT toDate(ts) AS ts FROM t;\nCREATE ${month};\nCREATE VIEW b AS SELECT x FROM a`,
+        );
+        yield* at(["migrate", "apply"]);
+        const user = yield* connect(url);
+        const run = (query: string) =>
+          Effect.tryPromise(() => user.command({ query }));
+        yield* run("CREATE OR REPLACE VIEW v AS SELECT ts FROM t");
+        yield* at(
+          ["schema", "accept"],
+          /a: It has x as Date, but on the target its query returns Date32/,
+        );
+        yield* run("CREATE OR REPLACE " + month);
+        yield* at(
+          ["schema", "accept"],
+          /b: It has x as Date, but on the target its query returns Date32/,
+        );
+        yield* run("CREATE OR REPLACE VIEW b AS SELECT x FROM a");
+        // Local replay gives a and b other types than the target does.
+        const { confirmation, sql } = yield* at(["schema", "accept"]);
+        expect(sql).toEqual(["CREATE OR REPLACE VIEW v AS SELECT ts FROM t;"]);
+        yield* at(["schema", "accept", "--confirm", confirmation]);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
     "lists the columns only of the views that need it",
     () =>
       Effect.gen(function* () {
