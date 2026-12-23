@@ -897,20 +897,9 @@ serverTests("Rebuild create", (it) => {
       const url = new URL(p.url);
       const setting = "clickhouse_setting_max_bytes_to_read";
       url.searchParams.set(setting, "14000000");
-      yield* create(url.href, /did not finish: .*TOO_MANY_BYTES/);
-      url.searchParams.set(setting, "20000000");
+      yield* create(url.href, /up to 20200000 bytes.*only 14000000/);
+      url.searchParams.set(setting, "20200000");
       yield* create(url.href);
-      const fixed = yield* role(p.url, [
-        `ALL ON ${p.database}.*`,
-        "SELECT ON system.*",
-        "SELECT, INSERT, CREATE TABLE ON clickbox.*",
-      ]);
-      yield* p.command(
-        `ALTER USER ${fixed.name} SETTINGS max_bytes_to_read = 14000000 CONST`,
-      );
-      expect((yield* create(fixed.url))!.stdout).toMatch(
-        /cannot check whether max_bytes_to_read is high enough before the copy/,
-      );
     }),
   );
   // The new table has partitions and the old one has none, so only reads of the

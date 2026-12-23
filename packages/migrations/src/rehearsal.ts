@@ -154,19 +154,23 @@ const closing = (tokens: readonly EditorToken[]) => {
 const unfit =
   /^(UNKNOWN_IDENTIFIER|SYNTAX_ERROR|UNKNOWN_FUNCTION|NOT_AN_AGGREGATE|ILLEGAL_AGGREGATION|ILLEGAL_TYPE_OF_ARGUMENT|UNKNOWN_SETTING|SETTING_CONSTRAINT_VIOLATION|READONLY|NOT_IMPLEMENTED|UNSUPPORTED_METHOD)$/;
 const row = Schema.decodeUnknownEffect(
-  Schema.Tuple([
-    Schema.Struct({
-      found: Schema.Struct({
-        broken: Schema.Array(Schema.Literals([0, 1])),
-        partitions: Schema.String,
-        most: Schema.String,
-      }),
-    }),
-  ]),
+  Schema.Tuple([Schema.Struct({ found: Schema.Array(Schema.String) })]),
 );
-const limits = Schema.decodeUnknownEffect(
-  Schema.Tuple([Schema.Record(Schema.String, Schema.String)]),
-);
+
+/**
+ * An upper limit for the bytes that a read of one row counts. For
+ * LowCardinality, a read also counts the position in the dictionary.
+ */
+export const mostBytes = (
+  columns: readonly { readonly name: string; readonly type: string }[],
+) =>
+  columns
+    .map(({ name, type }) =>
+      type.includes("LowCardinality(")
+        ? `2 * byteSize(${name}) + 8`
+        : `byteSize(${name})`,
+    )
+    .join(" + ");
 
 /**
  * Computes for every row what an insert into the new table computes, and writes
@@ -179,9 +183,9 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
   rows: string,
   // Hashes every value of every row, as the last check of the copy does.
   hashed: string,
-  // How much larger the values get with the types of the new table.
-  growth: bigint,
-  reads: string,
+  // From mostBytes().
+  size: string,
+  settings: string,
 ) {
   const db = yield* Database;
   const { projections, partition } = definition;
@@ -195,42 +199,26 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
   ].map((part) => (typeof part === "string" ? part : part.sql));
   let own = "_clickbox";
   while (used.some((sql) => sql.includes(own))) own += "_";
-  let settings = reads;
-  // The last check of the copy reads the larger values, and this only the old
-  // ones, so leave room for the difference.
-  if (growth) {
-    const names = ["max_bytes_to_read", "max_bytes_to_read_leaf"];
-    const [set] = yield* limits(
-      yield* db.rows(
-        `SELECT ${names.map((name) => `toString(getSetting('${name}')) AS ${name}`).join(", ")}`,
-      ),
-    );
-    let lower = "";
-    for (const name of names) {
-      const most = BigInt(set[name]!);
-      if (most) lower += `, ${name} = ${most > growth ? most - growth : 1n}`;
-    }
-    // Not every account may change a limit.
-    const allowed = yield* Effect.result(
-      db.rows(`SELECT 1 AS ok SETTINGS ${reads}${lower}`),
-    );
-    if (allowed._tag === "Success") settings += lower;
-    else if (serverException(allowed.failure))
-      skipped.push("whether max_bytes_to_read is high enough");
-    else return yield* allowed.failure;
-  }
   const main = (expressions: readonly Part[], checks: readonly Part[]) =>
     // Two reads in one statement, because that check reads both tables at once.
     // A limit that stops it then stops this one too.
-    `SELECT ${hashed} AS ${own}_hash, CAST((${own}_broken, ${own}_partitions, toString(getSetting('max_partitions_to_read'))), 'Tuple(broken Array(UInt8), partitions String, most String)') AS found FROM (SELECT [${[
+    // Strings, because settings change how ClickHouse writes other values.
+    `SELECT ${hashed} AS ${own}_hash, arrayConcat([${own}_partitions, ${own}_bytes, ${[
+      "max_partitions_to_read",
+      "max_bytes_to_read",
+      "max_bytes_to_read_leaf",
+    ]
+      .map((name) => `toString(getSetting('${name}'))`)
+      .join(
+        ", ",
+      )}], arrayMap(x -> toString(x), ${own}_broken)) AS found FROM (SELECT [${[
       "toUInt8(0)",
       ...checks.map((c) => `toUInt8(max(ifNull((${c.sql}), 0) = 0))`),
     ].join(", ")}] AS ${own}_broken, toString(${
       // uniqExact() leaves out NULL, which is a partition too.
       partition ? `uniqExact(tuple(${partition}))` : "1"
-    }) AS ${own}_partitions, sum(ignore(${[
-      // Every column, also those that no expression uses.
-      "*",
+    }) AS ${own}_partitions, toString(sum(${size})) AS ${own}_bytes, sum(ignore(${[
+      "1",
       ...expressions.map((e) => `(${e.sql})`),
     ].join(
       ", ",
@@ -286,22 +274,38 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     found = yield* Effect.result(db.rows(main(expressions, checks)));
     if (found._tag === "Failure") return yield* found.failure;
   }
-  const [
-    {
-      found: { broken, partitions, most },
-    },
-  ] = yield* row(found.success);
-  const check = checks[broken.indexOf(1) - 1];
+  const [{ found: answer }] = yield* row(found.success);
+  const [partitions, bytes, most, ...rest] = answer.map(BigInt) as [
+    bigint,
+    bigint,
+    bigint,
+    ...bigint[],
+  ];
+  const broken = rest.slice(2);
+  const check = checks[broken.indexOf(1n) - 1];
   if (check)
     return {
       refused: `Rows of ${table} break ${check.what}, so the new table would refuse them. Correct or delete them first. This finds them: SELECT * FROM ${table} WHERE ifNull((${check.sql}), 0) = 0`,
       skipped,
     };
-  if (BigInt(most) > 0n && BigInt(partitions) > BigInt(most))
+  if (most > 0n && partitions > most)
     return {
       refused: `The new table gets ${partitions} partitions, and this account can read only ${most} at once, because of the setting max_partitions_to_read. Raise it first.`,
       skipped,
     };
+  // The new table can be larger than the old one, for example because it stores
+  // defaults that every read of the old one computes. One percent is for the
+  // padding of blocks.
+  const needed = (202n * bytes) / 100n;
+  for (const [i, name] of [
+    "max_bytes_to_read",
+    "max_bytes_to_read_leaf",
+  ].entries())
+    if (rest[i] && needed > rest[i])
+      return {
+        refused: `The last check of the copy reads both tables, which can be up to ${needed} bytes, and this account can read only ${rest[i]}, because of the setting ${name}. Raise it first.`,
+        skipped,
+      };
   for (const p of projections) {
     const error = yield* answered(
       db.rows(
