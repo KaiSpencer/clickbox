@@ -6,6 +6,15 @@ export const clientTabs = [
   { id: "promise-tab", label: "Promise", panel: "client" },
   { id: "effect-tab", label: "Effect", panel: "client" },
 ];
+const nextTab = (key: string, index: number, count: number) =>
+  (
+    {
+      ArrowLeft: (index + count - 1) % count,
+      ArrowRight: (index + 1) % count,
+      Home: 0,
+      End: count - 1,
+    } as Record<string, number | undefined>
+  )[key];
 const Message = UiSchema.TaggedEnum({
   Selected: { index: Schema.Number, focus: Schema.Boolean },
 });
@@ -34,14 +43,7 @@ export function tabs(name: string, items: typeof clientTabs) {
               .on(
                 "keydown",
                 ({ key }) => {
-                  const next = (
-                    {
-                      ArrowLeft: (index + items.length - 1) % items.length,
-                      ArrowRight: (index + 1) % items.length,
-                      Home: 0,
-                      End: items.length - 1,
-                    } as Record<string, number>
-                  )[key];
+                  const next = nextTab(key, index, items.length);
                   return next === undefined
                     ? undefined
                     : Message.Selected({ index: next, focus: true });
@@ -54,10 +56,24 @@ export function tabs(name: string, items: typeof clientTabs) {
   });
 }
 export const Client = tabs("Client", clientTabs);
-// Goes on the element around prerendered tabs. It keeps the clicks and key
-// presses from before the script loads, and hydrateTabs replays them.
-export const keepEarlyInput =
-  'onclick="(this.early ??= []).push(event)" onkeydown="(this.early ??= []).push(event)"';
+type Host = HTMLElement & { early?: number };
+// Goes right after the element around prerendered tabs. Until the script loads,
+// it moves the focus and keeps the last tab chosen, which hydrateTabs selects.
+const keepEarlyTab = (next: typeof nextTab, host: Host) => {
+  host.onclick = host.onkeydown = (event: MouseEvent | KeyboardEvent) => {
+    const all = [...host.querySelectorAll<HTMLElement>("[role=tab]")];
+    const at = all.indexOf(event.target as HTMLElement);
+    if (at < 0) return;
+    const index = "key" in event ? next(event.key, at, all.length) : at;
+    if (index === undefined) return;
+    if ("key" in event) {
+      event.preventDefault();
+      all[index]!.focus();
+    }
+    host.early = index;
+  };
+};
+export const earlyTabs = `<script>(${keepEarlyTab})(${nextTab},document.currentScript.previousElementSibling)</script>`;
 export const hydrateTabs = (
   component: typeof Client,
   id: string,
@@ -66,9 +82,7 @@ export const hydrateTabs = (
   page: ParentNode = document,
 ) =>
   Effect.gen(function* () {
-    const host = page.querySelector<
-      HTMLElement & { early?: (MouseEvent | KeyboardEvent)[] }
-    >("#" + id)!;
+    const host = page.querySelector<Host>("#" + id)!;
     const root = yield* HtmlHydrate.hydrateEffect(
       component,
       {},
@@ -84,19 +98,8 @@ export const hydrateTabs = (
     );
     yield* root.adopted;
     host.onclick = host.onkeydown = null;
-    for (const event of host.early ?? []) {
-      // Starting the page moves its content, which drops the focus. Give it
-      // back, unless the reader has moved on.
-      if (document.activeElement === document.body)
-        (event.target as HTMLElement).focus({ preventScroll: true });
-      if (event.type === "click" || host.contains(document.activeElement))
-        event.target!.dispatchEvent(
-          event instanceof KeyboardEvent
-            ? new KeyboardEvent(event.type, event)
-            : new MouseEvent(event.type, event),
-        );
-    }
-    delete host.early;
+    if (host.early !== undefined)
+      root.send(Message.Selected({ index: host.early, focus: false }));
     return (index: number) =>
       root.send(Message.Selected({ index, focus: false }));
   });

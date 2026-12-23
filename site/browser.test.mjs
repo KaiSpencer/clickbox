@@ -855,36 +855,80 @@ test(
 );
 
 test(
-  "client tabs used before the script loads change after it",
+  "tabs used before the script loads change after it",
   { skip },
   async () => {
-    const script = readdirSync(site + "dist/hosted/assets").find((file) =>
-      /^home-.*\.js$/.test(file),
-    );
-    for (const use of [
-      (page) => page.click("#effect-tab"),
-      async (page) => {
-        await page.click("#promise-tab");
-        await page.keyboard.press("ArrowLeft");
-      },
-    ]) {
+    const press = (page, ...keys) =>
+      keys.reduce(
+        (done, key) => done.then(() => page.keyboard.press(key)),
+        Promise.resolve(),
+      );
+    const cases = [
+      ["/", (page) => page.click("#effect-tab"), "effect-tab"],
+      [
+        "/",
+        async (page) => {
+          await page.click("#effect-tab");
+          await page.click("#promise-tab");
+          await page.click("#effect-tab");
+        },
+        "effect-tab",
+      ],
+      [
+        "/",
+        async (page) => {
+          await page.click("#promise-tab");
+          await press(page, "ArrowLeft");
+        },
+        "effect-tab",
+      ],
+      [
+        "/",
+        async (page) => {
+          await page.click("#effect-tab");
+          await press(page, "Tab");
+        },
+        "effect-tab",
+        // The reader has moved on to the code, which the new tab replaces.
+        "body:not(:has([role=tab]:focus))",
+      ],
+      [
+        "/docs/",
+        async (page) => {
+          await page.click("#example-tab-0");
+          await press(page, "ArrowRight", "ArrowRight");
+        },
+        "example-tab-2",
+      ],
+    ];
+    for (const [
+      path,
+      use,
+      selected,
+      focus = "#" + selected + ":focus",
+    ] of cases) {
       const context = await newContext({
         viewport: { width: 1280, height: 720 },
       });
       try {
-        const release = hold(context, "/assets/" + script);
         const page = await context.newPage();
-        await page.goto(base);
+        const name = path === "/" ? "home" : "app";
+        const scripts = readdirSync(site + "dist/hosted/assets").filter(
+          (file) => new RegExp("^" + name + "-.*\\.js$").test(file),
+        );
+        assert.ok(scripts.length);
+        const release = scripts.map((file) => hold(context, "/assets/" + file));
+        await page.goto(base + path);
         await use(page);
         assert.equal(
-          await page.getAttribute("#effect-tab", "aria-selected"),
+          await page.getAttribute("#" + selected, "aria-selected"),
           "false",
         );
-        release();
-        await page.waitForSelector('#effect-tab[aria-selected="true"]:focus', {
+        for (const go of release) go();
+        await page.waitForSelector("#" + selected + '[aria-selected="true"]', {
           timeout: 5000,
         });
-        assert.match(await page.innerText("#client"), /Effect/);
+        assert.equal(await page.locator(focus).count(), 1, selected);
       } finally {
         await context.close();
       }
