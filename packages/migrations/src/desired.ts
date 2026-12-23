@@ -2,12 +2,7 @@ import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { upperKeywords } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import {
-  definedViews,
-  eagerView,
-  replacedIn,
-  viewParts,
-} from "./definition.ts";
+import { eagerView, replacedIn, viewParts } from "./definition.ts";
 import { verifiedChanges } from "./generate.ts";
 import { classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
@@ -258,28 +253,15 @@ const renames = (step: MigrationSteps[number]) =>
   /^(renameTable|exchange)/.test(step.kind);
 
 /**
- * A table counts as empty in the migration that creates it, but an INSERT or a
- * view can fill it there. What follows for such a table then counts as a later
- * migration, so that its effect on those rows shows.
+ * A table counts as empty in the migration that creates it. The first statements
+ * already ran, so any table from there can have rows. The rest counts as one
+ * migration, however the files divide it.
  */
-const placed = (
-  steps: MigrationSteps,
-  place: (step: MigrationSteps[number], i: number) => string,
-  /** The statements before this one are known to have run. */
-  start = 0,
-) => {
-  const filled = new Set<string>();
-  let anywhere = false;
-  return steps.map((step, i) => {
-    if (i < start) return { ...step, path: place(step, i) };
-    const table = step.kind === "view" ? step.destination : step.target;
-    const later = anywhere || filled.has(table);
-    if (step.kind === "insert" || step.kind === "view") filled.add(table);
-    // Those rows have another name now.
-    if (renames(step) && filled.size) anywhere = true;
-    return { ...step, path: later ? `later${i}/${i}` : place(step, i) };
-  });
-};
+const placed = (steps: MigrationSteps, ran: number) =>
+  steps.map((step, i) => ({
+    ...step,
+    path: (i < ran ? "before/" : "new/") + i,
+  }));
 
 /** Messages name the file, and not the place from above. */
 const review = (steps: MigrationSteps, places: MigrationSteps) =>
@@ -301,13 +283,9 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
 const movesRows = Effect.fn("Schema.movesRows")(function* (
   steps: MigrationSteps,
 ) {
-  // How the files divide the statements must not matter, or a squash would.
-  const places = placed(steps, (_, i) => "new/" + i);
+  const places = placed(steps, 0);
   const reviewed = yield* review(steps, places);
-  const defined = yield* definedViews([...steps]);
   const replay = yield* openReplay();
-  // Replay leaves out the schedule of a view.
-  const schedules = new Map<string, string>();
   const found: { path: string; sql: string; key: string; on: string }[] = [];
   for (const [i, step] of steps.entries()) {
     const { path, sql } = step;
@@ -316,16 +294,8 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
         path,
         sql,
         key: yield* signature(sql),
-        on: JSON.stringify([
-          yield* replay.at(steps.slice(0, i)),
-          [...schedules].sort(([a], [b]) => (a < b ? -1 : 1)),
-        ]),
+        on: JSON.stringify(yield* replay.at(steps.slice(0, i))),
       });
-    if (/^(view|modifyRefresh)$/.test(step.kind)) {
-      const parts = yield* viewParts(yield* upperKeywords(defined[i]!.sql));
-      schedules.set(step.target, parts?.schedule ?? "");
-    }
-    if (step.kind === "dropView") schedules.delete(step.target);
   }
   return found;
   // Only one replay can be open at a time.
@@ -406,12 +376,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
             ],
       };
     }
-    // Every table from before can have rows by now.
-    const places = placed(
-      steps,
-      (_, i) => (i < done.length ? "before/" : "new/") + i,
-      done.length,
-    );
+    const places = placed(steps, done.length);
     const reviewed = yield* review(steps, places);
     const fresh = steps
       .map((step, i) => ({ ...step, at: places[i]!.path }))

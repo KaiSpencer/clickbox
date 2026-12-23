@@ -123,6 +123,18 @@ it.live(
         ["view", [events, totals, view], ["DROP VIEW v"]],
         ["type", [events], ["ALTER TABLE events MODIFY COLUMN id UInt128"]],
         [
+          "view that replaces the rows of a table from before",
+          [events, totals],
+          [
+            "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO totals EMPTY AS SELECT id FROM events",
+          ],
+        ],
+        [
+          "type of another column",
+          [events.replace("a String", "a UInt16")],
+          ["ALTER TABLE events MODIFY COLUMN a UInt32"],
+        ],
+        [
           "setting",
           [events],
           [
@@ -218,7 +230,7 @@ it.live(
         ],
         [
           "keywords in small letters",
-          [events, totals, view, insert, append("EMPTY ")],
+          [events, totals, view, append("EMPTY "), insert],
           [
             events,
             totals,
@@ -226,8 +238,8 @@ it.live(
               "CREATE MATERIALIZED VIEW",
               "create materialized view",
             ),
-            insert.replace("INSERT INTO", "insert into"),
             append("empty ").replace("REFRESH EVERY", "refresh every"),
+            insert.replace("INSERT INTO", "insert into"),
           ],
           0,
         ],
