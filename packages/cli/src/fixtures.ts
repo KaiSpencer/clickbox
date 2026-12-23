@@ -51,11 +51,17 @@ export type Insert =
       readonly batch?: { readonly offset: number; readonly size: number };
     };
 
-// Otherwise a first row of text can count as a header and get lost.
-const everyRow = {
-  input_format_csv_detect_header: "0",
-  input_format_tsv_detect_header: "0",
-  input_format_custom_detect_header: "0",
+// Otherwise a first row of text can count as a header and get lost. A query can
+// also read data in other formats, which may have headers, so change only this
+// format. The formats with names always have a header.
+const everyRow = (format: string) => {
+  const kind = /^(csv|tsv|tabseparated|raw|customseparated)(?!.*names)/i
+    .exec(format)?.[1]
+    ?.toLowerCase();
+  if (!kind) return undefined;
+  const setting =
+    kind === "csv" ? "csv" : kind === "customseparated" ? "custom" : "tsv";
+  return { [`input_format_${setting}_detect_header`]: "0" };
 };
 
 const once = (insert: Insert): Insert[] => [insert];
@@ -77,8 +83,12 @@ export const inserts = Effect.fn("Fixture.inserts")(function* ({
   const sql = whole ? source : "INSERT INTO " + table + " " + source;
   // Rows can follow either one, for a query that reads them with input(). Any
   // other query can read files of its own, and those may have headers.
-  const { target, beforeRows } = whole ? read : yield* readInsert(sql);
-  const settings = beforeRows === undefined ? undefined : everyRow;
+  const {
+    target,
+    beforeRows,
+    format: inline,
+  } = whole ? read : yield* readInsert(sql);
+  const settings = inline === undefined ? undefined : everyRow(inline);
   if (whole) return once({ sql, settings, target });
   const query = beforeRows === undefined ? tokens : yield* texts(beforeRows);
   const sized = query.some(
