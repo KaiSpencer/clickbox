@@ -31,8 +31,13 @@ export type SingleStep = Exclude<Written, { kind: "alter" }>;
 export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
   steps.flatMap((step): SingleStep[] => {
     if (step.kind !== "alter") return [step];
-    const { actions, path, digest } = step;
-    return actions.map((action) => ({ ...action, path, digest }));
+    const { actions, path, digest, requires } = step;
+    return actions.map((action) => ({
+      ...action,
+      path,
+      digest,
+      ...(requires && { requires }),
+    }));
   });
 
 // Statements with the same key are applied together. A generated migration has
@@ -563,6 +568,7 @@ function classifySingle(
     requery ||
     kind === "dropIndex" ||
     kind === "dropProjection" ||
+    kind === "clearProjection" ||
     !!undeletable?.get(step.path) ||
     kind === "removeTTL" ||
     kind === "removeColumnTTL" ||
@@ -608,12 +614,13 @@ function classifySingle(
   };
 }
 
-// This writes the files of a projection and changes no definition.
-export const changesParts = (kind: string) => kind === "materializeProjection";
+// These change the files of a projection and no definition.
+export const changesParts = (kind: string) =>
+  /^(materialize|clear)Projection$/.test(kind);
 
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|materializeProjection|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|(materialize|clear)Projection|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );

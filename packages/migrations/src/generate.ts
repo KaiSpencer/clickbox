@@ -227,10 +227,10 @@ export const generate = Effect.fn("Schema.generate")(function* (
   )
     return yield* fault(
       name,
-      "This migration changes no definition, so there is nothing to revert. To delete what MATERIALIZE PROJECTION built, run ALTER TABLE … CLEAR PROJECTION yourself.",
+      "This migration changes no definition, so there is nothing to revert. To delete what MATERIALIZE PROJECTION built, write a migration with CLEAR PROJECTION.",
     );
   const desired = revert
-    ? // It changes no definition, and can name a projection that goes away.
+    ? // They change no definition, and can name a projection that goes away.
       previous.filter((s) => !changesParts(s.kind))
     : yield* definitions(yield* desiredDirectory(root));
   if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
