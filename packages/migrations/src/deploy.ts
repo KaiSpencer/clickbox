@@ -223,6 +223,26 @@ export const emptyIdentity = Effect.fn("Migration.emptyIdentity")(function* (
   );
   return found?.uuid;
 });
+// The same after the CREATE of a rebuild, if the table also has the definition
+// from the migration. Without a UUID, it can be another table.
+export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
+  root: string,
+  steps: MigrationSteps,
+  path: string,
+) {
+  const index = steps.findIndex((s) => s.path === path);
+  const name = steps[index]!.target;
+  const uuid = yield* emptyIdentity(name);
+  if (!uuid) return undefined;
+  const { expected, actual } = yield* drift(steps.slice(0, index + 1), root);
+  const only = (tables: readonly (typeof actual)[number][]) =>
+    tables.filter((t) => t.name === name);
+  return !differences(only(expected), only(actual)).length &&
+    // Still the table that was compared.
+    (yield* emptyIdentity(name)) === uuid
+    ? uuid
+    : undefined;
+});
 // What CREATE VIEW left under its name. IF NOT EXISTS also succeeds over a table
 // that somebody created after the last check, and later statements would then
 // take that table for the view and could delete it.
@@ -1851,6 +1871,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       `${step.target} is still the view from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
     );
+  const compared = fresh ? yield* emptyIdentity(step.target) : undefined;
   const replay = yield* openReplay(root);
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
@@ -1900,9 +1921,13 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     replacedBy(steps.slice(0, index)).get(step.target);
   if (replaced) yield* dropEnded(attempt, path);
   const kept = replaced || step.target;
-  const uuid =
-    id && (step.kind === "create" || replaced)
-      ? yield* fresh ? emptyIdentity(kept) : createdIdentity(kept)
+  const uuid = fresh
+    ? // Still the table that was compared.
+      (yield* emptyIdentity(kept)) === compared
+      ? compared
+      : undefined
+    : id && (step.kind === "create" || replaced)
+      ? yield* createdIdentity(kept)
       : undefined;
   const identified = !!id && fresh;
   if (identified) {
@@ -1910,7 +1935,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     if (!uuid)
       return yield* fault(
         path,
-        `${kept} is not empty, so Clickbox cannot tell whether this migration created it. clickbox rebuild restart could drop it later with its rows. If it is somebody else's table, rename it. If its rows are not needed, empty it. Then resolve again. No history was recorded.`,
+        `${kept} is not empty or not as the migration defines it, so Clickbox cannot tell whether this migration created it. clickbox rebuild restart could drop it later with its rows. If it is somebody else's table, rename it. If its rows are not needed, empty it. Then resolve again. No history was recorded.`,
       );
   }
   // No later statement runs before this one is resolved. So if it still is not,

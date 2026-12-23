@@ -1680,27 +1680,77 @@ serverTests("Rebuild", (it) => {
       yield* p.finish();
     }),
   );
-  it.effect("does not record a table that gets the name during apply", () =>
+  const EMPTY = /total_rows=0/;
+  it.effect.each<[string, string, string, RegExp[]]>([
+    [
+      "with rows that gets the name",
+      "PARTITION BY day ORDER BY (v, id)",
+      "1",
+      [CREATE],
+    ],
+    [
+      "with another definition that gets the name",
+      "ORDER BY id",
+      "0",
+      [CREATE],
+    ],
+    [
+      "that gets the name after its definition was compared",
+      "ORDER BY id",
+      "0",
+      [CREATE, EMPTY],
+    ],
+  ])("does not record a table %s during apply", ([, keys, rows, first]) =>
     Effect.gen(function* () {
       const p = yield* project();
       yield* p.command(
-        "CREATE TABLE other (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY (v, id)",
+        `CREATE TABLE other (id UInt32, day Date, v String) ENGINE=MergeTree ${keys}`,
       );
-      yield* p.command("INSERT INTO other VALUES (9, '2026-01-01', 'x')");
+      yield* p.command(
+        `INSERT INTO other SELECT 9, '2026-01-01', 'x' FROM numbers(${rows})`,
+      );
       const exchange = p.command("EXCHANGE TABLES events_new AND other");
       const net = yield* before(
         p.url,
-        [CREATE, Effect.void],
-        [/^SELECT toString\(uuid\) AS uuid/, exchange],
+        ...first.map((match) => [match, Effect.void] as const),
+        [EMPTY, exchange],
       );
       yield* p.apply(net.url, /Unknown outcome/);
       const attempt = net.sent(CREATE)[0]!.queryId!;
-      yield* p.cmd(["migrate", "resolve", attempt], /events_new is not empty/);
+      const refused =
+        /events_new is not empty|Cannot prove the intended change/;
+      yield* p.cmd(["migrate", "resolve", attempt], refused);
       yield* p.rebuild("restart", [], /Unknown outcome/);
+      yield* exchange;
+      // The same during resolve.
+      const again = yield* before(
+        p.url,
+        ...first.slice(1).map((match) => [match, Effect.void] as const),
+        [EMPTY, exchange],
+      );
+      yield* p.at(again.url)(["migrate", "resolve", attempt], refused);
       yield* exchange;
       yield* p.cmd(["migrate", "resolve", attempt]);
       yield* p.finish();
-      expect(yield* p.count("other")).toBe(1);
+      expect(yield* p.count("other")).toBe(Number(rows));
+    }),
+  );
+  it.effect("does not restart if it cannot see all rows that it drops", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      const net = yield* faulty(p.url, {
+        match: ({ sql, params }) =>
+          /FROM system.parts AS p/.test(sql) &&
+          [...params.values()].includes("events_new"),
+        fault: {
+          status: 200,
+          body: '{"id":"1","block":"1","rows":"2","bytes":"10"}\n',
+        },
+      });
+      yield* p.rebuild("restart", [], /Cannot read the parts/, net.url);
+      yield* p.apply();
+      expect(yield* p.count("events")).toBe(4);
     }),
   );
   it.effect.each([

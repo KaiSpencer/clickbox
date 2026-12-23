@@ -111,8 +111,9 @@ type Table = NonNullable<Effect.Success<ReturnType<typeof inspect>>>;
 
 // What changes when somebody writes to a table. Every insert gives a partition a
 // higher block number, and a merge does not. Mutations and lightweight updates
-// are listed on their own.
-const contentOf = Effect.fn("Rebuild.content")(function* (table: string) {
+// are listed on their own. Parts that the user may not see look like a table with
+// fewer rows, so compare them with the number that the table has.
+const readContent = Effect.fn("Rebuild.readContent")(function* (table: string) {
   const parts = yield* read(
     {
       id: Schema.String,
@@ -128,8 +129,14 @@ const contentOf = Effect.fn("Rebuild.content")(function* (table: string) {
     "SELECT toString(max(arrayMax(block_numbers.number))) AS last, toString(countIf(NOT is_done)) AS running FROM system.mutations WHERE database=currentDatabase() AND table={table:String}",
     { table },
   );
+  const [total] = yield* read(
+    { rows: Schema.String },
+    "SELECT toString(total_rows) AS rows FROM system.tables WHERE database=currentDatabase() AND name={table:String}",
+    { table },
+  );
   const sum = (field: "rows" | "bytes") =>
     parts.reduce((n, p) => n + BigInt(p[field]), 0n);
+  if (sum("rows").toString() !== (total?.rows ?? "0")) return undefined;
   return {
     digest: hash([parts.map((p) => [p.id, p.block]), mutations!.last]),
     partitions: parts.filter((p) => !p.id.startsWith("patch-")),
@@ -139,19 +146,20 @@ const contentOf = Effect.fn("Rebuild.content")(function* (table: string) {
     bytes: sum("bytes"),
   };
 });
-
-// Parts that the user may not see look like an empty table.
-const sourceContent = Effect.fn("Rebuild.sourceContent")(function* (
-  source: Table,
-) {
+const contentOf = Effect.fn("Rebuild.content")(function* (table: string) {
   const unreadable = fault(
-    source.name,
-    "Cannot read the parts of this table. Grant SELECT on system.parts and system.mutations.",
+    table,
+    "Cannot read the parts of this table. Grant SELECT on system.parts and system.mutations, and drop row policies on system.parts. If something writes to the table all the time, try again.",
   );
-  const content = yield* contentOf(source.name).pipe(
-    Effect.mapError(() => unreadable),
-  );
-  return !source.empty && !content.rows ? yield* unreadable : content;
+  // A write or a merge can come between the two numbers.
+  for (let tries = 1; tries <= 10; tries++) {
+    if (tries > 1) yield* Effect.sleep("100 millis");
+    const content = yield* readContent(table).pipe(
+      Effect.mapError(() => unreadable),
+    );
+    if (content) return content;
+  }
+  return yield* unreadable;
 });
 
 // The first column of the sorting key, if ranges of it are easy to compute.
@@ -273,7 +281,7 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
 ) {
   const reason = misfit(r, source, target);
   if (reason) return yield* fault(r.copy.path, reason);
-  const content = yield* sourceContent(source);
+  const content = yield* contentOf(source.name);
   const ranges = yield* split(source, target, content);
   const names = target.columns.map((c) => quote(c.name));
   const values = target.columns.map((c) => {
@@ -545,7 +553,7 @@ const checkSource = Effect.fn("Rebuild.checkSource")(function* (
       return yield* refuse(
         `Older rows of ${r.table} have no stored ${column}, and its default can give another value on every read. Run ALTER TABLE ${r.table} MATERIALIZE COLUMN ${quote(column)} first.`,
       );
-  const content = yield* sourceContent(source);
+  const content = yield* contentOf(source.name);
   const free = yield* freeSpace((target ?? source).policy).pipe(
     Effect.mapError(unreadable("the free disk space")),
   );
@@ -716,8 +724,7 @@ export const checkLateWrites = Effect.fn("Rebuild.checkLateWrites")(function* (
   const [done] = eventsFor(yield* jobJournal(id).read, job).filter(
     (e) => e.path === "verified",
   );
-  const old = yield* inspect(r.old);
-  const { digest, rows } = yield* old ? sourceContent(old) : contentOf(r.old);
+  const { digest, rows } = yield* contentOf(r.old);
   if (done ? done.digest.split(":")[2] === digest : !rows) return;
   return yield* fault(
     r.swap.path,

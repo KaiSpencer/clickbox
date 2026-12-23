@@ -20,7 +20,7 @@ import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
-  emptyIdentity,
+  ownIdentity,
   viewIdentity,
   awaitRewrite,
   preflight,
@@ -35,6 +35,7 @@ import { review } from "./review.ts";
 import { validateDeployment, type ViewEdges } from "./validate.ts";
 import * as Context from "effect/Context";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as Effect from "effect/Effect";
@@ -90,6 +91,13 @@ type Live = {
   // The statements that create the new table of a rebuild. The journal must
   // record its UUID.
   fresh: ReadonlySet<string>;
+  own: (
+    path: string,
+  ) => Effect.Effect<
+    string | undefined,
+    Effect.Error<ReturnType<typeof ownIdentity>>,
+    Database
+  >;
   // A later statement can fail, and no other run would look again.
   after: (step: MigrationSteps[number]) => ReturnType<typeof checkLateWrites>;
 };
@@ -413,13 +421,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (released) settled = yield* tableIdentity(released).pipe(uncertain);
   if (live && step.kind === "create")
     created = yield* (
-      identified ? emptyIdentity(step.target) : createdIdentity(step.target)
+      identified ? live.own(step.path) : createdIdentity(step.target)
     ).pipe(uncertain);
   if (identified && !created)
     return yield* new ExecutionUncertain({
       path: step.path,
       attempt,
-      cause: `${step.target} is not empty, so it can be another table.`,
+      cause: `${step.target} is not empty or not as the migration defines it, so it can be another table.`,
     });
   // `migrate resolve` can have ended this attempt, and then another command can
   // have replaced the table before its UUID was read above. While the attempt is
@@ -562,6 +570,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   );
   const { token, sensitive } = approved;
   const fs = yield* FileSystem.FileSystem;
+  const paths = yield* Path.Path;
   const live = {
     track: !!id,
     identities: approved.identities,
@@ -576,6 +585,11 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         Effect.provideService(FileSystem.FileSystem, fs),
       ),
     fresh: new Set(rebuildsIn(steps).map((r) => r.create.path)),
+    own: (path: string) =>
+      ownIdentity(root, steps, path).pipe(
+        Effect.provideService(Path.Path, paths),
+        Effect.provideService(FileSystem.FileSystem, fs),
+      ),
     after: (step: MigrationSteps[number]) => checkLateWrites(id, steps, step),
   };
   if (waiting && !now.length) return yield* new InvalidMigration(waiting);
