@@ -254,10 +254,12 @@ export const granted = Schema.is(
 );
 // Proves that a CREATE which ended in a server exception left nothing behind.
 // The caller supplies the exception. An existing object, IF NOT EXISTS
-// included, may or may not come from this attempt and proves nothing.
+// included, may or may not come from this attempt and proves nothing. For CREATE
+// OR REPLACE, give the UUID from before it, which only a replacement changes.
 export const createAbsent = Effect.fn("Attempt.createAbsent")(function* (
   attempt: string,
   target: string,
+  replaced?: string,
 ) {
   const db = yield* Database;
   return yield* Effect.gen(function* () {
@@ -269,8 +271,8 @@ export const createAbsent = Effect.fn("Attempt.createAbsent")(function* (
         `SELECT
         (SELECT engine FROM system.databases WHERE name=currentDatabase()) AS engine,
         (SELECT toUInt32(count()) FROM system.processes WHERE query_id={attempt:String}) AS active,
-        (SELECT toUInt32(count()) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS present`,
-        { attempt, target },
+        (SELECT toUInt32(groupArray(toString(uuid))!=arrayFilter(id -> id!='',[{replaced:String}])) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS present`,
+        { attempt, target, replaced: replaced ?? "" },
       ),
     );
   }).pipe(Effect.catch(() => Effect.succeed(false)));
@@ -328,14 +330,17 @@ const loggedException = Schema.is(
 // exception. A missing, inaccessible or conflicting record proves nothing.
 // A query ID can be reused, so the record must also hold this exact statement.
 // The log can shorten a statement or mask it. That proves nothing either.
+export const createLogged = (attempt: string, sql: string) =>
+  rejection(attempt, sql, "query_kind='Create'");
 export const createRejected = Effect.fn("Attempt.createRejected")(function* (
   attempt: string,
   target: string,
   sql: string,
+  replaced?: string,
 ) {
   return (
-    (yield* rejection(attempt, sql, "query_kind='Create'")) &&
-    (yield* createAbsent(attempt, target))
+    (yield* createLogged(attempt, sql)) &&
+    (yield* createAbsent(attempt, target, replaced))
   );
 });
 export const exchangeRejected = Effect.fn("Attempt.exchangeRejected")(

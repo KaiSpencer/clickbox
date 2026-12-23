@@ -27,6 +27,7 @@ import {
   replacedIn,
   viewParts,
 } from "./definition.ts";
+import { isView } from "./catalog.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
@@ -162,9 +163,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   if (
     !accept &&
     expected.some(
-      (t) =>
-        t.engine !== "MaterializedView" &&
-        !actual.some((o) => o.name === t.name),
+      (t) => !isView(t.engine) && !actual.some((o) => o.name === t.name),
     )
   )
     return yield* fault(
@@ -245,6 +244,25 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     // The live state may already match the desired definitions.
     actual = yield* alignLive(db, desired, source, actual);
   }
+  if (!push)
+    for (const { name } of differences(expected, actual)) {
+      const defined = expected.find((t) => t.name === name);
+      const wanted = defined?.engine;
+      const live = actual.find((t) => t.name === name)?.engine;
+      if (wanted !== "View" && live !== "View") continue;
+      if (wanted === "View" && (!live || live === "View"))
+        return yield* fault(
+          name,
+          "Clickbox cannot accept or restore ordinary views yet. " +
+            (live ? "Run DROP VIEW yourself and then this" : "Run this") +
+            " to get back the view from your migrations. Then write any change you want to keep in a new migration.\n" +
+            defined?.sql,
+        );
+      return yield* fault(
+        name,
+        `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`,
+      );
+    }
   // Refuse to create a view that cannot write. Leave existing ones alone.
   if (!accept)
     yield* replay.checked(

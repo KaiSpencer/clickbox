@@ -112,7 +112,7 @@ serverTests("View expressions", (it) => {
       const project = yield* emptyProject;
       yield* project.addMigration(
         "initial",
-        "CREATE TABLE a (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE b (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW v TO b AS SELECT id FROM a COMMENT 'copy'",
+        "CREATE TABLE a (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE TABLE b (id UInt32) ENGINE = MergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW v TO b AS SELECT id FROM a COMMENT 'copy';\nCREATE VIEW w AS SELECT id FROM a COMMENT 'plain'",
       );
       const [server] = yield* project.rows("SELECT version() AS version");
       const old = before268((server as { version: string }).version);
@@ -122,9 +122,11 @@ serverTests("View expressions", (it) => {
       ).toEqual([
         undefined,
         undefined,
-        old
-          ? expect.stringMatching(/It needs a view's COMMENT before AS\.$/)
-          : undefined,
+        ...Array(2).fill(
+          old
+            ? expect.stringMatching(/It needs a view's COMMENT before AS\.$/)
+            : undefined,
+        ),
       ]);
     }),
   );

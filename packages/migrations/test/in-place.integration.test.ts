@@ -192,3 +192,29 @@ it.live("refuses what loses or rewrites rows, and says why", () =>
     ).toContain("deletes all rows in totals");
   }),
 );
+
+it.live("keeps an ordinary view and cannot change one yet", () =>
+  Effect.gen(function* () {
+    const view = "CREATE VIEW names AS SELECT name FROM events;";
+    const wider = events("id UInt64, name String, city String");
+    expect(yield* plan([events(), view], [wider, view])).toMatchObject({
+      safe: true,
+      statements: [expect.stringContaining("ADD COLUMN city String")],
+    });
+    const cities = "CREATE VIEW names AS SELECT id FROM events;";
+    for (const [before, after] of [
+      [[events()], [events(), view]],
+      [
+        [events(), view],
+        [events(), cities],
+      ],
+      [[events(), view], [events()]],
+    ] as const)
+      expect(yield* plan([...before], [...after])).toEqual({
+        safe: false,
+        reasons: [
+          "names: an ordinary view cannot be added, changed or removed in place yet.",
+        ],
+      });
+  }),
+);

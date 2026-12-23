@@ -661,6 +661,17 @@ const pick = Effect.fn("Rebuild.pick")(function* (
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
   const events = yield* migrations.read;
+  // Before the plan, which fails if a later statement has an unknown outcome.
+  // The error of that apply does not say this.
+  const last = rebuildsIn(steps).findLast((r) => r.table === table);
+  if (
+    last &&
+    events.some((e) => e.path === last.rename.path && e.phase === "succeeded")
+  )
+    return yield* fault(
+      table,
+      `This rebuild is done, and writes are safe again. The old rows are in ${last.old}.`,
+    );
   const pending = yield* Effect.fromResult(plan(steps, events)).pipe(
     Effect.catch((error) => {
       // The copy belongs to a migration by its name.
@@ -684,7 +695,9 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   if (!r)
     return yield* fault(
       table,
-      "No migration that still has to run rebuilds this table. Check migrate status.",
+      last
+        ? "The tables are swapped, but the old one still has the new name. Keep writes paused and run clickbox migrate apply."
+        : "No migration rebuilds this table. Check migrate status.",
     );
   if (!applied.includes(r.create))
     return yield* fault(

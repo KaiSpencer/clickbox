@@ -53,6 +53,10 @@ Cache reconstructed states locally under ignored `.clickbox/`. Invalidate from t
 
 Generate, adopt, reconcile and the desired schema create objects in one order, from `order.ts`: tables, then ordinary views, each after the views that it reads, then materialized views. Plans and approval tokens hash the SQL in that order, and adoption compares a saved baseline with it. Never move objects that Clickbox already accepts, not even a refreshable view behind the one in its `DEPENDS ON`.
 
+ClickHouse freezes the columns and types of an ordinary view when it creates the view, and converts what the query returns to them without an error. After each migration that could leave a view behind, replay compares the frozen columns with those of the query. A migration is the unit, because a later statement in it can replace the view.
+
+`CREATE OR REPLACE VIEW` deletes whatever has the name, including a table with rows. The planned UUID goes into the attempt, and the runner reads the name again between the `started` event and the request. ClickHouse has no conditional form, so a small race remains and the user docs say so. After a lost response, only a new UUID with the intended definition proves that the statement ran. The old UUID proves nothing without a recorded exception, so the attempt stays blocked and the statement is never sent again.
+
 Within a command, one chDB session replays the history once and continues when the expected schema only gains statements, so approval, preflight and the final check compare the live target with one expectation. The cache holds only that expected schema. Anything read from the target (definitions, identities, journal, mutations and grants) is read again at every step and never kept.
 
 Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
@@ -160,7 +164,7 @@ It covers only `EXCHANGE TABLES`. A rename or drop does not look for running bac
 
 ### Rebuilds
 
-A rebuild gives a table another sorting or partition key. It is one migration with exactly four statements: create `t_new`, copy `t` into it, swap the names, and rename the old table. The commands are not documented for users yet, because nothing generates the migration.
+A rebuild gives a table another sorting or partition key. It is one migration with exactly four statements: create `t_new`, copy `t` into it, swap the names, and rename the old table. If the rebuild changes the type of a column, no managed view may read the table during the swap, because views keep the types that they were created with. Drop such a view in an earlier migration and create it again in a later one. The commands are not documented for users yet, because nothing generates the migration.
 
 `migrate apply` never sends the `INSERT … SELECT`. If the old table has rows, it stops there, and `clickbox rebuild run` copies them in batches. The user pauses writes from the start of the copy until the swap has succeeded.
 

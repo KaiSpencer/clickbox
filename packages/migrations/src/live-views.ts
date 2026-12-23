@@ -137,6 +137,7 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
       if (
         step.kind === "create" ||
         step.kind === "view" ||
+        step.kind === "ordinaryView" ||
         step.kind === "dropView" ||
         step.kind === "modifyQuery" ||
         step.kind === "modifyRefresh"

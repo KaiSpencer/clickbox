@@ -29,7 +29,12 @@ const rebuildSql = (
 
 // events holds four rows in two partitions.
 const project = Effect.fn("Rebuild.project")(function* (
-  options: { table?: string; rows?: string; sql?: string } = {},
+  options: {
+    table?: string;
+    rows?: string;
+    before?: string;
+    sql?: string;
+  } = {},
 ) {
   const p = yield* fixture;
   yield* p.addMigration(
@@ -61,6 +66,10 @@ const project = Effect.fn("Rebuild.project")(function* (
       options.rows ??
         "INSERT INTO events SELECT number, toDate('2026-01-01') + number % 2, toString(number) FROM numbers(4)",
     );
+  if (options.before) {
+    yield* p.addMigration("before", options.before);
+    yield* apply();
+  }
   const rebuilds = yield* p.addMigration(
     "rebuild",
     options.sql ?? rebuildSql(),
@@ -199,7 +208,11 @@ serverTests("Rebuild", (it) => {
       expect(yield* p.count("seen")).toBe(5);
       expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
       yield* p.cmd(["migrate", "revert", p.rebuilds], /no automatic inverse/);
-      yield* p.rebuild("status", [], /No migration that still has to run/);
+      yield* p.rebuild(
+        "status",
+        [],
+        /rebuild is done, and writes are safe again/,
+      );
     }),
   );
 
@@ -231,6 +244,53 @@ serverTests("Rebuild", (it) => {
       }),
   );
 
+  const wide =
+    "(id UInt64, day Date, v String) ENGINE=MergeTree ORDER BY (id, v)";
+  const viewed =
+    "CREATE TABLE events (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY id;\nCREATE VIEW ids AS SELECT id FROM events";
+  it.effect("keeps a view that reads the table", () =>
+    Effect.gen(function* () {
+      const p = yield* created({ table: viewed });
+      yield* p.rebuild("run", paused);
+      yield* p.apply();
+      yield* p.command("INSERT INTO events VALUES (10, '2026-01-01', 'new')");
+      expect(yield* p.count("ids")).toBe(5);
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  );
+  it.effect("changes a type only without a view that has the old one", () =>
+    Effect.gen(function* () {
+      const p = yield* project({ table: viewed, sql: rebuildSql(wide) });
+      yield* p.cmd(["migrate", "plan"], /View ids uses .*Drop the view first/);
+      expect(yield* p.uuid("events_new")).toBeUndefined();
+    }),
+  );
+  it.effect("changes a type between two migrations for the view", () =>
+    Effect.gen(function* () {
+      const p = yield* created({
+        table: viewed,
+        before: "DROP VIEW ids",
+        sql: rebuildSql(wide),
+      });
+      yield* p.addMigration("view", "CREATE VIEW ids AS SELECT id FROM events");
+      yield* p.rebuild("run", paused);
+      // The rebuild ends, and the next migration does not.
+      const net = yield* faulty(p.url, {
+        match: /^\s*CREATE VIEW/,
+        fault: "loseResponse",
+      });
+      yield* p.apply(net.url, /Unknown outcome/);
+      yield* p.rebuild("status", [], /writes are safe again.*events_old_1/);
+      const attempt = net.sent(/^\s*CREATE VIEW/)[0]!.queryId!;
+      yield* p.cmd(["migrate", "resolve", attempt]);
+      expect(
+        yield* p.rows(
+          "SELECT toTypeName(id) AS type, toUInt32(sum(id)) AS n FROM ids GROUP BY 1",
+        ),
+      ).toEqual([{ type: "UInt64", n: 6 }]);
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  );
   it.effect("pauses a run between two batches", () =>
     Effect.gen(function* () {
       const p = yield* created();
@@ -761,7 +821,11 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild("restart", [], /Unknown outcome/);
       const attempt = net.sent(/^\s*EXCHANGE/)[0]!.queryId!;
       yield* p.cmd(["migrate", "resolve", attempt]);
-      yield* p.rebuild("restart", [], /No migration that still has to run/);
+      yield* p.rebuild(
+        "restart",
+        [],
+        /tables are swapped, but.*Keep writes paused/,
+      );
       yield* p.apply();
       expect(yield* p.count("events_old_1")).toBe(4);
       expect(yield* p.count("events")).toBe(4);

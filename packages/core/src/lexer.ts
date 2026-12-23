@@ -409,6 +409,15 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
         ...(refresh && words[to - 1] !== "APPEND" ? { replaces: refresh } : {}),
       } as const;
   }
+  const replace = words.slice(0, 4).join(" ") === "CREATE OR REPLACE VIEW";
+  if (replace || (words[0] === "CREATE" && words[1] === "VIEW")) {
+    const name = replace ? 4 : words[2] === "IF" && words[3] === "NOT" ? 5 : 2;
+    return {
+      kind: "ordinaryView",
+      target: names[name] ?? "",
+      ...(replace ? { replace } : {}),
+    } as const;
+  }
   return yield* Effect.fail(refusedStatement(words, names));
 });
 
@@ -448,7 +457,7 @@ const alterObjects = new Set([
 ]);
 function refusedStatement(words: readonly string[], names: readonly string[]) {
   const expected =
-    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
+    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE VIEW, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
   const refuse = (what: string) => what + " is not supported. " + expected;
   const [verb = "", object = ""] = words;
   if (!verb) return expected;

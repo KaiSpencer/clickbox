@@ -70,6 +70,18 @@ it.layer(NodeServices.layer)("rebuild migrations", (it) => {
       exact,
     ],
     [
+      "a new version of a view after it",
+      [
+        create,
+        copy,
+        swap,
+        rename,
+        "CREATE OR REPLACE VIEW v AS SELECT id FROM events",
+      ],
+      exact,
+      events + ";\nCREATE VIEW v AS SELECT id FROM events",
+    ],
+    [
       "a condition",
       [create, copy + " WHERE id > 1", swap, rename],
       /SETTINGS|literal VALUES/,
