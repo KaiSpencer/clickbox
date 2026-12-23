@@ -21,8 +21,9 @@ const src =
 const dictionary = (source: string) =>
   `CREATE DICTIONARY d (id UInt64, name String) PRIMARY KEY id SOURCE(${source}) LAYOUT(HASHED()) LIFETIME(300)`;
 const d = dictionary("CLICKHOUSE(TABLE 'src')");
-const other = (source: string, column = "x String") =>
-  `CREATE DICTIONARY other (id UInt64, ${column}) PRIMARY KEY id SOURCE(CLICKHOUSE(${source})) LAYOUT(FLAT()) LIFETIME(1)`;
+// Clickbox does not say whether it uses d, and never shows any of this.
+const other =
+  "CREATE DICTIONARY other (id UInt64, x String) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id, ''TOPSECRET'' AS x FROM d')) LAYOUT(FLAT()) LIFETIME(1)";
 const CREATE = /^CREATE DICTIONARY/;
 const DROP = /^DROP DICTIONARY/;
 
@@ -194,17 +195,29 @@ serverTests("Dictionaries", (it) => {
       /d is not the dictionary that was planned/,
     ],
     [
-      "DROP of one that another dictionary uses since the plan",
+      "DROP after another dictionary was created",
       d,
       "DROP DICTIONARY d",
-      [other("QUERY 'SELECT id FROM d'")],
-      /Dictionary other .*may use d: it contains/,
+      [other],
+      /Dictionary \S+\.other is new since the approval/,
     ],
+    // Creating the view loads the dictionary, which needs a user of its own.
+    ...(createUsers
+      ? ([
+          [
+            "DROP after a view started to use it",
+            d,
+            "DROP DICTIONARY d",
+            ["CREATE VIEW other AS SELECT name FROM dictionary('d')"],
+            /other uses d/,
+          ],
+        ] as const)
+      : []),
   ] as const)("does not send %s", ([, before, sql, changes, reason]) =>
     Effect.gen(function* () {
       const p = yield* project;
       if (before) {
-        yield* p.add("before", before);
+        yield* p.add("before", createUsers ? yield* loadable(p) : before);
         yield* p.apply();
       }
       yield* p.add("change", sql);
@@ -261,28 +274,6 @@ serverTests("Dictionaries", (it) => {
       /other uses d/,
     ],
     [
-      "the query of another dictionary",
-      other(
-        "QUERY 'SELECT id, dictGet(''DB.d'', ''name'', id) AS x FROM DB.src'",
-      ),
-      /other .*may use d: it contains/,
-    ],
-    [
-      "the query of another dictionary, without a database,",
-      other("QUERY 'SELECT id, name AS x FROM\\nd'"),
-      /other .*may use d: it contains/,
-    ],
-    [
-      "the query of another dictionary, by pattern,",
-      other("QUERY 'SELECT id, name AS x FROM merge(''^[c-e]$'')'"),
-      /other .*may use d: it calls the table function merge/,
-    ],
-    [
-      "an attribute of another dictionary",
-      other("TABLE 'src'", "x String EXPRESSION dictGet('DB.d', 'name', id)"),
-      /other .*may use d: it contains/,
-    ],
-    [
       "a view with a computed name",
       "CREATE VIEW other AS SELECT dictGet(concat('', 'd'), 'name', id) AS x FROM src",
       /Cannot tell whether .*other .*uses d/,
@@ -298,54 +289,68 @@ serverTests("Dictionaries", (it) => {
           yield* p.command(sql.replaceAll("DB.", p.database + "."));
           yield* p.add("drop", "DROP DICTIONARY d");
           yield* p.run(["migrate", "plan"], reason);
-          yield* p.command(
-            sql.startsWith("CREATE DICT")
-              ? "DROP DICTIONARY other"
-              : "DROP TABLE other SYNC",
-          );
+          yield* p.command("DROP TABLE other SYNC");
           yield* p.apply();
           yield* p.clean;
         }),
     );
 
+  it.effect("lists other dictionaries, and approves only those", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.add("first", "ALTER TABLE src ADD COLUMN x UInt8");
+      yield* p.add("drop", "DROP DICTIONARY d");
+      const before = yield* p.run(["migrate", "plan"]);
+      expect(before.statements[1].warning).not.toContain("other");
+      yield* p.command(other);
+      yield* p.run(
+        ["migrate", "apply", "--confirm", before.confirmation],
+        /require current approval/,
+      );
+      yield* p.run(["migrate", "apply"], /require current approval/);
+      expect(yield* p.run(["migrate", "status"])).toMatchObject({ pending: 2 });
+      const plan = yield* p.run(["migrate", "plan"]);
+      expect(plan.statements[1].warning).toContain(
+        `No migration created these dictionaries: ${p.database}.other. `,
+      );
+      expect(plan.statements[1].warning).toContain(
+        "did not check whether one of them uses d",
+      );
+      expect(JSON.stringify(plan)).not.toContain("TOPSECRET");
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+
   it.effect.runIf(createUsers)(
-    "says that an account may not see what uses a dictionary",
+    "says that an account may not see every dictionary",
     () =>
       Effect.gen(function* () {
         const p = yield* project;
         yield* p.add("d", d);
         yield* p.apply();
         const elsewhere = yield* database;
-        // The server itself reports a use by name, also to such an account.
-        yield* p.command(
-          other(
-            `QUERY 'SELECT id FROM merge(''${p.database}'', ''^d$'')'`,
-          ).replace("other", elsewhere.name + ".other"),
-        );
+        yield* p.command(other.replace("other", elsewhere.name + ".other"));
         yield* p.add("drop", "DROP DICTIONARY d");
-        yield* p.run(["migrate", "plan"], /uses? d/, p.admin);
-        const plan = yield* p.run(["migrate", "plan"]);
-        expect(plan.statements[0].warning).toContain(
-          "may not see every database and dictionary",
-        );
+        const warning = (url: string) =>
+          Effect.map(
+            p.run(["migrate", "plan"], undefined, url),
+            (plan) => plan.statements[0].warning as string,
+          );
+        const limited = yield* warning(p.url);
+        expect(limited).toContain("may not see every dictionary and database");
+        expect(limited).not.toContain(elsewhere.name);
+        const full = yield* warning(p.admin);
+        expect(full).toContain("No migration created these dictionaries");
+        expect(full).not.toContain("may not see");
         yield* p.apply();
         yield* p.clean;
       }),
   );
 
-  it.effect("finds a use before it creates and drops one", () =>
-    Effect.gen(function* () {
-      const p = yield* project;
-      yield* p.command(other("QUERY 'SELECT id FROM d'"));
-      yield* p.add("d", d);
-      yield* p.add("drop", "DROP DICTIONARY d");
-      yield* p.run(["migrate", "plan"], /other .*may use d: it contains/);
-      yield* p.run(["migrate", "apply"], /other .*may use d: it contains/);
-      expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
-    }),
-  );
-
-  it.effect("keeps one if the server has a dictionary in a file", () =>
+  it.effect("lists a dictionary from a file of the server", () =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.add("d", d);
@@ -359,17 +364,14 @@ serverTests("Dictionaries", (it) => {
               rewrite: (body) =>
                 body.replace(
                   /^[^]* ORDER BY db,name/,
-                  "SELECT '' AS db,'cfg' AS name",
+                  "SELECT '' AS db,'cfg' AS name,'' AS uuid",
                 ),
             },
           },
         ],
       });
-      yield* p.run(
-        ["migrate", "plan"],
-        /Dictionary cfg may use d: .*configuration file/,
-        configured.url,
-      );
+      const plan = yield* p.run(["migrate", "plan"], undefined, configured.url);
+      expect(plan.statements[0].warning).toMatch(/dictionaries: (.*, )?cfg\. /);
     }),
   );
 

@@ -44,6 +44,8 @@ import {
   asPlanned,
   checkDictionaryUses,
   dictionariesAfter,
+  dropWarning,
+  sameDictionaries,
   nothingCreated,
   tableIdentity,
   tableUuid,
@@ -103,6 +105,8 @@ type Live = {
   earlier: ReadonlySet<string>;
   // The dictionaries from migrations that exist before a statement.
   dictionaries: (step: MigrationSteps[number]) => ReadonlySet<string>;
+  // The ones that the approval of a drop covers.
+  others: Effect.Success<ReturnType<typeof preflight>>["others"];
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
@@ -200,11 +204,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
     yield* asPlanned(step, approved, "Dictionary");
     // Something can use it since the plan.
-    const unseen = yield* checkDictionaryUses(
-      new Map([[step.target, step.path]]),
-      live.dictionaries(step),
-    );
-    if (unseen) yield* Console.error("Clickbox: " + unseen);
+    const own = live.dictionaries(step);
+    yield* checkDictionaryUses(new Map([[step.target, step.path]]), own);
+    yield* sameDictionaries(step.path, own, live.others);
   }
   const identified = !!live?.fresh.has(step.path);
   if (identified) yield* recordsTables(step.path);
@@ -703,6 +705,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
           steps.findIndex((s) => s.path === step.path),
         ),
       ),
+    others: approved.others,
     ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
@@ -950,7 +953,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     old.get(path),
                     older.get(path),
                     viewWarnings.get(path),
-                    approved?.unseen?.get(path),
+                    kind === "dropDictionary" &&
+                    approved?.others &&
+                    !views.absent.has(path)
+                      ? dropWarning(target, approved.others)
+                      : undefined,
                   ]
                     .filter(Boolean)
                     .join(" ") || undefined,

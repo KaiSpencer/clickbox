@@ -44,7 +44,6 @@ import {
   type Reviewed,
   singleSteps,
 } from "./model.ts";
-import { mayUse } from "./dictionary-search.ts";
 import { keepsFailing, partsState } from "./projection-parts.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
@@ -1019,10 +1018,13 @@ const usesTable = Effect.fnUntraced(function* (
   );
 });
 const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
+// The server also has tables with the engine Dictionary.
+const isDictionary =
+  "(engine='Dictionary' AND NOT startsWith(create_table_query,'CREATE TABLE'))";
 // Everything that can call dictGet() or a function like it, read a dictionary as a
-// table, or be a table or dictionary of the Dictionary engine. An empty definition
-// is hidden.
-const dictionaryCalls = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND (create_table_query='' OR match(create_table_query,'(?i)dict(get|has|isin|ionary)')) ORDER BY db,name`;
+// table, or be a table of the Dictionary engine. An empty definition is hidden.
+const dictionaryCalls = (own: ReadonlySet<string>) =>
+  `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND (create_table_query='' OR match(create_table_query,'(?i)dict(get|has|isin|ionary)')) AND (NOT ${isDictionary} OR (database=currentDatabase() AND ${nameFilter(own)})) ORDER BY db,name`;
 const dictionaryCall = Schema.is(
   Schema.Struct({
     name: Schema.String.check(Schema.isPattern(/^dict(ionary$|get|has|isin)/i)),
@@ -1049,26 +1051,6 @@ function callsDictionary(
   }
   return either(uses);
 }
-const dictionaryNames = Schema.decodeUnknownEffect(
-  Schema.Array(Schema.Struct({ db: Schema.String, name: Schema.String })),
-);
-const serverFunctions = Effect.gen(function* () {
-  const db = yield* Database;
-  const tables = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ name: Schema.String })),
-  )(yield* db.rows("SELECT lower(name) AS name FROM system.table_functions"));
-  const users = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ name: Schema.String, sql: DefinitionText })),
-  )(
-    yield* db.rows(
-      `SELECT name,if(origin='SQLUserDefined',${definitionText("create_query")},'') AS sql FROM system.functions WHERE origin!='System' ORDER BY name`,
-    ),
-  );
-  return {
-    tables: new Set(tables.map((t) => t.name)),
-    users: users.map(({ name, sql }) => ({ name, sql: sql || undefined })),
-  };
-});
 /** The dictionaries that exist after these steps. */
 export const dictionariesAfter = (steps: MigrationSteps) => {
   const names = new Set<string>();
@@ -1079,45 +1061,22 @@ export const dictionariesAfter = (steps: MigrationSteps) => {
 };
 // ClickHouse itself refuses to drop a dictionary only if the default of a column
 // uses it. A view that uses it makes every later insert fail. Call this for the
-// plan, and again right before the statement. Returns what it could not check.
+// plan, and again right before the statement.
 export const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
   function* (
     // The path of the migration by the name of the dictionary.
     dropped: ReadonlyMap<string, string>,
-    // The dictionaries from migrations. Validation checks what they read.
     own: ReadonlySet<string>,
   ) {
-    if (!dropped.size) return undefined;
+    if (!dropped.size) return;
     const db = yield* Database;
-    const recreate =
-      "drop it before this migration and create it again afterwards. Until then, inserts and queries that use it can fail.";
     const rows = yield* readable(
-      Effect.flatMap(db.rows(dictionaryCalls), viewRows),
+      Effect.flatMap(db.rows(dictionaryCalls(own)), viewRows),
     );
-    const functions = yield* serverFunctions;
     for (const row of rows) {
       const ast = yield* Effect.option(parseExact(row.sql));
-      const other =
-        row.engine === "Dictionary" && !/^\s*CREATE\s+TABLE\s/i.test(row.sql);
       for (const [target, path] of dropped) {
         if (row.db === row.local && row.name === target) continue;
-        if (other) {
-          if (row.db === row.local && own.has(row.name)) continue;
-          const reason = mayUse(
-            row.sql,
-            ast._tag === "Some" && dictionary(ast.value)
-              ? ast.value.dictionary.source
-              : undefined,
-            target,
-            functions,
-          );
-          if (reason)
-            return yield* fault(
-              path,
-              `Dictionary ${row.name} in database ${row.db} may use ${target}: it ${reason}. Clickbox searches only for the name, so it can be a column or another object with the same word. No migration created ${row.name}. Check its definition. To continue, ${recreate}`,
-            );
-          continue;
-        }
         const use =
           ast._tag === "None"
             ? "unclear"
@@ -1132,32 +1091,95 @@ export const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
           );
       }
     }
-    // The server has no definition of these, for example because they come from
-    // its configuration files.
-    const undefinedOnes = db
-      .rows(
-        "SELECT database AS db,name FROM system.dictionaries WHERE (database,name) NOT IN (SELECT database,name FROM system.tables) ORDER BY db,name",
-      )
-      .pipe(Effect.flatMap(dictionaryNames));
-    const seesDictionaries = granted(
-      yield* db.rows("CHECK GRANT SELECT ON system.dictionaries"),
+  },
+);
+/**
+ * The dictionaries that no migration created. Their query can use another one in
+ * ways that no definition shows, so Clickbox does not look for that. The approval
+ * of a drop covers this list.
+ */
+export const otherDictionaries = Effect.fn("Migration.otherDictionaries")(
+  function* (own: ReadonlySet<string>) {
+    const db = yield* Database;
+    const list = (sql: string) =>
+      Effect.flatMap(
+        db.rows(sql),
+        Schema.decodeUnknownEffect(
+          Schema.Array(
+            Schema.Struct({
+              db: Schema.String,
+              name: Schema.String,
+              uuid: Schema.String,
+            }),
+          ),
+        ),
+      );
+    const tables = yield* list(
+      `SELECT database AS db,name,toString(uuid) AS uuid FROM system.tables WHERE ${isDictionary} AND NOT (database=currentDatabase() AND ${nameFilter(own)}) ORDER BY db,name`,
+    );
+    // Such as those from a configuration file of the server.
+    const others = list(
+      "SELECT database AS db,name,'' AS uuid FROM system.dictionaries WHERE (database,name) NOT IN (SELECT database,name FROM system.tables) ORDER BY db,name",
     );
     // Some servers let every account read it.
-    const listed = seesDictionaries
-      ? yield* undefinedOnes
-      : yield* Effect.orElseSucceed(undefinedOnes, () => undefined);
-    const [unknown] = listed ?? [];
-    if (unknown)
-      return yield* fault(
-        [...dropped.values()][0]!,
-        `Dictionary ${unknown.name} ${unknown.db ? `in database ${unknown.db} ` : ""}may use ${[...dropped.keys()].join(" or ")}: the server does not show its definition, for example because it is in a configuration file of the server. Check it there. To continue, ${recreate}`,
-      );
-    let sees = listed !== undefined;
+    const configured = granted(
+      yield* db.rows("CHECK GRANT SELECT ON system.dictionaries"),
+    )
+      ? yield* others
+      : yield* Effect.orElseSucceed(others, () => undefined);
+    let complete = configured !== undefined;
     for (const grant of ["SHOW TABLES", "SHOW DICTIONARIES"])
-      sees &&= granted(yield* db.rows(`CHECK GRANT ${grant} ON *.*`));
-    return sees
-      ? undefined
-      : "This account may not see every database and dictionary on the server. Clickbox did not check whether something that it cannot see uses this dictionary. To check that, use an account with SHOW TABLES and SHOW DICTIONARIES on *.* and SELECT on system.dictionaries.";
+      complete &&= granted(yield* db.rows(`CHECK GRANT ${grant} ON *.*`));
+    return { found: [...tables, ...(configured ?? [])], complete };
+  },
+);
+type OtherDictionaries = Effect.Success<ReturnType<typeof otherDictionaries>>;
+const shownNames = 10;
+export function dropWarning(
+  target: string,
+  { found, complete }: OtherDictionaries,
+) {
+  const names = found
+    .slice(0, shownNames)
+    .map(({ db, name }) => (db ? db + "." : "") + name);
+  const more = found.length - names.length;
+  if (complete && !found.length) return undefined;
+  return [
+    ...(found.length
+      ? [
+          `No migration created these dictionaries: ${names.join(", ")}${more ? ` and ${more} more` : ""}.`,
+        ]
+      : []),
+    ...(complete
+      ? []
+      : [
+          `This account may not see every dictionary and database on the server, so there can be ${found.length ? "more" : "dictionaries that no migration created"}.`,
+        ]),
+    `Clickbox did not check whether one of them uses ${target}. If one does, it can no longer reload, and returns old values or errors.`,
+  ].join(" ");
+}
+/** Call this right before a dictionary is dropped. */
+export const sameDictionaries = Effect.fn("Migration.sameDictionaries")(
+  function* (
+    path: string,
+    own: ReadonlySet<string>,
+    approved: OtherDictionaries | undefined,
+  ) {
+    const now = yield* otherDictionaries(own);
+    const added = now.found.find(
+      (d) =>
+        !approved?.found.some(
+          (a) => a.db === d.db && a.name === d.name && a.uuid === d.uuid,
+        ),
+    );
+    if (added || (!now.complete && approved?.complete))
+      return yield* fault(
+        path,
+        (added
+          ? `Dictionary ${added.db ? added.db + "." : ""}${added.name} is new since the approval, and no migration created it.`
+          : "The account can see less than at the approval.") +
+          " This statement did not run. Review migrate plan again.",
+      );
   },
 );
 // Everything that uses a table follows its name, so a swap gives it another
@@ -1454,8 +1476,14 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   for (const row of others) {
     if (row.db === row.local && own.has(row.name)) continue;
+    // The approval covers other dictionaries: see otherDictionaries.
+    const listed =
+      row.engine === "Dictionary" && !row.sql.startsWith("CREATE TABLE");
     for (const [target, path] of removed)
-      if ((yield* usesTable(row, target, "")) === true)
+      if (
+        !(listed && dropped.has(target)) &&
+        (yield* usesTable(row, target, "")) === true
+      )
         return yield* fault(
           path,
           `Live dependency from ${row.db}.${row.name} uses ${target}. Review and remove dependent objects first.`,
@@ -1606,6 +1634,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
     managed: readonly { name: string }[],
+    others?: OtherDictionaries,
   ) {
     const identities = new Map<string, string>();
     if (!sensitive && !(pin && now.length))
@@ -1626,6 +1655,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     const reviewedAs = [
       ...(sensitive ? [] : ["not sensitive"]),
       ...(missingJobs.length ? [{ missingJobs }] : []),
+      ...(others ? [{ others }] : []),
     ];
     return {
       token: approval(
@@ -1663,7 +1693,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         ...(yield* approve([])),
         proposed: undefined,
         views: undefined,
-        unseen: undefined,
+        others: undefined,
       };
     // This path has no drift check, and pending statements can use a table that
     // no migration created. The token therefore includes live definitions.
@@ -1684,7 +1714,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       ...(yield* approve(live)),
       proposed: undefined,
       views: undefined,
-      unseen: undefined,
+      others: undefined,
     };
   }
   // One engine replays the applied history, then continues with the pending
@@ -1808,11 +1838,15 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   const drops = pending.filter(
     (s) => s.kind === "dropDictionary" && !reviewed.absent.has(s.path),
   );
-  const unseen = yield* checkDictionaryUses(
+  const dictionaries = dictionariesAfter(applied);
+  yield* checkDictionaryUses(
     // Also of one that this run creates, so that it does not stop halfway.
     new Map(drops.map((s) => [s.target, s.path])),
-    dictionariesAfter(applied),
+    dictionaries,
   );
+  const others = drops.length
+    ? yield* otherDictionaries(dictionaries)
+    : undefined;
   yield* liveDependencies(
     pending.filter((s) => !reviewed.absent.has(s.path)),
     expected,
@@ -1828,11 +1862,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     now.length,
   );
   return {
-    ...(yield* approve(expected)),
+    ...(yield* approve(expected, others)),
     proposed,
     views,
-    // By the path of the DROP DICTIONARY.
-    unseen: new Map(unseen ? drops.map((s) => [s.path, unseen]) : []),
+    others,
   };
 }, Effect.scoped);
 
