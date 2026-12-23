@@ -698,7 +698,8 @@ export const checkLateWrites = Effect.fn("Rebuild.checkLateWrites")(function* (
   const [done] = eventsFor(yield* jobJournal(id).read, job).filter(
     (e) => e.path === "verified",
   );
-  const { digest, rows } = yield* contentOf(r.old);
+  const old = yield* inspect(r.old);
+  const { digest, rows } = yield* old ? sourceContent(old) : contentOf(r.old);
   if (done ? done.digest.split(":")[2] === digest : !rows) return;
   return yield* fault(
     r.swap.path,
@@ -713,7 +714,10 @@ export const checkResolved = Effect.fn("Rebuild.checkResolved")(function* (
 ) {
   const steps = yield* load(root);
   const step = steps.find((s) => s.path === path);
-  if (step) yield* checkLateWrites(yield* projectId(root), steps, step);
+  if (rebuildsIn(steps).some((r) => r.rename === step))
+    yield* checkLateWrites(yield* projectId(root), steps, step!).pipe(
+      Effect.provideService(Database, yield* safely(path)),
+    );
 });
 
 const pick = Effect.fn("Rebuild.pick")(function* (

@@ -10,6 +10,7 @@ import {
   altersInPlace,
   exchange,
   classify,
+  rebuildsIn,
   type Reviewed,
   singleSteps,
 } from "./model.ts";
@@ -214,11 +215,6 @@ const execute = Effect.fn("Migrator.execute")(function* (
       phase,
       duration_ms: String(Math.round(performance.now() - start)),
     });
-  // The settings of a user can cut the journals short without an error.
-  const safe =
-    step.kind === "exchangeTables" && live
-      ? yield* safely(step.path)
-      : undefined;
   live?.attempts.add(attempt);
   yield* startAttempt(journal, {
     path: step.path,
@@ -226,15 +222,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
     attempt,
   });
   // Without a live target, no other process can take part.
-  if (step.kind === "exchangeTables" && live && safe) {
-    yield* soleAttempt(step.path, attempt, step.digest, live.attempts).pipe(
-      Effect.provideService(Database, safe),
-    );
+  if (step.kind === "exchangeTables" && live) {
+    yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
     // A backfill can have recorded its first batch since the plan. One
     // that records it later sees this attempt and stops: see checkMigrations.
     // From here on `rebuild restart` sees it too, so the tables are final.
     yield* live.unfinished(step).pipe(
-      Effect.provideService(Database, safe),
       Effect.andThen(
         Effect.gen(function* () {
           yield* unchanged(step.target, yield* tableUuid(step.target));
@@ -498,6 +491,25 @@ export const applySteps = Effect.fn("Migrator.applySteps")(function* (
 ) {
   return yield* executePending(steps);
 });
+// Settings of a user can cut results short, filter them or take them from a
+// cache, all without an error. Then a swap could miss an open insert, a started
+// job, another table or a late write, so everything around it runs without them.
+const forSwaps = Effect.fnUntraced(function* <A, E, R>(
+  steps: MigrationSteps,
+  operation: Effect.Effect<A, E, R>,
+) {
+  const pending = plan(steps, yield* (yield* MigrationJournal).read);
+  const swaps =
+    pending._tag === "Success" &&
+    (pending.success.some((step) => step.kind === "exchangeTables") ||
+      rebuildsIn(steps).some((r) => pending.success.includes(r.rename)));
+  return yield* operation.pipe(
+    Effect.provideService(
+      Database,
+      swaps ? yield* safely("migrate") : yield* Database,
+    ),
+  );
+});
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
   steps: MigrationSteps,
@@ -652,8 +664,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     );
   return {
     report: (root: string, preview = false) =>
-      run(root, (steps, views, id) =>
-        Effect.gen(function* () {
+      run(root, (steps, views, id) => {
+        const report = Effect.gen(function* () {
           const history = yield* (yield* MigrationJournal).read;
           const result = plan(steps, history);
           const blocked =
@@ -736,12 +748,13 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               };
             }),
           };
-        }),
-      ),
+        });
+        return preview ? forSwaps(steps, report) : report;
+      }),
     inspect: (root: string) => run(root, pendingSteps),
     apply: (root: string, confirm?: string) =>
       run(root, (steps, views, id) =>
-        applyLive(root, steps, views, id, confirm),
+        forSwaps(steps, applyLive(root, steps, views, id, confirm)),
       ),
   };
 }

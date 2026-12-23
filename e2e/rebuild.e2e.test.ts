@@ -150,6 +150,23 @@ const created = (options?: Parameters<typeof project>[0]) =>
       yield* p.cmd(["migrate", "apply"], /1 statements applied/);
     }),
   );
+// A deploying user whose settings can hide something without an error.
+const userWith = (p: { url: string; database: string }, settings: string) =>
+  Effect.gen(function* () {
+    const user = yield* role(p.url, [
+      `ALL ON ${p.database}.*`,
+      "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
+      "SELECT ON system.*",
+    ]);
+    const admin = yield* connect(p.url);
+    yield* Effect.promise(() =>
+      admin.command({ query: `ALTER USER ${user.name} SETTINGS ${settings}` }),
+    );
+    return user.url;
+  });
+// Hides the parts of events_old_1.
+const hidesOld =
+  "additional_table_filters = '{\\'system.parts\\':\\'length(table) != 12\\'}'";
 const faulty = (url: string, ...rules: Rule[]) => proxy(url, { rules });
 
 serverTests("Rebuild", (it) => {
@@ -480,6 +497,52 @@ serverTests("Rebuild", (it) => {
       expect(yield* p.count("events")).toBe(4);
       expect(yield* p.count("events_old_1")).toBe(5);
     }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "reports a write before the swap of an empty table to a user with a filter",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project({ rows: "" });
+        const url = yield* userWith(p, hidesOld);
+        const slow = yield* hold(url, (sql) => /^\s*EXCHANGE/.test(sql));
+        const { confirmation } = yield* p.cmd(["migrate", "plan"]);
+        const apply = start(p, slow.url, [
+          "migrate",
+          "apply",
+          "--confirm",
+          confirmation,
+        ]);
+        yield* slow.waiting;
+        yield* p.command("INSERT INTO events VALUES (9, '2026-01-01', 'late')");
+        slow.release();
+        expect(yield* Effect.promise(() => apply)).toContain(
+          "The swap is done, but events was written to right before it",
+        );
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "reports a late write to a user with a filter who only runs the rename",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        yield* p.rebuild("run", paused);
+        const net = yield* faulty(p.url, {
+          match: (r) => STARTED.test(r.sql) && r.sql.includes("#00000004"),
+          fault: { status: 503, body: "Service Unavailable" },
+        });
+        yield* p.apply(net.url, /./);
+        expect(net.sent(/^\s*EXCHANGE/)).toHaveLength(1);
+        // The old table until the rename.
+        yield* p.command(
+          "INSERT INTO events_new VALUES (9, '2026-01-01', 'late')",
+        );
+        yield* p.apply(
+          yield* userWith(p, hidesOld),
+          /events was written to right before it/,
+        );
+      }),
   );
 
   it.effect(
@@ -1023,14 +1086,7 @@ serverTests("Rebuild", (it) => {
   // more rows than that before those of the copy.
   const limited = (p: Effect.Success<ReturnType<typeof project>>) =>
     Effect.gen(function* () {
-      const user = yield* role(p.url, [
-        `ALL ON ${p.database}.*`,
-        "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
-        "SELECT ON system.*",
-      ]);
-      yield* p.command(
-        `ALTER USER ${user.name} SETTINGS limit = 2000, max_threads = 1`,
-      );
+      const url = yield* userWith(p, "limit = 2000, max_threads = 1");
       const [row] = (yield* p.rows(
         `SELECT toString(project) AS project FROM ${p.backfills} WHERE database_name=currentDatabase() LIMIT 1`,
       )) as { project: string }[];
@@ -1039,7 +1095,7 @@ serverTests("Rebuild", (it) => {
           `INSERT INTO ${p.backfills} (project, database_name, path, digest, attempt, phase) SELECT '${row!.project}', currentDatabase(), '${path}', 'd', toString(number), arrayJoin(${phases}) FROM numbers(${n})`,
         );
       yield* record("rebuild:0:0/v2/insert/0", "['started', 'failed']", 2000);
-      return { url: user.url, record };
+      return { url, record };
     });
   it.effect.skipIf(!createUsers)(
     "sees an open insert although the results of the user are cut short",
@@ -1236,7 +1292,7 @@ serverTests("Rebuild", (it) => {
           "INSERT INTO events_old_1 VALUES (9, '2026-01-01', 'late')",
         );
       const attempt = net.sent(/^\s*RENAME/)[0]!.queryId!;
-      yield* p.cmd(
+      yield* p.at(late && createUsers ? yield* userWith(p, hidesOld) : p.url)(
         ["migrate", "resolve", attempt],
         late ? /events was written to right before it/ : undefined,
       );
@@ -1377,13 +1433,20 @@ serverTests("Rebuild", (it) => {
       expect(yield* p.count("events")).toBe(4);
     }),
   );
-  it.effect("does not swap in a table that nobody approved", () =>
+  it.effect.each([
+    ["", ""],
+    [
+      " with cached results",
+      "use_query_cache = 1, query_cache_system_table_handling = 'save', query_cache_nondeterministic_function_handling = 'save'",
+    ],
+  ])("does not swap in a table that nobody approved%s", ([, settings]) =>
     Effect.gen(function* () {
+      if (settings && !createUsers) return;
       const p = yield* created();
       yield* p.rebuild("run", paused);
       const { confirmation } = yield* p.cmd(["migrate", "plan"]);
       const slow = yield* hold(
-        p.url,
+        settings ? yield* userWith(p, settings) : p.url,
         (sql) => STARTED.test(sql) && /#00000003"/.test(sql),
       );
       const apply = start(p, slow.url, [

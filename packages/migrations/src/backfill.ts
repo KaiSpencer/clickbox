@@ -828,14 +828,14 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   if (wrong.length)
     return yield* fault(
       name,
-      "The settings of your ClickHouse user can make a copy or its check wrong without an error, and the server does not let Clickbox change them. Set " +
+      "The settings of your ClickHouse user can make a copy, a swap or its check wrong without an error, and the server does not let Clickbox change them. Set " +
         wrong
           .map(([setting, value]) => {
             const now = values.get(setting);
             return `${setting} = '${value}' (now ${now === undefined ? "unknown" : `'${now}'`})`;
           })
           .join(", ") +
-        ". Then run the same command again. The job continues where it stopped.",
+        ". Then run the same command again. A job that has started continues where it stopped.",
     );
   return db;
 });
