@@ -1,8 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
-import { Effect } from "effect";
+import { Effect, Layer } from "effect";
 import { parseChanges } from "./generate.ts";
-import { additions } from "./leftovers.ts";
+import { additions, notReady } from "./leftovers.ts";
 
 const T = "CREATE TABLE t (id UInt8) ENGINE=MergeTree ORDER BY id";
 const lefts = Effect.fnUntraced(
@@ -47,6 +48,16 @@ it.effect.each<readonly [string[], string[]]>([
     ["column c known"],
   ],
   [[T, "ALTER TABLE t ADD COLUMN exists UInt8"], ["column exists new"]],
+  // The parser reads escapes in a quoted name.
+  [[T, drop, "ALTER TABLE t ADD COLUMN `\\x63` UInt8"], ["column c known"]],
+  [
+    [
+      T,
+      "ALTER TABLE t DROP INDEX x",
+      "ALTER TABLE t ADD INDEX `\\x78` id TYPE minmax SETTINGS alter_sync = 1",
+    ],
+    ["index x known"],
+  ],
   // The files belong to the table, not to its name.
   [[T, drop, "DROP TABLE t", T, add], ["column c new"]],
   [
@@ -72,4 +83,37 @@ it.effect("a drop that is never sent removes nothing", () =>
     const added = yield* additions(steps, new Set([steps[1]!.path]));
     expect(added.get(steps[2]!.path)).toMatchObject([{ known: false }]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// Another index of the table has 1000 bytes in the first part, and 200 in each
+// part that an insert adds. The files that are left have 100.
+const inserting = (inserts: number) => {
+  let parts = 1;
+  const db = Layer.succeed(Database)({
+    rows: (sql: string) =>
+      Effect.sync(() => {
+        if (sql.includes("system.tables"))
+          return [{ engine: "MergeTree", empty: 0 }];
+        if (sql.includes("system.mutations")) return [{ running: 0 }];
+        if (sql.includes("system.parts_columns")) return [];
+        const size = 1000 + 200 * (parts - 1);
+        if (sql.includes("system.parts "))
+          return [
+            { bytes: String(size + 100), parts: String(parts) },
+            inserts-- > 0 && parts++,
+          ].slice(0, 1);
+        return [{ bytes: String(size) }];
+      }),
+    command: () => Effect.die("Unexpected write"),
+    append: () => Effect.die("Unexpected write"),
+  });
+  return notReady("t", [{ kind: "index", name: "x", known: true }]).pipe(
+    Effect.provide(db),
+  );
+};
+it.live("finds index files while inserts change the sizes", () =>
+  Effect.gen(function* () {
+    expect(yield* inserting(3)).toMatch(/Run OPTIMIZE TABLE t FINAL/);
+    expect(yield* inserting(Infinity)).toMatch(/changed during every check/);
+  }),
 );

@@ -1,5 +1,6 @@
 import { Database, type DatabaseShape } from "@clickbox/core";
 import { editorTokens, waitSettings } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -23,23 +24,30 @@ type Part = {
 
 const unquoted = (name: string) => name.replace(/([`"])(.*?)\1/g, "$2");
 
+const named = Schema.Struct({ name: Schema.String });
+const alter = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    command_list: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Union([
+          Schema.Struct({ col_decl: named }),
+          Schema.Struct({ index_decl: named }),
+          Schema.Struct({ index: named }),
+        ]),
+      ]),
+    }),
+  }),
+);
+// As ClickHouse reads it, because a quoted name can contain escapes.
 const nameIn = Effect.fn("Leftovers.nameIn")(function* (sql: string) {
-  // ALTER TABLE t ADD COLUMN IF NOT EXISTS n.x UInt8
-  const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
-  const options = tokens
-    .slice(5, 8)
-    .map((t) => t.text.toUpperCase())
-    .join(" ");
-  let i =
-    5 +
-    (options === "IF NOT EXISTS" ? 3 : options.startsWith("IF EXISTS") ? 2 : 0);
-  let name = tokens[i]?.text ?? "";
-  while (tokens[i + 1]?.text === ".") {
-    name += "." + (tokens[i + 2]?.text ?? "");
-    i += 2;
-  }
-  return unquoted(name);
-});
+  const { command_list } = yield* alter(yield* parseSql(sql));
+  const [command] = command_list.children;
+  return "col_decl" in command
+    ? command.col_decl.name
+    : "index_decl" in command
+      ? command.index_decl.name
+      : command.index.name;
+}, Effect.orDie);
 
 const removedBy = Effect.fn("Leftovers.removedBy")(function* (
   step: SingleStep,
@@ -111,10 +119,42 @@ const columnFiles = `SELECT
 // count all of them, and the other table only those of the defined indexes.
 // A restart makes both count only the defined ones, so files that an earlier
 // stopped cleanup did not delete are then no longer found.
-const indexFiles = `SELECT
-  toUInt32((SELECT sum(secondary_indices_compressed_bytes) FROM system.parts WHERE ${here} AND active)
-    > (SELECT sum(data_compressed_bytes) FROM system.data_skipping_indices WHERE ${here})) AS files,
-  (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})) AS running`;
+const indexSizes = {
+  all: `SELECT toString(sum(secondary_indices_compressed_bytes)) AS bytes, concat(toString(count()),':',toString(sum(cityHash64(name)))) AS parts FROM system.parts WHERE ${here} AND active`,
+  defined: `SELECT toString(sum(data_compressed_bytes)) AS bytes FROM system.data_skipping_indices WHERE ${here}`,
+  running: `SELECT toUInt32(count()) AS running FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})`,
+};
+const bytes = Schema.Struct({ bytes: Schema.String });
+const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (
+  table: string,
+  pattern: string,
+) {
+  const db = yield* Database;
+  const parts = Effect.flatMap(
+    db.rows(indexSizes.all, { table }),
+    one(Schema.Struct({ ...bytes.fields, parts: Schema.String })),
+  );
+  const [{ running }] = yield* one(Schema.Struct({ running: count }))(
+    yield* db.rows(indexSizes.running, { table, pattern }),
+  );
+  if (running) return { files: 0, running };
+  // An insert or a merge between the two reads changes one size only. So the
+  // comparison counts only if the table had the same parts before and after.
+  for (let i = 0; i < 40; i++) {
+    if (i) yield* Effect.sleep("100 millis");
+    const [before] = yield* parts;
+    const [defined] = yield* one(bytes)(
+      yield* db.rows(indexSizes.defined, { table }),
+    );
+    const [after] = yield* parts;
+    if (before.parts === after.parts && before.bytes === after.bytes)
+      return {
+        files: BigInt(before.bytes) > BigInt(defined.bytes) ? 1 : 0,
+        running,
+      };
+  }
+  return undefined;
+});
 
 // To rewrite the table also deletes the only copy of the values of a column
 // whose rename was stopped. Nothing on the server tells that from a drop, and
@@ -187,19 +227,14 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     kind === "index"
       ? `DROP INDEX (IF EXISTS )?${quoted}([ ),]|$)`
       : `(DROP COLUMN (IF EXISTS )?${quoted}([ ),]|$)|RENAME COLUMN (IF EXISTS )?${quoted} TO )`;
-  const read = db
-    .rows(kind === "index" ? indexFiles : columnFiles, { table, name, pattern })
-    .pipe(
-      Effect.flatMap(one(Schema.Struct({ files: count, running: count }))),
-      Effect.map(([row]) => row),
-    );
-  let state = yield* Effect.result(read);
-  // The two sizes are not read at the same moment, so a merge can come between.
-  for (let i = 0; i < 3 && kind === "index"; i++) {
-    if (state._tag === "Failure" || !state.success.files) break;
-    yield* Effect.sleep("300 millis");
-    state = yield* Effect.result(read);
-  }
+  const state = yield* Effect.result(
+    kind === "index"
+      ? indexFiles(table, pattern)
+      : db.rows(columnFiles, { table, name, pattern }).pipe(
+          Effect.flatMap(one(Schema.Struct({ files: count, running: count }))),
+          Effect.map(([row]) => row),
+        ),
+  );
   if (state._tag === "Failure") {
     const error = state.failure;
     const denied = "reason" in error && error.reason === "ACCESS_DENIED";
@@ -215,6 +250,10 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
       );
     return `Cannot check whether ClickHouse has deleted the files of ${object}. ${error.message}`;
   }
+  if (!state.success)
+    return yield* unchecked(
+      `The parts of ${table} changed during every check. Try again while there are fewer inserts.`,
+    );
   const { files, running } = state.success;
   if (running)
     return `ClickHouse is still deleting the files of ${object}. Until it has finished, ${kind === "index" ? "a new index with this name can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
