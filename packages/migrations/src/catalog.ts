@@ -334,6 +334,30 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
     }),
   );
 });
+// Why the columns in this definition of an ordinary view are outdated on the
+// target. Local replay cannot tell, because a setting of the target can give the
+// query other types. Pass only SQL that was replayed.
+export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
+  db: Pick<DatabaseShape, "rows">,
+  sql: string,
+) {
+  const view = yield* ordinaryParts(sql);
+  if (!view?.columns.length) return undefined;
+  const now = new Map(
+    (yield* db
+      .rows("DESCRIBE TABLE (" + view.select + ")")
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)))).map((c) => [
+      c.name,
+      c.type,
+    ]),
+  );
+  for (const { name, type } of view.columns) {
+    const returned = now.get(name);
+    if (returned === undefined || !(yield* sameType(returned, type, exact)))
+      return `It has ${name} as ${type}, but on the target its query returns ${returned ?? "no such column"}. ClickHouse converts the values without an error, so they can be wrong.`;
+  }
+  return undefined;
+});
 // Both sides come from one server here, or from a query without types.
 const exact: Rendering = { replayed: "first", versions: "declared" };
 const described = Schema.Array(
