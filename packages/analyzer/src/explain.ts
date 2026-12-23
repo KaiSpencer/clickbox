@@ -1,3 +1,4 @@
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { AnalysisEngine, isSchemaReason } from "@clickbox/core";
 import { loadModule } from "@clickbox/core/platform";
 import { parseSql } from "@clickbox/core/parser";
@@ -215,13 +216,13 @@ const metadata = Schema.decodeUnknownEffect(
       name: Schema.String,
       engine: Schema.String,
       rows: Schema.NullOr(Schema.String),
-      ddl: Schema.String,
+      ddl: DefinitionText,
     }),
   ),
 );
 const aliases = Schema.decodeUnknownEffect(
   Schema.Array(
-    Schema.Struct({ name: Schema.String, expression: Schema.String }),
+    Schema.Struct({ name: Schema.String, expression: DefinitionText }),
   ),
 );
 const definitionTree = Schema.decodeUnknownEffect(
@@ -386,7 +387,7 @@ const checkAliases = Effect.fn("Explain.aliases")(function* (
   const db = yield* AnalysisEngine;
   const columns = yield* aliases(
     yield* db.rows(
-      "SELECT name, default_expression AS expression FROM system.columns WHERE database = {database:String} AND table = {table:String} AND default_kind = 'ALIAS'",
+      `SELECT name, ${definitionText("default_expression")} AS expression FROM system.columns WHERE database = {database:String} AND table = {table:String} AND default_kind = 'ALIAS'`,
       { database, table },
     ),
   );
@@ -443,7 +444,7 @@ export const explain = Effect.fn("Analyzer.explain")(function* (
   for (const { database, name, query } of found.tables) {
     const [table] = yield* metadata(
       yield* db.rows(
-        "SELECT database, name, engine, toString(total_rows) AS rows, create_table_query AS ddl FROM system.tables WHERE database = {database:String} AND name = {name:String}",
+        `SELECT database, name, engine, toString(total_rows) AS rows, ${definitionText("create_table_query")} AS ddl FROM system.tables WHERE database = {database:String} AND name = {name:String}`,
         { database: database || server.database, name },
       ),
     );

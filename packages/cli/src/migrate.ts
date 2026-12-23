@@ -9,6 +9,7 @@ import {
   Database,
   DatabaseError,
 } from "@clickbox/core";
+import { readable, unmarked } from "@clickbox/core/exact";
 import { platform, question } from "@clickbox/core/platform";
 import {
   correction,
@@ -331,16 +332,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text:
-        "Created " +
-        data.dir +
-        (data.comparesDefinitions
-          ? ""
-          : "\nThe view or a table contains bytes that are not UTF-8. Clickbox cannot store its exact definition in the job, so run will not notice if it changes. Create the job again after such a change.") +
-        "\n" +
-        data.sql +
-        "\n" +
-        data.verify,
+      text: "Created " + data.dir + "\n" + data.sql + "\n" + data.verify,
     };
   }
   if ((action === "generate" || action === "revert") && name) {
@@ -871,7 +863,9 @@ export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
     return 1;
   }
   yield* Console.log(
-    json ? JSON.stringify(result.success.data) : result.success.text,
+    json
+      ? JSON.stringify(result.success.data, readable)
+      : unmarked(result.success.text),
   );
   return "exitCode" in result.success ? (result.success.exitCode ?? 0) : 0;
 });

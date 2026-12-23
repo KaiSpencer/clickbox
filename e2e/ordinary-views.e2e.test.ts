@@ -79,6 +79,42 @@ const project = Effect.gen(function* () {
 });
 
 serverTests("ordinary views", (it) => {
+  // DESCRIBE prints such a type over several lines.
+  it.effect("returns tuples with named fields", () =>
+    Effect.gen(function* () {
+      const { exec, file, command, addMigration } = yield* emptyProject;
+      const type =
+        "Tuple(a UInt8, b Tuple(c Array(Tuple(d UInt8, e String)), `x y` LowCardinality(String)))";
+      const table = `CREATE TABLE s (id UInt8, t ${type}) ENGINE = MergeTree ORDER BY id`;
+      const view = (rest = "") => `CREATE VIEW v AS SELECT id, t${rest} FROM s`;
+      const outer = "CREATE VIEW w AS SELECT t FROM v";
+      const save = (...statements: string[]) =>
+        file("schema/all.sql", statements.join(";\n"));
+      yield* save(table, view(), outer);
+      yield* exec(["migrate", "generate", "initial"]);
+      // The target has none of these, so stand-ins give it the types.
+      expect(JSON.stringify(yield* exec(["migrate", "plan"]))).not.toMatch(
+        /cannot tell|outdated/,
+      );
+      yield* exec(["migrate", "apply"]);
+      expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+      yield* save(table, view(", 1 AS n"), outer);
+      yield* exec(["migrate", "generate", "next"]);
+      const { confirmation } = yield* exec(["migrate", "plan"]);
+      yield* exec(["migrate", "apply", "--confirm", confirmation]);
+      expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+      yield* command(view(", 2 AS n").replace("CREATE", "CREATE OR REPLACE"));
+      const accept = ["schema", "accept"];
+      yield* exec([...accept, "--confirm", (yield* exec(accept)).confirmation]);
+      expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+      // Another type is still found.
+      yield* addMigration(
+        "wrong",
+        `CREATE VIEW x (t ${type.replace("d UInt8", "d UInt16")}) AS SELECT t FROM s`,
+      );
+      yield* exec(["migrate", "plan"], /has t as Tuple/);
+    }),
+  );
   it.effect("creates, replaces and drops views, and finds drift", () =>
     Effect.gen(function* () {
       const p = yield* project;

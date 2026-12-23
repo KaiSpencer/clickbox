@@ -74,6 +74,41 @@ it.effect("reads the older format with the same columns", () =>
   }),
 );
 
+// Its checks read the range column by name, so they must never read another one.
+it.effect.each(["v\\xFF", "v\uFFFD"])("refuses the range column %s", (name) =>
+  Effect.gen(function* () {
+    const ranged = (sql: string) =>
+      sql.replaceAll(/\bid (>=|<)/g, `\`${name}\` $1`);
+    const read = (json: object) =>
+      readJob("schema", "job").pipe(
+        Effect.provide(
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              Effect.succeed(
+                path.endsWith("backfill.json")
+                  ? JSON.stringify(json)
+                  : ranged(path.endsWith("verify.sql") ? verify : insert),
+              ),
+          }),
+        ),
+        Effect.flip,
+        Effect.map(String),
+      );
+    const { version: _, range, strategy: __, ...old } = spec;
+    expect(yield* read({ ...old, from: 0, to: 10 })).toContain(
+      "Expected INSERT INTO destination",
+    );
+    for (const column of [name, "v\uFFFD"])
+      expect(yield* read({ ...spec, range: { ...range, column } })).toContain(
+        "Invalid version 2 backfill.json",
+      );
+    const result = yield* loaded(ranged(insert), ranged(verify));
+    expect(result._tag === "Failure" && String(result.failure)).toContain(
+      "WHERE `id` >=",
+    );
+  }),
+);
+
 it.effect("keeps the stored definitions out of a job's revision", () =>
   Effect.gen(function* () {
     const read = (json: object) =>

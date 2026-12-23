@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { clickbox, clickboxJson } from "./fixtures.ts";
@@ -408,6 +409,27 @@ serverTests("files of dropped columns and indexes", (it) => {
       expect(yield* p.rows("SELECT DISTINCT toUInt32(c) AS c FROM t")).toEqual([
         { c: 7 },
       ]);
+      yield* p.clean;
+    }),
+  );
+
+  // [what is dropped, the reason]
+  it.effect.each<readonly [string, RegExp]>([
+    ["COLUMN `x\\xFF`", /still has the values of an earlier column/],
+    ["PROJECTION `x\\xFF`", /files of an earlier projection/],
+  ])("tells the files of %s from those of another name", ([object, reason]) =>
+    Effect.gen(function* () {
+      const p = yield* project("");
+      const add = (byte: string) =>
+        `ALTER TABLE t ADD ${object.replace("FF", byte)} ${object.startsWith("COLUMN") ? "UInt8 DEFAULT 1" : "(SELECT a ORDER BY a)"}`;
+      yield* p.command(add("FF"));
+      yield* p.command("INSERT INTO t (id, a, b) VALUES (1, 1, 1)");
+      yield* p.interrupted("ALTER TABLE t DROP " + object);
+      const same = yield* p.addMigration("same", add("FF"));
+      yield* p.apply(p.url, reason);
+      yield* p.fs.remove(join(p.migrations, same), { recursive: true });
+      yield* p.addMigration("other", add("FE"));
+      yield* p.apply();
       yield* p.clean;
     }),
   );

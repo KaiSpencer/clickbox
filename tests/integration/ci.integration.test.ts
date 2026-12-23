@@ -2791,3 +2791,36 @@ it.live("a seed file is no query before the first migration either", () =>
     expect(queries).toEqual({ checked: 1, added: 1, removed: 0, changed: 0 });
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("tells definitions apart by bytes that are not UTF-8", () =>
+  Effect.gen(function* () {
+    const view = (byte: string) =>
+      `CREATE VIEW marked AS SELECT id, note = '\\x${byte}' AS found FROM events;`;
+    const { commit, report, run } = yield* repository({
+      [first]: `CREATE TABLE events (id UInt32, note String DEFAULT '\\xFF', \`v\\xFF\` UInt8, PROJECTION \`p\\xFE\` (SELECT id, note ORDER BY note)) ENGINE = MergeTree ORDER BY id;
+${view("FF")}`,
+      "queries/found.sql":
+        "SELECT id, `v\\xFF` FROM events WHERE note = '\\xFF'",
+    });
+    yield* commit({
+      [second]: `ALTER TABLE events MODIFY COLUMN note String DEFAULT '\\xFD';
+ALTER TABLE events ADD PROJECTION \`q\\xFE\` (SELECT id ORDER BY id);
+DROP VIEW marked;
+${view("FE")}`,
+    });
+    const { problems, reviews, schema, unchecked } = yield* report(0);
+    const advice = "MATERIALIZE PROJECTION `q\\xFE`";
+    expect(JSON.stringify(reviews)).toContain(advice.replace("\\", "\\\\"));
+    expect((yield* run(["--base", "main"])).stdout).toContain(advice);
+    expect({ problems, unchecked }).toEqual({ problems: [], unchecked: [] });
+    expect(kinds(reviews)).toEqual([
+      ["deploy", "events.note"],
+      ["deploy", "events"],
+      ["deploy", "marked"],
+    ]);
+    expect(schema).toEqual([
+      { name: "events", status: "changed" },
+      { name: "marked", status: "changed" },
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

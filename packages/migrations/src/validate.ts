@@ -1,4 +1,5 @@
 import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
+import { hasBytes, parseExact } from "@clickbox/core/exact";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { definedViews, misreadView } from "./definition.ts";
@@ -69,6 +70,12 @@ const declaration = Schema.Struct({
 });
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.
+// The parser's tree is text, which shows all these bytes as one character.
+const alike = (sql: string) =>
+  /\\x[89a-f][0-9a-f]|\uFFFD/i.test(sql)
+    ? ", or one whose name differs only in bytes that are not UTF-8. Clickbox cannot tell these names apart."
+    : ".";
+
 export const engines = [
   "MergeTree",
   "Memory",
@@ -220,6 +227,25 @@ const alterColumn = Schema.is(
     }),
   }),
 );
+// Names are compared with every byte, but columns are text everywhere.
+const usesOf = (text: unknown, exact: unknown): readonly ColumnUse[] => {
+  const named = columnUses(exact);
+  return columnUses(text).map((use, i) => ({
+    ...use,
+    clause: named[i]!.clause,
+  }));
+};
+// What an action adds, as part of a table.
+const declared = (command: object) => ({
+  columns_list: {
+    ...("index_decl" in command && {
+      indices: { children: [command.index_decl] },
+    }),
+    ...("projection_decl" in command && {
+      projections: { children: [command.projection_decl] },
+    }),
+  },
+});
 const projectionsOf = (uses: readonly ColumnUse[]) =>
   uses
     .filter((use) => use.projection)
@@ -898,7 +924,7 @@ const validate = Effect.fn("Migration.validate")(function* (
             ast.if_not_exists ||
             "Table " + step.target + " already exists at this point."
           );
-        const uses = columnUses(ast);
+        const uses = usesOf(ast, yield* parseExact(step.sql));
         const modes = assignedSettings(ast);
         if (modes.get(mergeMode) === "ignore" && projectionsOf(uses).length)
           note(step.path, wrongProjections);
@@ -931,7 +957,8 @@ const validate = Effect.fn("Migration.validate")(function* (
                 step.target +
                 "." +
                 name +
-                " already exists at this point."
+                " already exists at this point" +
+                alike(step.sql)
             );
         // Some queries stop working once the table has another column.
         for (const [name, view] of activeViews)
@@ -965,11 +992,13 @@ const validate = Effect.fn("Migration.validate")(function* (
         const refused = refusedAlter(ast);
         if (refused || !alterIndex(ast) || ast.table !== step.target)
           return refused;
-        const [command] = ast.command_list.children;
+        if (!table) return true;
+        const written = yield* parseExact(step.sql);
+        if (!alterIndex(written)) return refused;
+        const [command] = written.command_list.children;
         const adds = command.command_type === "ADD_INDEX";
         const { name } = adds ? command.index_decl : command.index;
         const clause = indexClause(name);
-        if (!table) return true;
         if (table.uses.some((use) => use.clause === clause) === adds) {
           if (!(adds ? command.if_not_exists : command.if_exists))
             return adds
@@ -981,9 +1010,10 @@ const validate = Effect.fn("Migration.validate")(function* (
         table.uses = adds
           ? [
               ...table.uses,
-              ...columnUses({
-                columns_list: { indices: { children: [command.index_decl] } },
-              }),
+              ...usesOf(
+                declared(ast.command_list.children[0]),
+                declared(command),
+              ),
             ]
           : table.uses.filter((use) => use.clause !== clause);
         return true;
@@ -1000,7 +1030,9 @@ const validate = Effect.fn("Migration.validate")(function* (
         const { target } = step;
         // What ClickHouse accepts depends on the engine and the settings.
         if (!table) return "No table " + target + " exists at this point.";
-        const [command] = ast.command_list.children;
+        const written = yield* parseExact(step.sql);
+        if (!alterProjection(written)) return refused;
+        const [command] = written.command_list.children;
         const adds = command.command_type === "ADD_PROJECTION";
         const { name } = adds ? command.projection_decl : command.projection;
         const present = projectionsOf(table.uses);
@@ -1086,11 +1118,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           undeletable.set(step.path, table.created !== migration(step.path));
         table.uses = [
           ...table.uses,
-          ...columnUses({
-            columns_list: {
-              projections: { children: [command.projection_decl] },
-            },
-          }),
+          ...usesOf(declared(ast.command_list.children[0]), declared(command)),
         ];
         return true;
       }
@@ -1259,7 +1287,14 @@ const validate = Effect.fn("Migration.validate")(function* (
         // Also after DROP VIEW, if a view still reads it.
         missColumns(step.path, target);
         ordinaryViews.set(target, reads);
-        ordinary.set(step.path, { reads, replaces });
+        ordinary.set(step.path, {
+          reads: hasBytes(step.sql)
+            ? queryReads(
+                ((yield* parseExact(step.sql)) as { select?: unknown }).select,
+              )
+            : reads,
+          replaces,
+        });
         return true;
       }
       if (step.kind !== "view") {

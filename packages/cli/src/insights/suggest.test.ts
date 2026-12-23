@@ -127,6 +127,11 @@ it.effect("compares what decides how much of a table is read", () =>
       ],
     ] as const)
       expect(yield* difference(table(index), other), other).toBe(expected);
+    // Bytes that are not UTF-8 are compared too.
+    const filter = (byte: string) =>
+      table(`, c String, INDEX i (c = '\\x${byte}') TYPE minmax`);
+    expect(yield* difference(filter("FF"), filter("FE"))).toBe("indexes");
+    expect(yield* difference(filter("FF"), filter("FF"))).toBeUndefined();
     const day = (type: string) => table(`, d ${type}, e String`);
     for (const other of ["Date32", "Date ALIAS toDate(id)"]) {
       expect(yield* difference(day("Date"), day(other))).toBe("d column");
