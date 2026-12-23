@@ -66,6 +66,16 @@ export const run = (
         }
         loads.push({ table, count: loaded ?? count, ...rates });
       }
+      // The rows asked for or written can differ from those stored: a query can
+      // filter, and a view can write to other tables. Not every engine can be
+      // read, so keep the number from above when this fails.
+      for (const load of loads)
+        load.count = yield* rows<{ count: string }>(
+          `SELECT count() AS count FROM candidate.\`${load.table}\``,
+        ).pipe(
+          E.map(([row]) => Number(row!.count)),
+          E.catch(() => E.succeed(load.count)),
+        );
       const sizes = { baseline: 0, candidate: 0 };
       for (const db of sides)
         sizes[db] = Number(

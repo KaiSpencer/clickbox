@@ -50,6 +50,8 @@ FROM numbers({offset:UInt64}, {size:UInt64})
 
 A single `INSERT`, or a `SELECT` without `size`, runs once. You can also load a local `.parquet`, `.csv` (no header), `.jsonl` or `.ndjson` file. Avoid current timestamps and random IDs if results depend on them.
 
+The number of fixture rows in the report is what the tables hold after loading. It can be lower than what you loaded, for example for a `Null` table, or when a `ReplacingMergeTree` table has merged rows.
+
 ### Check the results too
 
 By default the report tells you when a query returns different rows. Pass a fourth argument to change that.
