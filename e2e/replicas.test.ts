@@ -423,6 +423,16 @@ it.effect("reads the query logs of a cluster", () =>
             ${100 + server}, toString(generateUUIDv4(number)), 'logged', 1,
             'Select', ['logged.t${server}'], 18446744073709551615 FROM numbers(30)`,
       );
+      // One that moved from the second server to the first.
+      yield* send(
+        server,
+        `INSERT INTO system.query_log (type, event_date, event_time,
+            query_duration_ms, query_id, current_database, is_initial_query,
+            query_kind, tables, normalized_query_hash)
+          SELECT 'QueryFinish', toDate(event_time), now() - INTERVAL ${server ? 240 : 5} HOUR AS event_time,
+            100, toString(generateUUIDv4(number)), 'logged', 1,
+            'Select', [], 42 FROM numbers(30)`,
+      );
       if (server === 0)
         yield* send(
           0,
@@ -441,6 +451,14 @@ it.effect("reads the query logs of a cluster", () =>
     );
     const listed = yield* read("pair", "--untagged", "--json");
     expect(listed.exitCode, listed.stdout).toBe(0);
+    expect(JSON.parse(listed.stdout).untagged.queries).toContainEqual(
+      expect.objectContaining({
+        hash: "42",
+        runs: 30,
+        previous: expect.objectContaining({ runs: 30, totalMs: 3000 }),
+        change: 0,
+      }),
+    );
     expect(JSON.parse(listed.stdout).untagged.queries).toContainEqual(
       expect.objectContaining({
         hash: "18446744073709551615",

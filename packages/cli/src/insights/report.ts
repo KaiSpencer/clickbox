@@ -380,6 +380,9 @@ export function summarize(
     : all;
   const shown = only === undefined ? mine.slice(0, limit) : mine;
   const other = usage.find((u) => !u.hash && u.runs > 0);
+  // A server can have left out its part of a query, so the costs of one run do
+  // not compare.
+  const whole = compared && (oneServer || !log.untagged?.cut);
   const others = log.untagged?.queries
     .map((u): UntaggedQuery => ({
       hash: u.hash,
@@ -388,8 +391,8 @@ export function summarize(
       ...cost(u),
       p95Ms: u.p95Ms,
       servers: u.servers,
-      previous: compared ? u.previous : null,
-      change: compared ? change(by, u, u.previous) : null,
+      previous: whole ? u.previous : null,
+      change: whole ? change(by, u, u.previous) : null,
     }))
     .sort((a, b) => order(b) - order(a) || (a.hash < b.hash ? -1 : 1));
 
@@ -438,7 +441,7 @@ export function summarize(
     );
   if (log.untagged?.cut)
     notes.push(
-      `${oneServer ? "The log has" : "A server of this cluster has"} more than ${number(mostUntagged)} different untagged queries. Only the most expensive ones were read${oneServer ? "" : " from it, so the others can be missing here or have totals that are too low"}.`,
+      `${oneServer ? "The log has" : "A server of this cluster has"} more than ${number(mostUntagged)} different untagged queries. Only the most expensive ones were read${oneServer ? "" : " from it, so the others can be missing here or have totals that are too low, and they are not compared"}.`,
     );
   if (server.mayStopEarly)
     notes.push(

@@ -989,6 +989,23 @@ test("lists untagged queries", () => {
   expect(read([query({})], true).notes.join()).toContain(
     "more than 10,000 different untagged queries",
   );
+  // One server knows all runs of the queries that it lists. Several do not.
+  expect(read([query({})], true).untagged?.queries?.[0]?.change).toBe(0.5);
+  const part = summarize(
+    pair(
+      {},
+      {
+        usage: [usage("", { runs: 60 })],
+        untagged: { queries: [query({})], cut: true },
+      },
+    ),
+    files,
+    options,
+  );
+  expect(part.untagged?.queries).toMatchObject([
+    { runs: 40, previous: null, change: null },
+  ]);
+  expect(part.notes.join()).toContain("and they are not compared");
   // Nothing extra without the option.
   expect(
     summarize(log([usage("")]), files, options).untagged,

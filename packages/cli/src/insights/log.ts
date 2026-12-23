@@ -321,7 +321,12 @@ const mostExpensive = {
   bytes: "sumIf(read_bytes, ",
   memory: "maxIf(memory_usage, ",
 };
-const untaggedLines = (period: number, by: Order, where: string) => {
+const untaggedLines = (
+  period: number,
+  by: Order,
+  where: string,
+  onCluster: boolean,
+) => {
   const now = isCurrent(period);
   return `(SELECT arrayStringConcat(groupArray(line), '\\n') FROM (
   SELECT concat(toString(normalized_query_hash), ' ',
@@ -333,8 +338,11 @@ const untaggedLines = (period: number, by: Order, where: string) => {
   ], ' '), ' ', ifNull(toJSONString(arraySort(groupUniqArrayArray(${mostTables})(${listed}))), '[]')) AS line
   FROM system.query_log
   WHERE ${where} AND ${tag} = ''
-  GROUP BY normalized_query_hash
-  HAVING countIf(${now}) > 0
+  GROUP BY normalized_query_hash${
+    // One that only ran in the period before can have run in this one on
+    // another server.
+    onCluster ? "" : `\n  HAVING countIf(${now}) > 0`
+  }
   ORDER BY ${mostExpensive[by]}${now}) DESC, normalized_query_hash
   LIMIT ${mostUntagged + 1}
 ))`;
@@ -459,7 +467,7 @@ const statement = (
   WHERE ${where}
   GROUP BY hash
 )) AS lines,
-  ${untaggedBy ? untaggedLines(period, untaggedBy, where) : "''"} AS untagged`;
+  ${untaggedBy ? untaggedLines(period, untaggedBy, where, database !== undefined) : "''"} AS untagged`;
 };
 // The columns of the statement on each server of a cluster.
 const fields = [
@@ -537,10 +545,12 @@ function untagged(rows: Row[]) {
     known.set(hash, found);
   }
   return {
-    queries: merge(lists.flat()).map((u): Untagged => {
-      const { kind, tables } = known.get(u.hash)!;
-      return { ...u, kind, tables: [...tables].sort() };
-    }),
+    queries: merge(lists.flat())
+      .filter((u) => u.runs > 0)
+      .map((u): Untagged => {
+        const { kind, tables } = known.get(u.hash)!;
+        return { ...u, kind, tables: [...tables].sort() };
+      }),
     cut: lists.some((list) => list.length > mostUntagged),
   };
 }

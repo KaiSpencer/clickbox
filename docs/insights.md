@@ -90,7 +90,7 @@ GRANT SELECT(query_kind, tables, normalized_query_hash)
 - **Tables** shows three names, and tables of other databases with the name of their database. The JSON output has up to 100 for each server, always with the database. A name with `()` is a table function. Temporary tables, the inner tables of views and `system.one` are left out.
 - Queries that failed before they ran often have no tables, and some have no kind.
 - The command's own queries are in the list too.
-- Each server returns its 10,000 most expensive queries. A note says when there were more.
+- Each server returns its 10,000 most expensive queries. A note says when there were more. With `--cluster`, these queries are then not compared with the period before.
 
 The list has no SQL text. To see it, take the hash to an account that may read the `query` and `user` columns:
 
