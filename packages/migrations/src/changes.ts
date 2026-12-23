@@ -86,6 +86,10 @@ export type Options = {
   views?: "last" | "first" | "replace";
   // Ordinary views to write with their columns, as their definitions do.
   declaredViews?: ReadonlySet<string>;
+  // Ordinary views to drop and create, never with CREATE OR REPLACE VIEW.
+  recreatedViews?: ReadonlySet<string>;
+  // Ordinary views to replace even if their definition stays the same.
+  restatedViews?: ReadonlySet<string>;
   preview?: boolean;
   chooseRename?: (
     column: string,
@@ -117,6 +121,72 @@ const inTheWay = (reads: Reads, { table, column, to, adds }: Touched) =>
   breaksView(readsOnly(reads), table, column, adds) ||
   (to !== undefined && renameBreaksView(readsOnly(reads), table, to));
 
+export const readsOf = (view: Snapshot[number]) =>
+  parseSql(view.sql).pipe(
+    Effect.map((ast) => queryReads((ast as { select?: unknown }).select)),
+    Effect.mapError(() => fault(view.name, "Cannot read this view.")),
+  );
+
+// The ordinary views that another definition replaces, and all that read them.
+export const changedViews = Effect.fn("Schema.changedViews")(function* (
+  before: Snapshot,
+  after: Snapshot,
+) {
+  // A view that is missing leaves its readers broken until it is back.
+  const changed = new Set(
+    after
+      .filter(
+        (t) => t.engine === "View" && !before.some((o) => o.name === t.name),
+      )
+      .map((t) => t.name),
+  );
+  for (const view of yield* creationOrder(
+    before.filter((t) => t.engine === "View"),
+    ordered,
+  )) {
+    const next = after.find((t) => t.name === view.name);
+    if (next?.engine !== "View") continue;
+    if (
+      next.sql !== view.sql ||
+      [...(yield* readsOf(view)).tables].some((name) => changed.has(name))
+    )
+      changed.add(view.name);
+  }
+  return changed;
+});
+
+// The ordinary views that read, directly or not, something that may give them
+// other types now: a changed view, or a table with a column of another type.
+// Local replay cannot tell which types a view had or gets on a target with other
+// settings, so its types do not count.
+export const affectedReaders = Effect.fn("Schema.affectedReaders")(function* (
+  before: Snapshot,
+  after: Snapshot,
+) {
+  const changed = new Set(
+    after
+      .filter(({ name, engine, sql, columns }) => {
+        const previous = before.find((t) => t.name === name);
+        if (engine === "View") return previous?.sql !== sql;
+        const old = new Map(previous?.columns);
+        return columns.some(([c, type]) => old.has(c) && old.get(c) !== type);
+      })
+      .map((t) => t.name),
+  );
+  const readers = new Set<string>();
+  for (const view of yield* creationOrder(
+    after.filter((t) => t.engine === "View"),
+    ordered,
+  ))
+    if (
+      [...(yield* readsOf(view)).tables].some(
+        (name) => changed.has(name) || readers.has(name),
+      )
+    )
+      readers.add(view.name);
+  return readers;
+});
+
 // What happens to the ordinary views of both snapshots. Each statement creates
 // one view, and a view comes after the views that it reads.
 const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
@@ -124,6 +194,8 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
   after: Snapshot,
   touched: readonly Touched[],
   declared: ReadonlySet<string>,
+  recreated: ReadonlySet<string>,
+  restated: ReadonlySet<string>,
 ) {
   const drops: string[] = [];
   const views: string[] = [];
@@ -137,32 +209,31 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
   const wanted = yield* ordinary(after);
   const dropped = new Set<string>();
   const readers = new Set<string>();
-  const readsOf = (sql: string) =>
-    parseSql(sql).pipe(
-      Effect.map((ast) => queryReads((ast as { select?: unknown }).select)),
-    );
   for (const view of old) {
     const next = wanted.find((v) => v.name === view.name);
-    const reads = yield* readsOf(view.sql).pipe(
-      Effect.mapError(() => fault(view.name, "Cannot read this view.")),
-    );
-    if (!next || touched.some((change) => inTheWay(reads, change))) {
+    const reads = yield* readsOf(view);
+    if (
+      !next ||
+      recreated.has(view.name) ||
+      touched.some((change) => inTheWay(reads, change))
+    ) {
       dropped.add(view.name);
       drops.unshift("DROP VIEW " + view.name + ";");
       warnings.push(
         view.name +
           (next
-            ? ": the view is missing until this migration creates it again, and queries that read it fail."
+            ? ": the view is missing until it is created again, and queries that read it fail."
             : ": queries that read the view will fail."),
       );
     } else if (
       next.sql === view.sql &&
-      [...reads.tables].some((source) => {
-        const [was, is] = [old, wanted].map((views) =>
-          views.find((v) => v.name === source)?.columns.map(([c]) => c),
-        );
-        return was && is && readsOtherwise(reads, source, was, is);
-      })
+      (restated.has(view.name) ||
+        [...reads.tables].some((source) => {
+          const [was, is] = [old, wanted].map((views) =>
+            views.find((v) => v.name === source)?.columns.map(([c]) => c),
+          );
+          return was && is && readsOtherwise(reads, source, was, is);
+        }))
     )
       readers.add(view.name);
   }
@@ -845,6 +916,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     after,
     touched,
     options.declaredViews ?? new Set(),
+    options.recreatedViews ?? new Set(),
+    options.restatedViews ?? new Set(),
   );
   warnings.push(...ordinary.warnings);
   for (const t of yield* creationOrder(after, ordered)) {

@@ -137,23 +137,33 @@ serverTests("ordinary views", (it) => {
       ]);
       yield* p.clean;
 
-      yield* p.command("CREATE OR REPLACE VIEW v AS SELECT id FROM events");
-      const drifted = Effect.fnUntraced(function* (change: string) {
+      // Restore drops the view and creates the recorded one.
+      const drifted = Effect.fnUntraced(function* (
+        change: string,
+        ...sql: string[]
+      ) {
         yield* p.exec(
           ["schema", "diff"],
           RegExp(`"name":"v","change":"${change}"`),
         );
-        for (const action of ["accept", "restore"])
-          yield* p.exec(
-            ["schema", action],
-            /v: Clickbox cannot accept or restore ordinary views yet.*CREATE VIEW v \(`id` UInt32\) AS WITH/,
-          );
+        const plan = yield* p.exec(["schema", "restore"]);
+        expect(plan.sql).toEqual([
+          "DROP VIEW declared;",
+          ...sql,
+          expect.stringMatching(/^\s*CREATE VIEW v AS WITH/),
+          expect.stringMatching(/^\s*CREATE VIEW declared /),
+        ]);
+        yield* p.exec(["schema", "restore", "--confirm", plan.confirmation]);
+        yield* p.clean;
       });
-      yield* drifted("changed");
+      yield* p.command("CREATE OR REPLACE VIEW v AS SELECT id FROM events");
+      yield* drifted("changed", "DROP VIEW v;");
+      // Clickbox does not support this view, but can still replace it.
+      yield* p.command("DROP VIEW v");
+      yield* p.command("CREATE VIEW v AS SELECT number FROM numbers(3)");
+      yield* drifted("changed", "DROP VIEW v;");
       yield* p.command("DROP VIEW v");
       yield* drifted("missing");
-      yield* p.command(query);
-      yield* p.clean;
       // The advice for a view would delete this table.
       yield* p.command("DROP VIEW v");
       yield* p.command(
@@ -229,8 +239,11 @@ serverTests("ordinary views", (it) => {
       yield* p.apply();
       yield* p.file("schema/a_view.sql", query.replace("id", "*") + ";");
       yield* p.file("schema/b.sql", "CREATE VIEW b AS SELECT * FROM v;");
-      const push = /schema push cannot change ordinary views yet/;
-      yield* p.exec(["schema", "push"], push);
+      expect((yield* p.exec(["schema", "push"])).sql).toEqual([
+        "DROP VIEW v;",
+        "CREATE VIEW v AS SELECT * FROM events;",
+        "CREATE VIEW b AS SELECT * FROM v;",
+      ]);
       const chain = [
         "CREATE OR REPLACE VIEW v AS SELECT * FROM events;",
         "CREATE VIEW b AS SELECT * FROM v;",
@@ -824,6 +837,53 @@ serverTests("ordinary views", (it) => {
         }),
     );
 
+  // Runs the changes when a matching request arrives, before ClickHouse gets it.
+  const racing = Effect.fnUntraced(function* (
+    exec: (
+      url: string,
+      args: string[],
+      failure?: RegExp,
+    ) => Effect.Effect<any, unknown>,
+    url: string,
+    match: RegExp,
+    changes: Effect.Effect<unknown, unknown>,
+    flags: string[],
+    failure: RegExp,
+  ) {
+    const { confirmation } = yield* exec(url, ["schema", "restore"]);
+    const arrived = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const slow = yield* proxy(url, {
+      rules: [
+        {
+          match,
+          once: true,
+          fault: {
+            holdRequest: () => {
+              arrived.resolve();
+              return gate.promise;
+            },
+          },
+        },
+      ],
+    });
+    yield* Effect.all(
+      [
+        exec(
+          slow.url,
+          ["schema", "restore", ...flags, "--confirm", confirmation],
+          failure,
+        ),
+        Effect.gen(function* () {
+          yield* Effect.promise(() => arrived.promise);
+          yield* changes;
+          gate.resolve();
+        }),
+      ],
+      { concurrency: 2 },
+    );
+    return slow;
+  });
   // An external target may not allow databases without table UUIDs.
   if (!process.env.CLICKBOX_E2E_URL)
     it.effect("needs a UUID for each view that it may replace", () =>
@@ -875,6 +935,34 @@ serverTests("ordinary views", (it) => {
         const { confirmation } = yield* run(["migrate", "plan"]);
         yield* run(["migrate", "apply", "--confirm", confirmation]);
         expect(yield* p.rows(`SELECT x FROM ${name}.v`)).toEqual([{ x: 2 }]);
+        // The same goes for a table that restore changes.
+        yield* p.addMigration(
+          "table",
+          "CREATE TABLE t (id UInt32) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* run(["migrate", "apply"]);
+        yield* p.command(`ALTER TABLE ${name}.t ADD COLUMN extra UInt8`);
+        yield* racing(
+          (url, args, failure) =>
+            clickboxJson([...args, p.migrations], url, failure, p.cwd),
+          target.href,
+          /SELECT engine, toString/,
+          Effect.gen(function* () {
+            yield* p.command(`RENAME TABLE ${name}.t TO ${name}.aside`);
+            yield* p.command(
+              `CREATE TABLE ${name}.t (id UInt32, extra UInt8) ENGINE=Memory`,
+            );
+            yield* p.command(`INSERT INTO ${name}.t VALUES (1, 42)`);
+          }),
+          ["--allow-destructive"],
+          /t: It was replaced after the preview.* This statement was not sent/,
+        );
+        expect(yield* p.rows(`SELECT extra FROM ${name}.t`)).toEqual([
+          { extra: 42 },
+        ]);
+        yield* p.command(`DROP TABLE ${name}.t`);
+        yield* p.command(`RENAME TABLE ${name}.aside TO ${name}.t`);
+        yield* p.command(`ALTER TABLE ${name}.t DROP COLUMN extra`);
         // Every object has the same zero UUID here, so the engine decides.
         yield* p.addMigration("drop", "DROP VIEW v");
         const { confirmation: drop } = yield* run(["migrate", "plan"]);
@@ -959,26 +1047,502 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
-  // Restoring the table needs v to go first, and nothing guards that yet.
-  it.effect("does not touch a view to restore or push a table", () =>
+  const star = "CREATE VIEW v AS SELECT * FROM events";
+  const reader = "CREATE VIEW a AS SELECT * FROM v";
+  const reconciled = Effect.fnUntraced(function* (
+    p: Effect.Success<typeof project>,
+    action: string,
+    ...flags: string[]
+  ) {
+    const { confirmation } = yield* p.exec(["schema", action, ...flags]);
+    return yield* p.exec([
+      "schema",
+      action,
+      ...flags,
+      "--confirm",
+      confirmation,
+    ]);
+  });
+
+  it.effect("restores a table under a chain of views", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      const star = "CREATE VIEW v AS SELECT * FROM events";
+      yield* p.addMigration("views", star + ";\n" + reader);
+      yield* p.apply();
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      expect(
+        (yield* reconciled(p, "restore", "--allow-destructive")).sql,
+      ).toEqual([
+        "DROP VIEW v;",
+        "ALTER TABLE events DROP COLUMN extra;",
+        star + ";",
+      ]);
+      yield* p.clean;
+      // The reader goes too, because v can be missing or different in between.
+      yield* p.command("CREATE OR REPLACE VIEW v AS SELECT toUInt32(7) AS id");
+      const { sql } = yield* reconciled(p, "restore");
+      expect(sql).toEqual([
+        "DROP VIEW a;",
+        "DROP VIEW v;",
+        expect.stringContaining("CREATE VIEW v "),
+        expect.stringContaining("CREATE VIEW a "),
+      ]);
+      yield* p.clean;
+      expect(yield* p.ids("a")).toEqual([1, 2, 3]);
+    }),
+  );
+
+  it.effect("restores a view that is older than a column", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", star);
+      yield* p.addMigration("add", "ALTER TABLE events ADD COLUMN n UInt8");
+      yield* p.apply();
+      yield* p.command("DROP VIEW v");
+      expect((yield* reconciled(p, "restore")).sql).toEqual([
+        "CREATE VIEW v (`id` UInt32) AS SELECT * FROM events;",
+      ]);
+      yield* p.clean;
+    }),
+  );
+
+  // An account with a setting that makes toStartOfMonth return Date32 here, and
+  // Date in local replay.
+  const extended = Effect.fnUntraced(function* (
+    p: Effect.Success<typeof project>,
+  ) {
+    const user = yield* role(p.url, [
+      `SELECT, INSERT, CREATE, DROP, ALTER, SHOW ON ${p.database}.*`,
+      "SELECT, INSERT, CREATE TABLE ON " + p.journal,
+      "CREATE DATABASE ON clickbox.*",
+      "SELECT ON system.*",
+    ]);
+    yield* p.command(
+      `ALTER USER ${user.name} SETTINGS enable_extended_results_for_datetime_functions = 1`,
+    );
+    return user.url;
+  });
+
+  it.effect.skipIf(!createUsers)(
+    "uses the types that the target gives a view",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        const month = "SELECT toStartOfMonth(ts) AS x FROM t";
+        yield* p.addMigration(
+          "older",
+          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW older AS SELECT *, toStartOfMonth(ts) AS x FROM t;\nALTER TABLE t ADD COLUMN n UInt8`,
+        );
+        yield* p.apply();
+        yield* p.addMigration(
+          "views",
+          `CREATE VIEW v AS ${month};\nCREATE VIEW w AS SELECT ts AS x FROM t`,
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.command("INSERT INTO t (ts) VALUES ('2200-03-05 00:00:00')");
+        yield* p.command("DROP VIEW v");
+        const { confirmation, sql } = yield* at(["schema", "restore"]);
+        expect(sql).toEqual([`CREATE VIEW v AS ${month};`]);
+        yield* at(["schema", "restore", "--confirm", confirmation]);
+        const read =
+          "SELECT toString(x) AS x FROM v SETTINGS enable_extended_results_for_datetime_functions = 1";
+        expect(yield* p.rows(read)).toEqual([{ x: "2200-03-01" }]);
+        // This view needs its old columns, and only the target knows their types.
+        yield* p.command("DROP VIEW older");
+        // Its table changes too, so the preview cannot tell yet.
+        yield* p.command("ALTER TABLE t ADD COLUMN extra UInt8");
+        const both = yield* at(["schema", "restore"]);
+        yield* at(
+          [
+            "schema",
+            "restore",
+            "--allow-destructive",
+            "--confirm",
+            both.confirmation,
+          ],
+          /older: It has x as Date, but on the target its query returns Date32.* This statement was not sent.* Of 2 statements, the first 1 ran/,
+        );
+        yield* at(
+          ["schema", "restore"],
+          /older: It has x as Date, but on the target its query returns Date32.* Write a migration that replaces the view/,
+        );
+        yield* p.command(
+          "CREATE VIEW older (ts DateTime64(3), x Date) AS SELECT *, toStartOfMonth(ts) AS x FROM t",
+        );
+        // This one returns 2149-06-06.
+        yield* p.command(`CREATE OR REPLACE VIEW w (x Date) AS ${month}`);
+        yield* at(
+          ["schema", "accept"],
+          /w: It has x as Date, but on the target its query returns Date32/,
+        );
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "accept checks the views that read a changed view",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        const at = p.at(url);
+        const month = "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM v";
+        yield* p.addMigration(
+          "views",
+          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW v AS SELECT toDate(ts) AS ts FROM t;\nCREATE ${month};\nCREATE VIEW b AS SELECT x FROM a;\nCREATE VIEW older AS SELECT ts FROM t`,
+        );
+        yield* at(["migrate", "apply"]);
+        // Another target with the same history and setting.
+        const other = yield* withViews(emptyProject);
+        const otherUrl = yield* extended(other);
+        const there = (args: string[]) =>
+          clickboxJson([...args, p.migrations], otherUrl, undefined, other.cwd);
+        yield* there(["migrate", "apply"]);
+        const user = yield* connect(url);
+        const run = (query: string) =>
+          Effect.tryPromise(() => user.command({ query }));
+        yield* run("CREATE OR REPLACE VIEW v AS SELECT ts FROM t");
+        yield* at(
+          ["schema", "accept"],
+          /a: It has x as Date, but on the target its query returns Date32/,
+        );
+        yield* run("CREATE OR REPLACE " + month);
+        yield* at(
+          ["schema", "accept"],
+          /b: It has x as Date, but on the target its query returns Date32/,
+        );
+        yield* run("CREATE OR REPLACE VIEW b AS SELECT x FROM a");
+        // This one needs its columns in the migration. The others must not get
+        // them, because local replay gives a and b other types than the target.
+        yield* run("CREATE OR REPLACE VIEW older AS SELECT * FROM t");
+        yield* run("ALTER TABLE t ADD COLUMN n UInt8");
+        const { confirmation, sql } = yield* at(["schema", "accept"]);
+        expect(sql).toEqual([
+          "ALTER TABLE t ADD COLUMN n UInt8;",
+          "CREATE OR REPLACE VIEW v AS SELECT ts FROM t;",
+          "CREATE OR REPLACE " + month + ";",
+          "CREATE OR REPLACE VIEW b AS SELECT x FROM a;",
+          "CREATE OR REPLACE VIEW older (`ts` DateTime64(3)) AS SELECT * FROM t;",
+        ]);
+        const uuids =
+          "SELECT name, uuid FROM system.tables WHERE database = currentDatabase() AND engine = 'View' ORDER BY name";
+        const before = yield* p.rows(uuids);
+        yield* at(["schema", "accept", "--confirm", confirmation]);
+        expect(yield* p.rows(uuids)).toEqual(before);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+        const follow = Effect.gen(function* () {
+          const plan = yield* there(["migrate", "plan"]);
+          yield* there(["migrate", "apply", "--confirm", plan.confirmation]);
+        });
+        yield* follow;
+        const types =
+          "SELECT table, type FROM system.columns WHERE database = currentDatabase() AND name = 'x' ORDER BY table";
+        expect(yield* other.rows(types)).toEqual([
+          { table: "a", type: "Date32" },
+          { table: "b", type: "Date32" },
+        ]);
+        // The other way round, local replay sees the same type in v too.
+        const back = [
+          "VIEW v AS SELECT toStartOfMonth(ts) AS ts FROM t",
+          "VIEW a AS SELECT ts AS x FROM v",
+        ];
+        const accept = Effect.gen(function* () {
+          const { confirmation } = yield* at(["schema", "accept"]);
+          yield* at(["schema", "accept", "--confirm", confirmation]);
+          yield* follow;
+        });
+        const reader = "CREATE OR REPLACE VIEW b AS SELECT x FROM a";
+        yield* p.addMigration(
+          "back",
+          [...back.map((sql) => "CREATE OR REPLACE " + sql), reader].join(
+            ";\n",
+          ),
+        );
+        for (const go of [at, there]) {
+          const plan = yield* go(["migrate", "plan"]);
+          yield* go(["migrate", "apply", "--confirm", plan.confirmation]);
+        }
+        expect(yield* other.rows(types)).toEqual([
+          { table: "a", type: "Date32" },
+          { table: "b", type: "Date32" },
+        ]);
+        yield* run(
+          "CREATE OR REPLACE VIEW v AS SELECT toDate(ts) AS ts FROM t",
+        );
+        yield* run("CREATE OR REPLACE " + back[1]);
+        yield* run(reader);
+        yield* accept;
+        expect(yield* other.rows(types)).toEqual([
+          { table: "a", type: "Date" },
+          { table: "b", type: "Date" },
+        ]);
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "lists the columns only of the views that need it",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        const month = "SELECT toStartOfMonth(ts) AS x FROM t";
+        yield* p.addMigration(
+          "views",
+          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW older AS SELECT * FROM t;\nALTER TABLE t ADD COLUMN n UInt8;\nCREATE VIEW v AS ${month}`,
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.command("DROP VIEW older");
+        yield* p.command("DROP VIEW v");
+        const { sql, confirmation } = yield* at(["schema", "restore"]);
+        expect(sql).toEqual([
+          "CREATE VIEW older (`ts` DateTime64(3)) AS SELECT * FROM t;",
+          `CREATE VIEW v AS ${month};`,
+        ]);
+        yield* at(["schema", "restore", "--confirm", confirmation]);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+
+        // push sees a declared type, although the target infers another one.
+        yield* p.file(
+          "schema/events.sql",
+          "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id;",
+        );
+        yield* p.file(
+          "schema/t.sql",
+          "CREATE TABLE t (ts DateTime64(3), n UInt8) ENGINE=MergeTree ORDER BY ts;",
+        );
+        yield* p.file(
+          "schema/older.sql",
+          "CREATE VIEW older (ts DateTime64(3)) AS SELECT * FROM t;",
+        );
+        yield* p.file("schema/v.sql", `CREATE VIEW v AS ${month};`);
+        expect((yield* at(["schema", "push"])).sql).toEqual([]);
+        yield* p.file("schema/v.sql", `CREATE VIEW v (x Date) AS ${month};`);
+        expect((yield* at(["schema", "push"])).sql).toEqual([
+          "DROP VIEW v;",
+          `CREATE VIEW v (\`x\` Date) AS ${month};`,
+        ]);
+      }),
+  );
+
+  it.effect("accepts changed views without touching them", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("views", star + ";\n" + reader);
+      yield* p.apply();
+      const uuid =
+        "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'v'";
+      yield* p.command(
+        "CREATE OR REPLACE VIEW v AS SELECT id FROM events WHERE id > 1",
+      );
+      // The view is older than this column.
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      const before = yield* p.rows(uuid);
+      const done = yield* reconciled(p, "accept");
+      expect(done.sql.join("\n")).toMatch(
+        /ADD COLUMN extra[^]*CREATE OR REPLACE VIEW v AS SELECT id/,
+      );
+      yield* p.clean;
+      expect(yield* p.rows(uuid)).toEqual(before);
+      yield* p.command("DROP VIEW a");
+      yield* p.exec(
+        ["schema", "accept"],
+        /a: Refusing automatic view deletion/,
+      );
+      expect((yield* reconciled(p, "accept", "--drop-view", "a")).sql).toEqual([
+        "DROP VIEW a;",
+      ]);
+      yield* p.clean;
+      // Nothing may record a view that returns wrong values.
+      yield* p.command(
+        "CREATE OR REPLACE VIEW v AS SELECT id, extra FROM events",
+      );
+      yield* reconciled(p, "accept");
+      yield* p.command("ALTER TABLE events MODIFY COLUMN extra UInt32");
+      yield* p.exec(
+        ["schema", "accept", "--allow-rewrite"],
+        /View v has extra as UInt8, but its query returns UInt32/,
+      );
+    }),
+  );
+
+  it.effect("pushes views without replacing anything", () =>
+    Effect.gen(function* () {
+      const p = yield* withViews(emptyProject);
+      yield* p.ddl("");
+      yield* p.file("schema/v.sql", star + ";");
+      yield* p.file("schema/a.sql", reader + ";");
+      yield* p.exec(["migrate", "generate", "initial"]);
+      yield* p.apply();
+      yield* p.ddl(", n UInt8");
+      expect((yield* reconciled(p, "push")).sql).toEqual([
+        "DROP VIEW a;",
+        "DROP VIEW v;",
+        "ALTER TABLE events ADD COLUMN n UInt8;",
+        star + ";",
+        reader + ";",
+      ]);
+      expect((yield* p.exec(["schema", "push"])).sql).toEqual([]);
+      expect(yield* p.rows("SELECT id, n FROM a")).toEqual([]);
+    }),
+  );
+
+  it.effect("push keeps a table that took the name of a view earlier", () =>
+    Effect.gen(function* () {
+      const p = yield* withViews(emptyProject);
+      yield* p.ddl("");
+      yield* p.file("schema/v.sql", star + ";");
+      yield* p.exec(["migrate", "generate", "initial"]);
+      yield* p.apply();
+      const live =
+        "CREATE TABLE v (id UInt32, payload String) ENGINE = MergeTree ORDER BY id";
+      yield* p.command("DROP VIEW v");
+      yield* p.command(live);
+      yield* p.command("INSERT INTO v VALUES (42, 'keep')");
+      const push = ["schema", "push", "--allow-destructive"];
+      const refused =
+        /define a view with this name, but the target has a MergeTree/;
+      for (const wanted of [live.replace(", payload String", ""), star]) {
+        yield* p.file("schema/v.sql", wanted + ";");
+        yield* p.exec(push, refused);
+      }
+      yield* p.file("schema/v.sql", live + ";");
+      expect((yield* p.exec(push)).sql).toEqual([]);
+      expect(yield* p.rows("SELECT id, payload FROM v")).toEqual([
+        { id: 42, payload: "keep" },
+      ]);
+    }),
+  );
+
+  it.effect("push keeps a refreshable view that took the name of a view", () =>
+    Effect.gen(function* () {
+      const p = yield* withViews(emptyProject);
+      const copy = (columns: string) =>
+        p.file(
+          "schema/copy.sql",
+          `CREATE TABLE copy (${columns}) ENGINE = MergeTree ORDER BY id;`,
+        );
+      yield* p.ddl("");
+      yield* copy("id UInt32");
+      yield* p.file("schema/v.sql", star + ";");
+      yield* p.exec(["migrate", "generate", "initial"]);
+      yield* p.apply();
+      const live =
+        "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 YEAR TO copy EMPTY AS SELECT id FROM events";
+      yield* p.command("DROP VIEW v");
+      yield* p.command(live);
+      yield* p.file("schema/v.sql", live + ";");
+      expect((yield* p.exec(["schema", "push"])).sql).toEqual([]);
+      // The new column would replace the view, although its definition is right.
+      yield* copy("id UInt32, n UInt8");
+      yield* p.exec(
+        ["schema", "push", "--allow-destructive"],
+        /define a view with this name, but the target has a MaterializedView/,
+      );
+    }),
+  );
+
+  const grant = /CHECK GRANT SHOW TABLES ON v/;
+  it.effect.each([
+    [
+      "a table that took the name of a changed view",
+      "CREATE OR REPLACE VIEW v AS SELECT toUInt32(7) AS id",
+      ["DROP VIEW v", ...table],
+      /v is not the view that was planned.* This statement was not sent/,
+    ],
+    [
+      "another view",
+      "CREATE OR REPLACE VIEW v AS SELECT toUInt32(7) AS id",
+      ["CREATE OR REPLACE VIEW v AS SELECT toUInt32(42) AS id"],
+      /v is not the view that was planned.* This statement was not sent/,
+    ],
+    [
+      "a table that took the name of a missing view",
+      "DROP VIEW v",
+      table,
+      /v exists, but no migration created it.* This statement was not sent/,
+    ],
+  ] as const)("restore keeps %s", ([, drift, race, failure]) =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", create);
+      yield* p.apply();
+      yield* p.command(drift);
+      const slow = yield* racing(
+        (url, args, failure) => p.at(url)(args, failure),
+        p.url,
+        grant,
+        Effect.forEach(race, (sql) => p.command(sql)),
+        [],
+        failure,
+      );
+      expect(slow.sent(/^\s*(DROP|CREATE( OR REPLACE)?) VIEW/)).toHaveLength(0);
+      expect(yield* p.ids("v")).toEqual([42]);
+    }),
+  );
+
+  it.effect("checks the name before it creates a materialized view", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", sink);
+      yield* p.apply();
+      yield* p.command("DROP VIEW v");
+      const slow = yield* racing(
+        (url, args, failure) => p.at(url)(args, failure),
+        p.url,
+        grant,
+        Effect.forEach(table, (sql) => p.command(sql)),
+        [],
+        /v exists, but no migration created it.* This statement was not sent/,
+      );
+      expect(slow.sent(/^\s*CREATE MATERIALIZED VIEW/)).toHaveLength(0);
+      expect(yield* p.ids("v")).toEqual([42]);
+    }),
+  );
+
+  it.effect("restore checks the table right before it changes it", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
       yield* p.addMigration("view", star);
       yield* p.apply();
       yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
-      yield* p.exec(
-        ["schema", "restore"],
-        /v: This change needs the view v to be dropped or replaced.*Undo the change to the table by hand: ALTER TABLE events DROP COLUMN extra;/,
+      const race = yield* racing(
+        (url, args, failure) => p.at(url)(args, failure),
+        p.url,
+        /^\s*DROP VIEW v/,
+        Effect.forEach(
+          [
+            "RENAME TABLE events TO aside",
+            "CREATE TABLE events (id UInt32, extra UInt8) ENGINE=MergeTree ORDER BY id",
+          ],
+          (sql) => p.command(sql),
+        ),
+        ["--allow-destructive"],
+        /events: It was replaced after the preview.* This statement was not sent.* Of 3 statements, the first 1 ran. No later statement was sent/,
       );
-      yield* p.command("ALTER TABLE events DROP COLUMN extra");
+      expect(race.sent(/^\s*ALTER TABLE/)).toHaveLength(0);
+    }),
+  );
+
+  it.effect("never sends a statement twice after a lost response", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", create);
+      yield* p.apply();
+      yield* p.command("CREATE OR REPLACE VIEW v AS SELECT toUInt32(7) AS id");
+      const { confirmation } = yield* p.exec(["schema", "restore"]);
+      const drop = /^\s*DROP VIEW v/;
+      const lossy = yield* proxy(p.url, {
+        rules: [{ match: drop, fault: "loseResponse" }],
+      });
+      yield* p.at(lossy.url)(
+        ["schema", "restore", "--confirm", confirmation],
+        /v: The response was lost.* DROP VIEW v; Clickbox does not send it again.* query ID is [0-9a-f-]{36}.*system.processes.* No later statement was sent/,
+      );
+      expect(lossy.sent(drop)).toHaveLength(1);
+      expect(lossy.sent(/^\s*CREATE VIEW/)).toHaveLength(0);
+      // The drop ran, so the next preview only creates the view.
+      expect((yield* reconciled(p, "restore")).sql).toHaveLength(1);
       yield* p.clean;
-      yield* p.command("DROP VIEW v");
-      yield* p.exec(
-        ["schema", "restore"],
-        /v: Clickbox cannot accept or restore/,
-      );
-      expect(yield* p.rows("EXISTS TABLE v")).toEqual([{ result: 0 }]);
     }),
   );
 

@@ -139,7 +139,8 @@ const namesView = (desired: MigrationSteps) =>
     if (!(error instanceof InvalidMigration)) return error;
     const step = desired.find((s) => s.path === error.path);
     return step?.kind === "ordinaryView" &&
-      !error.reason.includes("View " + step.target + " ")
+      // The error can also be about a view in another statement.
+      !/^View \w+ /.test(error.reason)
       ? fault(error.path, `View ${step.target}: ${error.reason}`)
       : error;
   });
