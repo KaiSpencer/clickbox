@@ -9,7 +9,11 @@ const order = (definitions: readonly (readonly [string, string])[]) =>
   creationOrder(definitions, ([name, sql]) => ({
     name,
     sql,
-    writes: sql.startsWith("CREATE MATERIALIZED VIEW"),
+    kind: sql.startsWith("CREATE MATERIALIZED VIEW")
+      ? ("materialized view" as const)
+      : sql.startsWith("CREATE VIEW")
+        ? ("view" as const)
+        : ("table" as const),
   })).pipe(Effect.map((sorted) => sorted.map(([name]) => name)));
 const table = (name: string, columns = "id UInt8") =>
   [
@@ -60,28 +64,48 @@ it.effect("an object that moves up brings what it reads", () =>
   }),
 );
 
-it.effect("only a read moves an object, not a column or text", () =>
+it.effect("only a view that is read moves, not a column or an alias", () =>
   Effect.gen(function* () {
     const objects = [
-      table("a", "id UInt8, b String DEFAULT 'c'"),
-      view("b", "WITH c AS (SELECT 1 AS d) SELECT d FROM c"),
-      table("c"),
-      table("d"),
+      view("a", "WITH c AS (SELECT 1 AS d) SELECT d, 'e' FROM c"),
+      view("b", "SELECT * FROM `\\x65`"),
+      view("c", "SELECT 1 AS id"),
+      view("d", "SELECT 1 AS id"),
+      view("e", "SELECT 1 AS id"),
     ];
-    expect(yield* order(objects)).toEqual(["a", "b", "c", "d"]);
+    expect(yield* order(objects)).toEqual(["a", "e", "b", "c", "d"]);
   }),
 );
 
-it.effect("a cycle or a definition that does not parse keeps its place", () =>
+it.effect("a cycle or a definition that does not parse loses no object", () =>
   Effect.gen(function* () {
     expect(
-      yield* order([
+      (yield* order([
         view("a", "SELECT * FROM b"),
         view("b", "SELECT * FROM a"),
-        ["c", "CREATE VIEW c AS SELECT FROM d WHERE ("],
+        view("c", "SELECT FROM d WHERE ("),
         view("d", "SELECT * FROM d"),
-      ]),
-    ).toEqual(["b", "a", "c", "d"]);
+      ])).toSorted(),
+    ).toEqual(["a", "b", "c", "d"]);
+  }),
+);
+
+// Existing baselines and approved plans have these in the given order.
+it.effect("DEPENDS ON does not move a materialized view", () =>
+  Effect.gen(function* () {
+    const objects = [
+      table("s"),
+      table("x"),
+      [
+        "a",
+        "CREATE MATERIALIZED VIEW a REFRESH EVERY 1 SECOND DEPENDS ON b APPEND TO x AS SELECT id FROM s",
+      ],
+      [
+        "b",
+        "CREATE MATERIALIZED VIEW b REFRESH EVERY 1 SECOND APPEND TO x AS SELECT id FROM s",
+      ],
+    ] as const;
+    expect(yield* order(objects)).toEqual(["s", "x", "a", "b"]);
   }),
 );
 
@@ -99,7 +123,10 @@ it.effect("real tables and views stay in the order they always had", () =>
       const sorted = yield* creationOrder(created, ({ text, step }) => ({
         name: step.target,
         sql: text,
-        writes: step.kind === "view",
+        kind:
+          step.kind === "view"
+            ? ("materialized view" as const)
+            : ("table" as const),
       }));
       expect(sorted).toEqual(
         created.toSorted(

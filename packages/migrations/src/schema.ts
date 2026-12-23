@@ -111,7 +111,7 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   return yield* creationOrder(steps, (s) => ({
     name: s.target,
     sql: s.sql,
-    writes: s.kind === "view",
+    kind: s.kind === "view" ? "materialized view" : "table",
   }));
 });
 
