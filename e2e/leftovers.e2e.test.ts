@@ -559,6 +559,68 @@ serverTests("files of dropped columns and indexes", (it) => {
       }),
     );
 
+  it.effect("clears old files in the migration that adds the name again", () =>
+    Effect.gen(function* () {
+      const p = yield* project(", " + projection("a"));
+      yield* p.addMigration("drop", "ALTER TABLE t DROP PROJECTION p");
+      yield* p.apply();
+      yield* p.command(`ALTER TABLE t ADD ${projection("a")}`);
+      yield* p.command(
+        "ALTER TABLE t MATERIALIZE PROJECTION p SETTINGS mutations_sync=1",
+      );
+      yield* p.interrupted("ALTER TABLE t DROP PROJECTION p");
+      yield* p.reload;
+      yield* p.addMigration(
+        "add",
+        [
+          `ALTER TABLE t ADD ${projection("b")}`,
+          "ALTER TABLE t CLEAR PROJECTION p",
+          "ALTER TABLE t MATERIALIZE PROJECTION p",
+        ].join(";\n"),
+      );
+      const plan = p.at(p.url)(["migrate", "plan"]);
+      const first = yield* plan;
+      expect(first.statements[0].warning).not.toContain("before.");
+      // Stop between the first two.
+      const link = yield* proxy(sync(p.url));
+      yield* p.command("SYSTEM STOP MERGES t");
+      yield* Effect.forkScoped(
+        Effect.andThen(
+          p.until(1),
+          p.command(
+            "KILL MUTATION WHERE database=currentDatabase() AND table='t'",
+          ),
+        ),
+      );
+      const stopped = yield* clickbox(
+        ["migrate", "apply", "--confirm", first.confirmation, p.migrations],
+        link.url,
+        p.cwd,
+      );
+      expect(stopped.stdout + stopped.stderr).toMatch(/did not finish/);
+      expect(stopped.stderr).not.toContain("had a projection");
+      // The account has alter_sync = 0, which would not wait.
+      expect(
+        link.sent(/^\s*ALTER TABLE t CLEAR/)[0]!.params.get("alter_sync"),
+      ).toBe("1");
+      yield* p.command("SYSTEM START MERGES t");
+      expect(
+        (yield* plan).statements
+          .filter((s: { state: string }) => s.state === "pending")
+          .map((s: { kind: string }) => s.kind),
+      ).toEqual(["clearProjection", "materializeProjection"]);
+      yield* p.apply();
+      yield* p.reload;
+      expect(yield* p.found).toBe(B);
+      expect(
+        yield* p.rows(
+          "SELECT DISTINCT projections FROM system.parts WHERE database=currentDatabase() AND table='t' AND active",
+        ),
+      ).toEqual([{ projections: ["p"] }]);
+      yield* p.clean;
+    }),
+  );
+
   it.effect("names old files even if the reply to the ADD is lost", () =>
     Effect.gen(function* () {
       const p = yield* project(", " + projection("a"));
