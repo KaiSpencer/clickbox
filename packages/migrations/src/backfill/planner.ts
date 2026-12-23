@@ -149,7 +149,7 @@ export const loadDefinition = Effect.fn("Backfill.definition")(function* (
         source +
         " WHERE " +
         where +
-        ". FROM can't have FINAL (use argMax with GROUP BY instead), a join or ARRAY JOIN.",
+        ". FROM can't have FINAL, a join or ARRAY JOIN.",
     );
   const check = yield* parse(verify, name);
   const bindings = parameters(check);

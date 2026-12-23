@@ -526,6 +526,26 @@ serverTests("Rows that ClickHouse skips", (it) => {
     }),
   );
 
+  it("the docs have every safe setting in their statements", async () => {
+    const read = (path: string) =>
+      readFile(new URL("../" + path, import.meta.url), "utf8");
+    const code = await read("packages/migrations/src/backfill.ts");
+    const names = [
+      .../const safeSettings[^{]*\{([^]*?)\n\};/
+        .exec(code)![1]!
+        .matchAll(/^ {2}(\w+):/gm),
+    ].map(([, name]) => name!);
+    expect(names.length).toBeGreaterThan(25);
+    const statements = [
+      ...(await read("docs/backfills.md")).matchAll(/\bSETTINGS\n([^]*?)```/g),
+    ];
+    expect(statements).toHaveLength(3);
+    for (const [, settings] of statements)
+      expect(names.filter((name) => !settings!.includes(name + " = "))).toEqual(
+        [],
+      );
+  });
+
   // The check of a batch or of the whole job.
   const verifying = /^SELECT NOT EXISTS \(/;
   it.effect("compares the rows that the final check compares", () =>
@@ -720,7 +740,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
           const refused = version === 2 && clause === "FINAL";
           yield* run(
             refused
-              ? /FROM can't have FINAL \(use argMax with GROUP BY instead\)/
+              ? /FROM can't have FINAL, a join or ARRAY JOIN/
               : clause
                 ? new RegExp(
                     `Nothing was copied\\. The query of this job uses ${clause}\\.`,
@@ -754,29 +774,53 @@ serverTests("Rows that ClickHouse skips", (it) => {
       }),
   );
 
-  it.effect("keeps one version of a row with argMax instead of FINAL", () =>
-    Effect.gen(function* () {
-      const f = yield* fixture;
-      yield* f.addMigration(
-        "tables",
-        `CREATE TABLE visits (k UInt32, id UInt32, v UInt8) ENGINE = ReplacingMergeTree(v) PARTITION BY toYYYYMM(toDateTime(k)) ORDER BY (k, id);
-         CREATE TABLE copied (k UInt32, id UInt32, v UInt8) ENGINE = MergeTree ORDER BY id`,
+  // Two versions of 1,000 rows, in two partitions after a new time zone.
+  const versions = Effect.fn(function* (view = "") {
+    const f = yield* fixture;
+    yield* f.addMigration(
+      "tables",
+      `CREATE TABLE visits (id UInt32, name Nullable(String), amount UInt32, version UInt32) ENGINE = ReplacingMergeTree(version) PARTITION BY toYYYYMM(toDateTime(id)) ORDER BY id;
+       CREATE TABLE copied (id UInt32, ${view ? "n UInt64" : "name Nullable(String), amount UInt32, version UInt32"}) ENGINE = MergeTree ORDER BY id${view && ";" + view}`,
+    );
+    yield* f.exec(["migrate", "apply"]);
+    for (const [version, name, zone] of [
+      [1, "'old'", "America/New_York"],
+      [2, "NULL", "UTC"],
+    ] as const) {
+      yield* reload(f.url, "visits", zone);
+      yield* f.command(
+        `INSERT INTO visits SELECT toUnixTimestamp('2025-01-01 01:00:00', 'UTC') + number, ${name}, ${version} * 10, ${version} FROM numbers(1000)`,
       );
-      yield* f.exec(["migrate", "apply"]);
-      // Both versions of a row, in two partitions.
-      for (const [version, zone] of [
-        [1, "America/New_York"],
-        [2, "UTC"],
-      ] as const) {
-        yield* reload(f.url, "visits", zone);
-        yield* f.command(
-          `INSERT INTO visits SELECT toUnixTimestamp('2025-01-01 01:00:00', 'UTC'), number, ${version} FROM numbers(1000)`,
-        );
-      }
-      const query = (final: boolean) =>
-        final
-          ? "SELECT k, id, v FROM visits FINAL WHERE k >= {from:UInt64} AND k < {to:UInt64}"
-          : "SELECT k, id, argMax(v, v) FROM visits WHERE k >= {from:UInt64} AND k < {to:UInt64} GROUP BY k, id";
+    }
+    yield* f.command("TRUNCATE TABLE copied");
+    const run = (url = f.url, failure?: RegExp, action = "run", more = "") =>
+      clickboxJson(
+        [
+          "backfill",
+          action,
+          "job",
+          "--ingestion-paused",
+          ...more.split(" ").filter(Boolean),
+          f.migrations,
+        ],
+        url,
+        failure,
+        f.cwd,
+      );
+    return { ...f, run };
+  });
+  it.effect("copies the newest versions with the query from the docs", () =>
+    Effect.gen(function* () {
+      const f = yield* versions();
+      const docs = yield* Effect.promise(() =>
+        readFile(new URL("../docs/backfills.md", import.meta.url), "utf8"),
+      );
+      const insert = /### Tables that need `FINAL`[^]*?```sql\n([^]*?)```/
+        .exec(docs)![1]!
+        .replace("latest_events", "copied")
+        .replace("FROM events", "FROM visits");
+      const query = insert.slice(insert.indexOf("SELECT"));
+      const write = (sql: string) => f.file("backfills/job/backfill.sql", sql);
       yield* f.fs.makeDirectory(f.dir + "/backfills/job", { recursive: true });
       yield* f.file(
         "backfills/job/backfill.json",
@@ -788,34 +832,68 @@ serverTests("Rows that ClickHouse skips", (it) => {
           batchSize: 5300000,
         }),
       );
-      const run = (final: boolean, failure?: RegExp) =>
-        Effect.gen(function* () {
-          yield* f.file(
-            "backfills/job/backfill.sql",
-            "INSERT INTO copied " + query(final),
-          );
-          yield* f.file(
-            "backfills/job/verify.sql",
-            `SELECT (SELECT count() FROM copied WHERE k >= {from:UInt64} AND k < {to:UInt64}) = (SELECT count() FROM (${query(final)})) AS ok`,
-          );
-          return yield* clickboxJson(
-            ["backfill", "run", "job", "--ingestion-paused", f.migrations],
-            f.url,
-            failure,
-            f.cwd,
-          );
-        });
-      yield* run(
-        true,
-        /Nothing was copied\. The query of this job uses FINAL\./,
+      yield* f.file(
+        "backfills/job/verify.sql",
+        `SELECT (SELECT count() FROM copied WHERE id >= {from:UInt64} AND id < {to:UInt64}) = (SELECT count() FROM (${query})) AS ok`,
       );
-      expect((yield* run(false)).state).toBe("verified");
+      yield* write(
+        "INSERT INTO copied SELECT * FROM visits FINAL WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+      );
+      yield* f.run(
+        f.url,
+        /Nothing was copied\. The query of this job uses FINAL\. A backfill can't use it/,
+      );
+      yield* write(insert);
+      expect((yield* f.run()).state).toBe("verified");
+      // Also the newest name, which is NULL.
       expect(
         yield* f.rows(
-          "SELECT toUInt32(count()) AS n, toUInt32(min(v)) AS v FROM copied",
+          "SELECT DISTINCT toUInt32(count() OVER ()) AS n, name, amount, version FROM copied",
         ),
-      ).toEqual([{ n: 1000, v: 2 }]);
+      ).toEqual([{ n: 1000, name: null, amount: 20, version: 2 }]);
     }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "stops if final is on for the connection",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* versions(
+          "CREATE MATERIALIZED VIEW mv TO copied AS SELECT id, count() AS n FROM visits GROUP BY id",
+        );
+        yield* f.exec(
+          "backfill create job --view mv --from 1735600000 --to 1735800000 --batch-size 100000".split(
+            " ",
+          ),
+        );
+        const user = yield* role(f.url, [
+          `SELECT, INSERT ON ${f.database}.*`,
+          `SELECT ON ${f.journal}`,
+          `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        yield* f.command(`ALTER USER ${user.name} SETTINGS final = 1`);
+        const off = new URL(user.url);
+        off.search = "?clickhouse_setting_final=0";
+        const final =
+          /The setting final is on .* add clickhouse_setting_final=0 to CLICKBOX_URL/;
+        yield* f.run(
+          user.url,
+          new RegExp("Nothing was copied\\. " + final.source),
+        );
+        yield* f.run(off.href, undefined, "run", "--batches 1");
+        yield* f.run(
+          user.url,
+          new RegExp("copied already has rows of this job.*" + final.source),
+          "resume",
+        );
+        expect((yield* f.run(off.href, undefined, "resume")).state).toBe(
+          "verified",
+        );
+        expect(
+          yield* f.rows("SELECT toUInt32(sum(n)) AS n FROM copied"),
+        ).toEqual([{ n: 2000 }]);
+      }),
   );
 
   it.effect("says where to look if it cannot tell the cause", () =>

@@ -20,7 +20,7 @@ import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
 import { params, type Checked } from "./ranges.ts";
-import { checkFindsAll, rowsOf } from "./visible.ts";
+import { checkFinal, checkFindsAll, rowsOf } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
@@ -286,6 +286,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
+  yield* checkFinal(
+    name,
+    rowsOf(job),
+    action === "reverify" ? action : unwritten ? "start" : "resume",
+  );
   // A job whose filter is unclear must not copy more batches either.
   const next = action === "reverify" ? action : "resume";
   if (unwritten || job.unclear)

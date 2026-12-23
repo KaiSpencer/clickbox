@@ -730,6 +730,11 @@ serverTests("Rebuild", (it) => {
         for (const setting of [
           "use_query_condition_cache",
           "optimize_use_projections",
+          // No effect yet: a rebuild accepts only plain MergeTree tables.
+          "final",
+          "ignore_cold_parts_seconds",
+          "parallel_replicas_count",
+          "optimize_using_constraints",
         ])
           expect(params.get(setting)).toBe("0");
       expect(yield* p.count("events_new")).toBe(1000);

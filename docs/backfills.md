@@ -309,7 +309,7 @@ For this comparison, Clickbox must be sure that only the range decides which row
 | A name in `WITH`, or of a table | `WITH 5 AS id` or `FROM events AS id` | Use another name |
 | An alias from a parameter | `SELECT user_id AS {name:Identifier}` | Write the name |
 | `DISTINCT` | `SELECT DISTINCT toDate(ts)` | `GROUP BY toDate(ts)`. `count(DISTINCT x)` is fine. |
-| `FINAL` | `SELECT id, name FROM events FINAL` | `SELECT id, argMax(name, version) … GROUP BY id`, with the sorting key and the version column of the table |
+| `FINAL` | `SELECT id, name FROM events FINAL` | See [tables that need `FINAL`](#tables-that-need-final) |
 | A window function | `count() OVER (PARTITION BY toDate(ts))` | Calculate it when you query the destination |
 | A second filter, also in a subquery: `PREWHERE`, `HAVING`, `QUALIFY`, `SAMPLE`, `LIMIT` or `JOIN` | `PREWHERE paid = 1` | Copy the rows that you need into another table, and use that as the source. Or filter when you query the destination. |
 | A `WHERE` in a subquery | `id IN (SELECT id FROM users WHERE …)` | The same |
@@ -323,6 +323,30 @@ For this comparison, Clickbox must be sure that only the range decides which row
 The table in `FROM` must be the source alone. A join or `ARRAY JOIN` next to it is refused in every job.
 
 If SQL reads the name of the range column as a value, such as `null` or `true`, put it in backticks. Otherwise the job is refused.
+
+### Tables that need `FINAL`
+
+A backfill can't use `FINAL`. If the source is a `ReplacingMergeTree`, this query copies only the newest version of each row:
+
+```sql
+INSERT INTO latest_events (id, name, amount, version)
+SELECT id, untuple(argMax(tuple(name, amount, version), version))
+FROM events
+WHERE id >= {from:UInt64} AND id < {to:UInt64}
+GROUP BY id
+```
+
+**It is only right if all of this is true:**
+
+- The engine is `ReplacingMergeTree(version)`, with a version column and without an `is_deleted` column.
+- The sorting key of the source has only plain columns, and `GROUP BY` lists all of them.
+- The range column of the job is one of them. Otherwise an old version of a row can be in the range although the newest one is not.
+- All other columns that you copy are in the one `tuple`. A separate `argMax(name, version)` skips `NULL` and brings back an older name.
+- No two rows with the same key have the same highest version. `FINAL` takes the row that was inserted last, but this query can take the other one.
+
+**Otherwise Clickbox can't do this backfill.** That includes every other engine that needs `FINAL`, such as `CollapsingMergeTree`.
+
+**If the setting `final` is on** for your ClickHouse user or in `CLICKBOX_URL`, jobs stop as well, also those from `backfill create`. A backfill reads every stored row, as a live view does. If that is what you want, add `clickhouse_setting_final=0` to `CLICKBOX_URL`.
 
 ### What the check costs
 
@@ -348,7 +372,7 @@ Also check a job in these rarer cases (all versions up to 0.8.0):
 - **The default of its range column changed** before the job ran, and that column was added to a table that already had rows. ClickHouse 26.8 and later can then remember an old answer for the filter of the job.
 - **The source had an index or a projection whose cleanup was stopped,** and a new one with the same name was added.
 - **You wrote the job yourself, and it groups by an expression such as `toDate(ts)`.** After a new time zone, a projection or the sorting key can then give rows an old day.
-- **You wrote the job yourself, and it uses `FINAL`, `DISTINCT` or a window function.** After a new time zone, the destination can have rows twice or wrong values. The query below doesn't show this. [Fill a new destination](#fill-a-new-destination) with a query from [the table above](#queries-that-clickbox-cant-check), and compare the two tables.
+- **You wrote the job yourself, and it uses `FINAL`, `DISTINCT` or a window function.** After a new time zone, the destination can have rows twice or wrong values. The query below doesn't show this. [Fill a new destination](#fill-a-new-destination) with a query that Clickbox accepts, and compare the two tables. See [the table above](#queries-that-clickbox-cant-check), and for `FINAL` [this section](#tables-that-need-final).
 
 Compare the destination with the source, and read both without a `WHERE`. For a view with `SELECT ts, count() AS n FROM events GROUP BY ts` and a job for January 2025, run this query with your own tables and range:
 
@@ -391,7 +415,9 @@ SETTINGS
   group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
   result_overflow_mode = 'throw', set_overflow_mode = 'throw',
   join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
-  distinct_overflow_mode = 'throw', select_sequential_consistency = 1
+  distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
+  final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
+  optimize_using_constraints = 0
 ```
 
 The settings make sure that a limit of your profile causes an error instead of a wrong answer.
@@ -424,7 +450,9 @@ If the rows of the source were stored under another time zone, a backfill can re
      group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
      result_overflow_mode = 'throw', set_overflow_mode = 'throw',
      join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
-     distinct_overflow_mode = 'throw', select_sequential_consistency = 1
+     distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
+     final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
+     optimize_using_constraints = 0
    ```
 
 4. Check the copy. Go on only if this returns `ok = 1`:
@@ -444,7 +472,9 @@ If the rows of the source were stored under another time zone, a backfill can re
      group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
      result_overflow_mode = 'throw', set_overflow_mode = 'throw',
      join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
-     distinct_overflow_mode = 'throw', select_sequential_consistency = 1
+     distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
+     final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
+     optimize_using_constraints = 0
    ```
 
 5. Copy the folder of the stopped job, such as `backfills/events_mv/`, to a new name. In its three files, replace the source with `events_copy`, and remove `checked` from `backfill.json`. If the stopped job has already copied rows, also use a [new destination](#fill-a-new-destination). Then run the new job.

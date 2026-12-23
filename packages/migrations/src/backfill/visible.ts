@@ -1,4 +1,5 @@
 import { Database } from "@clickbox/core";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { limitOf, stoppedBy } from "../attempt.ts";
@@ -6,6 +7,32 @@ import { fault } from "../changes.ts";
 import { consistent } from "../journal.ts";
 import type { Planned } from "./planner.ts";
 import { params, predicate } from "./ranges.ts";
+
+// Whether the user's own connection applies FINAL to every table. Jobs turn it
+// off, so they stop first: someone may rely on it.
+export const FinalIsOn = Context.Reference<boolean>("clickbox/FinalIsOn", {
+  defaultValue: () => false,
+});
+export const readFinal = Effect.gen(function* () {
+  const rows = yield* (yield* Database).rows(
+    "SELECT value FROM system.settings WHERE name = 'final'",
+  );
+  // Another answer than a plain 0 is no proof that it is off.
+  return !Schema.is(
+    Schema.Tuple([Schema.Struct({ value: Schema.Literal("0") })]),
+  )(rows);
+});
+export const checkFinal = Effect.fn("Backfill.checkFinal")(function* (
+  name: string,
+  { source, destination }: Rows,
+  next: Next,
+) {
+  if (next !== "reverify" && (yield* FinalIsOn))
+    return yield* fault(
+      name,
+      `${stateOf(destination, next)} The setting final is on for your ClickHouse user or in CLICKBOX_URL, so your queries read only the newest version of a row. A backfill reads every stored row of ${source}, as a live view does. If that is what you want, add clickhouse_setting_final=0 to CLICKBOX_URL. Otherwise see https://clickbox.dev/docs/backfills#tables-that-need-final.`,
+    );
+});
 
 type Next = "start" | "resume" | "reverify";
 const stateOf = (destination: string, next: Next) =>
@@ -36,14 +63,16 @@ const parts: Record<string, readonly string[]> = {
 // rows of one key or one day can lie in two partitions, and the result is wrong
 // without any skipped row. Settings turn that off, but every version can add
 // another one. GROUP BY has only one such setting, which is off for all jobs.
-const alone = (node: Record<string, unknown>) =>
+const refused = (node: Record<string, unknown>) =>
   node.final
-    ? "FINAL. After a time zone change, ClickHouse can then keep several versions of a row. Use argMax with GROUP BY instead"
+    ? "FINAL. A backfill can't use it: after a time zone change, ClickHouse can keep several versions of a row"
     : node.distinct
       ? "DISTINCT. After a time zone change, ClickHouse can then write rows twice. Use GROUP BY instead"
       : node.is_window_function
         ? "a window function. After a time zone change, ClickHouse can then calculate it from only some of the rows. Calculate it when you query the destination instead"
-        : undefined;
+        : "list_of_modes" in node || node.type === "SelectIntersectExceptQuery"
+          ? "UNION, INTERSECT or EXCEPT in a subquery. Copy the rows that you need into another table instead"
+          : undefined;
 /**
  * Why the rows of a job may not depend only on its range and on the column of
  * the source with this name, or nothing if they surely do. An alias, a REPLACE,
@@ -64,14 +93,11 @@ export const unclear = (ast: unknown, key: string): string | undefined => {
     const { type, name, alias } = node as Record<string, unknown>;
     const known = parts[String(type)];
     if ("where" in node) ranges++;
-    clause = alone(node as Record<string, unknown>);
+    clause = refused(node as Record<string, unknown>);
     return (
       !clause &&
       type !== "WithElement" &&
       type !== "ColumnsApplyTransformer" &&
-      // UNION, INTERSECT and EXCEPT, which can be DISTINCT.
-      type !== "SelectIntersectExceptQuery" &&
-      !("list_of_modes" in node) &&
       !("column_aliases" in node) &&
       !("parametrised_alias" in node) &&
       (!known ||

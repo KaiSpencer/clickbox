@@ -50,7 +50,13 @@ import {
   type Planned,
 } from "./backfill/planner.ts";
 import { openWrites, reduceBatches } from "./backfill/progress.ts";
-import { checkFindsAll, unclear } from "./backfill/visible.ts";
+import {
+  checkFinal,
+  checkFindsAll,
+  FinalIsOn,
+  readFinal,
+  unclear,
+} from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -802,6 +808,13 @@ const safeSettings: Record<string, string> = {
   distinct_overflow_mode: "throw",
   limit: "0",
   offset: "0",
+  // These also change which rows a plain SELECT returns: only the newest version,
+  // no new parts, one share for each replica, or none that break a constraint
+  // which was added after them.
+  final: "0",
+  ignore_cold_parts_seconds: "0",
+  parallel_replicas_count: "0",
+  optimize_using_constraints: "0",
   additional_table_filters: "{}",
   additional_result_filter: "",
   apply_deleted_mask: "1",
@@ -1070,6 +1083,15 @@ const runAction = Effect.fn("Backfill.action")(function* (
       `${column} >= {from:UInt64} AND ${column} < {to:UInt64}`,
     bounds: { from: String(from), to: String(to) },
   };
+  yield* checkFinal(
+    name,
+    rows,
+    action === "reverify"
+      ? action
+      : status.completed === 0
+        ? "start"
+        : "resume",
+  );
   // A job whose filter is unclear must not copy more batches either.
   const next = action === "reverify" ? action : "resume";
   if (status.completed === 0 || job.unclear)
@@ -1159,8 +1181,21 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   ...args: Parameters<typeof runAction>
 ) {
   const [, name, action] = args;
-  const db = ["run", "resume", "reverify"].includes(action)
-    ? yield* safely(name)
-    : yield* Database;
-  return yield* runAction(...args).pipe(Effect.provideService(Database, db));
+  if (!["run", "resume", "reverify"].includes(action))
+    return yield* runAction(...args);
+  const db = yield* Database;
+  const safe = yield* safely(name);
+  // The user's own value, read with all other safe settings, or the query cache
+  // or a limit could spoil the answer. If the server lets Clickbox change none,
+  // the connection is the user's own, and safely has seen that final is off.
+  const { final: _, ...others } = safeSettings;
+  const final =
+    safe !== db &&
+    (yield* readFinal.pipe(
+      Effect.provideService(Database, db.withSettings?.(others) ?? db),
+    ));
+  return yield* runAction(...args).pipe(
+    Effect.provideService(Database, safe),
+    Effect.provideService(FinalIsOn, final),
+  );
 });

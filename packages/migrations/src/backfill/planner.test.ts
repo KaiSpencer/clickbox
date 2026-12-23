@@ -228,15 +228,24 @@ it.effect("knows when the rows of a job surely depend only on its range", () =>
     const nested = (query: string) => `SELECT k, x IN (${query}) AS o FROM s`;
     for (const [query, message] of [
       ["SELECT DISTINCT k FROM s", /uses DISTINCT\..* Use GROUP BY instead\.$/],
-      ["SELECT k FROM s FINAL", /uses FINAL\..* Use argMax with GROUP BY /],
+      ["SELECT k FROM s FINAL", /uses FINAL\. A backfill can't use it/],
       ["SELECT count() OVER (PARTITION BY k) FROM s", /uses a window function/],
       ["SELECT 1 + row_number() OVER () FROM s", /uses a window function/],
       [nested("SELECT DISTINCT x FROM s"), /uses DISTINCT/],
       [nested("SELECT x FROM s FINAL"), /uses FINAL/],
       [nested("SELECT count() OVER () FROM s"), /uses a window function/],
-      [nested("SELECT x FROM s UNION DISTINCT SELECT x FROM s"), /else/],
-      [nested("SELECT x FROM s UNION ALL SELECT x FROM s"), /else/],
-      [nested("SELECT x FROM s EXCEPT DISTINCT SELECT x FROM s"), /else/],
+      [
+        nested("SELECT x FROM s UNION DISTINCT SELECT x FROM s"),
+        /uses UNION, INTERSECT or EXCEPT in /,
+      ],
+      [
+        nested("SELECT x FROM s UNION ALL SELECT x FROM s"),
+        /uses UNION, INTERSECT or EXCEPT in /,
+      ],
+      [
+        nested("SELECT x FROM s EXCEPT DISTINCT SELECT x FROM s"),
+        /uses UNION, INTERSECT or EXCEPT in /,
+      ],
     ] as const)
       expect(
         unclear(yield* parseSql(`INSERT INTO d ${query} ${filter}`), "k"),
