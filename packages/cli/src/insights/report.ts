@@ -1,4 +1,5 @@
 import type { History } from "./history.ts";
+import type { Benchmark, Suggestion } from "./suggest.ts";
 import {
   type Cost,
   type Log,
@@ -99,13 +100,15 @@ export type Insights = {
   /** Files of this project that the log has no runs for. */
   unused: string[];
   notes: string[];
+  /** Only with --suggest. */
+  suggestion?: Suggestion;
 };
 
 const minRuns = 20;
 const number = (value: number) => value.toLocaleString("en-US");
 const plural = (n: number, one: string, many = one + "s") =>
   number(n) + " " + (n === 1 ? one : many);
-const percent = (part: number, whole: number) => {
+export const percent = (part: number, whole: number) => {
   // Rounded first, because 0.29 * 100 is just under 29.
   const value = whole ? (part / whole) * 100 : 0;
   return value > 0 && value < 1
@@ -601,6 +604,10 @@ const name = (q: Query) => {
   );
 };
 
+export const mostLines = 9999;
+const more = (omitted: number, shown: number) =>
+  plural(omitted, "more query", "more queries") +
+  (shown < mostLines ? ". Use --limit to see more." : ".");
 const shownTables = 3;
 /** Those of this database without its name. */
 function tableNames(tables: string[], database: string) {
@@ -697,9 +704,7 @@ export function text(
       ),
     );
     if (untagged.omitted)
-      lines.push(
-        `${plural(untagged.omitted, "more query", "more queries")}. Use --limit to see more.`,
-      );
+      lines.push(more(untagged.omitted, untagged.queries.length));
     lines.push(
       "",
       `Untagged: ${plural(untagged.runs, "query", "queries")}, ${percent(untagged.totalMs, tagged + untagged.totalMs)} of the query time in this database.`,
@@ -749,10 +754,7 @@ export function text(
         ]),
       ]),
     );
-    if (omitted)
-      lines.push(
-        `${plural(omitted, "more query", "more queries")}. Use --limit to see more.`,
-      );
+    if (omitted) lines.push(more(omitted, queries.length));
     lines.push("");
     if (untagged)
       lines.push(
@@ -768,4 +770,63 @@ export function text(
     );
   if (lines.at(-1)) lines.push("");
   return [...lines, insights.notes.join("\n\n")].join("\n");
+}
+
+/** For JSON, which has no bigint and leaves out what a Map holds. */
+export const parameter = (_: string, value: unknown) =>
+  typeof value === "bigint"
+    ? String(value)
+    : value instanceof Map
+      ? [...value]
+      : value;
+/** Values of a benchmark come from the project, and are shown as they are. */
+const parameters = (values: Record<string, unknown>) =>
+  Object.entries(values)
+    .map(
+      ([name, value]) =>
+        name +
+        " = " +
+        // Without a value, such as undefined, this is not a string.
+        String(JSON.stringify(value, parameter)).replace(/\p{C}/gu, "?"),
+    )
+    .join(", ");
+export function suggestion({ message, trial }: Suggestion) {
+  if (!trial) return "Suggestion: " + message;
+  const arrow = (
+    { before, after }: { before: number; after: number },
+    show: (value: number) => string,
+  ) => show(before) + " → " + show(after);
+  const line = (b: Benchmark) => [
+    b.name.replace(/\p{C}/gu, "?") + (b.own ? "" : " (another query)"),
+    parameters(b.params),
+    b.granules
+      ? arrow({ before: b.granules.total, after: b.granules.selected }, number)
+      : "index not used",
+    arrow(b.rows, number),
+    arrow(b.ms, duration),
+    [...b.worse, ...(b.changed ? ["returns different rows"] : [])].join(", "),
+  ];
+  const worse = trial.benchmarks.some((b) => b.worse.length || b.changed);
+  const { samples, inserts, storage, version } = trial;
+  return [
+    "Suggestion: " + message,
+    [
+      "Trial, without → with the index:",
+      ...table(
+        [
+          ["Benchmark", "Values", "Granules", "Rows read", "Time", "Worse"],
+          ...trial.benchmarks.map(line),
+        ].map((cells) => (worse ? cells : cells.slice(0, -1))),
+        2,
+      ),
+      (inserts
+        ? `Inserts: ${arrow(inserts, (n) => rows(Math.round(n)))} rows a second. `
+        : "") + `Storage: ${arrow(storage, bytes)}.`,
+    ].join("\n"),
+    `This is the result on your sample data and values, on ClickHouse ${version}: ${samples
+      .map((s) => `${s.file} (${number(s.rows)} rows)`)
+      .join(
+        ", ",
+      )}. On the server it can be better or worse, because an index depends on how the values are spread over the table and on which value a query asks for. For other values, a key or an index that the table has can already do the work.`,
+  ].join("\n\n");
 }

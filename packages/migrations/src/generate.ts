@@ -206,6 +206,8 @@ export const approval = (id: string, steps: MigrationSteps, target: string) =>
 export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   root: string,
   history: MigrationSteps,
+  // The cache is a file in the project.
+  useCache = true,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "schema");
@@ -213,8 +215,8 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
   const desired = yield* definitions(dir);
   const delta = differences(
-    yield* reconstructChecked(history, root),
-    yield* reconstruct(desired, root),
+    yield* reconstructChecked(history, root, useCache),
+    yield* reconstruct(desired, useCache ? root : undefined, root),
   );
   if (delta.length)
     return yield* fault(

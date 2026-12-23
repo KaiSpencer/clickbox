@@ -108,6 +108,56 @@ LIMIT 1
 
 If you used `--cluster`, the query may have run on another server. Read `clusterAllReplicas('default', system.query_log)` instead, with your cluster's name.
 
+## Try an index for a query
+
+`--suggest` looks for a [skip index](https://clickhouse.com/docs/optimize/skipping-indexes) that would let one file read less:
+
+```sh
+npx clickbox insights queries/user.sql --suggest
+```
+
+```text
+Suggestion: An index on users.email made this query read fewer rows on your sample data.
+
+To add it, put this line in the columns of users in schema/. Then run `npx clickbox migrate generate users_email_index migrations`.
+  INDEX email_bloom email TYPE bloom_filter GRANULARITY 1
+
+Trial, without → with the index:
+Benchmark               Values                              Granules           Rows read          Time
+User                    email = "u123@example.com"           120 → 4  1,000,000 → 36,160  14 ms → 2 ms
+Recent (another query)  from = "2026-01-05 00:00:00"  index not used   800,000 → 800,000   3 ms → 3 ms
+Inserts: 6.1M → 5.4M rows a second. Storage: 28.4 MiB → 29.3 MiB.
+```
+
+Clickbox answers in three steps, and stops as soon as it can tell that an index would not help, or that it cannot judge the query:
+
+1. **The log** has to show at least 20 runs of the file's current version, which read at least half of the table on average.
+2. **The query** has to read one `MergeTree` table and compare a column with a value: with `=`, `IN` or `has()`, or with a range such as `>=`.
+3. **A trial** runs your [benchmarks](benchmarks.md) with and without the index, in a temporary ClickHouse server on your machine. Both sides have the keys, partitions and indexes that your table has already. Clickbox suggests the index only if the query plan shows that it skipped data on top of those, the query returned the same rows, it read clearly fewer rows (the [threshold](benchmarks.md) of `clickbox bench`, 25% by default), and its median time did not go up. It tries up to three indexes, one at a time.
+
+You need Docker, a benchmark that runs the file and compares its results, and sample data with at least ten granules for the table, which is 81,920 rows unless you set `index_granularity`. The account needs one more grant, `SHOW COLUMNS`. With it, the account sees the definitions and sizes of all tables in the database, but not their rows. A definition can hold comments and default values, so check that they are not private:
+
+```sql
+GRANT SHOW COLUMNS ON app.* TO insights;
+```
+
+> [!WARNING]
+> `--suggest` runs your benchmark files, which are code, so only use it in projects you trust. They do not get `CLICKBOX_URL`.
+
+Clickbox changes nothing. It does not add the index to the server, write a migration, or run your query on the server.
+
+**Add the index with a migration.** An index that you add on the server by hand is [drift](drift.md). With a `schema/` directory, add the line to the table and run `migrate generate`. The directory has to match your migrations first, so that the new one holds only the index. Without one, Clickbox prints the statement for a new migration.
+
+**Stored rows.** A new index covers only rows that are inserted or merged later. Clickbox does not accept `MATERIALIZE INDEX` [in a migration](migration-reference.md#indexes), because it reads the whole table. You can run it yourself once the migration is applied. It does not change the table's definition, so it causes no drift.
+
+Keep these limits in mind:
+
+- **Your sample data decides the result.** An index depends on how the values are spread over the sorting key, and on which value the benchmark asks for. The output names the sample files and the values. On the server, the same index can do better or worse. For other values, a key or an index that the table has can already do the work, so give your benchmark typical ones.
+- **Half of the table** is a threshold that Clickbox chose, not one from ClickHouse, and a table with fewer than ten granules (81,920 rows, unless you set `index_granularity`) never gets a suggestion.
+- The size of the table is from today and the runs are from the whole period. For a table that grows fast, the share comes out too low.
+- If the keys, indexes, projections, `index_granularity`, columns or column types of the table on the server differ from your project, Clickbox does not try anything.
+- Other queries, inserts and storage can get worse, and a query whose result depends on the order of the rows can return different ones. The trial shows this for all your benchmarks, not only those of this file. Insert speed varies between runs, so treat small differences with care.
+
 ## Read every server of a cluster
 
 Each server keeps its own query log. Without an option, the command reads the one that answers. With `--cluster` it adds up the logs of all of them, including every replica:
@@ -140,6 +190,7 @@ GRANT READ ON REMOTE TO insights;
 | `--limit <n>` | List this many queries. The default is 20. Has no effect when you name a file. |
 | `--cluster <name>` | Read the logs of [every server of a cluster](#read-every-server-of-a-cluster) |
 | `--untagged` | List the [queries that belong to no file](#see-what-is-behind-the-untagged-queries). Cannot be used with a file name. |
+| `--suggest` | [Try an index](#try-an-index-for-a-query) for the file you name. Runs your benchmarks and needs Docker. Cannot be used with `--cluster`. |
 | `-p`, `--project` | Use a specific `tsconfig.json` or the one in a directory |
 | `--json` | Print one [JSON document](cli.md#insights) to stdout |
 
@@ -194,10 +245,10 @@ Without Git, or outside a repository, only the current versions have a name. Eve
 
 One `SELECT` reads the log of each server, twice with `--untagged`, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before, and with `--cluster` up to two days more. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
 
-Small statements before or after it, which read only settings or check which columns the account can read, run without limits from the command.
+Small statements before or after it, which read only settings or the definition of a table, or check which columns the account can read, run without limits from the command.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
 ## Sharing the output
 
-The output has no SQL text, parameter values, account names or passwords. With `--untagged`, it also names tables, including those of other databases. It always names the server's address and host, the database, the cluster and its servers if you use `--cluster`, and your files. File names can come from your Git history, including deleted files. Check them before you paste the output into a ticket or post it publicly.
+The output has no SQL text or parameter values from the log, and no account names or passwords. With `--untagged`, it also names tables, including those of other databases. It always names the server's address and host, the database, the cluster and its servers if you use `--cluster`, and your files. File names can come from your Git history, including deleted files. With `--suggest`, it also has a statement for the index, the names of your benchmarks, their parameter values and the names of your sample files. Those values come from your benchmark files, not from the log, and can be private too. Check all of this before you paste the output into a ticket or post it publicly.

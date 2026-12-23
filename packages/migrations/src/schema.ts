@@ -393,8 +393,8 @@ export const reconstruct = Effect.fn("Schema.reconstructOnce")(function* (
 }, Effect.scoped);
 // The same, for a schema that is about to be used.
 export const reconstructChecked = Effect.fn("Schema.reconstructChecked")(
-  function* (steps: MigrationSteps, root: string) {
-    const replay = yield* openReplay(root);
+  function* (steps: MigrationSteps, root: string, useCache = true) {
+    const replay = yield* openReplay(root, useCache);
     return yield* replay.checked(steps);
   },
   Effect.scoped,
