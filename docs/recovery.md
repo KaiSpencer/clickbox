@@ -114,7 +114,7 @@ SELECT id, if(_part IN (
 ), a, d) FROM t;
 ```
 
-List every column of the table in the `INSERT`. Compare the number of rows and the values of every column in `t_new` with what you expect, because a merge can already have deleted some. Only then put the rows back. This does not run materialized views again:
+List every column of the table in the `INSERT`, except `ALIAS` columns, which store nothing. Compare the number of rows and the values of every column in `t_new` with what you expect, because a merge can already have deleted some. Only then put the rows back. This does not run materialized views again:
 
 ```sql
 TRUNCATE TABLE t;
@@ -127,7 +127,7 @@ Drop `t_new` when `t` is right.
 
 **The name is already in use again.** An older version of Clickbox, or a statement that you ran yourself, can have added the name before the files were gone.
 
-- An index: run a query that uses it with and without `SETTINGS use_skip_indexes = 0`. If the results differ, run `ALTER TABLE t CLEAR INDEX x`, wait until that mutation is done, and then run `ALTER TABLE t MATERIALIZE INDEX x`. `MATERIALIZE INDEX` alone keeps the old files.
+- An index: if its cleanup was stopped, or if you do not know, repair it. Run `ALTER TABLE t CLEAR INDEX x`, wait until that mutation is done, and then run `ALTER TABLE t MATERIALIZE INDEX x`. This reads the table but changes no rows. If a query gives another result with `SETTINGS use_skip_indexes = 0`, the index is wrong. The same result does not prove that it is right, because another value can still be missing. `MATERIALIZE INDEX` alone keeps the old files.
 - A column: rows from before the drop show the old values instead of the default. `ALTER TABLE t CLEAR COLUMN c` sets the column to its default in every row, so it also deletes the values that were written since then. If you need those, copy the rows to a new table instead.
 
 **What Clickbox cannot see.** After a server restart, or after `DETACH TABLE` and `ATTACH TABLE`, ClickHouse no longer reports the files of an index whose cleanup was stopped. Clickbox then adds an index with that name, and the index hides rows. If you stopped the cleanup of an index, run `OPTIMIZE TABLE t FINAL` before you use its name again. Clickbox still finds the files of a column. With replicated tables, it looks only at the replica that it is connected to.
