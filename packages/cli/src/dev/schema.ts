@@ -3,7 +3,11 @@ import { withFile } from "@clickbox/core/data-file";
 import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
-import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
+import {
+  inPlaceChanges,
+  migrationChanges,
+  nestedName,
+} from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
 import {
   checkOwnership,
@@ -248,7 +252,12 @@ const Column = Schema.Struct({
   name: Schema.String,
   type: Schema.String,
 });
-type Planned = { readonly table: string; readonly column?: string };
+type Planned = {
+  readonly table: string;
+  readonly column?: string;
+  /** Whether any column of that Nested name is in the way. */
+  readonly nested?: boolean;
+};
 /**
  * What the user changed in the database so that this plan could do something
  * else than planned. IF NOT EXISTS would silently take a column of theirs for
@@ -264,8 +273,14 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
       `SELECT table, name, type FROM system.columns WHERE database = '${database}'`,
     )
     .pipe(Effect.flatMap(decode(Column)));
-  const has = ({ table, column }: Planned) =>
-    found.find((c) => c.table === table && (!column || c.name === column));
+  const has = ({ table, column, nested }: Planned) =>
+    found.find(
+      ({ table: other, name }) =>
+        other === table &&
+        (!column ||
+          name === column ||
+          (nested && nestedName(name) === nestedName(column))),
+    );
   return [
     ...adds.flatMap((add) =>
       has(add)

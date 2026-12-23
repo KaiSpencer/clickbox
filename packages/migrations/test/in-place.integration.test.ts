@@ -37,6 +37,8 @@ it.live("applies what keeps every row", () =>
     // Only the text differs.
     expect(yield* plan([events()], ["-- a comment\n" + events()])).toEqual({
       safe: true,
+      adds: [],
+      modifies: [],
       statements: [],
       notes: [],
     });
@@ -49,6 +51,8 @@ it.live("a new view runs as written and says what it misses", () =>
       yield* plan([events(), totals], [events(), totals, counts()]),
     ).toEqual({
       safe: true,
+      adds: [{ table: "counts" }],
+      modifies: [],
       statements: [counts()],
       notes: ["counts: only rows inserted from now on reach it."],
     });
@@ -56,10 +60,12 @@ it.live("a new view runs as written and says what it misses", () =>
     const scheduled = counts(undefined, "REFRESH EVERY 1 DAY APPEND");
     expect(
       yield* plan([events(), totals], [events(), totals, scheduled]),
-    ).toEqual({ safe: true, statements: [scheduled], notes: [] });
+    ).toMatchObject({ safe: true, statements: [scheduled], notes: [] });
     // The table is new too, so the refresh has no rows to delete.
     const replacing = counts(undefined, "REFRESH EVERY 1 DAY");
-    expect(yield* plan([events()], [events(), totals, replacing])).toEqual({
+    expect(
+      yield* plan([events()], [events(), totals, replacing]),
+    ).toMatchObject({
       safe: true,
       statements: [expect.stringContaining("CREATE TABLE totals"), replacing],
       notes: [],

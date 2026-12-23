@@ -77,15 +77,27 @@ function reasons(
   return [...losses, ...dropped, ...others];
 }
 
-/** Tables, views and columns that the planned statements create. */
-const additions = (from: Snapshot, to: Snapshot) =>
+/** `x` for the columns `x.a` and `x.b` of `x Nested(a …, b …)`. */
+export const nestedName = (column: string) => column.split(".")[0]!;
+
+/**
+ * Tables, views and columns that the planned statements create. A column of a
+ * Nested one that is new has `nested`, because ClickHouse compares that name.
+ */
+const additions = (
+  from: Snapshot,
+  to: Snapshot,
+): { table: string; column?: string; nested?: boolean }[] =>
   to.flatMap(({ name, engine, columns }) => {
     const old = from.find((table) => table.name === name);
     if (!old) return [{ table: name }];
     if (engine === "MaterializedView") return [];
     const known = new Set(old.columns.map(([column]) => column));
+    const parents = new Set([...known].map(nestedName));
     return columns.flatMap(([column]) =>
-      known.has(column) ? [] : [{ table: name, column }],
+      known.has(column)
+        ? []
+        : [{ table: name, column, nested: !parents.has(nestedName(column)) }],
     );
   });
 
@@ -237,16 +249,17 @@ const firstLine = (sql: string) => sql.trim().split("\n")[0]!;
  * case of a keyword.
  */
 const signature = (sql: string) =>
-  upperKeywords(sql).pipe(
-    Effect.flatMap(editorTokens),
-    Effect.map((tokens) => {
-      // The parser marks no keywords in the rows of an INSERT.
-      const texts = tokens.map(({ text }) =>
-        /^(null|true|false)$/i.test(text) ? text.toUpperCase() : text,
-      );
-      if (texts.at(-1) === ";") texts.pop();
-      return JSON.stringify(texts);
-    }),
+  Effect.gen(function* () {
+    const { sql: upper, rows } = yield* upperKeywords(sql);
+    // The parser marks no keywords in rows. Elsewhere these can be names.
+    const texts = (yield* editorTokens(upper)).map(({ text, begin }) =>
+      begin >= rows && /^(null|true|false)$/i.test(text)
+        ? text.toUpperCase()
+        : text,
+    );
+    if (texts.at(-1) === ";") texts.pop();
+    return JSON.stringify(texts);
+  }).pipe(
     Effect.mapError(
       () => new InvalidMigration({ path: firstLine(sql), reason: "Not SQL." }),
     ),

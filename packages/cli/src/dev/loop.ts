@@ -135,6 +135,8 @@ export const report = Effect.fn("Dev.report")(function* (
 ) {
   if ("reasons" in outcome) {
     yield* list(outcome.reasons);
+    if (outcome.reasons.length && wanted.source === "migrations")
+      yield* say(onlyLocal);
     return yield* say(
       (outcome.is === "reset" ? "Deleted all local rows · " : "") +
         "Created " +

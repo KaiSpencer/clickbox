@@ -14,6 +14,7 @@ import {
   connected,
   desired,
 } from "../../packages/cli/src/dev/schema.ts";
+import { report } from "../../packages/cli/src/dev/loop.ts";
 import { devServer } from "./dev-server.ts";
 
 const events =
@@ -210,6 +211,7 @@ it.live(
       const more = totals.replace("totals", "more");
       const append = (empty: string) =>
         `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`;
+      const cases = events.replace("a String", "true UInt8, TRUE UInt8");
       const deduplicated = " SETTINGS non_replicated_deduplication_window = 10";
       const direct = "INSERT INTO v (id) VALUES (7)";
       const standard = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
@@ -356,6 +358,11 @@ it.live(
           "view that ran at once and was created again",
           [events, totals, append(""), "DROP VIEW r", append("EMPTY ")],
           [events, totals, append("EMPTY "), "DROP VIEW r", append("EMPTY ")],
+        ],
+        [
+          "insert into a column whose name differs in case",
+          [cases, "INSERT INTO events (id, true) VALUES (1, 2)"],
+          [cases, "INSERT INTO events (id, TRUE) VALUES (1, 2)"],
         ],
         ["setting added to a table", [events], [events + deduplicated]],
         ["setting removed from a table", [events + deduplicated], [events]],
@@ -762,6 +769,75 @@ it.live(
       ).toMatchObject({ is: "altered" });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
+);
+
+it.live(
+  "a column of the user also blocks a Nested one of that name",
+  () =>
+    Effect.gen(function* () {
+      const nested = "ALTER TABLE events ADD COLUMN IF NOT EXISTS";
+      for (const [before, there, fresh, is] of [
+        [events, "x.a", nested + " x UInt8", "risky"],
+        [events, "x", nested + " `x.a` Array(UInt8)", "risky"],
+        [events, "x.b", nested + " `x.a` Array(UInt8)", "risky"],
+        [events, "xx.a", nested + " x UInt8", "altered"],
+        // The definitions made the other one.
+        [
+          events.replace("a String", "`x.b` Array(UInt8)"),
+          "x.b",
+          nested + " `x.a` Array(UInt8)",
+          "altered",
+        ],
+      ] as const) {
+        const { server, columns } = yield* devServer(
+          "/project",
+          steps(before),
+          (_, answer) => answer(),
+        );
+        columns.push({ table: "events", name: there, type: "Array(UInt8)" });
+        const outcome = yield* apply(
+          server,
+          {
+            statements: steps(before, fresh),
+            notes: [],
+            tables: [],
+            source: "migrations",
+          },
+          "keep",
+          () => true,
+        ).pipe(connected(server));
+        expect(outcome, there + ": " + fresh).toMatchObject({ is });
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live("a reset for a migration says that it is only about local rows", () =>
+  Effect.gen(function* () {
+    const said: string[] = [];
+    const { error } = console;
+    yield* Effect.acquireRelease(
+      Effect.sync(() => {
+        console.error = (line: string) => void said.push(line);
+      }),
+      () => Effect.sync(() => void (console.error = error)),
+    );
+    const says = Effect.fn(function* (
+      source: "schema" | "migrations",
+      ...reasons: string[]
+    ) {
+      said.length = 0;
+      yield* report(
+        { is: "reset", reasons, seeded: [] },
+        { statements: [], notes: [], tables: [], source },
+      );
+      return said.join("\n").includes("clickbox migrate plan");
+    });
+    expect(yield* says("migrations", "events: rows can change")).toBe(true);
+    expect(yield* says("schema", "events: rows can change")).toBe(false);
+    // The user asked for this one.
+    expect(yield* says("migrations")).toBe(false);
+  }).pipe(Effect.scoped),
 );
 
 it.live(
