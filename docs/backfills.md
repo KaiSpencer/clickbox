@@ -252,6 +252,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | A batch is slow although the source has a projection for its query | Jobs don't use projections, because one can hold days from before the time zone changed. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |
+| A limit or a lost connection stopped the read that checks that ClickHouse finds every row | Raise the limit that the error names, then `resume`. Nothing wrong was found. See [If the time zone changed](#if-the-time-zone-changed). |
 | ClickHouse skips rows that were stored under another time zone | See [If the time zone changed](#if-the-time-zone-changed). |
 | The time zone of the column changed during the job | See [Days of a `DateTime`](#days-of-a-datetime). |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
@@ -317,7 +318,14 @@ ClickHouse stores the results of expressions in a partition key, a sorting key o
 
 A backfill and its check would then miss the same rows. So `run`, `resume` and `reverify` count the rows of the job with and without the filter, before the first batch and before the final check. If the counts differ, the job stops. Copy the source into a new table, empty the destination if it has rows, and create a new job under another name.
 
-Each count reads the range column of the whole table, which can take a while for a very large table. If a limit such as `max_rows_to_read` stops it, the job stops too.
+Every job does this, also one that was already running when you upgraded the CLI. So each job reads its range column of the whole table twice, which can take a while for a very large table.
+
+A limit such as `max_rows_to_read` or `max_execution_time` can stop this read, and then the job stops too. That does not mean that rows are missing. The job only can't be `verified` without the comparison.
+
+1. Raise the limit that the error names, in the settings profile or for your ClickHouse user. If the server lets you change it, you can also add it to `CLICKBOX_URL` for this command, for example `?clickhouse_setting_max_rows_to_read=0` for no limit.
+2. If nothing was copied yet, run the same command again. Otherwise `resume`. Finished batches are not copied twice.
+
+If the connection was lost or timed out during the comparison, only the second step is needed. The comparison writes nothing, so no batch becomes uncertain.
 
 ### Check a job from version 0.8.0 or earlier
 

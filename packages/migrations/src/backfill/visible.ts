@@ -1,7 +1,7 @@
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { stoppedBy } from "../attempt.ts";
+import { limitOf, stoppedBy } from "../attempt.ts";
 import { fault } from "../changes.ts";
 import { consistent } from "../journal.ts";
 import type { Planned } from "./planner.ts";
@@ -53,6 +53,32 @@ export const rowsOf = ({
   };
 };
 
+// Why the comparison has no result. It only reads, so it can always run again,
+// and a missing result says nothing about the rows.
+const unfinished = (
+  error: Parameters<typeof limitOf>[0],
+  next: "start" | "resume" | "reverify",
+) => {
+  const limit = limitOf(error);
+  const why = limit
+    ? `${stoppedBy(error)} It found nothing wrong, but it did not finish. Raise the limit in the settings profile, for your ClickHouse user` +
+      (limit.setting
+        ? ` or in the connection URL with clickhouse_setting_${limit.setting}.`
+        : ".")
+    : error.reason
+      ? ` ClickHouse answered with ${error.reason}. Fix that first.`
+      : " No answer came back, because the connection was lost or timed out. It was only a read, so it can run again.";
+  return (
+    why +
+    {
+      start: " Then run the same command again.",
+      resume:
+        " Then resume. The job continues where it stopped and copies no batch twice.",
+      reverify: " Then reverify. That copies nothing.",
+    }[next]
+  );
+};
+
 // A partition key, a sorting key or an index with toDate(ts) keeps the day from
 // when a row was written. If the time zone changed since, ClickHouse skips rows
 // by the old day, in a batch and in its check, also for a filter on ts itself.
@@ -62,9 +88,11 @@ export const rowsOf = ({
 export const checkVisible = Effect.fn("Backfill.checkVisible")(function* (
   name: string,
   { source, destination, column, key, where, bounds }: Rows,
-  copied: boolean,
+  // How the job continues if this stops it. Before "start", nothing is copied.
+  next: "start" | "resume" | "reverify",
 ) {
   const db = yield* Database;
+  const copied = next !== "start";
   const state = copied ? alreadyCopied(destination) : "Nothing was copied.";
   const same = db
     .rows(
@@ -78,7 +106,7 @@ export const checkVisible = Effect.fn("Backfill.checkVisible")(function* (
         fault(
           name,
           `${state} Could not read ${source}.${column} to check that ClickHouse finds every row of the range.` +
-            stoppedBy(error),
+            unfinished(error, next),
         ),
       ),
       Effect.map(([row]) =>

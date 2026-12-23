@@ -25,7 +25,12 @@ const counted = Effect.fn(function* (options: {
   const created = yield* f.exec(
     `backfill create job --view visits_mv ${options.create}`.split(" "),
   );
-  const job = (action: string, url = f.url, failure?: RegExp, more = "") =>
+  const job = (
+    action: string,
+    url = f.url,
+    failure?: RegExp | readonly RegExp[],
+    more = "",
+  ) =>
     clickboxJson(
       [
         "backfill",
@@ -204,14 +209,146 @@ serverTests("Rows that ClickHouse skips", (it) => {
 
   it.effect("finds skipped rows when it verifies a finished job again", () =>
     Effect.gen(function* () {
-      const { job, released, addMigration, exec } = yield* moved(
+      const { job, released, addMigration, exec, url } = yield* moved(
         "PARTITION BY toYYYYMM(ts) ORDER BY id",
       );
       expect((yield* job("run", released)).state).toBe("verified");
       yield* addMigration("note", "ALTER TABLE visits ADD COLUMN note UInt8");
       yield* exec(["migrate", "apply"]);
+      const lost = yield* proxy(url, {
+        rules: [{ match: comparing, fault: "close" }],
+      });
+      yield* job("reverify", lost.url, /It was only a read.*Then reverify\./);
       yield* job("reverify", undefined, skips);
     }),
+  );
+
+  // The first format of a job, and the second.
+  const formats = [
+    ["UInt32", "--from 1735689600 --to 1738281600 --batch-size 1296000"],
+    ["DateTime", january],
+  ] as const;
+  const copies =
+    /visit_counts already has rows of this job, but they are not verified\. Could not read visits\.ts /;
+  const resumes =
+    /Then resume\. The job continues where it stopped and copies no batch twice\./;
+  const nothing = /Nothing was copied\. Could not read visits\.ts /;
+  const fresh = Effect.fn(function* (
+    type: string,
+    create: string,
+    rows: number,
+  ) {
+    const f = yield* counted({
+      type,
+      storage: "PARTITION BY intDiv(toUInt32(ts), 1296000) ORDER BY ts",
+      create,
+    });
+    for (const insert of visits)
+      yield* f.command(insert.replace("numbers(1000)", `numbers(${rows})`));
+    // Other rows, which only a read of the whole table meets.
+    yield* f.command(
+      `INSERT INTO visits SELECT toDateTime('2025-06-01 00:00:00', 'UTC'), number FROM numbers(${rows * 4})`,
+    );
+    yield* f.command("TRUNCATE TABLE visit_counts");
+    // Every insert of a batch, and whether anything counts as uncertain.
+    const state = Effect.gen(function* () {
+      const { completed, total, state } = yield* clickboxJson(
+        ["backfill", "status", "job", f.migrations],
+        f.url,
+        undefined,
+        f.cwd,
+      );
+      return { completed, total, state, copied: yield* f.copied };
+    });
+    return { ...f, state };
+  });
+
+  it.effect.each(formats)(
+    "continues a job by %s after the comparison got no answer",
+    ([type, create]) =>
+      Effect.gen(function* () {
+        const { job, url, state } = yield* fresh(type, create, 1000);
+        const lost = /It was only a read, so it can run again\./;
+        const faults = [
+          { fault: "close", query: "" },
+          // The CLI gives up while ClickHouse still works.
+          {
+            fault: { holdRequest: () => new Promise<never>(() => {}) },
+            query: "?request_timeout=3000",
+          },
+        ] as const;
+        const broken = yield* Effect.forEach(faults, ({ fault, query }) =>
+          Effect.map(
+            proxy(url, { rules: [{ match: comparing, fault }] }),
+            (server) => {
+              const target = new URL(server.url);
+              target.search = query;
+              return target.href;
+            },
+          ),
+        );
+        for (const server of broken)
+          yield* job("run", server, [
+            nothing,
+            lost,
+            /Then run the same command again\./,
+          ]);
+        expect(yield* state).toMatchObject({ completed: 0, copied: 0 });
+        yield* job("run", undefined, undefined, "--batches 1");
+        expect(yield* state).toMatchObject({ completed: 1, copied: 1000 });
+        for (const server of broken) {
+          yield* job("resume", server, [copies, lost, resumes]);
+          expect(yield* state).toEqual({
+            completed: 2,
+            total: 2,
+            state: "paused",
+            copied: 2000,
+          });
+        }
+        expect((yield* job("resume")).state).toBe("verified");
+        expect(yield* state).toMatchObject({ state: "verified", copied: 2000 });
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "names the limit that stopped the comparison and continues once it is raised",
+    () =>
+      Effect.forEach(
+        formats,
+        ([type, create]) =>
+          Effect.gen(function* () {
+            const f = yield* fresh(type, create, 200_000);
+            const user = yield* role(f.url, [
+              `SELECT, INSERT ON ${f.database}.*`,
+              `SELECT ON ${f.journal}`,
+              `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
+              "CREATE DATABASE ON clickbox.*",
+            ]);
+            // Enough for a batch and its check, but not for the whole table.
+            yield* f.command(
+              `ALTER USER ${user.name} SETTINGS max_rows_to_read = 900000`,
+            );
+            const raised = new URL(user.url);
+            raised.search = "?clickhouse_setting_max_rows_to_read=0";
+            const limit =
+              /TOO_MANY_ROWS, because of the setting max_rows_to_read\. It found nothing wrong, but it did not finish\. Raise the limit in the settings profile, for your ClickHouse user or in the connection URL with clickhouse_setting_max_rows_to_read\./;
+            yield* f.job("run", user.url, [nothing, limit]);
+            expect(yield* f.state).toMatchObject({ completed: 0, copied: 0 });
+            yield* f.job("run", raised.href, undefined, "--batches 1");
+            yield* f.job("resume", user.url, [copies, limit, resumes]);
+            expect(yield* f.state).toEqual({
+              completed: 2,
+              total: 2,
+              state: "paused",
+              copied: 400_000,
+            });
+            expect((yield* f.job("resume", raised.href)).state).toBe(
+              "verified",
+            );
+            expect(yield* f.copied).toBe(400_000);
+          }),
+        { concurrency: 2 },
+      ),
   );
 
   it.effect("finds them with the query from the docs, also after a merge", () =>

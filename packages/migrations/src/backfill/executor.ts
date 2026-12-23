@@ -312,7 +312,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   if (unwritten) {
     // The comparison would give a wrong reason in another time zone.
     yield* sameZone;
-    yield* checkVisible(name, rowsOf(job), false);
+    yield* checkVisible(name, rowsOf(job), "start");
     // If this fails, no batch has started. The next run reads the journal.
     if (zone !== undefined && recorded === undefined)
       yield* save(zonePath(zone), "accepted");
@@ -469,7 +469,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   // zone. Compare before the final check: as long as the time zone stays, rows
   // that ClickHouse finds now are also found by that check.
   yield* sameZone;
-  yield* checkVisible(name, rowsOf(job), true);
+  yield* checkVisible(
+    name,
+    rowsOf(job),
+    action === "reverify" ? action : "resume",
+  );
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,

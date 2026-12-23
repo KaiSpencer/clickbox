@@ -17,4 +17,4 @@ If neither applies to you, your jobs are not affected.
 
 **Started jobs** get the new check when you resume them. Their files and history stay valid.
 
-Every job now reads its range column of the whole table twice, before the first batch and before the final check. A limit such as `max_rows_to_read` can stop that, and then the job stops too.
+**Every job now reads its range column in full twice,** before the first batch and before the final check. This includes a job that is already running when you upgrade the CLI, which gets at least the second read. A read limit such as `max_rows_to_read` or `max_execution_time` can stop it, and then the job stops too. The error names the limit and says that nothing wrong was found. Raise the limit and `resume`: finished batches are not copied twice.

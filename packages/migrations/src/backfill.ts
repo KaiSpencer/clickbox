@@ -877,7 +877,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     where: `${job.key} >= {from:UInt64} AND ${job.key} < {to:UInt64}`,
     bounds: { from: String(from), to: String(to) },
   };
-  if (status.completed === 0) yield* checkVisible(name, rows, false);
+  if (status.completed === 0) yield* checkVisible(name, rows, "start");
   const save = (part: string, attempt: string, phase: Event["phase"]) =>
     journal.append({ path: name + "/" + part, attempt, digest, phase });
   let completed = status.completed;
@@ -939,7 +939,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     completed++;
   }
   if (completed < total) return { ...summary, completed, state: "paused" };
-  yield* checkVisible(name, rows, true);
+  yield* checkVisible(name, rows, action === "reverify" ? action : "resume");
   const check = yield* db.rows(job.verify, rows.bounds);
   if (
     check.length !== 1 ||

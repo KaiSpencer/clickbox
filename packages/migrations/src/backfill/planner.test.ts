@@ -260,6 +260,32 @@ it("names the limit that stopped a batch", () => {
   expect(stopped("MEMORY_LIMIT_EXCEEDED", "secret")).toBe(
     " ClickHouse stopped it with MEMORY_LIMIT_EXCEEDED.",
   );
+  // Messages of ClickHouse that do not name the setting.
+  for (const [reason, message, setting] of [
+    [
+      "TOO_MANY_ROWS",
+      "Limit for rows or bytes to read exceeded, max rows: 15.00, current rows: 16.00: While executing Numbers.",
+      "max_rows_to_read",
+    ],
+    [
+      "TOO_MANY_BYTES",
+      "Limit for rows or bytes to read exceeded, max bytes: 1.00 B, current bytes: 511.01 KiB",
+      "max_bytes_to_read",
+    ],
+    [
+      "TIMEOUT_EXCEEDED",
+      "Timeout exceeded: elapsed 1000.187 ms, maximum: 1000.000 ms.",
+      "max_execution_time",
+    ],
+    [
+      "MEMORY_LIMIT_EXCEEDED",
+      "Query memory limit exceeded: would use 13.72 MiB",
+      "max_memory_usage",
+    ],
+  ] as const)
+    expect(stopped(reason, message)).toBe(
+      ` ClickHouse stopped it with ${reason}, because of the setting ${setting}.`,
+    );
   expect(stopped("ACCESS_DENIED", "secret")).toBe("");
   expect(stopped(undefined, "socket hang up")).toBe("");
 });
