@@ -845,8 +845,26 @@ serverTests("Rebuild create", (it) => {
           "INSERT INTO events SELECT number, toDate('2026-01-01') + number % 60 FROM numbers(1000000)",
         );
         for (const [setting, value, reason] of [
-          ["max_rows_to_read", 1_100_000, /did not finish: .*TOO_MANY_ROWS/],
-          ["max_bytes_to_read", 12_000_000, /did not finish: .*TOO_MANY_BYTES/],
+          [
+            "max_rows_to_read",
+            1_100_000,
+            /did not finish: .*TOO_MANY_ROWS.*nothing wrong with the rows/,
+          ],
+          ...[
+            "max_bytes_to_read",
+            "max_bytes_to_read_leaf",
+            "max_columns_to_read",
+            "max_temporary_columns",
+            "max_temporary_non_const_columns",
+          ].map(
+            (name) =>
+              // Also one that is high enough.
+              [
+                name,
+                1e12,
+                new RegExp(`has the limit ${name} = 1000000000000\\.`),
+              ] as const,
+          ),
           ["max_partitions_to_read", 1, /The new table gets 3 partitions/],
         ] as const) {
           const url = new URL(p.url);
@@ -868,38 +886,67 @@ serverTests("Rebuild create", (it) => {
         yield* p.cmd(["rebuild", "create", "events", "--preview"]);
       }),
   );
-  it.effect("counts the bytes of a larger column type", () =>
+  it.effect("refuses a byte limit of the account until the copy starts", () =>
     Effect.gen(function* () {
-      const layout = (id: string, key: string) =>
-        `CREATE TABLE events (id ${id}, day Date) ENGINE=MergeTree ORDER BY ${key}`;
-      const p = yield* project(
-        layout("UInt32", "id"),
-        { events: layout("UInt64", "(day, id)") },
-        "INSERT INTO events SELECT number, toDate('2026-01-01') + number % 60 FROM numbers(1000000)",
-      );
-      // Two reads of the old table have 12 MB. One of each table has 16 MB.
-      const create = (url: string, failure?: RegExp) =>
+      const p = yield* project();
+      const account = yield* role(p.url, [
+        `ALL ON ${p.database}.*`,
+        "SELECT ON system.*",
+        "ALL ON clickbox.*",
+      ]);
+      const cmd = (args: string[], failure?: RegExp) =>
         run(
-          [
-            process.execPath,
-            cli,
-            "rebuild",
-            "create",
-            "events",
-            "--preview",
-            "--json",
-            p.migrations,
-          ],
-          url,
+          [process.execPath, cli, ...args, p.migrations],
+          account.url,
           failure,
           p.cwd,
         );
+      const limit = (value: number) =>
+        p.command(
+          `ALTER USER ${account.name} SETTINGS max_bytes_to_read = ${value}`,
+        );
+      const refused =
+        /This account has the limit max_bytes_to_read = 1000000000\. .*how many bytes/;
+      const copy = ["rebuild", "run", "events", "--ingestion-paused"];
+      yield* limit(1e9);
+      yield* cmd(["rebuild", "create", "events"], refused);
+      yield* limit(0);
+      yield* cmd(["rebuild", "create", "events"]);
+      yield* limit(1e9);
+      yield* cmd(["migrate", "apply"], refused);
+      yield* limit(0);
+      yield* cmd(["migrate", "apply"], /1 statements applied/);
+      yield* limit(1e9);
+      yield* cmd(copy, refused);
+      expect(yield* p.count("events_new")).toBe(0);
+      yield* limit(0);
+      yield* cmd([...copy, "--batches", "1"]);
+      // Writes are paused now, so the copy goes on.
+      yield* limit(1e9);
+      yield* cmd(copy);
+      expect(yield* p.count("events_new")).toBe(30);
+    }),
+  );
+  it.effect("refuses a table with too many columns for a statement", () =>
+    Effect.gen(function* () {
+      const layout = (key: string) =>
+        `CREATE TABLE events (id UInt32, ${Array.from({ length: 400 }, (_, i) => `c${i} UInt8`).join(", ")}) ENGINE=MergeTree ORDER BY ${key}`;
+      const p = yield* project(
+        layout("id"),
+        { events: layout("(c0, id)") },
+        "INSERT INTO events (id) VALUES (1)",
+      );
+      const create = ["rebuild", "create", "events"];
       const url = new URL(p.url);
-      const setting = "clickhouse_setting_max_bytes_to_read";
-      url.searchParams.set(setting, "14000000");
-      yield* create(url.href, /up to 20200000 bytes.*only 14000000/);
-      url.searchParams.set(setting, "20200000");
-      yield* create(url.href);
+      // The last check of the copy has more than 800.
+      url.searchParams.set("clickhouse_setting_max_ast_elements", "750");
+      yield* run(
+        [process.execPath, cli, ...create, p.migrations],
+        url.href,
+        /refuses statements as large as those of the copy with TOO_BIG_AST/,
+        p.cwd,
+      );
+      yield* p.cmd(create);
     }),
   );
   // The new table has partitions and the old one has none, so only reads of the
@@ -951,7 +998,7 @@ serverTests("Rebuild create", (it) => {
         yield* run(
           [process.execPath, cli, ...create, p.migrations],
           url.href,
-          /did not finish: ClickHouse stopped it with TOO_MANY_COLUMNS.*nothing wrong with the rows/,
+          /This account has the limit max_columns_to_read = 30\. Clickbox cannot know/,
           p.cwd,
         );
         // The same definition again, which ClickHouse does not compare with the

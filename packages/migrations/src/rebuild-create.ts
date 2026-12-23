@@ -31,6 +31,7 @@ import {
   describeSize,
   inspect,
   otherJobs,
+  checkLimits,
   rehearseCopy,
   uncheckedType,
   unsettledRows,
@@ -445,6 +446,7 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
     if (source.empty)
       return `${r.table} is empty here, so clickbox migrate apply makes the whole change at once.`;
     const { content, free } = yield* checkSource(r, source, undefined);
+    yield* checkLimits(r);
     const unsettled = unsettledRows(r, content);
     if (unsettled) return yield* fault(r.table, unsettled);
     const { note, later } = yield* rehearseCopy(r, source, content, pending);

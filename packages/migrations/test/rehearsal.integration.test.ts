@@ -1,7 +1,7 @@
 import { expect, it } from "@effect/vitest";
 import { Database, DatabaseError } from "@clickbox/core";
 import { Effect } from "effect";
-import { computedOnInsert, mostBytes, rehearse } from "../src/rehearsal.ts";
+import { computedOnInsert, rehearse } from "../src/rehearsal.ts";
 
 const hash = (table: string) =>
   `(SELECT tuple(count(), sum(cityHash64(*))) FROM ${table})`;
@@ -22,7 +22,6 @@ const check = Effect.fn("Test.check")(function* (
     yield* computedOnInsert(`CREATE TABLE t_new ${rest}`),
     "(SELECT * FROM t)",
     hash("t"),
-    "byteSize(*)",
     settings,
   );
 });
@@ -79,100 +78,6 @@ it.layer(Database.chdb)("rehearsal", (it) => {
         );
         if (count === 1) expect(refused).toBeUndefined();
         else expect(refused).toMatch(/gets 2 partitions/);
-      }
-    }),
-  );
-  it.effect("reads as many bytes as the last check of the copy", () =>
-    Effect.gen(function* () {
-      const db = yield* Database;
-      const columns = "id UInt64, wide String";
-      const rows =
-        "SELECT number, repeat(char(97 + number % 7), 100) FROM numbers(300000)";
-      const limit = (most: number) => `max_bytes_to_read = ${most}`;
-      const run = (most: number) =>
-        Effect.result(
-          check(columns, rows, `(${columns}) ENGINE = MergeTree ORDER BY id`, {
-            settings: limit(most),
-          }),
-        );
-      // Two reads of 35 MB. The key alone would need 2 MB more than one.
-      const both = `SELECT ${hash("t")} = ${hash("t_new")} AS ok SETTINGS `;
-      expect((yield* run(80_000_000))._tag).toBe("Success");
-      yield* db.command(
-        "CREATE TABLE t_new ENGINE=MergeTree ORDER BY () AS SELECT * FROM t",
-      );
-      yield* db.rows(both + limit(80_000_000));
-      for (const failed of [
-        yield* reason(db.rows(both + limit(50_000_000))),
-        yield* reason(Effect.fromResult(yield* run(50_000_000))),
-      ])
-        expect(failed).toMatch(/TOO_MANY_BYTES/);
-    }),
-  );
-  it.effect("counts the bytes that only the new table stores", () =>
-    Effect.gen(function* () {
-      const db = yield* Database;
-      const column = `day String DEFAULT '${"x".repeat(100)}'`;
-      yield* db.command("DROP TABLE IF EXISTS u");
-      yield* db.command("DROP TABLE IF EXISTS u_new");
-      yield* db.command(
-        "CREATE TABLE u (id UInt64) ENGINE=MergeTree ORDER BY id",
-      );
-      yield* db.command("INSERT INTO u SELECT number FROM numbers(300000)");
-      yield* db.command("ALTER TABLE u ADD COLUMN " + column);
-      const layout = `(id UInt64, ${column}) ENGINE = MergeTree ORDER BY (day, id)`;
-      yield* db.command("CREATE TABLE u_new " + layout);
-      yield* db.command("INSERT INTO u_new SELECT * FROM u");
-      const definition = yield* computedOnInsert(
-        "CREATE TABLE u_new " + layout,
-      );
-      const run = (most: number) =>
-        rehearse(
-          "u",
-          definition,
-          "(SELECT * FROM u)",
-          hash("u"),
-          "byteSize(*)",
-          `max_bytes_to_read = ${most}`,
-        );
-      const last = (most: number) =>
-        db.rows(
-          `SELECT ${hash("u")} = ${hash("u_new")} AS ok SETTINGS max_bytes_to_read = ${most}`,
-        );
-      expect(yield* reason(last(20_000_000))).toMatch(/TOO_MANY_BYTES/);
-      expect((yield* run(20_000_000)).refused).toMatch(
-        /can be up to \d+ bytes.*only 20000000.*max_bytes_to_read\. Raise/,
-      );
-      yield* last(80_000_000);
-      expect((yield* run(80_000_000)).refused).toBeUndefined();
-    }),
-  );
-  it.effect("never expects a smaller read than ClickHouse needs", () =>
-    Effect.gen(function* () {
-      const db = yield* Database;
-      yield* db.command("SET allow_suspicious_low_cardinality_types = 1");
-      for (const [type, value] of [
-        ["String", "'a'"],
-        ["FixedString(3)", "'a'"],
-        ["Nullable(UInt8)", "if(number % 2, NULL, 1)"],
-        ["Array(LowCardinality(String))", "['a', toString(number)]"],
-        ["Map(LowCardinality(String), String)", "map(toString(number), '')"],
-        ["LowCardinality(String)", "toString(number)"],
-        ["LowCardinality(UInt8)", "number"],
-        ["LowCardinality(FixedString(1))", "'a'"],
-      ] as const) {
-        yield* db.command("DROP TABLE IF EXISTS s");
-        yield* db.command(
-          `CREATE TABLE s (c ${type}) ENGINE=MergeTree ORDER BY ()`,
-        );
-        yield* db.command(`INSERT INTO s SELECT ${value} FROM numbers(100000)`);
-        const [row] = (yield* db.rows(
-          `SELECT toString(intDiv(sum(${mostBytes([{ name: "c", type }])}) * 101, 100)) AS most FROM s`,
-        )) as { most: string }[];
-        // It fails if it reads more.
-        yield* db.rows(
-          `SELECT sum(ignore(*)) AS ok FROM s SETTINGS max_bytes_to_read = ${row!.most}`,
-        );
       }
     }),
   );

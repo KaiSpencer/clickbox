@@ -63,7 +63,7 @@ import {
   withoutRejections,
   type Event,
 } from "./plan.ts";
-import { computedOnInsert, mostBytes, rehearse } from "./rehearsal.ts";
+import { computedOnInsert, rehearse } from "./rehearsal.ts";
 import { checkReplicas } from "./replicas.ts";
 import { drift, fault, hash, recordedIdentities } from "./schema.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
@@ -603,6 +603,39 @@ export const checkZone = Effect.fn("Rebuild.checkZone")(function* (r: Rebuild) {
     );
 });
 
+// Nobody can know in advance how much of these the copy needs, for example
+// because the bytes of the new table depend on how ClickHouse will store it.
+const unknownNeed = [
+  "max_bytes_to_read",
+  "max_bytes_to_read_leaf",
+  "max_columns_to_read",
+  "max_temporary_columns",
+  "max_temporary_non_const_columns",
+];
+/** Before a copy starts: refuses limits that could stop it at its end. */
+export const checkLimits = Effect.fn("Rebuild.checkLimits")(function* (
+  r: Rebuild,
+) {
+  const [limits] = yield* read(
+    { found: Schema.Array(Schema.String) },
+    `SELECT [${unknownNeed.map((name) => `toString(getSetting('${name}'))`).join(", ")}] AS found SETTINGS ${allRows}`,
+  ).pipe(
+    Effect.mapError(() =>
+      fault(
+        r.copy.path,
+        "Cannot check the limits of this account. Nothing was copied.",
+      ),
+    ),
+  );
+  const at = limits!.found.findIndex((value) => value !== "0");
+  if (at < 0) return;
+  const name = unknownNeed[at]!;
+  return yield* fault(
+    r.copy.path,
+    `This account has the limit ${name} = ${limits!.found[at]}. Clickbox cannot know in advance how many ${name.includes("bytes") ? "bytes the last check of the copy reads" : "columns the copy needs"}, so the limit could stop the rebuild while writes are paused. Remove the limit for this account during the rebuild, or use another account. Nothing was copied.`,
+  );
+});
+
 // Reads all rows as the copy and its last check do, and computes what the new
 // table computes for them. Nobody should pause writes for a copy that cannot
 // work. It writes nothing.
@@ -633,6 +666,22 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
       ? `CAST(${quote(c.name)}, ${literal(type)})`
       : quote(c.name);
   });
+  // The size of the statements of the copy, which follows from the columns. Each
+  // of them names the columns at most twice.
+  const once = checksum(r.table, values, "0");
+  const db = yield* Database;
+  yield* db
+    .rows(`EXPLAIN SELECT tuple(${once}, ${once}, ${once}) SETTINGS ${allRows}`)
+    .pipe(
+      Effect.mapError((error) =>
+        serverException(error)
+          ? fault(
+              r.copy.path,
+              `ClickHouse refuses statements as large as those of the copy with ${error.reason}. Raise the limits for this account, such as max_query_size and max_ast_elements.`,
+            )
+          : error,
+      ),
+    );
   yield* Console.error(
     `Clickbox: Checking all ${number(content.rows)} rows (${size(content.bytes)}) of ${r.table} against the new table. Nothing is written, and writes do not need to be paused yet.`,
   );
@@ -641,9 +690,6 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
     definition,
     `(SELECT ${source.columns.map((c, i) => `${values[i]} AS ${quote(c.name)}`).join(", ")} FROM ${r.table})`,
     checksum(r.table, values, "1"),
-    mostBytes(
-      source.columns.map((c) => ({ name: quote(c.name), type: c.type })),
-    ),
     allRows,
   );
   if (refused) return yield* fault(r.copy.path, refused);
@@ -884,6 +930,7 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
     );
     const views = state.source!.views;
     const started = withoutRejections(state.records).length > 0;
+    if (!started) yield* checkLimits(r);
     const unchecked: { note?: string; later?: string } =
       applies && !started
         ? yield* rehearseCopy(r, state.source!, content, pending)
@@ -1296,6 +1343,8 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     events,
   );
   yield* checkSource(r, source, state.target);
+  // One that has started is allowed to go on.
+  if (!withoutRejections(state.records).length) yield* checkLimits(r);
   if (!options.paused)
     return yield* fault(
       table,

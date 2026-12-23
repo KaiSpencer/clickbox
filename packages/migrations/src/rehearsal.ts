@@ -158,21 +158,6 @@ const row = Schema.decodeUnknownEffect(
 );
 
 /**
- * An upper limit for the bytes that a read of one row counts. For
- * LowCardinality, a read also counts the position in the dictionary.
- */
-export const mostBytes = (
-  columns: readonly { readonly name: string; readonly type: string }[],
-) =>
-  columns
-    .map(({ name, type }) =>
-      type.includes("LowCardinality(")
-        ? `2 * byteSize(${name}) + 8`
-        : `byteSize(${name})`,
-    )
-    .join(" + ");
-
-/**
  * Computes for every row what an insert into the new table computes, and writes
  * nothing. Gives a reason to refuse, or what it could not check.
  */
@@ -183,8 +168,6 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
   rows: string,
   // Hashes every value of every row, as the last check of the copy does.
   hashed: string,
-  // From mostBytes().
-  size: string,
   settings: string,
 ) {
   const db = yield* Database;
@@ -203,21 +186,13 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     // Two reads in one statement, because that check reads both tables at once.
     // A limit that stops it then stops this one too.
     // Strings, because settings change how ClickHouse writes other values.
-    `SELECT ${hashed} AS ${own}_hash, arrayConcat([${own}_partitions, ${own}_bytes, ${[
-      "max_partitions_to_read",
-      "max_bytes_to_read",
-      "max_bytes_to_read_leaf",
-    ]
-      .map((name) => `toString(getSetting('${name}'))`)
-      .join(
-        ", ",
-      )}], arrayMap(x -> toString(x), ${own}_broken)) AS found FROM (SELECT [${[
+    `SELECT ${hashed} AS ${own}_hash, arrayConcat([${own}_partitions, toString(getSetting('max_partitions_to_read'))], arrayMap(x -> toString(x), ${own}_broken)) AS found FROM (SELECT [${[
       "toUInt8(0)",
       ...checks.map((c) => `toUInt8(max(ifNull((${c.sql}), 0) = 0))`),
     ].join(", ")}] AS ${own}_broken, toString(${
       // uniqExact() leaves out NULL, which is a partition too.
       partition ? `uniqExact(tuple(${partition}))` : "1"
-    }) AS ${own}_partitions, toString(sum(${size})) AS ${own}_bytes, sum(ignore(${[
+    }) AS ${own}_partitions, sum(ignore(${[
       "1",
       ...expressions.map((e) => `(${e.sql})`),
     ].join(
@@ -275,13 +250,11 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     if (found._tag === "Failure") return yield* found.failure;
   }
   const [{ found: answer }] = yield* row(found.success);
-  const [partitions, bytes, most, ...rest] = answer.map(BigInt) as [
-    bigint,
+  const [partitions, most, ...broken] = answer.map(BigInt) as [
     bigint,
     bigint,
     ...bigint[],
   ];
-  const broken = rest.slice(2);
   const check = checks[broken.indexOf(1n) - 1];
   if (check)
     return {
@@ -293,19 +266,6 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
       refused: `The new table gets ${partitions} partitions, and this account can read only ${most} at once, because of the setting max_partitions_to_read. Raise it first.`,
       skipped,
     };
-  // The new table can be larger than the old one, for example because it stores
-  // defaults that every read of the old one computes. One percent is for the
-  // padding of blocks.
-  const needed = (202n * bytes) / 100n;
-  for (const [i, name] of [
-    "max_bytes_to_read",
-    "max_bytes_to_read_leaf",
-  ].entries())
-    if (rest[i] && needed > rest[i])
-      return {
-        refused: `The last check of the copy reads both tables, which can be up to ${needed} bytes, and this account can read only ${rest[i]}, because of the setting ${name}. Raise it first.`,
-        skipped,
-      };
   for (const p of projections) {
     const error = yield* answered(
       db.rows(

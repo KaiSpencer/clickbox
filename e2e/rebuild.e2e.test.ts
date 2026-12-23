@@ -945,11 +945,11 @@ serverTests("Rebuild", (it) => {
       });
       // Only the copy reads this much.
       const url = new URL(p.url);
-      url.searchParams.set("clickhouse_setting_max_bytes_to_read", "5000000");
+      url.searchParams.set("clickhouse_setting_max_rows_to_read", "500000");
       yield* p.rebuild(
         "run",
         paused,
-        /Unknown outcome for batch 0.*TOO_MANY_BYTES/,
+        /Unknown outcome for batch 0.*TOO_MANY_ROWS/,
         url.href,
       );
       yield* p.command("SYSTEM FLUSH LOGS query_log");
