@@ -1,5 +1,5 @@
 import { namedFunction } from "@clickbox/core/functions";
-import { unmarked } from "./exact.ts";
+import { unmarked } from "@clickbox/core/exact";
 
 // What a statement depends on, read from the parser's tree. Admission decides
 // which SQL is accepted. These facts must hold for anything it accepts.

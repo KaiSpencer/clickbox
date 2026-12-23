@@ -1,3 +1,4 @@
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -7,7 +8,7 @@ import { appendingView, definedViews } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
-const queries = Schema.Array(Schema.Struct({ query: Schema.String }));
+const queries = Schema.Array(Schema.Struct({ query: DefinitionText }));
 const tables = Schema.Array(Schema.Struct({ name: Schema.String }));
 const columns = Schema.Array(
   Schema.Struct({
@@ -42,7 +43,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   for (const [name, step] of views) {
     const [view] = yield* db
       .rows(
-        "SELECT as_select AS query FROM system.tables WHERE database = currentDatabase() AND engine = 'MaterializedView' AND name = {name:String}",
+        `SELECT ${definitionText("as_select")} AS query FROM system.tables WHERE database = currentDatabase() AND engine = 'MaterializedView' AND name = {name:String}`,
         { name },
       )
       .pipe(Effect.flatMap(Schema.decodeUnknownEffect(queries)));

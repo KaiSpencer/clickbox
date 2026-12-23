@@ -1,3 +1,4 @@
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { AnalysisEngine } from "@clickbox/core";
 import { comments, editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
@@ -68,15 +69,15 @@ export interface ProbeTable {
 export const probeTables = Effect.gen(function* () {
   const db = yield* AnalysisEngine;
   const rows = yield* db.rows(
-    "SELECT name, create_table_query AS ddl, engine_full FROM system.tables WHERE database = currentDatabase() AND engine LIKE '%MergeTree'",
+    `SELECT name, ${definitionText("create_table_query")} AS ddl, ${definitionText("t.engine_full")} AS engine_full FROM system.tables AS t WHERE database = currentDatabase() AND engine LIKE '%MergeTree'`,
     {},
   );
   return yield* Schema.decodeUnknownEffect(
     Schema.Array(
       Schema.Struct({
         name: Schema.String,
-        ddl: Schema.String,
-        engine_full: Schema.String,
+        ddl: DefinitionText,
+        engine_full: DefinitionText,
       }),
     ),
   )(rows);

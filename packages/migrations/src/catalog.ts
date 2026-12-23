@@ -10,7 +10,7 @@ import {
   names,
   storedColumns,
 } from "./facts.ts";
-import { bytesOf, sqlFrom } from "./exact.ts";
+import { DefinitionText, definitionText, hasBytes } from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -40,9 +40,8 @@ const rowsSchema = Schema.Array(
     ...table.fields,
     database: Schema.String,
     uuid: Schema.optional(Schema.String),
-    // Only for a definition with bytes that are not UTF-8.
-    sql_bytes: Schema.optional(Schema.String),
-    column_bytes: Schema.optional(table.fields.columns),
+    sql: DefinitionText,
+    columns: Schema.Array(Schema.Tuple([DefinitionText, DefinitionText])),
   }),
 );
 export const readSchema = Effect.fn("Schema.read")(function* (
@@ -53,12 +52,10 @@ export const readSchema = Effect.fn("Schema.read")(function* (
 ) {
   const rows = yield* Schema.decodeUnknownEffect(rowsSchema)(
     yield* db.rows(
-      `SELECT database, name, engine, create_table_query AS sql, cols AS columns, toString(uuid) AS uuid,
-      ${bytesOf("create_table_query")} AS sql_bytes,
-      if(sql_bytes = '', [], arrayMap(c -> (hex(c.1), hex(c.2)), cols)) AS column_bytes
+      `SELECT database, name, engine, ${definitionText("create_table_query")} AS sql, cols AS columns, toString(uuid) AS uuid
     FROM system.tables
     ANY LEFT JOIN (
-      SELECT table AS name, groupArray((column_name, column_type)) AS cols
+      SELECT table AS name, groupArray((${definitionText("column_name")}, ${definitionText("column_type")})) AS cols
       FROM (
         SELECT table, name AS column_name, type AS column_type
         FROM system.columns
@@ -84,11 +81,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         row.name,
         "Missing definition. Verify metadata privileges.",
       );
-    const { sql, engine } = yield* portable(
-      row.sql_bytes ? sqlFrom(row.sql_bytes) : row.sql,
-      row.database,
-      row.engine,
-    );
+    const { sql, engine } = yield* portable(row.sql, row.database, row.engine);
     if (row.uuid && engine !== "MaterializedView")
       identities?.set(row.name, row.uuid);
     result.push({
@@ -96,11 +89,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
       engine,
       // ClickHouse keeps an empty comment from CREATE but not from ALTER.
       sql: (yield* keepSettings(sql)).replace(/ COMMENT ''(;?)$/, "$1"),
-      columns: row.column_bytes?.length
-        ? row.column_bytes.map(
-            ([name, type]) => [sqlFrom(name), sqlFrom(type)] as const,
-          )
-        : row.columns,
+      columns: row.columns,
     });
   }
   return result;
@@ -319,12 +308,18 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
           Effect.orElseSucceed(() => []),
         );
       if (inferred.length !== live.columns.length) return view;
-      for (const [i, column] of live.columns.entries())
-        if (
-          inferred[i]!.name !== column.name ||
-          !(yield* sameType(inferred[i]!.type, column.type, exact))
-        )
-          return view;
+      for (const [i, column] of live.columns.entries()) {
+        const { name, type } = inferred[i]!;
+        if (name === column.name && (yield* sameType(type, column.type, exact)))
+          continue;
+        // DESCRIBE cannot be part of a query, so only text shows this type.
+        if (type.includes("\uFFFD") && hasBytes(column.type))
+          return yield* fault(
+            view.name,
+            `Cannot compare the type of ${column.name}, because it contains bytes that are not UTF-8. Declare the columns of the view in its definition.`,
+          );
+        return view;
+      }
       return { ...view, sql: other.sql, columns: other.columns };
     }),
   );

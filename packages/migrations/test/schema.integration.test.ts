@@ -72,14 +72,14 @@ it.live("generates and compares bytes that are not UTF-8", () =>
     const { root, fs, file } = yield* fixture;
     const definitions = (byte: string, change: Record<string, string> = {}) => {
       const at = (place: string) => "\\x" + (change[place] ?? byte);
-      return `CREATE TABLE events (id UInt32, d DateTime, c String DEFAULT '${at("default")}' COMMENT '${at("comment")}', e Enum8('${at("enum")}' = 1), x String TTL d + toIntervalDay(length('${at("ttl")}')), INDEX i (c = '${at("index")}') TYPE minmax GRANULARITY 1, PROJECTION p (SELECT id WHERE c = '${at("projection")}' ORDER BY id)) ENGINE = MergeTree ORDER BY id COMMENT '${at("table")}';
+      return `CREATE TABLE events (id UInt32, d DateTime, c String DEFAULT '${at("default")}' COMMENT '${at("comment")}', e Enum8('${at("enum")}' = 1), x String TTL d + toIntervalDay(length('${at("ttl")}')), INDEX i (c = '${at("index")}') TYPE minmax GRANULARITY 1, PROJECTION p (SELECT id WHERE c = '${at("projection")}' ORDER BY id)) ENGINE = MergeTree ORDER BY id SETTINGS merge_workload = '${at("setting")}' COMMENT '${at("table")}';
 CREATE TABLE raw (id UInt32, c String) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE totals (id UInt32) ENGINE = MergeTree ORDER BY id;
 CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM raw WHERE c = '${at("view")}';`;
     };
     yield* fs.writeFileString(file, definitions("FF"));
     const { sql } = yield* generate(root, "first", {});
-    expect(sql.join().match(/\\xFF/g)).toHaveLength(8);
+    expect(sql.join().match(/\\xFF/g)).toHaveLength(9);
     expect(sql.join()).not.toContain("\uFFFD");
     expect((yield* generate(root, "same", {})).sql).toEqual([]);
     const save = (change: Record<string, string>) =>
@@ -89,6 +89,7 @@ CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM raw WHERE c = '${at("view
       ["comment", "COMMENT COLUMN c '\\xFE'"],
       ["ttl", "MODIFY COLUMN x TTL d + toIntervalDay(length('\\xFE'))"],
       ["index", "ADD INDEX i (c = '\\xFE')"],
+      ["setting", "MODIFY SETTING merge_workload = '\\xFE'"],
       ["table", "MODIFY COMMENT '\\xFE'"],
       ["view", "WHERE c = '\\xFE'"],
     ] as const) {

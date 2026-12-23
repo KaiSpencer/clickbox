@@ -600,6 +600,27 @@ it.effect.each([
     }),
 );
 
+it.effect("stops if DESCRIBE loses bytes of an inferred type", () =>
+  Effect.gen(function* () {
+    const type = (name: string) => `Enum8('${name}' = 1)`;
+    const compare = (stored: string, inferred: string) =>
+      alignLive(
+        {
+          rows: () => Effect.succeed([{ name: "s", type: type(inferred) }]),
+        } as unknown as Pick<DatabaseShape, "rows">,
+        view("Float64"),
+        source(),
+        view(type(stored)),
+      );
+    expect(String(yield* Effect.flip(compare("\\xFF", "\uFFFD")))).toContain(
+      "Cannot compare the type of s, because it contains bytes that are not UTF-8.",
+    );
+    // The stored type has this character itself.
+    expect(yield* compare("\uFFFD", "\uFFFD")).toEqual(view("Float64"));
+    expect(yield* compare("a", "\uFFFD")).toEqual(view(type("a")));
+  }),
+);
+
 it.effect("keeps a view difference when the server cannot describe it", () =>
   Effect.gen(function* () {
     const db = {

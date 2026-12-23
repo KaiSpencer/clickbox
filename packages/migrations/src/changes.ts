@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { parseExact } from "@clickbox/core/exact";
 import {
   clausesOf,
   written as quoteNames,
@@ -26,7 +27,6 @@ import {
   replacedIn,
   viewParts,
 } from "./definition.ts";
-import { parseExact } from "./exact.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
