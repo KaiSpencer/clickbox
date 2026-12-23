@@ -9,7 +9,9 @@ Stop a backfill when ClickHouse skips rows of its range. Before, such a job coul
 - jobs over a time range of a `DateTime` without a time zone, in 0.6.0 to 0.8.0
 - jobs over a range of integers that the source turns into a time, as in `PARTITION BY toYYYYMM(toDateTime(id))`, in all versions up to 0.8.0
 
-If your time zone never changed, your jobs are not affected.
+There is a second, rarer case in all versions up to 0.8.0: the range column was added to a table that already had rows, its default changed later, and the filter of the job had been used before that change. ClickHouse 26.8 and later can then answer from its query condition cache. We did not see this on 26.3.
+
+If neither applies to you, your jobs are not affected.
 
 **Finished jobs:** compare the destination with the source, as described in [Check a job from version 0.8.0 or earlier](https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier).
 

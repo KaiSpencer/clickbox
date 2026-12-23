@@ -321,11 +321,13 @@ Each count reads the range column of the whole table, which can take a while for
 
 ### Check a job from version 0.8.0 or earlier
 
-These versions did not count the rows, so a job could finish as `verified` although rows are missing. Check it if all of this is true:
+These versions did not count the rows, so a job could finish as `verified` although rows are missing. Check a job if all of this is true:
 
 - **The time zone may have changed after rows were written:** the one of the server, or the one of the session that created the table.
 - **The job splits its rows by a `DateTime` without a time zone** (versions 0.6.0 to 0.8.0), or by an integer that the source turns into a time, as in `PARTITION BY toYYYYMM(toDateTime(id))` (all versions up to 0.8.0).
 - **The source has such an expression** in its partition key, sorting key or a skip index.
+
+Also check a job if its range column was added to a table that already had rows, and the default of that column changed before the job ran. ClickHouse 26.8 and later can then remember an old answer for the filter of the job.
 
 Compare the destination with the source, and read both without a `WHERE`. For a view with `SELECT ts, count() AS n FROM events GROUP BY ts` and a job for January 2025, run this query with your own tables and range:
 
@@ -353,7 +355,7 @@ GROUP BY ts
 HAVING in_source != in_destination
 ORDER BY ts
 LIMIT 100
-SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0
+SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0, use_query_condition_cache = 0
 ```
 
 No rows means that nothing is missing. For a `sum`, use `sumIf(amount, …)` in place of `countIf(…)`. If the view has more keys, add them next to `ts`.
