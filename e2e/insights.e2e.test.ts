@@ -341,9 +341,13 @@ JSON.parse = (...args) => {
 };
 `,
         );
-        process.env.NODE_OPTIONS = `--require=${join(p.dir, "times.cjs")}`;
+        const options = process.env.NODE_OPTIONS;
+        process.env.NODE_OPTIONS = `${options ?? ""} --require=${join(p.dir, "times.cjs")}`;
         yield* Effect.addFinalizer(() =>
-          Effect.sync(() => delete process.env.NODE_OPTIONS),
+          Effect.sync(() => {
+            if (options === undefined) delete process.env.NODE_OPTIONS;
+            else process.env.NODE_OPTIONS = options;
+          }),
         );
         const byEmail =
           "SELECT count() FROM users WHERE userEmail = {email:String}\n";
@@ -475,7 +479,7 @@ export default [
         );
         const text = p.start(["queries/user.sql", "--suggest"], url);
         expect(text.stdout).toMatch(
-          /^User +email = "u123@example\.com" +100 → 10 +500,000 → /m,
+          /^User +email = "u123@example\.com" +\d+ → \d+ +500,000 → \d+ +100 ms → 10 ms$/m,
         );
         expect(text.stdout).toContain("benchmarks/users.sql (500,000 rows)");
         expect(text.stderr).not.toContain("address");
