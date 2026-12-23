@@ -255,6 +255,27 @@ export function explainFailure(
     : "Could not connect to ClickHouse.";
 }
 
+export type TableInfo = {
+  engine: string;
+  rows: number | null;
+  ddl: string;
+};
+/** A table of the current database, if the account can see it. */
+export const readTable = Effect.fn("Insights.readTable")(function* (
+  name: string,
+) {
+  const read = yield* reader;
+  const rows = (yield* read(
+    `SELECT engine, ifNull(toString(total_rows), '') AS rows, create_table_query AS ddl
+FROM system.tables WHERE database = currentDatabase() AND name = ${quote(name)}`,
+    {},
+  ).pipe(
+    Effect.mapError((error) => new LogError(explainFailure(error.cause, true))),
+  )) as { engine: string; rows: string; ddl: string }[];
+  const [row] = rows;
+  return row && { ...row, rows: row.rows === "" ? null : Number(row.rows) };
+});
+
 const isCurrent = (period: number) =>
   `event_time >= now() - INTERVAL ${period} SECOND`;
 // The values of each Usage, in the order that parseUsage reads them. A setting

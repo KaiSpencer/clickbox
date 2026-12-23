@@ -320,6 +320,155 @@ serverTests("clickbox insights", (it) => {
   );
 
   it.effect.skipIf(!createUsers)(
+    "tries an index on sample data and changes nothing",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const { url, name } = yield* p.account;
+        const admin = (query: string) =>
+          Effect.promise(() => p.admin.command({ query }));
+        const users = (index = "") =>
+          `CREATE TABLE users (id UInt64, created DateTime, email String${index}) ENGINE = MergeTree ORDER BY id`;
+        const byEmail = "SELECT id FROM users WHERE email = {email:String}\n";
+        yield* p.file("queries/user.sql", byEmail);
+        yield* p.file("schema/users.sql", users() + ";\n");
+        yield* p.command(users());
+        yield* p.command(
+          "INSERT INTO users SELECT number, now(), toString(number) FROM numbers(200000)",
+        );
+        const log = (runs: number, rows: number) =>
+          admin(
+            `INSERT INTO system.query_log (type, event_date, event_time,
+                query_duration_ms, query_id, current_database,
+                is_initial_query, read_rows)
+              SELECT 'QueryFinish', today(), now() - 60, 50,
+                'clickbox-${sourceHash(byEmail)}-' || toString(generateUUIDv4(number)),
+                '${p.database}', 1, ${rows} FROM numbers(${runs})`,
+          );
+        const suggest = (...args: string[]) => {
+          const { status, stdout, stderr } = p.start(
+            ["queries/user.sql", "--suggest", "--json", ...args],
+            url,
+          );
+          expect(status, stdout + stderr).toBe(0);
+          return JSON.parse(stdout).suggestion;
+        };
+        yield* log(10, 200_000);
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining("ran 10 times in the last 7d"),
+        });
+        yield* log(10, 200_000);
+        expect(suggest().message).toContain(
+          `GRANT SHOW TABLES ON ${p.database}.* TO <account>`,
+        );
+        yield* admin(`GRANT SHOW TABLES ON ${p.database}.* TO ${name}`);
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          table: "users",
+          message: expect.stringContaining("No benchmark runs this file"),
+        });
+
+        // Benchmarks are code of the project, which needs no database address.
+        yield* p.fs.makeDirectory(join(p.dir, "benchmarks"));
+        const sample = (rows: number) =>
+          p.file(
+            "benchmarks/users.bench.ts",
+            `import query from "../queries/user.sql";
+if (process.env.CLICKBOX_URL) throw new Error("address");
+export default [
+  { table: "users", source: "./users.sql", rows: ${rows} },
+  { name: "User", query, params: { email: "u123@example.com" } },
+];
+`,
+          );
+        yield* p.file(
+          "benchmarks/users.sql",
+          "SELECT number, toDateTime('2026-01-01', 'UTC') + number, concat('u', toString(cityHash64(number)), '@example.com') FROM numbers({offset:UInt64}, {size:UInt64})\n",
+        );
+        yield* sample(1000);
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          index: null,
+          message: expect.stringContaining("sample data has 1,000 rows"),
+        });
+        yield* sample(500_000);
+        const definition =
+          "INDEX email_bloom email TYPE bloom_filter GRANULARITY 1";
+        const files = p.fs.readDirectory(p.dir, { recursive: true });
+        const before = yield* files;
+        const found = suggest();
+        expect(found).toMatchObject({
+          result: "index",
+          table: "users",
+          index: definition,
+          migration: `ALTER TABLE users ADD ${definition};`,
+          trial: {
+            samples: [
+              { table: "users", file: "benchmarks/users.sql", rows: 500_000 },
+            ],
+            benchmarks: [
+              {
+                name: "User",
+                own: true,
+                params: { email: "u123@example.com" },
+                rows: { before: 500_000 },
+              },
+            ],
+          },
+        });
+        const [{ granules }] = found.trial.benchmarks;
+        expect(granules.selected).toBeLessThan(granules.total / 2);
+        expect(found.message).toContain("migrate generate users_email_index");
+        const text = p.start(["queries/user.sql", "--suggest"], url);
+        expect(text.stdout).toMatch(
+          /^User +email = "u123@example\.com" +\d+ → \d+ +500,000 → /m,
+        );
+        expect(text.stdout).toContain("benchmarks/users.sql (500,000 rows)");
+        expect(text.stderr).not.toContain("address");
+
+        expect(yield* files).toEqual(before);
+
+        // Without schema/, the statement goes into a new migration.
+        const schema = join(p.dir, "schema");
+        yield* p.fs.rename(schema, schema + "-off");
+        yield* p.addMigration("users", users());
+        expect(suggest()).toMatchObject({
+          result: "index",
+          migration: found.migration,
+          message: expect.stringMatching(
+            /migrate create users_email_index`[^]*\n {2}ALTER TABLE users ADD INDEX/,
+          ),
+        });
+        yield* p.fs.rename(schema + "-off", schema);
+
+        // The project is ahead of the server.
+        yield* p.file("schema/users.sql", users(", " + definition) + ";\n");
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining(
+            "The indexes of users on the server",
+          ),
+        });
+        // Both have the index, which the query can use.
+        yield* p.command("ALTER TABLE users ADD " + definition);
+        expect(suggest().message).toContain("may already help this query");
+
+        yield* p.flush;
+        const kinds = yield* Effect.promise(async () => {
+          const result = await p.admin.query({
+            query: `SELECT DISTINCT query_kind AS kind, has(tables, '${p.database}.users') AS reads
+              FROM system.query_log WHERE user = '${name}' AND event_date >= today() - 1`,
+            format: "JSONEachRow",
+          });
+          return result.json<{ kind: string; reads: number }>();
+        });
+        expect(kinds).toEqual([{ kind: "Select", reads: 0 }]);
+      }),
+    120_000,
+  );
+
+  it.effect.skipIf(!createUsers)(
     "sends only SELECTs, limited wherever the account allows it",
     () =>
       Effect.gen(function* () {

@@ -1010,6 +1010,19 @@ test("lists untagged queries", () => {
   const empty = text(none, { tagged: 1000, now, listUntagged: true });
   expect(empty).toContain("No untagged queries logged for this database.");
   expect(empty).not.toContain("a.sql");
+  // There is no higher limit to use.
+  const all = text(
+    {
+      ...found,
+      untagged: {
+        ...found.untagged!,
+        queries: Array(9999).fill(found.untagged!.queries![0]),
+      },
+    },
+    { tagged: 0, now },
+  );
+  expect(all).toContain("1 more query.");
+  expect(all).not.toContain("Use --limit");
   // Nothing extra without the option.
   expect(
     summarize(log([usage("")]), files, options).untagged,
