@@ -219,7 +219,7 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
           Buffer.from(yield* fs.readFile(file)).toString("utf8"),
         );
       expect(yield* exec(["migrate", "status"])).toEqual(applied);
-      expect(yield* exec(["migrate", "plan"])).toMatchObject({ pending: [] });
+      expect(yield* exec(["migrate", "plan"])).toMatchObject({ pending: 0 });
     }),
   );
 
