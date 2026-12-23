@@ -1331,16 +1331,16 @@ serverTests("ordinary views", (it) => {
       yield* p.addMigration(
         "columns",
         [
-          // A wildcard leaves out n, and y needs it.
-          "CREATE TABLE t (x UInt8, k UInt8, n UInt8 ALIAS k) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE TABLE t (x UInt8, k UInt8) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE TABLE u (k UInt8, n UInt8 ALIAS k) ENGINE=MergeTree ORDER BY tuple()",
           "CREATE VIEW v AS SELECT * FROM t",
-          "CREATE VIEW y AS SELECT n FROM t",
+          "CREATE VIEW y AS SELECT n FROM u",
           "CREATE VIEW a AS SELECT * FROM v",
           "CREATE VIEW b AS SELECT * FROM y",
           // The views above never had this column.
           "ALTER TABLE t ADD COLUMN m UInt8",
           "CREATE OR REPLACE VIEW v AS SELECT x, k FROM t",
-          "CREATE OR REPLACE VIEW y AS SELECT n FROM t WHERE k > 1",
+          "CREATE OR REPLACE VIEW y AS SELECT n FROM u WHERE k > 1",
           // Both views keep UInt8, although the column gets another type.
           "ALTER TABLE t MODIFY COLUMN x UInt32",
           "CREATE OR REPLACE VIEW v AS SELECT toUInt8(x) AS x, k FROM t",
@@ -1423,21 +1423,55 @@ serverTests("ordinary views", (it) => {
 
   it.effect("warns if hidden columns and a wildcard meet", () =>
     Effect.gen(function* () {
-      const p = yield* project;
-      yield* p.addMigration(
-        "hidden",
+      const t =
+        "CREATE TABLE t (x UInt8, n UInt64 ALIAS x, k UInt8) ENGINE=MergeTree ORDER BY tuple()";
+      for (const statements of [
         [
-          "CREATE TABLE t (x UInt8, n UInt64 ALIAS x, k UInt8) ENGINE=MergeTree ORDER BY tuple()",
+          t,
           "CREATE TABLE u (x UInt8, k UInt8, n UInt64 ALIAS x) ENGINE=MergeTree ORDER BY tuple()",
           "CREATE VIEW v AS SELECT * FROM t WHERE n > 0 UNION ALL SELECT * FROM u WHERE n > 0",
           "CREATE VIEW a AS SELECT k FROM v",
           "CREATE OR REPLACE VIEW v AS SELECT x, k FROM t",
-        ].join(";\n"),
+        ],
+        [
+          // COLUMNS also returns n.
+          t,
+          "CREATE VIEW v AS SELECT tuple(x, k, n) AS k FROM t",
+          "CREATE VIEW a AS SELECT k FROM v",
+          "CREATE OR REPLACE VIEW v AS SELECT tuple(COLUMNS('.*')) AS k FROM t",
+        ],
+      ]) {
+        const p = yield* project;
+        yield* p.addMigration("hidden", statements.join(";\n"));
+        const plan = yield* p.exec(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning).toMatch(undecided);
+        yield* p.apply();
+        yield* p.clean;
+      }
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)("checks the types that a view declares", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const at = p.at(yield* extended(p));
+      const declared = dates.a.replace("VIEW a", "VIEW a (x Date)");
+      yield* p.addMigration(
+        "base",
+        [dates.table, "CREATE " + dates.v, "CREATE " + declared].join(";\n"),
+      );
+      // These are right as long as v returns a Date.
+      yield* at(["migrate", "apply"]);
+      yield* p.addMigration(
+        "change",
+        [dates.change, "CREATE OR REPLACE " + declared].join(";\n"),
+      );
+      yield* at(
+        ["migrate", "plan"],
+        /#00000002: View a declares other types than its query returns. It has x as Date, but on the target its query returns Date32.* Remove the column list/,
       );
       const plan = yield* p.exec(["migrate", "plan"]);
-      expect(plan.statements.at(-1).warning).toMatch(undecided);
-      yield* p.apply();
-      yield* p.clean;
+      expect(plan.statements.at(-1).warning).not.toMatch(/target/i);
     }),
   );
 

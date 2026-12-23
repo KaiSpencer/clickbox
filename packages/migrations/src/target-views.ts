@@ -19,16 +19,14 @@ import { quoteIdentifier, quoteString } from "./view-writes.ts";
 type Columns = Snapshot[number]["columns"];
 type View = Pick<Snapshot[number], "name" | "sql">;
 // What a query will find under a name that is not on the target yet, or not like
-// this. A wildcard does not return the hidden columns.
-type Later = {
-  readonly columns: Columns;
-  readonly hidden: ReadonlySet<unknown>;
-};
+// this. Some of its columns can be hidden from a wildcard.
+type Later = { readonly columns: Columns; readonly hides: boolean };
 type Names = ReadonlyMap<string, Later | undefined>;
 
 // The views that keep their columns although something that they read gets new
-// ones, each with the path of the last statement that does that. A run can stop after
-// that statement, so this looks at the whole history.
+// ones, each with the path of the last statement that does that. A view that
+// declares its columns can be wrong from the start. A run can stop after such a
+// statement, so this looks at the whole history.
 const keptReaders = Effect.fn("Schema.keptReaders")(function* (
   steps: MigrationSteps,
   // The paths of the statements that give a column another type.
@@ -57,7 +55,9 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
     if (step.kind !== "ordinaryView") continue;
     const { tables } = yield* readsOf({ name: step.target, sql: step.sql });
     views.set(step.target, tables);
-    kept.delete(step.target);
+    if ((yield* ordinaryParts(step.sql))?.columns.length)
+      kept.set(step.target, step.path);
+    else kept.delete(step.target);
   }
   return kept;
 });
@@ -77,7 +77,9 @@ const returns = Effect.fn("Schema.returns")(function* (
   for (const name of reads.tables) {
     if (!later.has(name)) continue;
     const source = later.get(name);
-    if (!source) return undefined;
+    // Whether a wildcard returns a hidden column depends on the wildcard, its
+    // place and the settings.
+    if (!source || (source.hides && reads.star)) return undefined;
     found.push([name, source]);
   }
   // The query can switch off what the stand-ins need, for itself.
@@ -86,34 +88,21 @@ const returns = Effect.fn("Schema.returns")(function* (
     /\b(enable_global_with_statement|compatibility)\b/i.test(parts.select)
   )
     return undefined;
-  const ask = (withHidden: boolean) => {
-    const standIns = found.map(([name, { columns, hidden }]) => {
-      // materialize() because a function can return another type for a constant.
-      const values = columns
-        .filter(([column]) => withHidden || !hidden.has(column))
-        .map(
-          ([column, type]) =>
-            `materialize(defaultValueOfTypeName(${quoteString(type)})) AS ${quoteIdentifier(column)}`,
-        );
-      return `${quoteIdentifier(name)} AS (SELECT ${values.join(", ")})`;
-    });
-    return returnedColumns(
-      db,
-      standIns.length
-        ? // Without this setting, a nested query would read the old objects.
-          `WITH ${standIns.join(", ")} SELECT * FROM (${parts.select}\n) SETTINGS enable_global_with_statement = 1`
-        : parts.select,
+  const standIns = found.map(([name, { columns }]) => {
+    // materialize() because a function can return another type for a constant.
+    const values = columns.map(
+      ([column, type]) =>
+        `materialize(defaultValueOfTypeName(${quoteString(type)})) AS ${quoteIdentifier(column)}`,
     );
-  };
-  // Only a query that names a hidden column needs it. A wildcard would return it.
-  return yield* ask(false).pipe(
-    Effect.catch((error) =>
-      !reads.star && found.some(([, source]) => source.hidden.size)
-        ? ask(true)
-        : Effect.fail(error),
-    ),
-    Effect.orElseSucceed(() => undefined),
-  );
+    return `${quoteIdentifier(name)} AS (SELECT ${values.join(", ")})`;
+  });
+  return yield* returnedColumns(
+    db,
+    standIns.length
+      ? // Without this setting, a nested query would read the old objects.
+        `WITH ${standIns.join(", ")} SELECT * FROM (${parts.select}\n) SETTINGS enable_global_with_statement = 1`
+      : parts.select,
+  ).pipe(Effect.orElseSucceed(() => undefined));
 });
 
 const tablesIn = Effect.fn("Schema.tablesIn")(function* (
@@ -126,12 +115,10 @@ const tablesIn = Effect.fn("Schema.tablesIn")(function* (
     if (isView(engine)) continue;
     const before = current.find((t) => t.name === name && !isView(t.engine));
     if (JSON.stringify(before?.columns) === JSON.stringify(columns)) continue;
-    const hidden = declarations(yield* parseSql(sql))
-      .filter((c) =>
-        /^(ALIAS|MATERIALIZED|EPHEMERAL)$/.test(String(c.default_specifier)),
-      )
-      .map((c) => c.name);
-    later.set(name, { columns, hidden: new Set(hidden) });
+    const hides = declarations(yield* parseSql(sql)).some((c) =>
+      /^(ALIAS|MATERIALIZED|EPHEMERAL)$/.test(String(c.default_specifier)),
+    );
+    later.set(name, { columns, hides });
   }
   return later;
 });
@@ -217,7 +204,7 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
         return type === undefined ? [] : [[column, type] as const];
       });
       const known = columns.length > 0 && columns.length === local.length;
-      const source = known ? { columns, hidden: new Set() } : undefined;
+      const source = known ? { columns, hides: false } : undefined;
       views.set(name, source);
       later.set(name, source);
       frozen.set(name, known ? columns : undefined);
@@ -236,7 +223,9 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
     if (outdated && paths.has(path))
       return yield* fault(
         path,
-        `View ${name} reads what this statement changes. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.`,
+        pending.some((step) => step.path === path && step.target === name)
+          ? `View ${name} declares other types than its query returns. ${outdated} Remove the column list.`
+          : `View ${name} reads what this statement changes. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.`,
       );
     // An earlier run did this. Let the rest of its migration run.
     if (outdated)
