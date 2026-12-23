@@ -670,6 +670,37 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("does not say that writes are safe in an older checkout", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.finish();
+      yield* p.rebuild("status", [], /Writes are safe again/);
+      const second = yield* p.addMigration(
+        "second",
+        rebuildSql().replace("events_old_1", "events_old_2"),
+      );
+      const [here, away] = [
+        join(p.migrations, second),
+        join(p.cwd, "newer-checkout"),
+      ];
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      yield* Effect.promise(() => rename(here, away));
+      yield* p.rebuild("status", [], /History differs/);
+      yield* Effect.promise(() => rename(away, here));
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      yield* Effect.promise(() => rename(here, away));
+      yield* p.rebuild(
+        "status",
+        [],
+        new RegExp(second + ".*not in this checkout"),
+      );
+      yield* Effect.promise(() => rename(away, here));
+      yield* p.rebuild("run", paused);
+      yield* p.apply();
+      expect(yield* p.count("events_old_2")).toBe(4);
+    }),
+  );
+
   it.effect("continues after an insert whose answer was lost", () =>
     Effect.gen(function* () {
       const p = yield* created();

@@ -730,8 +730,12 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   // Before the plan, which fails if a later statement has an unknown outcome.
   // The error of that apply does not say this.
   const last = rebuildsIn(steps).findLast((r) => r.table === table);
+  // A migration that is not in this checkout can be a newer rebuild, which needs
+  // writes to stay paused. Then the plan fails.
+  const directories = new Set(steps.map((s) => s.path.split("/")[0]));
   if (
     last &&
+    events.every((e) => directories.has(e.path.split("/")[0])) &&
     events.some(
       (e) =>
         e.path === last.rename.path &&
@@ -745,9 +749,8 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   const pending = yield* Effect.fromResult(plan(steps, events)).pipe(
     Effect.catch((error) => {
       // The copy belongs to a migration by its name.
-      const known = new Set(steps.map((s) => s.path.split("/")[0]));
       const lost = unfinished(history).map(rebuildOf);
-      const migration = lost.find((m) => m && !known.has(m));
+      const migration = lost.find((m) => m && !directories.has(m));
       return Effect.fail(
         error instanceof DivergentHistory && migration
           ? fault(
