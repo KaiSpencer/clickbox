@@ -315,6 +315,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   // would then compare other rows than the ones that were copied, and can pass
   // although a day at the edge of the job lost some.
   let zone = recorded;
+  let zoneIsRecorded = recorded !== undefined;
   const sameZone = Effect.gen(function* () {
     if (!job.followsServer) return;
     const { source, range } = spec;
@@ -328,12 +329,9 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   });
   // A job whose filter is unclear must not copy more batches either.
   if (unwritten || job.unclear) {
-    // The comparison would give a wrong reason in another time zone.
+    // Before the comparison, so that a change during it is noticed.
     yield* sameZone;
     yield* checkFindsAll(name, rowsOf(job), unwritten ? "start" : next);
-    // If this fails, no batch has started. The next run reads the journal.
-    if (zone !== undefined && recorded === undefined)
-      yield* save(zonePath(zone), "accepted");
   }
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)
@@ -370,8 +368,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     const bindings = params(spec.range.type, b);
     const path = writePath(b.index);
     if (b.phase === "pending" || b.phase === "rejected") {
+      // Also since the comparison above, which must count the same days.
       yield* sameZone;
       const attempt = crypto.randomUUID();
+      // The first insert that can count ties the job to its zone. If this fails,
+      // nothing was sent. A rejected insert ends the run.
+      if (zone !== undefined && !zoneIsRecorded)
+        yield* save(zonePath(zone), "accepted", attempt);
+      zoneIsRecorded = true;
       b.attempt = attempt;
       b.phase = "inserting";
       const start = performance.now();

@@ -72,12 +72,20 @@ const ended = (
     group.every((e) => ["started", proof, ...others].includes(e.phase))
   );
 };
+// The time zone in which an insert of a backfill counted its days. The row has
+// the attempt of that insert and is written just before its start.
+export const zonePrefix = "v2/zone/";
+export const isZone = (e: Event) =>
+  e.path.startsWith(zonePrefix) || e.path.includes("/" + zonePrefix);
 export const withoutRejections = (history: readonly Event[]) =>
   [...Map.groupBy(history, (e) => e.attempt).values()].flatMap((group) => {
-    const first = group[0]!;
+    // Without a start, the insert of a zone was never sent.
+    const rows = group.filter((e) => !isZone(e));
+    const first = rows[0];
     if (
-      group.every((e) => e.path === first.path && e.digest === first.digest) &&
-      ended(group, "failed", ["unknown"])
+      !first ||
+      (rows.every((e) => e.path === first.path && e.digest === first.digest) &&
+        ended(rows, "failed", ["unknown"]))
     )
       return [];
     return group;

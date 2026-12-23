@@ -277,7 +277,7 @@ it("reads the time zone in the history of a job", () => {
   const event = (path: string, phase: Event["phase"]) => ({
     path: "daily/" + path,
     phase,
-    attempt: path,
+    attempt: path.startsWith("v2/zone/") ? "v2/insert/0" : path,
     digest: "a:b:c",
   });
   const copied = [

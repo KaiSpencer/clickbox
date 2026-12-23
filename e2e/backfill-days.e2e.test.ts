@@ -9,6 +9,7 @@ import {
   fixture,
   serverTests,
   since,
+  role,
 } from "./server.ts";
 import { userName } from "./setup.ts";
 
@@ -550,24 +551,16 @@ serverTests("Days of a backfill", (it) => {
   // The comparison would give a wrong reason in another time zone.
   it.effect("compares the time zone before each comparison of the rows", () =>
     Effect.gen(function* () {
-      const { job, url, zone, journaled } = yield* filled;
-      // The job stops after it recorded the time zone and before a batch.
-      const denied = yield* proxy(url, {
-        rules: [{ match: /_backfills[^]*v2\/insert\//, fault: "close" }],
-      });
-      expect((yield* Effect.exit(job("run", denied.url)))._tag).toBe("Failure");
-      expect(yield* journaled).toEqual([
-        { path: "job/v2/zone/UTC", phase: "accepted" },
-      ]);
-      yield* zone("Asia/Tokyo");
-      const early = yield* proxy(url);
+      const { job, url, journaled } = yield* filled;
+      // It changes during the first one. The batch would then count other days.
+      const early = yield* changesAt(url, comparing);
       yield* job(
         "run",
         early.url,
-        /Nothing was copied\. The time zone of sales\.ts was UTC/,
+        /Nothing was copied\. The time zone of sales\.ts was UTC .* is now Asia\/Tokyo/,
       );
-      expect(early.sent(comparing)).toEqual([]);
-      yield* zone("UTC");
+      expect(early.sent(comparing)).toHaveLength(1);
+      expect(yield* journaled).toEqual([]);
       const server = yield* changesAt(url, verifying, 3);
       yield* job("run", server.url, changed);
       expect(server.sent(comparing)).toHaveLength(1);
@@ -653,6 +646,75 @@ serverTests("Days of a backfill", (it) => {
     }),
   );
 
+  // Nothing was copied, so the job can start again as if it were new.
+  it.effect.skipIf(!createUsers)(
+    "ties a job to nothing if its first batch was rejected",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* filled;
+        const user = yield* role(f.url, [
+          `SELECT ON ${f.database}.*`,
+          `SELECT ON ${f.journal}`,
+          `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        yield* f.job("run", user.url, /Rejected batch 0/);
+        const rejected = [
+          { path: "job/v2/insert/0", phase: "failed" },
+          { path: "job/v2/insert/0", phase: "started" },
+          { path: "job/v2/zone/UTC", phase: "accepted" },
+        ];
+        expect(yield* f.journaled).toEqual(rejected);
+        // Another schema, other files and another time zone.
+        yield* f.addMigration(
+          "note",
+          "ALTER TABLE sales ADD COLUMN note UInt8",
+        );
+        yield* f.exec(["migrate", "apply"]);
+        yield* f.fs.remove(f.dir + "/backfills/job", { recursive: true });
+        yield* f.exec(
+          "backfill create job --view daily_mv --from 2025-01-01 --to 2025-01-05 --strategy range --batch-size 2".split(
+            " ",
+          ),
+        );
+        yield* f.zone("Asia/Tokyo");
+        yield* f.job("run", undefined, undefined, "--batches 1");
+        // From here on, the new time zone counts.
+        yield* f.zone("UTC");
+        yield* f.job(
+          "resume",
+          undefined,
+          /The time zone of sales\.ts was Asia\/Tokyo when this job started and is now UTC/,
+        );
+        yield* f.zone("Asia/Tokyo");
+        expect((yield* f.job("resume")).state).toBe("verified");
+        expect(yield* f.stored).toEqual(
+          yield* f.rows(
+            "SELECT toDate(ts, 'Asia/Tokyo') AS day, toUInt32(count()) AS n FROM sales GROUP BY day ORDER BY day",
+          ),
+        );
+      }),
+  );
+
+  it.effect("keeps the time zone of a batch with an unknown outcome", () =>
+    Effect.gen(function* () {
+      const { job, url, zone, exec, command, stored } = yield* filled;
+      const lost = yield* proxy(url, {
+        rules: [{ match: /^INSERT INTO daily /, fault: "loseResponse" }],
+      });
+      yield* job("run", lost.url, /Unknown outcome for batch 0/);
+      yield* zone("Asia/Tokyo");
+      yield* job("resume", undefined, /Uncertain writes/);
+      yield* command("SYSTEM FLUSH LOGS query_log");
+      yield* exec(["backfill", "resolve", "job"]);
+      yield* job("resume", undefined, changed);
+      expect(yield* stored).toEqual(days.slice(0, 1));
+      yield* zone("UTC");
+      expect((yield* job("resume")).state).toBe("verified");
+      expect(yield* stored).toEqual([...days, { day: "2025-01-03", n: 24 }]);
+    }),
+  );
+
   it.effect.each(["a second time zone", "no time zone"])(
     "blocks a job with %s in its journal",
     (which) =>
@@ -665,7 +727,7 @@ serverTests("Days of a backfill", (it) => {
           );
         else
           yield* command(
-            `INSERT INTO ${backfills} SELECT * REPLACE ('job/v2/zone/Asia/Tokyo' AS path, toString(generateUUIDv4()) AS attempt) FROM ${backfills} WHERE path LIKE '%/zone/%'`,
+            `INSERT INTO ${backfills} SELECT * REPLACE ('job/v2/zone/Asia/Tokyo' AS path) FROM ${backfills} WHERE path LIKE '%/zone/%'`,
           );
         yield* job("resume", undefined, /does not show one time zone/);
         expect(yield* stored).toEqual(days.slice(0, 1));

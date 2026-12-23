@@ -40,7 +40,13 @@ import {
   jobJournal,
   MigrationJournal,
 } from "./journal.ts";
-import { plan, rejectedGrant, withoutRejections, type Event } from "./plan.ts";
+import {
+  isZone,
+  plan,
+  rejectedGrant,
+  withoutRejections,
+  type Event,
+} from "./plan.ts";
 
 import {
   decodeSpec,
@@ -49,7 +55,7 @@ import {
   planDefinition,
   type Planned,
 } from "./backfill/planner.ts";
-import { openWrites, reduceBatches, zonePrefix } from "./backfill/progress.ts";
+import { openWrites, reduceBatches } from "./backfill/progress.ts";
 import {
   checkFinal,
   checkFindsAll,
@@ -575,7 +581,7 @@ export function unfinished(events: readonly Event[]) {
             digest,
             Array.from({ length: total }, () => ({ from: "", to: "" })),
             // Only a job that follows the server's time zone records one.
-            sent.some((e) => e.path.startsWith(zonePrefix)),
+            sent.some(isZone),
           )
         : progress(base, digest, total);
       return state !== "verified";
