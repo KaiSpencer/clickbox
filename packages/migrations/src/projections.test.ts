@@ -449,6 +449,10 @@ it.effect("says how to build a projection only if nothing here does", () =>
     const covers = /only rows that are inserted from now on/;
     expect((yield* notes([T, ADD, DROP, ADD]))[3]).toMatch(covers);
     expect((yield* notes([T, ADD, BUILD]))[1]).not.toMatch(covers);
+    // Somebody can apply the migrations between the two on their own.
+    const apart = yield* read([T, ADD, BUILD]);
+    const reviewed = yield* validateDeployment(apart);
+    expect(review(apart[1]!, reviewed).warnings.join()).toMatch(covers);
   }),
 );
 
