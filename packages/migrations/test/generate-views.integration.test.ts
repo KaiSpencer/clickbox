@@ -21,6 +21,12 @@ const union =
   "CREATE VIEW a AS SELECT 0 AS x, 0 AS y UNION ALL SELECT * FROM v";
 const replaced = (sql: string) => sql.replace("CREATE", "CREATE OR REPLACE");
 
+// A revert writes the columns that the view had.
+const listed = (sql: string, columns: string) =>
+  sql.replace(/(VIEW \w+)/, `$1 (${columns})`);
+const both = "`id` UInt32, `a` UInt8";
+const xy = "`x` UInt8, `y` UInt8";
+
 const project = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const dir = yield* fs.makeTempDirectoryScoped();
@@ -47,7 +53,7 @@ const project = Effect.gen(function* () {
     const { sql } = yield* generate(root, last, options, true);
     return sql.map((sql) => sql.replace(/;$/, ""));
   });
-  return { next, revert };
+  return { fs, root, next, revert };
 });
 
 it.live("creates tables, then views in the order they read, then others", () =>
@@ -80,14 +86,14 @@ const cases: Record<string, Case> = {
     before: [t(), v],
     after: [t(), v + " WHERE a > 1"],
     sql: [again + " WHERE a > 1"],
-    undone: [again],
+    undone: [listed(again, both)],
     risks: /v: queries that read the view get the new result/,
   },
   "a new comment": {
     before: [t(), v],
     after: [t(), v.replace(" AS", " COMMENT 'x, y' AS")],
     sql: [again.replace(" AS", " COMMENT 'x, y' AS")],
-    undone: [again],
+    undone: [listed(again, both)],
     risks: /v: the view is replaced with the same query/,
   },
   "a wider column, through a view of a view": {
@@ -139,8 +145,8 @@ const cases: Record<string, Case> = {
     after: ["CREATE VIEW v AS SELECT 2 AS y, 1 AS x", union],
     sql: ["CREATE OR REPLACE VIEW v AS SELECT 2 AS y, 1 AS x", replaced(union)],
     undone: [
-      "CREATE OR REPLACE VIEW v AS SELECT 1 AS x, 2 AS y",
-      replaced(union),
+      listed("CREATE OR REPLACE VIEW v AS SELECT 1 AS x, 2 AS y", xy),
+      listed(replaced(union), xy),
     ],
   },
   "removed views, the reader first": {
@@ -148,7 +154,7 @@ const cases: Record<string, Case> = {
     after: [t()],
     options: { dropView: ["v", "a"] },
     sql: ["DROP VIEW a", "DROP VIEW v"],
-    undone: [v, a],
+    undone: [listed(v, both), listed(a, both)],
     risks: /v: queries that read the view will fail/,
   },
   "a declared list of columns": {
@@ -192,6 +198,25 @@ it.live("reverts a new view only with --drop-view", () =>
   }).pipe(Effect.provide(platform)),
 );
 
+it.live("reverts to a view that is older than a column", () =>
+  Effect.gen(function* () {
+    const p = yield* project;
+    // By hand, because generate would replace the view with the table.
+    for (const [i, sql] of [
+      `${t()};\n${star};`,
+      "ALTER TABLE t ADD COLUMN n UInt8;",
+      "CREATE OR REPLACE VIEW v AS SELECT id FROM t;",
+    ].entries()) {
+      const dir = join(p.root, `2020010100000${i}_step`);
+      yield* p.fs.makeDirectory(dir, { recursive: true });
+      yield* p.fs.writeFileString(join(dir, "migration.sql"), sql);
+    }
+    expect(yield* p.revert()).toEqual([
+      "CREATE OR REPLACE VIEW v (`id` UInt32, `a` UInt8, `b` String) AS SELECT * FROM t",
+    ]);
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live.each<readonly [string, string[], string[], Options, RegExp]>([
   [
     "a missing file",
@@ -220,6 +245,13 @@ it.live.each<readonly [string, string[], string[], Options, RegExp]>([
     [t("id UInt32, b String"), v],
     { destructive: true },
     /1\.sql: View v: Schema replay failed/,
+  ],
+  [
+    "a view of a table function",
+    [t()],
+    [t(), "CREATE VIEW z AS SELECT number FROM numbers(10)"],
+    {},
+    /1\.sql: View z: .*numbers/,
   ],
   [
     "a table in place of a view",

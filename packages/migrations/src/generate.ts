@@ -133,6 +133,17 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   );
 });
 
+// The file of a view can have any name, so give the view in the reason.
+const namesView = (desired: MigrationSteps) =>
+  Effect.mapError(<E>(error: E) => {
+    if (!(error instanceof InvalidMigration)) return error;
+    const step = desired.find((s) => s.path === error.path);
+    return step?.kind === "ordinaryView" &&
+      !error.reason.includes("View " + step.target + " ")
+      ? fault(error.path, `View ${step.target}: ${error.reason}`)
+      : error;
+  });
+
 // Replay would only say that a table is unknown.
 const checkSources = Effect.fn("Schema.checkSources")(function* (
   root: string,
@@ -203,23 +214,22 @@ export const generate = Effect.fn("Schema.generate")(function* (
   const desired = revert
     ? previous
     : yield* definitions(yield* desiredDirectory(root));
-  if (!revert) yield* checkSources(root, desired);
+  if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
   const after = yield* reconstructChecked(desired, root).pipe(
-    // The file can have any name.
-    Effect.mapError((error) => {
-      if (!(error instanceof InvalidMigration)) return error;
-      const step = desired.find((s) => s.path === error.path);
-      return step?.kind === "ordinaryView" &&
-        error.reason.startsWith("Schema replay failed")
-        ? fault(error.path, `View ${step.target}: ${error.reason}`)
-        : error;
-    }),
+    namesView(desired),
   );
   const result = yield* verifiedChanges(
     history,
     before,
     after,
-    { ...options, declaredViews: yield* declaredViews(desired) },
+    {
+      ...options,
+      // A view can be older than a column of its table, and its query alone
+      // would not give the columns that it had.
+      declaredViews: revert
+        ? new Set(after.map((t) => t.name))
+        : yield* declaredViews(desired),
+    },
     (steps, unapplied) => reconstruct(steps, root, root, unapplied),
   );
   if (!result.sql.length || options.preview) return { ...result, path: null };
