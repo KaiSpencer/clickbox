@@ -7,11 +7,16 @@ import * as FileSystem from "effect/FileSystem";
 import { safely } from "./backfill.ts";
 import { InvalidMigration } from "./changes.ts";
 import { isView } from "./catalog.ts";
-import { readSettings } from "./definition.ts";
+import { losesBytes, readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
 import { withKept } from "./generate.ts";
-import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
+import {
+  ExactJournals,
+  jobJournal,
+  MigrationJournal,
+  recordsTables,
+} from "./journal.ts";
 import {
   clausesOf,
   rebuildsIn,
@@ -24,7 +29,9 @@ import {
   checkSource,
   describeSize,
   inspect,
+  otherJobs,
   uncheckedType,
+  unsettledRows,
 } from "./rebuild.ts";
 import { changedClauses } from "./rejection.ts";
 import { checkReplicas } from "./replicas.ts";
@@ -39,6 +46,7 @@ import {
 } from "./schema.ts";
 import {
   createMigration,
+  externalSteps,
   load,
   projectId,
   readSteps,
@@ -56,12 +64,12 @@ const declared = Effect.fn("Rebuild.declared")(function* (sql: string) {
   const items: string[][] = [[]];
   let depth = 0;
   for (const { text } of tokens) {
-    if (text === ")" && !--depth) break;
+    if (/^[)\]}]$/.test(text) && !--depth) break;
     if (depth === 1 && text === ",") items.push([]);
     else if (depth) items.at(-1)!.push(text);
-    if (text === "(") depth++;
+    if (/^[([{]$/.test(text)) depth++;
   }
-  return new Map(
+  const named = new Map(
     items.map((item) => {
       const [first = "", second = ""] = item;
       const other = /^(INDEX|CONSTRAINT|PROJECTION)$/.test(first);
@@ -72,6 +80,10 @@ const declared = Effect.fn("Rebuild.declared")(function* (sql: string) {
       ] as const;
     }),
   );
+  // Otherwise one of them would hide the other.
+  if (named.size !== items.length)
+    return yield* fault(sql, "Two declarations look the same.");
+  return named;
 });
 
 // What a rebuild is for, and everything else that differs. Both definitions come
@@ -197,6 +209,16 @@ const parseRebuild = Effect.fn("Rebuild.parse")(function* (
   return yield* readSteps(temp, [[file]]);
 }, Effect.scoped);
 
+// Everything that the migration is made from.
+const sources = Effect.fn("Rebuild.sources")(function* (root: string) {
+  const steps = [
+    yield* load(root),
+    yield* definitions(yield* desiredDirectory(root)),
+    yield* externalSteps(root),
+  ];
+  return JSON.stringify(steps.map((s) => s.map((x) => [x.path, x.sql])));
+});
+
 /** Writes the migration that gives a table the layout that schema/ defines. */
 export const createRebuild = Effect.fn("Rebuild.create")(function* (
   root: string,
@@ -206,6 +228,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
   if (!identifier.test(table))
     return yield* fault(table, "Unsupported identifier.");
   const history = yield* load(root);
+  const reviewed = yield* sources(root);
   const id = yield* projectId(root);
   if (!id)
     return yield* fault(
@@ -252,6 +275,13 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       return yield* fault(
         table,
         `A rebuild supports only MergeTree tables for now, and this one ${from.engine === to.engine ? `uses ${from.engine}` : `changes from ${from.engine} to ${to.engine}`}.`,
+      );
+    // The migration would contain other bytes than schema/, and no comparison
+    // could tell.
+    if (losesBytes(from.sql) || losesBytes(to.sql))
+      return yield* fault(
+        table,
+        "This definition contains bytes that are not UTF-8, for example in a DEFAULT. ClickHouse does not show them exactly, so Clickbox cannot copy the definition. Write them with unhex('…') in a migration of their own first.",
       );
     const change = yield* compare(from, to);
     if (change.others.length)
@@ -312,14 +342,14 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       `RENAME TABLE ${fresh} TO ${old};`,
     ];
     const contents = sql.join("\n\n") + "\n";
-    const added = yield* parseRebuild(migration, contents);
+    const added = yield* named(parseRebuild(migration, contents));
     const steps = [...history, ...added];
     const [rebuild] = rebuildsIn(added);
     if (!rebuild)
       return yield* fault(table, "Cannot write a rebuild for this definition.");
     yield* checkOwnership(replay.external, steps);
-    const reviewed = yield* named(validateDeployment(steps));
-    if (reviewed.unmet) return yield* named(Effect.fail(reviewed.unmet));
+    const valid = yield* named(validateDeployment(steps));
+    if (valid.unmet) return yield* named(Effect.fail(valid.unmet));
     // Replay the migration, and let nothing but the layout differ.
     const result = yield* named(replay.at(steps, added));
     const expected = [
@@ -343,7 +373,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
     // The last statement about a view says what it does now.
     const edges = new Map(
       history.flatMap((step) => {
-        const edge = reviewed.get(step.path);
+        const edge = valid.get(step.path);
         return edge ? [[step.target, edge] as const] : [];
       }),
     );
@@ -382,7 +412,16 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
     check: named(checkTarget(root, id, built.steps, rebuild)),
     write: options.preview
       ? Effect.succeed(null)
-      : createMigration(root, migration, built.contents),
+      : Effect.gen(function* () {
+          // The checks take time, and the migration contains a whole definition.
+          // After an edit it could undo what it never compared.
+          if ((yield* sources(root)) !== reviewed)
+            return yield* fault(
+              table,
+              "The migrations or schema/ changed while this command was running, so nothing was written. Run it again.",
+            );
+          return yield* createMigration(root, migration, built.contents);
+        }),
   };
 });
 
@@ -403,9 +442,6 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
     );
     const events = yield* journal.read;
     const pending = yield* Effect.fromResult(plan(steps, events));
-    const source = yield* inspect(r.table);
-    if (!source)
-      return `This database has no table ${r.table} yet, so nothing was checked there.`;
     // A journal that does not exist yet gets the column.
     yield* recordsTables(r.create.path);
     yield* preflight(
@@ -416,11 +452,21 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
       id,
       events,
     );
+    const source = yield* inspect(r.table);
+    if (!source)
+      return `This database has no table ${r.table} yet, so clickbox migrate apply creates it with the new layout and copies nothing.`;
+    const jobs = yield* otherJobs(root, r, yield* jobJournal(id).read);
+    if (jobs?.refuse) return yield* fault(r.table, jobs.reason);
     // Then nothing is copied, and none of the rest matters.
     if (source.empty)
       return `${r.table} is empty here, so clickbox migrate apply makes the whole change at once.`;
     const { content, free } = yield* checkSource(r, source, undefined);
-    return `${r.table} holds ${describeSize(content)} here. The copy needs about as much free disk space again, and ${describeSize({ bytes: free })} are free.`;
+    const unsettled = unsettledRows(r, content);
+    if (unsettled) return yield* fault(r.table, unsettled);
+    return [
+      `${r.table} holds ${describeSize(content)} here. The copy needs about as much free disk space again, and ${describeSize({ bytes: free })} are free.`,
+      ...(jobs ? [jobs.reason] : []),
+    ].join(" ");
   }).pipe(
     Effect.provideService(Database, yield* safely(r.table)),
     Effect.provideService(ExactJournals, true),

@@ -1,6 +1,7 @@
 import { checkServer } from "./server-version.ts";
 import { Caller } from "./command.ts";
 import { config } from "./config.ts";
+import { serverException } from "@clickbox/migrations/attempt";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseArgs } from "node:util";
 import {
@@ -371,18 +372,18 @@ const execute = Effect.fn("CLI.execute")(function* (
     const { check, write, ...plan } = yield* createRebuild(root, name, {
       preview: values.preview,
     });
-    // An unreachable server must not stop somebody who works offline. What it
-    // would refuse does.
+    // An unreachable server must not stop somebody who works offline. Any answer
+    // that is not a pass does: apply would stop at it later.
     const target = caller.env.CLICKBOX_URL
       ? yield* check.pipe(
           Effect.provide(Database.connection(true, undefined, "read")),
           Effect.catch((error) =>
-            error instanceof InvalidMigration
-              ? Effect.fail(error)
-              : Effect.succeed(
+            error instanceof DatabaseError && !serverException(error)
+              ? Effect.succeed(
                   "Could not check the database behind CLICKBOX_URL. " +
                     diagnostic(error),
-                ),
+                )
+              : Effect.fail(error),
           ),
         )
       : "CLICKBOX_URL is not set, so no database was checked. Clickbox checks grants, row policies, other objects and disk space when you run clickbox migrate plan.";

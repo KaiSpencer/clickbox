@@ -4,6 +4,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
+    "./attempt": "./src/attempt.ts",
     "./journal": "./src/journal.ts",
     "./backfill": "./src/backfill.ts",
     "./rebuild": "./src/rebuild.ts",

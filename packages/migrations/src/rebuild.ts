@@ -28,8 +28,10 @@ import {
   tableUuid,
 } from "./deploy.ts";
 import {
+  backfillTable,
   ExactJournals,
   jobJournal,
+  JournalName,
   MigrationJournal,
   recordsTables,
 } from "./journal.ts";
@@ -536,6 +538,17 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
       return yield* refuse(
         `The copy and the swap need more grants. Grant ${grant} on ${table}.`,
       );
+  // `rebuild run` creates this table and writes to it.
+  const jobs = backfillTable(yield* JournalName);
+  if (
+    !(yield* (
+      db.granted?.(`SELECT, INSERT, CREATE TABLE ON ${jobs}`) ??
+      Effect.succeed(false)
+    ))
+  )
+    return yield* refuse(
+      `Clickbox records the copy in ${jobs}. Grant SELECT, INSERT, CREATE TABLE on it.`,
+    );
   const unsupported = uncheckedType(source.columns);
   if (unsupported) return yield* refuse(unsupported);
   // A part from before the column existed has no value, so every read computes
@@ -590,19 +603,42 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
   return { content, free };
 });
 
+type Content = Effect.Success<ReturnType<typeof contentOf>>;
+/** Changes to stored rows that must end before a copy, or undefined. */
+export const unsettledRows = (r: Rebuild, content: Content) =>
+  content.mutating
+    ? `A mutation of ${r.table} is still running. Wait until system.mutations shows it as done, then try again.`
+    : content.patched
+      ? `Lightweight updates of ${r.table} are not merged yet. Run ALTER TABLE ${r.table} APPLY PATCHES, then try again.`
+      : undefined;
+
+/** Other jobs that have started. No copy starts before they are finished. */
+export const otherJobs = Effect.fn("Rebuild.otherJobs")(function* (
+  root: string,
+  r: Rebuild,
+  history: readonly Event[],
+) {
+  const names = unfinished(history).filter((n) => rebuildOf(n) !== r.migration);
+  const [present] = yield* withFiles(root, names);
+  if (present) return { refuse: true, reason: finishFirst(present) };
+  return names.length
+    ? {
+        refuse: false,
+        reason: `These jobs have started and are not verified, and their files are not in this checkout: ${names.join(", ")}. Finish them from the checkout that has their files before you pause writes. If they are given up, clickbox rebuild run asks you to confirm that.`,
+      }
+    : undefined;
+});
+const finishFirst = (job: string) =>
+  `${jobLabel(job)} has started and is not verified, and the swap would wait for it. Finish it before this copy starts. Check clickbox ${rebuildOf(job) ? "rebuild status <table>" : "backfill status " + job}.`;
+
 // What would make a copy wrong if it started right now.
 const checkQuiet = Effect.fn("Rebuild.checkQuiet")(function* (
   r: Rebuild,
-  content: Effect.Success<ReturnType<typeof contentOf>>,
+  content: Content,
 ) {
   const db = yield* Database;
-  if (content.mutating || content.patched)
-    return yield* fault(
-      r.table,
-      content.mutating
-        ? "A mutation is still running. Wait until system.mutations shows it as done, then try again."
-        : `Lightweight updates are not merged yet. Run ALTER TABLE ${r.table} APPLY PATCHES, then try again.`,
-    );
+  const unsettled = unsettledRows(r, content);
+  if (unsettled) return yield* fault(r.table, unsettled);
   // These end after the copy has read the table. Views can also write to it,
   // which only the check for late writes sees.
   // An insert from another database names this one.
@@ -629,6 +665,7 @@ const checkQuiet = Effect.fn("Rebuild.checkQuiet")(function* (
  * before `index`, because it never copies stored rows itself.
  */
 export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
+  root: string,
   id: string | undefined,
   steps: MigrationSteps,
   pending: MigrationSteps,
@@ -668,6 +705,13 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
       state.target,
     );
     const views = state.source!.views;
+    // Nobody should pause writes only to learn this.
+    const first = [
+      unsettledRows(r, content),
+      withoutRejections(state.records).length
+        ? undefined
+        : (yield* otherJobs(root, r, history))?.reason,
+    ].filter(Boolean);
     return {
       ...at,
       table: r.table,
@@ -677,7 +721,8 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
           ? `${state.completed} of ${state.total} batches are copied.`
           : "",
         views.length ? `These views read it: ${views.join(", ")}.` : "",
-        `Pause writes, then run clickbox rebuild run ${r.table} --ingestion-paused.`,
+        ...(first.length ? ["Do not pause writes yet.", ...first] : []),
+        `${first.length ? "After that, pause" : "Pause"} writes, then run clickbox rebuild run ${r.table} --ingestion-paused.`,
         keepPaused(r),
       ]
         .filter(Boolean)
@@ -799,16 +844,31 @@ const pick = Effect.fn("Rebuild.pick")(function* (
     ended.has(last.rename.path)
   ) {
     // A later migration can have moved or dropped a table again.
-    const { old } = afterRebuild(
-      last,
-      steps
-        .slice(steps.indexOf(last.rename) + 1)
-        .filter((s) => ended.has(s.path) || ended.has(migrationOf(s.path))),
-    );
+    const later = steps.slice(steps.indexOf(last.rename) + 1);
+    const known = (paths: ReadonlySet<string>) =>
+      afterRebuild(
+        last,
+        later.filter(
+          (s) => paths.has(s.path) || paths.has(migrationOf(s.path)),
+        ),
+      );
+    const now = known(ended);
+    const sent = new Set(withoutRejections(events).map((e) => e.path));
+    const maybe = known(sent);
+    if (now.table !== maybe.table || now.old !== maybe.old)
+      return yield* fault(
+        table,
+        "This rebuild is done, but a later statement that moves or drops one of its tables has an unknown outcome. Check clickbox migrate status and settle it with clickbox migrate resolve before you write to the table or drop one.",
+      );
     return yield* fault(
       table,
-      `This rebuild is done. Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in the old table.` +
-        (old ? ` The rebuild kept it as ${old}.` : ""),
+      "This rebuild is done. " +
+        (now.table === table
+          ? "Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in the old table."
+          : now.table
+            ? `A later migration renamed the table to ${now.table}.`
+            : "A later migration dropped the table.") +
+        (now.old ? ` The rebuild kept the old rows in ${now.old}.` : ""),
     );
   }
   const pending = yield* Effect.fromResult(plan(steps, events)).pipe(
@@ -854,11 +914,7 @@ const checkOthers = Effect.fn("Rebuild.checkOthers")(function* (
 ) {
   const names = unfinished(history).filter((name) => name !== job);
   const [present] = yield* withFiles(root, names);
-  if (present)
-    return yield* fault(
-      job,
-      `${jobLabel(present)} has started and is not verified, and the swap would wait for it. Finish it before this copy starts. Check clickbox ${rebuildOf(present) ? "rebuild status <table>" : "backfill status " + present}.`,
-    );
+  if (present) return yield* fault(job, finishFirst(present));
   const token = names.length ? hash([job, names]).slice(0, 20) : undefined;
   if (confirm === token) return;
   return yield* fault(
