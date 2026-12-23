@@ -137,8 +137,8 @@ npx clickbox backfill create daily_orders --view daily_orders_mv \
 
 For a new table, name the time zone in the column's type or in the key. Without one, the days depend on the configuration of the server and on who created the table. The `session_timezone` of later sessions has no effect.
 
-- **Before the job,** a changed time zone can make ClickHouse skip rows, because a table keeps the days from when they were written. The job then stops. See [If ClickHouse skips rows](#if-clickhouse-skips-rows).
-- **During the job,** the time zone of the column must stay the same. Otherwise a day could be split between two batches, and rows could be lost. If neither the type nor the key names a time zone, Clickbox records the one in use when the job starts, compares it with every batch and stops if it differs. If the server's time zone changed, set it back and `resume`. Otherwise create a new job with a [new destination](#fill-a-new-destination).
+- **Before the job,** a changed time zone can make ClickHouse skip rows, because a table keeps the days from when they were written. The job then stops, usually before it copies anything. If only single batches skip rows, it stops at the end, when the final check fails. See [If ClickHouse skips rows](#if-clickhouse-skips-rows).
+- **During the job,** the time zone of the column must stay the same. Otherwise a day could be split between two batches, and rows could be lost. If neither the type nor the key names a time zone and the job splits its batches by that key, Clickbox records the one in use when the job starts, compares it with every batch and stops if it differs. If the job splits by another key, only the final check notices the change. If the server's time zone changed, set it back and `resume`. Otherwise create a new job with a [new destination](#fill-a-new-destination).
 - **After the job,** a changed time zone still changes the days that the view writes, so later rows no longer match the copied ones.
 - **With several replicas,** all of them must have the same time zone. Clickbox can't check this, because it doesn't know which replica ran a batch.
 
@@ -324,7 +324,9 @@ ClickHouse can skip rows that a query should find, without an error. There are t
 
 A backfill and its check would then miss the same rows. So `run`, `resume` and `reverify` count the rows of the job with and without the filter, before the first batch and before the final check. If the counts differ, the job stops.
 
-The error says which of these applies:
+If only single batches skip rows, these counts can be equal, because the whole range still finds every row. The final check of the job then fails, and the job is never `verified`. [Copy the source](#copy-the-source) and use a [new destination](#fill-a-new-destination).
+
+If the counts differ, the error says which of these applies:
 
 - **An index holds wrong values,** from a stopped cleanup or from before a new time zone. Rewrite the table as described in [A stopped cleanup](recovery.md#a-stopped-cleanup), which also builds its indexes again. Then run the job again or `resume`. If the final check fails after that, some batches missed rows. Then [fill a new destination](#fill-a-new-destination).
 - **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. [Copy the source](#copy-the-source) for the backfill. `clickbox rebuild` can't do this if the source is partitioned by a time: its check of a batch looks for the rows under their old partition and stops.
@@ -553,7 +555,7 @@ For a plain copy or a more complex query, write the three files under `backfills
 
 For dates, use `"type": "Date"` or `"DateTime"`, and a batch size such as `{ "unit": "day", "count": 7 }`. Leave `batchSize` out with the `partition` strategy.
 
-`backfill.sql` is one `INSERT` that uses the `from` and `to` parameters.
+`backfill.sql` is one `INSERT` that uses the `from` and `to` parameters. A query that aggregates without `GROUP BY` writes one row for a batch without rows, even if `empty_result_for_aggregation_by_empty_set` is on for your user.
 
 ```sql
 INSERT INTO copies (id) SELECT id FROM events

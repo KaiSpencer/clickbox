@@ -1174,7 +1174,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
   )
     return yield* fault(
       name,
-      "Verification failed. Fix the data and resume to verify without reinserting.",
+      "Verification failed. ClickHouse may have skipped rows in single batches, although it finds them in the whole range. See https://clickbox.dev/docs/backfills#if-clickhouse-skips-rows. Otherwise fix the data and resume to verify without reinserting.",
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, destination, expected, applied);

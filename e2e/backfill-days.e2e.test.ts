@@ -443,7 +443,11 @@ serverTests("Days of a backfill", (it) => {
       yield* command(
         "ALTER TABLE sales MATERIALIZE INDEX x SETTINGS mutations_sync = 1",
       );
-      yield* job("resume", undefined, /Full-range verification failed/);
+      yield* job(
+        "resume",
+        undefined,
+        /Full-range verification failed\. ClickHouse may have skipped rows in single batches.*backfills#if-clickhouse-skips-rows/,
+      );
     }),
   );
 
