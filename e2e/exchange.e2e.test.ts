@@ -1102,6 +1102,12 @@ serverTests("EXCHANGE TABLES", (it) => {
       moved,
     ],
     [
+      "replaced by a view before a swap of other tables",
+      [],
+      "CREATE MATERIALIZED VIEW mv REFRESH EVERY 1 YEAR TO filled EMPTY AS SELECT id FROM raw;\nEXCHANGE TABLES events AND events_new",
+      moved,
+    ],
+    [
       "renamed, and a later migration waits for the job",
       ["RENAME TABLE filled TO v2"],
       "EXCHANGE TABLES events AND v2",
@@ -1169,6 +1175,23 @@ serverTests("EXCHANGE TABLES", (it) => {
         yield* p.exec(["migrate", "apply"], /./);
         expect(yield* p.ids("events")).toEqual([1]);
       }),
+  );
+
+  it.effect("lets a swap wait for a job that is only partly done", () =>
+    Effect.gen(function* () {
+      const p = yield* halfFilled();
+      yield* p.begin;
+      const dir = yield* p.addMigration(
+        "swap",
+        "EXCHANGE TABLES events AND filled",
+      );
+      yield* p.file(`migrations/${dir}/requires.json`, '{"backfill":"copy"}');
+      yield* p.apply(p.url, /Waiting for verified backfill/);
+      expect(yield* p.ids("events")).toEqual([1]);
+      yield* p.exec("backfill resume copy --ingestion-paused".split(" "));
+      yield* p.apply(p.url);
+      expect(yield* p.ids("events")).toEqual([1, 2, 3]);
+    }),
   );
 
   // A job cannot start while a statement runs, but it can just before one.
