@@ -256,4 +256,4 @@ If the connection drops, ClickHouse continues, and `apply` checks it every few s
 
 If `apply` itself gets the answer that the mutation was killed, it records that at once, and the statement stays pending.
 
-With replicated tables, Clickbox waits only for the replica that it is connected to. Add `SETTINGS alter_sync = 2` to `CLEAR PROJECTION`, or `SETTINGS mutations_sync = 2` to `MATERIALIZE PROJECTION`, to wait for all of them.
+With replicated tables, Clickbox waits only for the replica that it is connected to. Add `SETTINGS alter_sync = 2` to `CLEAR PROJECTION`, or `SETTINGS mutations_sync = 2` to `MATERIALIZE PROJECTION`, to wait for all of them. If the connection then drops, `system.mutations` shows only what this replica has done, so Clickbox needs the record of the finished statement in `system.query_log`. If the log has no record of it, for example because the server was restarted, the attempt stays blocked. Then run the statement again in the same database, exactly as it is in the migration and with the attempt ID as its query ID: `clickhouse-client --query_id '<attempt-id>'`. Once it has finished and the log is written, resolve the attempt.

@@ -15,6 +15,16 @@ type Step = MigrationSteps[number];
 
 const alter = Schema.is(
   Schema.Struct({
+    settings_ast: Schema.optional(
+      Schema.Struct({
+        changes: Schema.Array(
+          Schema.Struct({
+            name: Schema.String,
+            value: Schema.Struct({ value: Schema.Unknown }),
+          }),
+        ),
+      }),
+    ),
     command_list: Schema.Struct({
       children: Schema.Tuple([
         Schema.Struct({
@@ -35,9 +45,18 @@ const read = Effect.fn("ProjectionParts.read")(function* (sql: string) {
   const { name } = command.projection;
   // Clickbox never sends this, and it leaves the other partitions as they were.
   if (command.partition) return undefined;
-  if (command.command_type === "MATERIALIZE_PROJECTION")
-    return { clears: false, name };
-  return command.clear_projection ? { clears: true, name } : undefined;
+  const clears = command.clear_projection;
+  if (!clears && command.command_type !== "MATERIALIZE_PROJECTION")
+    return undefined;
+  const waits = clears ? "alter_sync" : "mutations_sync";
+  return {
+    clears,
+    name,
+    // Whether it waits for all replicas.
+    everywhere: !!ast.value.settings_ast?.changes.some(
+      (change) => change.name === waits && String(change.value.value) === "2",
+    ),
+  };
 });
 
 const title = (step: Step, name: string) =>
@@ -100,17 +119,23 @@ const mutations = Schema.decodeUnknownEffect(
       killed: count,
       left: count,
       reason: Schema.String,
+      database: Schema.String,
+      replicated: count,
     }),
   ),
 );
 export type PartsState =
   | { readonly is: "done" | "unknown" | "stopped" }
+  // Done on this server, but the statement also waits for other replicas.
+  | { readonly is: "elsewhere" }
   | { readonly is: "running"; readonly left?: number }
   // ClickHouse tries again until somebody kills the mutation.
   | {
       readonly is: "failed";
       readonly id: string;
       readonly reason: string;
+      readonly database: string;
+      readonly command: string;
       // Whether it is an earlier mutation, which holds this one up.
       readonly other: boolean;
     };
@@ -143,7 +168,8 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
     );
   const rows = yield* mutations(
     yield* db.rows(
-      `SELECT toString(${number}) AS n, mutation_id AS id, command, is_done AS done, is_killed AS killed, toString(parts_to_do) AS left, latest_fail_reason AS reason
+      `SELECT toString(${number}) AS n, mutation_id AS id, command, is_done AS done, is_killed AS killed, toString(parts_to_do) AS left, latest_fail_reason AS reason, database,
+        (SELECT toUInt8(countIf(startsWith(engine,'Replicated'))) FROM system.tables WHERE database=currentDatabase() AND name={table:String}) AS replicated
       FROM system.mutations WHERE ${here} AND (NOT is_done OR ${number}>{mark:UInt64}) ORDER BY ${number}`,
       { table: step.target, mark },
     ),
@@ -158,7 +184,10 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
       own.push(row);
   }
   // On ClickHouse Cloud, a killed mutation stays in the list.
-  if (own.some((row) => row.done && !row.killed)) return state({ is: "done" });
+  const done = own.find((row) => row.done && !row.killed);
+  const elsewhere = !!done?.replicated && wanted.everywhere;
+  if (done && (!elsewhere || answer === "finished"))
+    return state({ is: "done" });
   const open = own.findLast((row) => !row.done && !row.killed);
   if (open) {
     // They run in order, so an earlier one that fails holds this one up.
@@ -175,17 +204,22 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
             is: "failed",
             id: failing.id,
             reason: failing.reason,
+            database: failing.database,
+            command: failing.command,
             other: !own.includes(failing),
           }
         : { is: "running", left: open.left },
     );
   }
   if (active) return state({ is: "running" });
+  if (elsewhere && answer !== "failed" && logged !== "failed")
+    return state({ is: "elsewhere" });
   if (answer === "failed" || logged === "failed" || own.length)
     return state({ is: "stopped" });
   return state({ is: answer === "finished" ? "done" : "unknown" });
 });
 
+const quote = (text: string) => "'" + text.replace(/[\\']/g, "\\$&") + "'";
 export const keepsFailing = (
   step: Step,
   state: Extract<PartsState, { is: "failed" }>,
@@ -193,7 +227,7 @@ export const keepsFailing = (
   state.other
     ? // Killed, an UPDATE or DELETE would stay half done.
       `This statement waits for an earlier mutation of ${step.target}, ${state.id}, which fails: ${state.reason.trim().slice(0, 500)}\nThat one does not belong to this statement. See its command in system.mutations, and correct the cause. Then run clickbox migrate resolve.`
-    : `ClickHouse keeps trying this statement, and it fails: ${state.reason.trim().slice(0, 500)}\nCorrect the cause and wait, or run KILL MUTATION WHERE database = currentDatabase() AND table = '${step.target}' AND mutation_id = '${state.id}'. Then run clickbox migrate resolve.`;
+    : `ClickHouse keeps trying this statement, and it fails: ${state.reason.trim().slice(0, 500)}\nCorrect the cause and wait, or run KILL MUTATION WHERE database = ${quote(state.database)} AND table = ${quote(step.target)} AND mutation_id = ${quote(state.id)} AND command = ${quote(state.command)}. Then run clickbox migrate resolve.`;
 
 /**
  * Watch a statement whose answer did not say that it has finished. The server
@@ -214,7 +248,10 @@ export const awaitParts = Effect.fn("ProjectionParts.await")(function* (
     // Three more tries, because the log is written with a delay.
     idle =
       found._tag === "Success" && found.success.is === "running" ? 0 : idle + 1;
-    if (found._tag === "Success" && !/^(running|unknown)$/.test(last.is))
+    if (
+      found._tag === "Success" &&
+      !/^(running|unknown|elsewhere)$/.test(last.is)
+    )
       return last;
     if (idle === 4) break;
     if (!said)
@@ -224,7 +261,7 @@ export const awaitParts = Effect.fn("ProjectionParts.await")(function* (
     said = true;
     yield* Effect.sleep(interval);
   }
-  return { is: "unknown" } as const;
+  return last;
 });
 
 const needs = (column: string) =>

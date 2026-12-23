@@ -244,7 +244,7 @@ serverTests("Projections of stored rows", (suite) => {
         expect(text).toMatch(/Unknown outcome/);
         yield* p.resolve(/keeps trying/);
         yield* p.command(
-          /KILL MUTATION WHERE .*?mutation_id = '.*?'/.exec(text)![0] +
+          /KILL MUTATION WHERE .*? AND command = '.*?'/.exec(text)![0] +
             " FORMAT Null",
         );
         yield* p.command("SYSTEM FLUSH LOGS query_log");

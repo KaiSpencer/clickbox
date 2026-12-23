@@ -262,8 +262,18 @@ it.effect("suggests to kill only the mutation of the statement itself", () =>
   Effect.gen(function* () {
     const step = (yield* read([T, ADD, BUILD]))[2]!;
     const text = (other: boolean) =>
-      keepsFailing(step, { is: "failed", id: "m.txt", reason: "x", other });
-    expect(text(false)).toMatch(/KILL MUTATION WHERE.*'m\.txt'/);
+      keepsFailing(step, {
+        is: "failed",
+        id: "m.txt",
+        reason: "x",
+        database: "app",
+        command: "(MATERIALIZE PROJECTION `it's`)",
+        other,
+      });
+    // It must not hit anything else if somebody runs it in another database.
+    expect(text(false)).toContain(
+      "KILL MUTATION WHERE database = 'app' AND table = 't' AND mutation_id = 'm.txt' AND command = '(MATERIALIZE PROJECTION `it\\'s`)'.",
+    );
     expect(text(true)).not.toMatch(/KILL/);
     expect(text(true)).toMatch(/earlier mutation of t, m\.txt, which fails: x/);
   }),
@@ -632,6 +642,8 @@ it.effect.each<
           : rows.map((row) => ({
               killed: 0,
               reason: "",
+              database: "app",
+              replicated: 0,
               left: 1,
               ...row,
               id: `mutation_${row.n}.txt`,
@@ -760,4 +772,58 @@ it.effect.each<readonly [string, string[], number, RegExp, number?]>([
     );
     expect([...notes.values()].join()).toMatch(expected);
   }),
+);
+
+it.effect.each<
+  readonly [string, number, string, "finished" | undefined, string]
+>([
+  [" SETTINGS mutations_sync = 2", 1, "", undefined, "elsewhere"],
+  [" SETTINGS mutations_sync = 2", 1, "active", undefined, "running"],
+  [" SETTINGS mutations_sync = 2", 1, "QueryFinish", undefined, "done"],
+  [" SETTINGS mutations_sync = 2", 1, "", "finished", "done"],
+  // Another replica did not finish in time, for example.
+  [
+    " SETTINGS mutations_sync = 2",
+    1,
+    "ExceptionWhileProcessing",
+    undefined,
+    "stopped",
+  ],
+  [" SETTINGS mutations_sync = 2", 0, "", undefined, "done"],
+  [" SETTINGS mutations_sync = 1", 1, "", undefined, "done"],
+  // This one does not decide what the statement waits for.
+  [" SETTINGS alter_sync = 2", 1, "", undefined, "done"],
+])(
+  "waits for all replicas if the statement does: %s, %s, %s, %s",
+  ([settings, replicated, logged, answer, expected]) =>
+    Effect.gen(function* () {
+      const step = (yield* read([T, ADD, BUILD + settings]))[2]!;
+      const db = server((sql) =>
+        sql.includes("system.query_log")
+          ? logged && logged !== "active"
+            ? [{ type: logged, matches: 1 }]
+            : []
+          : sql.includes("system.processes")
+            ? logged === "active"
+              ? [{ 1: 1 }]
+              : []
+            : [
+                {
+                  n: "8",
+                  id: "mutation_8.txt",
+                  command: "(MATERIALIZE PROJECTION p)",
+                  done: 1,
+                  killed: 0,
+                  left: 0,
+                  reason: "",
+                  database: "app",
+                  replicated,
+                },
+              ],
+      );
+      const state = yield* partsState(step, "a:m7:b", answer).pipe(
+        Effect.provideService(Database, db),
+      );
+      expect(state.is).toBe(expected);
+    }),
 );

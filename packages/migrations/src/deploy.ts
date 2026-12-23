@@ -1883,6 +1883,11 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         path,
         keepsFailing(step, state) + " No history was recorded.",
       );
+    if (state.is === "elsewhere")
+      return yield* fault(
+        path,
+        `This statement waits for all replicas. It is done on this server, but system.query_log does not show that it has finished on the others. See https://clickbox.dev/docs/recovery#projections-of-stored-rows. No history was recorded.`,
+      );
     if (state.is === "unknown")
       return yield* fault(
         path,
