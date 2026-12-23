@@ -277,7 +277,7 @@ serverTests("Dictionaries", (it) => {
         for (const sql of [
           "VIEW other AS SELECT name FROM d",
           "VIEW other AS SELECT s.id AS id FROM src AS s INNER JOIN d ON d.id = s.id",
-          "VIEW other AS SELECT id FROM src WHERE id IN d",
+          "VIEW other AS SELECT id FROM src WHERE (id, name) IN d",
           "VIEW other AS SELECT id FROM src WHERE id IN (SELECT id FROM d)",
           "TABLE other (id UInt64) ENGINE=Merge(currentDatabase(), '^d$')",
           "TABLE other (id UInt64, CONSTRAINT c CHECK id IN (SELECT id FROM d)) ENGINE=MergeTree ORDER BY id",

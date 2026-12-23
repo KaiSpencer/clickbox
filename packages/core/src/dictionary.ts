@@ -11,6 +11,8 @@ export type Dictionary = {
   readonly name: string;
   // The table of this database that it reads, if the source is ClickHouse.
   readonly table?: string;
+  // The named collection of its source.
+  readonly collection?: string;
   // The columns that it reads there.
   readonly columns: readonly string[];
   // The tokens from SOURCE to its closing parenthesis.
@@ -155,12 +157,13 @@ export function readDictionary(
     }
     i++;
     expect(")");
+    const collection = values.get("NAME");
     if (kind !== "CLICKHOUSE") {
       if (!values.has("NAME"))
         return refuse(
           `SOURCE(${kind}(…)) needs NAME with a named collection, which holds the address and the credentials on the server.`,
         );
-      return { from, to: i, columns: [] };
+      return { from, to: i, collection, columns: [] };
     }
     const table = values.get("TABLE");
     const field = values.get("UPDATE_FIELD");
@@ -170,7 +173,13 @@ export function readDictionary(
       );
     if (field !== undefined && !plainName.test(field))
       return refuse("UPDATE_FIELD must be the plain name of a column.");
-    return { from, to: i, table, columns: field === undefined ? [] : [field] };
+    return {
+      from,
+      to: i,
+      table,
+      collection,
+      columns: field === undefined ? [] : [field],
+    };
   };
   const readLayout = () => {
     i++;
@@ -294,6 +303,7 @@ export function readDictionary(
     return {
       name: target,
       ...(source.table !== undefined && { table: source.table }),
+      ...(source.collection !== undefined && { collection: source.collection }),
       columns:
         source.table === undefined ? [] : [...attributes, ...source.columns],
       source: [source.from, source.to],

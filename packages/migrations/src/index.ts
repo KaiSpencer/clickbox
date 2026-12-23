@@ -426,7 +426,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (step.kind === "exchangeTables"
         ? rejectedGrant(error, step.to, false)
         : step.kind === "dictionary"
-          ? rejectedCollection(error)
+          ? rejectedCollection(error, step.collection)
           : undefined);
     if (grant !== undefined) {
       yield* record("failed");

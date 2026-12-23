@@ -271,6 +271,17 @@ it.effect.each<readonly [string, string]>([
 );
 
 it.effect.each([
+  ["CLICKHOUSE(NAME lc TABLE 'src')", "lc"],
+  ["MYSQL(NAME `my-lc` TABLE 't')", "my-lc"],
+  ["CLICKHOUSE(TABLE 'src')", undefined],
+] as const)("knows the collection of %s", ([from, collection]) =>
+  Effect.gen(function* () {
+    const [step] = yield* classify(source(from));
+    expect((step as { collection?: string }).collection).toBe(collection);
+  }),
+);
+
+it.effect.each([
   [
     "create",
     "CREATE TABLE t (id UInt64, source String, INDEX source (lower(source)) TYPE bloom_filter GRANULARITY 1) ENGINE=MergeTree ORDER BY id",
