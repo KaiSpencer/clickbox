@@ -485,7 +485,7 @@ it.live.each<
 );
 
 // One table of another database that stores its own rows.
-it.live.each<readonly [string, string, string | undefined, string?]>([
+it.live.each<readonly [string, string, string | undefined, string?, boolean?]>([
   [
     "an unreadable definition that names the table",
     "CREATE TABLE NEW SYNTAX app.t",
@@ -671,37 +671,88 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "Cannot tell whether",
     "Dictionary",
   ],
-])("a swap and %s", ([, sql, reason, engine = "MergeTree"]) =>
-  Effect.gen(function* () {
-    const checked = liveDependencies(
-      [
-        {
-          kind: "exchangeTables",
-          target: "t",
-          to: "u",
-          path: "m",
-          digest: "",
-          sql: "EXCHANGE TABLES t AND u",
-        } as never,
-      ],
-      [],
-    ).pipe(
-      Effect.provide(
-        Layer.succeed(Database)({
-          rows: (query: string) =>
-            Effect.succeed(
-              query.includes("is_temporary")
-                ? [{ ...reader("View", sql), engine }]
-                : [],
-            ),
-          command: () => Effect.die("Unexpected write"),
-          append: () => Effect.die("Unexpected write"),
-        }),
-      ),
-    );
-    if (!reason) return yield* checked;
-    expect(String(yield* Effect.flip(checked))).toContain(reason);
-  }),
+  [
+    "a dictionary of another database without a database",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)",
+    undefined,
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a condition",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.x WHERE {condition}')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a window view of the table",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count(id) AS c FROM app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+    true,
+  ],
+  [
+    "a window view of a table with the same name elsewhere",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count(id) AS c FROM other.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    // The database is the default one of a user, so only a swap stops.
+    "a dictionary with a plain name in its query",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "swap: other.o uses t",
+    "Dictionary",
+  ],
+])(
+  "a swap, rename or drop and %s",
+  ([
+    ,
+    sql,
+    reason,
+    engine = "MergeTree",
+    stops = reason === "other.o uses t",
+  ]) =>
+    Effect.gen(function* () {
+      const check = (kind: string) =>
+        liveDependencies(
+          [
+            {
+              kind,
+              target: "t",
+              to: "u",
+              path: "m",
+              digest: "",
+              sql: "EXCHANGE TABLES t AND u",
+            } as never,
+          ],
+          [],
+        ).pipe(
+          Effect.provide(
+            Layer.succeed(Database)({
+              rows: (query: string) =>
+                Effect.succeed(
+                  query.includes("is_temporary")
+                    ? [{ ...reader("View", sql), engine }]
+                    : [],
+                ),
+              command: () => Effect.die("Unexpected write"),
+              append: () => Effect.die("Unexpected write"),
+            }),
+          ),
+        );
+      if (!reason) yield* check("exchangeTables");
+      else
+        expect(String(yield* Effect.flip(check("exchangeTables")))).toContain(
+          reason.replace("swap: ", ""),
+        );
+      // These stop only for a certain use.
+      for (const kind of ["renameTable", "dropTable"])
+        if (!stops) yield* check(kind);
+        else
+          expect(String(yield* Effect.flip(check(kind)))).toContain(
+            "Live dependency from other.o uses t",
+          );
+    }),
 );
 
 const definitionsOf = (views: Readonly<Record<string, string>>) =>

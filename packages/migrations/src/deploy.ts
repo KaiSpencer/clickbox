@@ -610,6 +610,9 @@ const dictionary = Schema.is(
 const usesTable = Effect.fnUntraced(function* (
   row: { db: string; local: string; engine: string; sql: string },
   table: string,
+  // The database of a plain name in the query or condition of a dictionary. It
+  // is the default one of a user, which the definition does not tell.
+  assumed: string,
 ) {
   const parsed = yield* Effect.option(parseSql(row.sql));
   if (parsed._tag === "None")
@@ -647,14 +650,12 @@ const usesTable = Effect.fnUntraced(function* (
     const values = new Map(
       elements.children.map((e) => [e.first.toLowerCase(), text(e.second)]),
     );
-    // A named collection hides the rest. Without a database, the user of the
-    // dictionary has a default one.
+    // A named collection hides the rest.
     if (values.has("name")) return "unclear";
-    const db = values.get("db") || row.local;
     const uses = Effect.fnUntraced(function* (sql: string | undefined) {
       const query = yield* Effect.option(parseSql(sql ?? ""));
       if (query._tag === "None") return "unclear";
-      if (reads(query.value, db, row.local, table)) return true;
+      if (reads(query.value, assumed, row.local, table)) return true;
       return readsUnknown(query.value) ? "unclear" : false;
     });
     for (const key of ["where", "invalidate_query"]) {
@@ -669,7 +670,8 @@ const usesTable = Effect.fnUntraced(function* (
     const source = values.get("table");
     return source === undefined
       ? "unclear"
-      : qualified(source, db) === row.local + "." + table;
+      : qualified(source, values.get("db") || row.db) ===
+          row.local + "." + table;
   }
   // reads() covers everything that a view reads, and the one table or pattern
   // that each of the other three names.
@@ -686,6 +688,7 @@ const usesTable = Effect.fnUntraced(function* (
       to.table_name === table && (to.table_database || row.db) === row.local,
   );
 });
+const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
 // Everything that uses a table follows its name, so a swap gives it another
 // table. Clickbox checks that only for the views that it manages.
 const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
@@ -709,12 +712,7 @@ const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
         (view ? ", or adopt it if Clickbox supports its definition." : "."),
     );
   const objects = yield* readable(
-    Effect.flatMap(
-      db.rows(
-        `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)})) ORDER BY db,name`,
-      ),
-      viewRows,
-    ),
+    Effect.flatMap(db.rows(definitions + " ORDER BY db,name"), viewRows),
   );
   // The server lists some of them itself. An alias called name would hide the
   // column that the filter needs.
@@ -748,7 +746,7 @@ const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
     if (row.db === row.local && own.has(row.name)) continue;
     const name = row.db + "." + row.name;
     for (const [table, path] of swapped) {
-      const use = yield* usesTable(row, table);
+      const use = yield* usesTable(row, table, row.local);
       if (use)
         return yield* refuse(
           path,
@@ -941,6 +939,43 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             target +
             ". Review and remove dependent objects first.",
         );
+  // Neither the server nor the checks above find an Alias, a table made from a
+  // table function, or a subquery in a constraint, projection or dictionary. They
+  // keep working when a column changes, unless they use it, but break without
+  // the table. Unlike a swap, stop only for a certain use.
+  const removed = [...targets].filter(([target]) =>
+    pending.some(
+      (s) =>
+        s.target === target &&
+        (s.kind === "renameTable" || s.kind === "dropTable"),
+    ),
+  );
+  if (!removed.length) return;
+  const own = new Set(managed.map((t) => t.name));
+  const others = yield* Effect.flatMap(
+    db.rows(
+      definitions +
+        " AND engine NOT IN ('MaterializedView','View','Buffer','Distributed','Merge') AND notEmpty(create_table_query) ORDER BY db,name",
+    ),
+    viewRows,
+  );
+  for (const row of others) {
+    if (row.db === row.local && own.has(row.name)) continue;
+    // The parser does not know window views, but the server stores the database
+    // of each table in them.
+    const named = (table: string) =>
+      row.engine === "WindowView" &&
+      [...row.sql.matchAll(/(`[^`]+`|\w+)\.(\w+)/g)].some(
+        ([, db, name]) =>
+          db!.replaceAll("`", "") === row.local && name === table,
+      );
+    for (const [target, path] of removed)
+      if (named(target) || (yield* usesTable(row, target, "")) === true)
+        return yield* fault(
+          path,
+          `Live dependency from ${row.db}.${row.name} uses ${target}. Review and remove dependent objects first.`,
+        );
+  }
 });
 
 export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
