@@ -3,7 +3,7 @@ import { parseSql, upperKeywords } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
 import { eagerView, replacedIn, viewParts } from "./definition.ts";
-import { declaredColumns, names } from "./facts.ts";
+import { declaredColumns, names, storedColumns } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
 import { classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
@@ -80,7 +80,7 @@ function reasons(
 
 type Planned = readonly Pick<
   ReturnType<typeof classify>,
-  "kind" | "target" | "sql" | "column" | "actions"
+  "kind" | "target" | "sql" | "actions"
 >[];
 const single = (statements: Planned) =>
   statements.flatMap((statement) => statement.actions ?? [statement]);
@@ -98,30 +98,45 @@ const additions = Effect.fn("Schema.additions")(function* (
   const added: { table: string; column?: string }[] = to
     .filter(({ name }) => !from.some((table) => table.name === name))
     .map(({ name }) => ({ table: name }));
+  const known = new Map(
+    from.map(({ name, columns }) => [name, columns.map(([column]) => column)]),
+  );
   for (const { kind, target, sql } of single(statements)) {
-    const old = from.find((table) => table.name === target);
-    if (kind !== "addColumn" || !old) continue;
-    for (const column of declaredColumns(yield* parseSql(sql)))
-      // The definitions themselves skip it if they have it already.
-      if (!old.columns.some(([name]) => names(name, column)))
-        added.push({ table: target, column });
+    const columns = known.get(target);
+    if (kind !== "addColumn" || !columns) continue;
+    const ast = yield* parseSql(sql);
+    // The definitions themselves skip it if they have it by then.
+    const fresh = declaredColumns(ast).filter(
+      (column) => !columns.some((name) => names(name, column)),
+    );
+    if (!fresh.length) continue;
+    added.push(...fresh.map((column) => ({ table: target, column })));
+    columns.push(...storedColumns(ast));
   }
   return added;
 });
 
 /**
- * The columns that these statements modify, with the type that the plan expects
- * them to have. With another type, the same statement could rewrite values.
+ * The columns whose type these statements repeat, with the type that the plan
+ * expects them to have. With another type, they could rewrite values.
  */
-const modified = (statements: Planned, from: Snapshot) =>
-  single(statements).flatMap(({ kind, target, column }) => {
-    const type =
-      kind === "modifyColumn" &&
-      from
-        .find((table) => table.name === target)
-        ?.columns.find(([name]) => name === column)?.[1];
-    return column && type ? [{ table: target, column, type }] : [];
-  });
+const modified = Effect.fn("Schema.modified")(function* (
+  statements: Planned,
+  from: Snapshot,
+) {
+  const found: { table: string; column: string; type: string }[] = [];
+  for (const { kind, sql } of single(statements)) {
+    if (kind !== "modifyColumn") continue;
+    const [step] = yield* parsed([{ path: firstLine(sql), sql }]);
+    if (step?.kind !== "modifyColumn" || !step.dataType) continue;
+    const { target: table, column } = step;
+    const type = from
+      .find(({ name }) => name === table)
+      ?.columns.find(([name]) => name === column)?.[1];
+    if (type) found.push({ table, column, type });
+  }
+  return found;
+});
 
 /**
  * How a disposable database gets from one set of definitions to another without
@@ -178,7 +193,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     return {
       safe: true as const,
       adds: yield* additions(result.changes, from, to),
-      modifies: modified(result.changes, from),
+      modifies: yield* modified(result.changes, from),
       statements,
       notes: [
         // Its table holds only the result of the view, and any refresh replaces
@@ -474,7 +489,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     return {
       safe: true as const,
       adds: yield* additions(planned, from, yield* replay.at(steps)),
-      modifies: modified(planned, from),
+      modifies: yield* modified(planned, from),
       statements: fresh
         .filter((step) => !needless(step))
         .map((step) => step.sql),

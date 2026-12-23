@@ -290,7 +290,7 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
       return type === change.type
         ? []
         : [
-            `${change.table}.${change.column}: this ${type ? "has the type " + type : "does not exist"} here, but the definitions made it ${change.type}. To keep all rows, change it back yourself and restart clickbox dev.`,
+            `${change.table}.${change.column}: this ${type ? "has the type " + type : "does not exist"} here, but the definitions made it ${change.type}. To continue without a reset, change it back yourself and restart clickbox dev. That can change values that do not fit.`,
           ];
     }),
   ];

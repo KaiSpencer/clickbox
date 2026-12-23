@@ -787,6 +787,19 @@ it.live(
         [events, "x.b", nested + " `x.a` Array(UInt8)", "altered"],
         [dotted, "x.b", nested + " `x.a` Array(UInt8)", "altered"],
         [events, "xx.a", nested + " x UInt8", "altered"],
+        // The first one takes the name of the second.
+        [
+          events,
+          "x.b",
+          [nested + " `x.a` Array(UInt8)", nested + " x UInt8"],
+          "altered",
+        ],
+        [
+          events,
+          "x.b",
+          [nested + " x Nested(a UInt8)", nested + " `x.c` Array(UInt8)"],
+          "risky",
+        ],
       ] as const) {
         const { server, columns } = yield* devServer(
           "/project",
@@ -797,7 +810,7 @@ it.live(
         const outcome = yield* apply(
           server,
           {
-            statements: steps(before, fresh),
+            statements: steps(before, ...[fresh].flat()),
             notes: [],
             tables: [],
             source: "migrations",
@@ -877,6 +890,16 @@ it.live(
       expect(yield* start("migrations", table, add)).toMatchObject({
         is: "altered",
       });
+      // Nor does a statement that does not repeat the type.
+      const without = yield* migrationChanges(
+        steps(table, standard),
+        steps(
+          table,
+          standard,
+          "ALTER TABLE events MODIFY COLUMN a REMOVE DEFAULT",
+        ),
+      );
+      expect(without).toMatchObject({ safe: true, modifies: [] });
       a.type = "UInt8";
       expect(yield* start("migrations", table, add, standard)).toMatchObject({
         is: "altered",
