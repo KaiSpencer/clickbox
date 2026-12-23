@@ -289,7 +289,7 @@ type Input = {
   /** Asks the server for the definition of a table. */
   describe: (
     table: string,
-  ) => Effect.Effect<TableInfo | undefined, Error, never>;
+  ) => Effect.Effect<TableInfo | "another server" | undefined, Error, never>;
 };
 
 export const suggest = Effect.fn("Insights.suggest")(function* ({
@@ -348,10 +348,15 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   const name = table;
 
   const info = yield* describe(name);
+  if (info === "another server")
+    return answer(
+      "unknown",
+      "Another server than the one whose log was read answered, so the size of the table and the runs do not compare. Try again, or set CLICKBOX_URL to the address of one server.",
+    );
   if (!info)
     return answer(
       "unknown",
-      `This account cannot see the table ${name}. If it exists, ask an administrator to run\n  GRANT SHOW TABLES ON ${/^[A-Za-z_]\w*$/.test(database) ? database : "`" + database.replace(/[\\`]/g, "\\$&") + "`"}.* TO <account>`,
+      `This account cannot see the definition of the table ${name}. If it exists, ask an administrator to run\n  GRANT SHOW COLUMNS ON ${/^[A-Za-z_]\w*$/.test(database) ? database : "`" + database.replace(/[\\`]/g, "\\$&") + "`"}.* TO <account>`,
     );
   if (!info.engine.endsWith("MergeTree") || info.rows === null)
     return answer(

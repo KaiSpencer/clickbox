@@ -10,4 +10,4 @@ It reads the log of one server. `--cluster <name>` adds up the logs of every ser
 
 `--untagged` lists the queries that belong to no file, with their kind, tables and cost, but without SQL text. It needs three more columns of `system.query_log`.
 
-`clickbox insights queries/user.sql --suggest` looks for a skip index that would let one file read less. It tries the index on the sample data of your benchmarks in a temporary ClickHouse server, and prints the line for your schema or the statement for a new migration. It changes nothing on the server, and needs Docker and the grant `SHOW TABLES`.
+`clickbox insights queries/user.sql --suggest` looks for a skip index that would let one file read less. It tries the index on the sample data of your benchmarks in a temporary ClickHouse server, and prints the line for your schema or the statement for a new migration. It changes nothing on the server, and needs Docker and the grant `SHOW COLUMNS`.

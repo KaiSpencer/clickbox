@@ -154,7 +154,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
       since: values.since,
       database: log.database,
       describe: (table) =>
-        readTable(table).pipe(Effect.provideContext(context)),
+        readTable(table, log.serverId).pipe(Effect.provideContext(context)),
     });
   }
   if (json)

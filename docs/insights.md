@@ -138,7 +138,7 @@ Clickbox answers in three steps, and stops as soon as it can tell that an index 
 You need Docker, a benchmark that runs the file and compares its results, and sample data with at least ten granules for the table, which is 81,920 rows unless you set `index_granularity`. The account needs one more grant, which shows the definitions and sizes of tables but not their rows:
 
 ```sql
-GRANT SHOW TABLES ON app.* TO insights;
+GRANT SHOW COLUMNS ON app.* TO insights;
 ```
 
 > [!WARNING]

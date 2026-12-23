@@ -8,6 +8,7 @@ import {
   fit,
   merge,
   readLog,
+  readTable,
   type Log,
   type Previous,
   type Server,
@@ -59,6 +60,7 @@ const log = (rows: Usage[], values: Partial<Server> = {}): Log => ({
   settingsHidden: false,
   compared: true,
   abandoned: false,
+  serverId: "ch-1 1",
   limits: { time: true, memory: true, threads: true },
   usage: rows,
 });
@@ -748,6 +750,61 @@ it.live.each([
     const { notes } = summarize(found, files, options);
     const warned = notes.join("\n").includes("That query may still be running");
     expect(warned).toBe(!refusal);
+  }),
+);
+
+it.live("reads a table only from the server whose log it read", () =>
+  Effect.gen(function* () {
+    let requests = 0;
+    let hidden = false;
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createServer>>((resume) => {
+        // As a load balancer in front of three servers.
+        const http = createServer((_, response) => {
+          const id = "ch-" + ((requests++ % 3) + 1);
+          response.end(
+            JSON.stringify({
+              data: [
+                {
+                  server: id,
+                  engine: "MergeTree",
+                  rows: "5",
+                  ddl: hidden ? "" : "On " + id,
+                },
+              ],
+            }),
+          );
+        });
+        http.listen(0, "127.0.0.1", () => resume(Effect.succeed(http)));
+      }),
+      (http) =>
+        Effect.sync(() => {
+          http.closeAllConnections();
+          http.close();
+        }),
+    );
+    const { port } = server.address() as AddressInfo;
+    const from = (id: string) =>
+      readTable("t", id).pipe(
+        Effect.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({
+              CLICKBOX_URL: `http://127.0.0.1:${port}/app`,
+            }),
+          ),
+        ),
+      );
+    expect(yield* from("ch-3")).toEqual({
+      engine: "MergeTree",
+      rows: 5,
+      ddl: "On ch-3",
+    });
+    requests = 0;
+    expect(yield* from("ch-9")).toBe("another server");
+    expect(requests).toBe(5);
+    // Without SHOW COLUMNS on ClickHouse 26.12.
+    hidden = true;
+    expect(yield* from("ch-1")).toBeUndefined();
   }),
 );
 

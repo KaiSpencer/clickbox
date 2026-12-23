@@ -64,6 +64,8 @@ export type Log = {
   compared: boolean;
   /** Reading both periods was given up, and the server may not have stopped. */
   abandoned: boolean;
+  /** Which server was read, to recognise it behind a load balancer. */
+  serverId: string;
   /** Whether these limits or tighter ones applied, ours or the account's. */
   limits: { time: boolean; memory: boolean; threads: boolean };
   usage: Usage[];
@@ -260,20 +262,36 @@ export type TableInfo = {
   rows: number | null;
   ddl: string;
 };
-/** A table of the current database, if the account can see it. */
+/**
+ * A table of the current database, if the account can see it. A load balancer
+ * can send this to another server than the one that `readLog` read, which can
+ * have other tables. Then it tries again a few times.
+ */
 export const readTable = Effect.fn("Insights.readTable")(function* (
   name: string,
+  serverId: string,
 ) {
-  const read = yield* reader;
-  const rows = (yield* read(
-    `SELECT engine, ifNull(toString(total_rows), '') AS rows, create_table_query AS ddl
+  for (let i = 0; i < 5; i++) {
+    const read = yield* reader;
+    // The aggregates return a row without a table too.
+    const [row] = (yield* read(
+      `SELECT ${identity} AS server, any(engine) AS engine,
+  any(ifNull(toString(total_rows), '')) AS rows, any(create_table_query) AS ddl
 FROM system.tables WHERE database = currentDatabase() AND name = ${quote(name)}`,
-    {},
-  ).pipe(
-    Effect.mapError((error) => new LogError(explainFailure(error.cause, true))),
-  )) as { engine: string; rows: string; ddl: string }[];
-  const [row] = rows;
-  return row && { ...row, rows: row.rows === "" ? null : Number(row.rows) };
+      {},
+    ).pipe(
+      Effect.mapError(
+        (error) => new LogError(explainFailure(error.cause, true)),
+      ),
+    )) as [{ server: string; engine: string; rows: string; ddl: string }];
+    if (row.server !== serverId) continue;
+    const { engine, rows, ddl } = row;
+    // A setting can make an aggregate null instead of empty. With SHOW TABLES
+    // alone, ClickHouse 26.12 lists a table but leaves its definition out.
+    if (!ddl) return undefined;
+    return { engine, rows: rows ? Number(rows) : null, ddl } as TableInfo;
+  }
+  return "another server" as const;
 });
 
 const isCurrent = (period: number) =>
@@ -459,10 +477,8 @@ const statement = (
     AND current_database = ${database === undefined ? "currentDatabase()" : quote(database)}`;
   return `SELECT
   hostName() AS name, ${
-    database === undefined
-      ? "currentDatabase() AS database"
-      : "toString(serverUUID()) AS id"
-  }, version() AS version,
+    database === undefined ? "currentDatabase() AS database, " : ""
+  }toString(serverUUID()) AS id, version() AS version,
   toString(toUnixTimestamp(now())) AS now,
   (SELECT min(event_date) > toDate(0) AND min(event_date) < ${day}
     ? '1' : '0' FROM system.query_log) AS older,
@@ -553,8 +569,7 @@ type Row = Record<
   untagged: string | null;
   /** Only without a cluster. */
   database?: string;
-  /** Only on a cluster. */
-  id?: string;
+  id: string;
 };
 /** The server that answered before the cluster was read. */
 type Reader = Pick<
@@ -730,6 +745,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
       })),
       compared,
       abandoned,
+      serverId: identify(rows[0]!),
       limits: {
         time: every("timeLimit"),
         memory: every("memoryLimit"),

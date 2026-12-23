@@ -361,9 +361,9 @@ serverTests("clickbox insights", (it) => {
         });
         yield* log(10, 200_000);
         expect(suggest().message).toContain(
-          `GRANT SHOW TABLES ON ${p.database}.* TO <account>`,
+          `GRANT SHOW COLUMNS ON ${p.database}.* TO <account>`,
         );
-        yield* admin(`GRANT SHOW TABLES ON ${p.database}.* TO ${name}`);
+        yield* admin(`GRANT SHOW COLUMNS ON ${p.database}.* TO ${name}`);
         expect(suggest()).toMatchObject({
           result: "unknown",
           table: "users",
@@ -554,7 +554,6 @@ export default [{ name: "State", query, params: { state: "closed" } }];
         yield* p.flush;
         const { url, name } = yield* p.account;
         const other = yield* p.account;
-        const idle = yield* database;
         for (const [readonly, limited] of [
           [0, true],
           [2, true],
@@ -617,6 +616,8 @@ export default [{ name: "State", query, params: { state: "closed" } }];
               { files: ["queries/small.sql"], runs: 1 },
             ]);
             expect(typeof found.untagged.totalMs).toBe("number");
+            // A new one, because the check itself is logged there too.
+            const idle = yield* database;
             const unused = new URL(other.url);
             unused.pathname = "/" + idle.name;
             const empty = p.start([], unused.href);
