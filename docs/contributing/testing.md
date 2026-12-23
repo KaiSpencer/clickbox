@@ -13,7 +13,7 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run test:site:browser` | Desktop and mobile playground scenarios | Built site and Playwright Chromium |
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
 | `nub run test:release` | Upgrade from the latest npm release to the packed CLI | Disposable ClickHouse Server and the npm registry |
-| `nub run test:replicas` | A `Replicated` database on two servers | Docker with Compose |
+| `nub run test:replicas` | A `Replicated` database and the query logs of a cluster, on two servers | Docker with Compose |
 | `nub run test:upgrade` | Upgrade minimum to reference under a live project | Docker with Compose |
 | `nub run check` | All five checks below | npm or a warm cache |
 | `nub run check:types` | Workspace TypeScript types | None |

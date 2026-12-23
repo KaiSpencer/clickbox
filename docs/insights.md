@@ -63,6 +63,29 @@ Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own lo
 
 **First seen** is the version's first run in the days that the command read, which can be later than its first run ever. A file's old name works too, and so does the name of a deleted file. If several files had an old name, you see all of them. The name of a file that exists always means that file, not one that had the name before.
 
+## Read every server of a cluster
+
+Each server keeps its own query log. Without an option, the command reads the one that answers. With `--cluster` it adds up the logs of all of them, including every replica:
+
+```sh
+npx clickbox insights --cluster default
+```
+
+`SELECT DISTINCT cluster FROM system.clusters` lists the names. On ClickHouse Cloud, the name is `default`.
+
+The account needs one more grant. It and the grants from [before you start](#before-you-start) have to exist on every server of the cluster:
+
+```sql
+GRANT READ ON REMOTE TO insights;
+```
+
+- **One server that does not answer** does not stop the others. The command then reads the log a second time without it, says that a server is missing, and shows no comparison and no new versions. An account with `readonly=1` cannot leave out a server, so it gets an error.
+- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to slow or failed queries. A note gives the reason.
+- **Clocks differ**, so two versions that first ran within a minute of each other are not put in order. If only those two ran, there is no new version.
+- **p95** is the highest of the servers, with a `≤` in front.
+- Each server counts once, even if the cluster lists it twice.
+- The [limits](#load-on-the-server) of 20 seconds, 1 GB and two threads apply to each server, not to all of them together.
+
 ## Options
 
 | Option | Effect |
@@ -70,13 +93,14 @@ Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own lo
 | `--since <period>` | How far back to look, in hours or days, such as `12h` or `30d`. The default is `7d` and the maximum is `366d`. |
 | `--by <cost>` | Rank by `time` (total time, the default), `rows` (total rows read), `bytes` (total bytes read) or `memory` (highest peak of one run) |
 | `--limit <n>` | List this many queries. The default is 20. Has no effect when you name a file. |
+| `--cluster <name>` | Read the logs of [every server of a cluster](#read-every-server-of-a-cluster) |
 | `-p`, `--project` | Use a specific `tsconfig.json` or the one in a directory |
 | `--json` | Print one [JSON document](cli.md#insights) to stdout |
 
 ## Read the result
 
 - Each line adds up all versions of a file that ran in the period.
-- **Total** is the time ClickHouse spent on all runs together, and **p95** is the time that 95% of runs stayed under. Neither includes the network or your application. ClickHouse estimates p95, so it is approximate. With `≤`, several versions ran and this is the highest p95 among them, rounded up. The p95 of all runs together is not higher, apart from that estimate.
+- **Total** is the time ClickHouse spent on all runs together, and **p95** is the time that 95% of runs stayed under. Neither includes the network or your application. ClickHouse estimates p95, so it is approximate. With `≤`, several versions ran, or one ran on several servers, and this is the highest p95 among them, rounded up. The p95 of all runs together is not higher, apart from that estimate.
 - **Failed** counts runs that ended in an error, including those that ClickHouse refused to start. They are part of **Runs** and the totals.
 - **`(deleted)`** marks a file that is only in your Git history.
 - **`(not in your checkout's history)`** marks a query whose text Clickbox did not find, and shows its version instead of a file name. Pull, or check out the branch that you deploy from. The query can also belong to another project that uses the same database, or to a version that was never committed.
@@ -86,8 +110,8 @@ Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own lo
 The totals can be lower than what your application really did. The command says so when it can tell:
 
 - The server may delete old log entries before the period you asked for.
-- `log_queries_probability`, `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ.
-- Each server keeps its own log. On a cluster or a ClickHouse Cloud service with several replicas, you see the one that answered.
+- `log_queries_min_query_duration_ms` and similar settings keep queries out of the log. The command sees these settings for its own account only, so your application's account can differ. **It cannot see `log_queries_probability`**, because ClickHouse always reports it as 1. If you use that setting, the totals are too low without a note.
+- Each server keeps its own log. On a cluster or a ClickHouse Cloud service with several replicas, you see the one that answered, unless you use [`--cluster`](#read-every-server-of-a-cluster).
 
 New queries reach the log within a few seconds.
 
@@ -106,7 +130,7 @@ When the whole comparison is missing, a note gives the reason, and the other num
 
 **New version** shows when a changed file first ran in production. It appears only when the log shows that another version ran before, and your Git history shows that this version is the newer one. A rollback to an earlier version is not new. There is no date when the Git history is incomplete, such as in a shallow clone, when the log can miss earlier runs, or when the command read only the current period. There is also none when the history has a version both before and after the other, for example after a revert.
 
-With several servers, all of this is about the one that answered. If its log is shorter than the others', you get no comparison from it, even if another server could give one. If your load balancer picks a different server next time, the numbers change too.
+With several servers, all of this is about the one that answered, unless you use [`--cluster`](#read-every-server-of-a-cluster). If its log is shorter than the others', you get no comparison from it, even if another server could give one. If your load balancer picks a different server next time, the numbers change too.
 
 ## How old versions are found
 
@@ -122,10 +146,10 @@ Without Git, or outside a repository, only the current versions have a name. Eve
 
 ## Load on the server
 
-One `SELECT` reads the log, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+One `SELECT` reads the log of each server, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
 ## Sharing the output
 
-The output has no SQL text, parameter values, account names or passwords. It does name the server's address and host, the database and your files. File names can come from your Git history, including deleted files. Check them before you paste the output into a ticket or post it publicly.
+The output has no SQL text, parameter values, account names or passwords. It does name the server's address and host, the database, the cluster and its servers if you use `--cluster`, and your files. File names can come from your Git history, including deleted files. Check them before you paste the output into a ticket or post it publicly.
