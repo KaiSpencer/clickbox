@@ -355,13 +355,19 @@ export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
     yield* returnedColumns(db, view.select),
   );
 });
-// The columns that the target infers for a query. It runs nothing.
+// The columns that a view with this query gets on the target. It runs nothing.
+// The WITH items stand in for objects. CREATE VIEW lets nested queries see the
+// WITH clause, also if the user has switched that off.
 export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
   db: Pick<DatabaseShape, "rows">,
   select: string,
+  standIns: readonly string[] = [],
 ) {
+  const items = standIns.length ? `WITH ${standIns.join(", ")} ` : "";
   const rows = yield* db
-    .rows("DESCRIBE TABLE (" + select + ")")
+    .rows(
+      `DESCRIBE TABLE (${items}SELECT * FROM (${select}\n) SETTINGS enable_global_with_statement = 1)`,
+    )
     .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)));
   return rows.map((c) => [c.name, c.type] as const);
 });

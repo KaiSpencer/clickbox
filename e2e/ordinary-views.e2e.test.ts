@@ -1619,6 +1619,59 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
+  it.effect.skipIf(!createUsers)(
+    "ignores a statement that creates a table again",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE VIEW a AS SELECT toStartOfMonth(ts) AS x FROM t",
+          ].join(";\n"),
+        );
+        yield* p.apply();
+        yield* p.addMigration(
+          "again",
+          dates.table.replace("TABLE t", "TABLE IF NOT EXISTS t"),
+        );
+        // The types are outdated for this user, but not because of this.
+        const plan = yield* p.at(yield* extended(p))(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning ?? "").not.toMatch(/target/i);
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "gets the types of a nested WITH like CREATE VIEW does",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        yield* p.command(
+          `ALTER USER ${new URL(url).username} SETTINGS enable_global_with_statement = 0`,
+        );
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [
+            "CREATE VIEW v AS SELECT toUInt32(100000) AS k",
+            "CREATE VIEW a AS WITH v AS (SELECT toUInt8(k % 10) AS k FROM v) SELECT k FROM (SELECT k FROM v) AS s",
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration(
+          "change",
+          "CREATE OR REPLACE VIEW v AS SELECT toUInt32(100001) AS k",
+        );
+        const { confirmation } = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", confirmation]);
+        expect(yield* p.rows("SELECT k FROM a")).toEqual([{ k: 1 }]);
+      }),
+  );
+
   it.effect("warns if a query can switch off the stand-ins", () =>
     Effect.gen(function* () {
       const p = yield* project;

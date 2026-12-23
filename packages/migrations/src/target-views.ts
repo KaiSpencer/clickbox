@@ -4,6 +4,7 @@ import { parseSql } from "@clickbox/core/parser";
 import {
   exact,
   isView,
+  effective,
   outdatedColumn,
   returnedColumns,
   type Snapshot,
@@ -34,7 +35,7 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
 ) {
   const views = new Map<string, ReadonlySet<string>>();
   const kept = new Map<string, string>();
-  for (const step of steps) {
+  for (const step of effective(steps)) {
     if (step.kind === "dropView") {
       views.delete(step.target);
       kept.delete(step.target);
@@ -96,13 +97,9 @@ const returns = Effect.fn("Schema.returns")(function* (
     );
     return `${quoteIdentifier(name)} AS (SELECT ${values.join(", ")})`;
   });
-  return yield* returnedColumns(
-    db,
-    standIns.length
-      ? // Without this setting, a nested query would read the old objects.
-        `WITH ${standIns.join(", ")} SELECT * FROM (${parts.select}\n) SETTINGS enable_global_with_statement = 1`
-      : parts.select,
-  ).pipe(Effect.orElseSucceed(() => undefined));
+  return yield* returnedColumns(db, parts.select, standIns).pipe(
+    Effect.orElseSucceed(() => undefined),
+  );
 });
 
 const tablesIn = Effect.fn("Schema.tablesIn")(function* (
