@@ -1350,6 +1350,51 @@ serverTests("Rebuild", (it) => {
       expect(yield* Effect.promise(() => apply)).toContain("Unknown outcome");
     }),
   );
+  it.effect("does not resolve a new table without recording which it is", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const net = yield* faulty(p.url, {
+        match: CREATE,
+        fault: "loseResponse",
+      });
+      yield* p.apply(net.url, /Unknown outcome/);
+      const attempt = net.sent(CREATE)[0]!.queryId!;
+      // The user cannot see the columns of the journal.
+      const hidden = yield* faulty(p.url, {
+        match: ({ sql, params }) =>
+          sql.includes("FROM system.columns") &&
+          [...params.values()].includes(p.journal.split(".").at(-1)!),
+        fault: { status: 200, body: "" },
+      });
+      yield* p.at(hidden.url)(
+        ["migrate", "resolve", attempt],
+        /needs the UUID of the new table.*Nothing was recorded/,
+      );
+      yield* p.cmd(["migrate", "resolve", attempt]);
+      yield* p.apply(p.url, waiting);
+      yield* p.finish();
+    }),
+  );
+  it.effect("does not leave out a column that it cannot see", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, {
+        match: /^SELECT name, type, default_kind AS kind/,
+        fault: {
+          status: 200,
+          body: ["id UInt32", "day Date"]
+            .map((column) => {
+              const [name, type] = column.split(" ");
+              return JSON.stringify({ name, type, kind: "", value: "" }) + "\n";
+            })
+            .join(""),
+        },
+      });
+      yield* p.rebuild("run", paused, /Cannot see column v of events/, net.url);
+      expect(net.sent(COPY)).toHaveLength(0);
+      yield* p.finish();
+    }),
+  );
   it.effect("does not record a newer table when apply stalls", () =>
     Effect.gen(function* () {
       const p = yield* project();

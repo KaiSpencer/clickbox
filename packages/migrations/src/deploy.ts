@@ -34,6 +34,7 @@ import {
 import {
   altersInPlace,
   classify,
+  rebuildsIn,
   type Reviewed,
   singleSteps,
 } from "./model.ts";
@@ -48,7 +49,7 @@ import {
 } from "./facts.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
-import { MigrationJournal, targetIdentity } from "./journal.ts";
+import { MigrationJournal, recordsTables, targetIdentity } from "./journal.ts";
 import {
   pinned,
   plan,
@@ -1886,6 +1887,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     id && (step.kind === "create" || replaced)
       ? yield* createdIdentity(kept)
       : undefined;
+  if (uuid && rebuildsIn(steps).some((r) => r.create === step))
+    yield* recordsTables(path, true);
   // No later statement runs before this one is resolved. So if it still is not,
   // the UUID above is of the table that it left, and not of a newer one.
   const now = plan(steps, yield* journal.read);

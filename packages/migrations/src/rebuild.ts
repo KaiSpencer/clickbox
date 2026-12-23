@@ -27,7 +27,7 @@ import {
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
-import { jobJournal, JournalName, MigrationJournal } from "./journal.ts";
+import { jobJournal, MigrationJournal, recordsTables } from "./journal.ts";
 import {
   jobLabel,
   rebuildJob,
@@ -234,8 +234,16 @@ const split = Effect.fn("Rebuild.split")(function* (
   });
 });
 
-// Why the new table cannot take the rows. Validation compared the names already.
-const misfit = (source: Table, target: Table) => {
+// Why the new table cannot take the rows. Validation compared the names already,
+// but a row policy on system.columns can hide a column of both tables, and then
+// neither the copy nor its check would have it.
+const misfit = (r: Rebuild, source: Table, target: Table) => {
+  const seen = new Set(source.columns.map((c) => c.name));
+  const hidden = r.copy.copy?.columns.find(
+    (name) => !seen.has(name) && !seen.has(name.split(".")[0]!),
+  );
+  if (hidden)
+    return `Cannot see column ${hidden} of ${source.name}. Grant SHOW COLUMNS on the table, and check the row policies on system.columns.`;
   const other = new Map(target.columns.map((c) => [c.name, c]));
   const changed = source.columns.find((c) => {
     const to = other.get(c.name);
@@ -260,7 +268,7 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
   source: Table,
   target: Table,
 ) {
-  const reason = misfit(source, target);
+  const reason = misfit(r, source, target);
   if (reason) return yield* fault(r.copy.path, reason);
   const content = yield* sourceContent(source);
   const ranges = yield* split(source, target, content);
@@ -560,26 +568,6 @@ const checkQuiet = Effect.fn("Rebuild.checkQuiet")(function* (
     );
 });
 
-const recordsIdentity = Effect.fn("Rebuild.recordsIdentity")(function* (
-  r: Rebuild,
-) {
-  const journal = yield* JournalName;
-  const columns = yield* read(
-    { name: Schema.String },
-    "SELECT name FROM system.columns WHERE database={db:String} AND table={table:String}",
-    {
-      db: journal.split(".")[0]!,
-      table: journal.split(".").at(-1)!,
-    },
-  );
-  // apply creates a journal that does not exist yet.
-  if (columns.length && !columns.some((c) => c.name === "table_ids"))
-    return yield* fault(
-      r.create.path,
-      `A rebuild needs the UUID of the new table in the journal. Run ALTER TABLE ${journal} ADD COLUMN IF NOT EXISTS table_ids String, then try again. Nothing was created.`,
-    );
-});
-
 /**
  * The first rebuild that has rows to copy. `migrate apply` runs only what comes
  * before `index`, because it never copies stored rows itself.
@@ -597,7 +585,8 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
   const history = yield* jobJournal(id).read;
   for (const r of rebuilds) {
     // Without its UUID, no command could settle or restart the copy.
-    if (pending.includes(r.create)) yield* recordsIdentity(r);
+    if (pending.includes(r.create))
+      yield* recordsTables(r.create.path, events.length > 0);
     else {
       const tracked = (yield* recordedIdentities(
         steps.slice(0, steps.length - pending.length),

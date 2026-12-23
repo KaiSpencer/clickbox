@@ -224,6 +224,35 @@ export class MigrationJournal extends Context.Service<
   });
 }
 
+// `append` leaves table_ids out if the journal has no such column. A rebuild
+// cannot settle or restart its copy without them, so check it first.
+export const recordsTables = Effect.fn("Journal.recordsTables")(function* (
+  path: string,
+  exists: boolean,
+) {
+  const db = yield* Database;
+  const journal = yield* JournalName;
+  const columns = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT name FROM system.columns WHERE database={db:String} AND table={table:String}",
+      {
+        db: journal.split(".")[0]!,
+        table: journal.split(".").at(-1)!,
+      },
+    ),
+  );
+  // apply creates a journal that does not exist yet.
+  if (
+    (exists || columns.length) &&
+    !columns.some((c) => c.name === "table_ids")
+  )
+    return yield* fault(
+      path,
+      `A rebuild needs the UUID of the new table in the journal. Run ALTER TABLE ${journal} ADD COLUMN IF NOT EXISTS table_ids String, make sure that this user can see the column in system.columns, then try again. Nothing was recorded or created.`,
+    );
+});
 export const jobJournal = (id: string) => persistent(id, true);
 
 const zero = "00000000-0000-0000-0000-000000000000";
