@@ -354,6 +354,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       replaced,
     ),
   );
+  const undo = accept
+    ? "."
+    : ": " +
+      verified.changes
+        .flatMap(({ kind, sql }) => (/view/i.test(kind) ? [] : [sql.trim()]))
+        .join(" ");
   // These statements would run without a journal and without a check right
   // before each one.
   for (const { kind, target } of verified.changes)
@@ -366,7 +372,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         target,
         push
           ? "schema push cannot change ordinary views yet. Use migrate generate and migrate apply."
-          : `This change needs the view ${target} to be dropped or replaced, which schema accept and schema restore cannot do yet. Run DROP VIEW yourself, repeat this command for the table, and then create the view again.`,
+          : `This change needs the view ${target} to be dropped or replaced, which schema accept and schema restore cannot do yet. Undo the change to the table by hand${undo} To keep the change, undo it first, and then make it with migrate generate and migrate apply.`,
       );
   // Such a setting may decide what a TTL deletes, so neither order is safe.
   const expires = new Set<string>();

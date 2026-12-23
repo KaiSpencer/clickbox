@@ -310,7 +310,7 @@ Until the last of these statements has run, the views can return wrong values, s
 
 - It replaces a view after the changes to the tables and views that it reads, and before the views that read it. This includes views whose files you did not edit, such as one that returns a widened column or uses `SELECT *` on a table with a new column.
 - If a view stands in the way of a change, such as a dropped column, it drops the view first and creates it again afterwards. Queries on the view fail in between.
-- It never drops a view only because its file is gone. Pass `--drop-view active_users`. A renamed file is a new view, so pass the old name.
+- It never drops a view only because its file is gone. Pass `--drop-view active_users`. A view with a new name is a new view, so pass the old name.
 - It does not turn a view into a table or a table into a view. Use a new name.
 
 If a view in `schema/` can no longer work, such as one that reads a dropped column, `generate` names it and stops.

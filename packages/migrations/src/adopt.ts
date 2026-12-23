@@ -236,49 +236,67 @@ const capture = Effect.fn("Adopt.capture")(function* (
 
 // A live view always lists the columns that it had when it was created. Compare
 // them with the columns that its query returns now. A definition without the
-// list follows its tables, so save that one where both agree.
+// list follows its tables, so save that one where both agree. Go through the
+// views in order: another view above can return other columns without its list.
 const desiredViews = Effect.fn("Adopt.desiredViews")(function* (
   root: string,
   steps: Effect.Success<ReturnType<typeof readSteps>>,
 ) {
   const saved = new Map<string, string>();
   if (!steps.some((s) => s.kind === "ordinaryView")) return saved;
-  const inferred: (typeof steps)[number][] = [];
-  for (const step of steps)
-    inferred.push(
-      step.kind === "ordinaryView"
-        ? { ...step, sql: yield* withoutColumns(step.sql.trim()) }
-        : step,
-    );
   // A refusal leaves no files behind, not even a cache.
   const replay = yield* openReplay(root, false);
   const live = yield* replay.at(steps);
-  const now = yield* replay.at(inferred);
-  const outdated: { name: string; reason: string; sql: string }[] = [];
-  for (const { kind, target, sql } of inferred) {
-    if (kind !== "ordinaryView") continue;
-    const [had, returns] = [live, now].map(
-      (state) => state.find((t) => t.name === target)!.columns,
+  const outdated: string[] = [];
+  const reasons: string[] = [];
+  const fixes: string[] = [];
+  const base: (typeof steps)[number][] = [];
+  for (const step of steps) {
+    if (step.kind !== "ordinaryView") {
+      base.push(step);
+      continue;
+    }
+    const name = step.target;
+    const sql = yield* withoutColumns(step.sql.trim());
+    const inferred = { ...step, sql };
+    const state = yield* replay.at([...base, inferred]).pipe(
+      // Only the new definition of a view above can break this one.
+      Effect.catchIf(
+        (error) => outdated.length > 0 && error instanceof InvalidMigration,
+        () => Effect.succeed(undefined),
+      ),
+    );
+    if (!state) {
+      reasons.push(
+        `View ${name} cannot be read after that, so change its query too.`,
+      );
+      break;
+    }
+    const [had, returns] = [live, state].map(
+      (views) => views.find((t) => t.name === name)!.columns,
     );
     const types = new Map(returns);
     const wrong = had!.find(([column, type]) => types.get(column) !== type);
     if (wrong) {
       const [column, type] = wrong;
       const is = types.get(column);
-      outdated.push({
-        name: target,
-        reason: is
-          ? `returns ${column} as ${type}, but its query now gives ${is}`
-          : `has a column ${column} that its query no longer returns`,
-        sql: sql.replace(/^CREATE /, "CREATE OR REPLACE "),
-      });
-    } else if (JSON.stringify(had) === JSON.stringify(returns))
-      saved.set(target, sql);
+      outdated.push(name);
+      reasons.push(
+        is
+          ? `View ${name} returns ${column} as ${type}, but its query now gives ${is}.`
+          : `View ${name} has a column ${column} that its query no longer returns.`,
+      );
+      fixes.push(sql.replace(/^CREATE /, "CREATE OR REPLACE "));
+      base.push(inferred);
+    } else if (JSON.stringify(had) === JSON.stringify(returns)) {
+      saved.set(name, sql);
+      base.push(inferred);
+    } else base.push(step);
   }
   if (outdated.length)
     return yield* reject(
-      outdated.map((view) => view.name).join(", "),
-      `ClickHouse keeps the columns that a view had when it was created. ${outdated.map((view) => `View ${view.name} ${view.reason}.`).join(" ")} What they return can be wrong without an error. Run this on the target and adopt again, or select other objects with --table.\n${outdated.map((view) => view.sql).join("\n")}`,
+      outdated.join(", "),
+      `ClickHouse keeps the columns that a view had when it was created. ${reasons.join(" ")} What they return can be wrong without an error. Run this on the target and adopt again, or select other objects with --table.\n${fixes.join("\n")}`,
     );
   return saved;
 }, Effect.scoped);

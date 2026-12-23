@@ -443,6 +443,23 @@ const alter = Effect.fn("Dev.alter")(function* (
   return done;
 }, finishing);
 
+/**
+ * Someone can drop a view by hand and create a table with its name.
+ * CREATE OR REPLACE VIEW would delete that table without an error.
+ */
+const taken = Effect.fn("Dev.taken")(function* (views: readonly string[]) {
+  if (!views.length) return [];
+  const rows = yield* (yield* Database)
+    .rows(
+      `SELECT name FROM system.tables WHERE database = '${database}' AND engine != 'View' AND name IN (${views.map(text).join(", ")}) ORDER BY name`,
+    )
+    .pipe(Effect.flatMap(decode(Schema.Struct({ name: Schema.String }))));
+  return rows.map(
+    ({ name }) =>
+      `${name}: something in the database has this name and is not an ordinary view. The change could delete it with all its rows.`,
+  );
+});
+
 /** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
 export type Mode = "keep" | "reset" | "resetRisky";
 export type Outcome =
@@ -487,10 +504,11 @@ export const apply = Effect.fn("Dev.apply")(function* (
       if (same(whole, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
       const plan = yield* inPlaceChanges(whole, wanted.statements);
+      const reasons = plan.safe ? yield* taken(plan.views) : plan.reasons;
       if (!current()) return outcome({ is: "superseded" });
-      if (!plan.safe && mode === "keep")
-        return outcome({ is: "risky", reasons: plan.reasons });
-      if (plan.safe)
+      if (reasons.length && mode === "keep")
+        return outcome({ is: "risky", reasons });
+      if (plan.safe && !reasons.length)
         return outcome(
           (yield* alter(
             progress,
@@ -515,9 +533,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
         whole,
       );
       return outcome(
-        seeded
-          ? { is: "reset", reasons: plan.reasons, seeded }
-          : { is: "superseded" },
+        seeded ? { is: "reset", reasons, seeded } : { is: "superseded" },
       );
     }
     // The outcome of an unfinished creation is unknown, so do not repeat it.

@@ -510,6 +510,51 @@ serverTests("Adopting existing databases", (it) => {
       }),
   );
 
+  it.effect("compares each view with the live columns of the others", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { client, url } = yield* database;
+      const { cwd } = yield* ownJournal;
+      const adopt = Effect.fn(function* (views: string[], refused?: RegExp) {
+        const dir = yield* fs.makeTempDirectoryScoped();
+        const run = project(url, dir, cwd);
+        for (const view of views)
+          yield* command(client, "CREATE OR REPLACE VIEW " + view);
+        yield* run(["migrate", "adopt"], refused);
+        if (refused) return;
+        expect(
+          (yield* run(["migrate", "generate", "same", "--preview"])).sql,
+        ).toEqual([]);
+      });
+      yield* command(
+        client,
+        "CREATE TABLE t (id UInt32, n UInt8) ENGINE = MergeTree ORDER BY id",
+      );
+      // w reads the columns of v by position, and v lists them in another order.
+      const v = "v (n UInt8, id UInt32) AS SELECT * FROM t";
+      const zeros =
+        "AS SELECT toUInt8(0) AS x, toUInt8(0) AS y UNION ALL SELECT * FROM v";
+      yield* adopt(
+        [v, "w (x UInt32, y UInt8) " + zeros],
+        /w: ClickHouse keeps .*View w returns x as UInt32, but its query now gives UInt8/,
+      );
+      yield* adopt([v, "w " + zeros]);
+      // Without its list, v would return too many columns for w.
+      yield* adopt([
+        "v (id UInt32) AS SELECT * FROM t",
+        "w AS SELECT 1 AS x UNION ALL SELECT * FROM v",
+      ]);
+      // The new v has a column more, so the query of w fails then.
+      yield* adopt(
+        [
+          "v (id UInt8) AS SELECT * FROM t",
+          "w AS SELECT 1 AS x UNION ALL SELECT * FROM v",
+        ],
+        /v: ClickHouse keeps .*View v returns id as UInt8, but its query now gives UInt32\. View w cannot be read after that/,
+      );
+    }),
+  );
+
   it.effect.skipIf(!createUsers)(
     "requires explicit selection when database visibility is incomplete",
     () =>

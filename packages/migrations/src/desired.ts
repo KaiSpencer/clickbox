@@ -118,6 +118,14 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
           ? wanted.find((step) => step.target === change.target)!.sql
           : change.sql,
       ),
+      // These statements delete whatever has the name of the view.
+      views: result.changes
+        .filter(
+          ({ kind, target }) =>
+            kind === "ordinaryView" ||
+            (kind === "dropView" && ordinary.has(target)),
+        )
+        .map((change) => change.target),
       notes: [
         // Its table holds only the result of the view, and any refresh replaces
         // that. A reset would delete more, so say it instead of stopping.

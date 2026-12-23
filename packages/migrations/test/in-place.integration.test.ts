@@ -38,6 +38,7 @@ it.live("applies what keeps every row", () =>
     expect(yield* plan([events()], ["-- a comment\n" + events()])).toEqual({
       safe: true,
       statements: [],
+      views: [],
       notes: [],
     });
   }),
@@ -50,18 +51,20 @@ it.live("a new view runs as written and says what it misses", () =>
     ).toEqual({
       safe: true,
       statements: [counts()],
+      views: [],
       notes: ["counts: only rows inserted from now on reach it."],
     });
     // Generation adds EMPTY here, so that a deployment does not start a query.
     const scheduled = counts(undefined, "REFRESH EVERY 1 DAY APPEND");
     expect(
       yield* plan([events(), totals], [events(), totals, scheduled]),
-    ).toEqual({ safe: true, statements: [scheduled], notes: [] });
+    ).toEqual({ safe: true, statements: [scheduled], views: [], notes: [] });
     // The table is new too, so the refresh has no rows to delete.
     const replacing = counts(undefined, "REFRESH EVERY 1 DAY");
     expect(yield* plan([events()], [events(), totals, replacing])).toEqual({
       safe: true,
       statements: [expect.stringContaining("CREATE TABLE totals"), replacing],
+      views: [],
       notes: [],
     });
     expect(
@@ -215,6 +218,8 @@ it.live("changes ordinary views in place", () =>
       expect(yield* plan([...before], [...after])).toEqual({
         safe: true,
         statements: statements.map((sql) => expect.stringContaining(sql)),
+        // What to look at in the database first.
+        views: statements.some((sql) => sql.includes("VIEW")) ? ["names"] : [],
         notes: [],
       });
     // The view does not hide that rows are lost.

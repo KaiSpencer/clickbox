@@ -953,8 +953,10 @@ serverTests("ordinary views", (it) => {
       yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
       yield* p.exec(
         ["schema", "restore"],
-        /v: This change needs the view v to be dropped or replaced/,
+        /v: This change needs the view v to be dropped or replaced.*Undo the change to the table by hand: ALTER TABLE events DROP COLUMN extra;/,
       );
+      yield* p.command("ALTER TABLE events DROP COLUMN extra");
+      yield* p.clean;
       yield* p.command("DROP VIEW v");
       yield* p.exec(
         ["schema", "restore"],
