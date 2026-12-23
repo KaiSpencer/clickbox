@@ -99,6 +99,42 @@ export function rebuildsIn(steps: MigrationSteps) {
 }
 export type Rebuild = ReturnType<typeof rebuildsIn>[number];
 
+// Follows two tables of a rebuild through the statements that ran after it.
+// Undefined if one of them dropped the table.
+export function afterRebuild(r: Rebuild, later: MigrationSteps) {
+  let { table, old }: { table?: string; old?: string } = r;
+  for (const step of singleSteps(later)) {
+    const moved = (name: string | undefined) => {
+      if (name === undefined) return undefined;
+      if (step.kind === "dropTable" && step.target === name) return undefined;
+      if (step.kind === "renameTable" && step.target === name) return step.to;
+      if (step.kind !== "exchangeTables") return name;
+      return step.target === name
+        ? step.to
+        : step.to === name
+          ? step.target
+          : name;
+    };
+    [table, old] = [moved(table), moved(old)];
+  }
+  return { table, old };
+}
+
+/**
+ * The old tables that rebuilds have kept. One that somebody renamed or swapped
+ * afterwards is a table like any other.
+ */
+export const keptTables = (steps: MigrationSteps) =>
+  new Set(
+    rebuildsIn(steps)
+      .filter(
+        (r) =>
+          afterRebuild(r, steps.slice(steps.indexOf(r.rename) + 1)).old ===
+          r.old,
+      )
+      .map((r) => r.old),
+  );
+
 // The job of a copy, in the journal of the backfills. The names of backfills
 // have no colon. The UUID is that of the new table, so a copy that starts again
 // with another table is another job.

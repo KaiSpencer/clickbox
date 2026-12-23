@@ -1,0 +1,308 @@
+import { expect, it } from "@effect/vitest";
+import { platform } from "@clickbox/core/platform";
+import { Effect, FileSystem } from "effect";
+import { join } from "node:path";
+import { checkDesired, generate } from "../src/generate.ts";
+import { createRebuild } from "../src/rebuild-create.ts";
+import { createMigration, initialize, load } from "../src/source.ts";
+
+const EVENTS = `CREATE TABLE events (
+  id UInt32,
+  tenant UInt32 DEFAULT 7,
+  day Date,
+  name String DEFAULT upper('x') COMMENT 'It''s a name' CODEC(ZSTD(3)),
+  \`from\` LowCardinality(String),
+  made DateTime MATERIALIZED now(),
+  twice UInt64 ALIAS id * 2,
+  INDEX by_name name TYPE bloom_filter(0.01) GRANULARITY 4,
+  CONSTRAINT positive CHECK id >= 0
+) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY id
+SETTINGS index_granularity = 1024, ttl_only_drop_parts = 1
+COMMENT 'All events'`;
+const change = (...edits: [string, string][]) =>
+  edits.reduce((sql, [from, to]) => {
+    if (!sql.includes(from)) throw Error("Missing " + from);
+    return sql.replace(from, to);
+  }, EVENTS);
+const byTenant: [string, string] = ["ORDER BY id", "ORDER BY (tenant, id)"];
+
+const project = Effect.fn("Test.project")(function* (
+  history: string,
+  desired: Record<string, string>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const dir = yield* fs.makeTempDirectoryScoped();
+  const root = join(dir, "migrations");
+  yield* initialize(root);
+  yield* createMigration(root, "initial", history + ";\n");
+  yield* fs.makeDirectory(join(dir, "schema"));
+  const save = (files: Record<string, string>) =>
+    Effect.forEach(Object.entries(files), ([name, sql]) =>
+      fs.writeFileString(join(dir, "schema", name + ".sql"), sql + ";\n"),
+    );
+  yield* save(desired);
+  const create = (table = "events") =>
+    Effect.gen(function* () {
+      const plan = yield* createRebuild(root, table);
+      return { ...plan, path: yield* plan.write };
+    });
+  // What `migrate generate` would still change.
+  const rest = (options = {}) =>
+    generate(root, "rest", { preview: true, ...options }).pipe(
+      Effect.map((r) => r.sql),
+    );
+  return { root, save, create, rest, fs };
+});
+const live = (
+  name: string,
+  test: () => Effect.Effect<void, unknown, any>,
+  timeout?: number,
+) =>
+  it.live(
+    name,
+    () => test().pipe(Effect.scoped, Effect.provide(platform)) as never,
+    timeout,
+  );
+
+live("keeps everything that the new layout does not change", () =>
+  Effect.gen(function* () {
+    const p = yield* project(EVENTS, {
+      events: change(
+        byTenant,
+        ["PARTITION BY toYYYYMM(day)", "PARTITION BY day"],
+        ["id UInt32", "id UInt64"],
+      ),
+    });
+    const { sql, old, notes } = yield* p.create();
+    expect(notes).toEqual([]);
+    expect(old).toMatch(/^events_old_\d{14}$/);
+    const [create, copy, swap, rename] = sql;
+    expect(create).toMatch(/^CREATE TABLE events_new \(/);
+    for (const part of [
+      "`id` UInt64",
+      "DEFAULT 7",
+      "DEFAULT upper('x')",
+      "COMMENT 'It\\'s a name'",
+      "CODEC(ZSTD(3))",
+      "MATERIALIZED now()",
+      "ALIAS id * 2",
+      "INDEX by_name name TYPE bloom_filter(0.01) GRANULARITY 4",
+      "CONSTRAINT positive CHECK id >= 0",
+      "PARTITION BY day ORDER BY (tenant, id)",
+      "index_granularity = 1024",
+      "ttl_only_drop_parts = 1",
+      "COMMENT 'All events'",
+    ])
+      expect(create).toContain(part);
+    const columns = "id, tenant, day, name, `from`, made";
+    expect(copy).toBe(
+      `INSERT INTO events_new (${columns}) SETTINGS insert_allow_materialized_columns = 1 SELECT ${columns} FROM events;`,
+    );
+    expect(swap).toBe("EXCHANGE TABLES events AND events_new;");
+    expect(rename).toBe(`RENAME TABLE events_new TO ${old};`);
+    expect(yield* p.rest()).toEqual([]);
+    expect(yield* checkDesired(p.root, yield* load(p.root))).toBe(true);
+    // A missing file never drops it, and naming it does.
+    expect(yield* p.rest({ dropTable: [old], destructive: true })).toEqual([
+      `DROP TABLE ${old};`,
+    ]);
+    // The new table of an earlier rebuild can have its name again.
+    yield* p.save({ events: change(["id UInt32", "id UInt64"]) });
+    const second = yield* p.create();
+    expect(second.sql[0]).toMatch(/^CREATE TABLE events_new \(/);
+    expect(second.old).not.toBe(old);
+    expect(yield* p.rest()).toEqual([]);
+  }),
+);
+
+live("does not reuse the name of another table", () =>
+  Effect.gen(function* () {
+    const p = yield* project(
+      EVENTS +
+        ";\nCREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id;\nDROP TABLE events_new",
+      { events: change(byTenant) },
+    );
+    expect((yield* p.create()).sql[0]).toMatch(
+      /^CREATE TABLE events_new_\d{14} \(/,
+    );
+    // Loads only if no other table had the name.
+    yield* load(p.root);
+  }),
+);
+
+live("treats a kept table that somebody renamed like any other", () =>
+  Effect.gen(function* () {
+    const p = yield* project(EVENTS, { events: change(byTenant) });
+    const { old } = yield* p.create();
+    yield* createMigration(p.root, "move", `RENAME TABLE ${old} TO archive;\n`);
+    const error = yield* Effect.flip(p.rest());
+    expect(String(error)).toContain(
+      "archive: Refusing automatic table deletion",
+    );
+  }),
+);
+
+live("names the views that write and the other changes", () =>
+  Effect.gen(function* () {
+    const others = {
+      raw: "CREATE TABLE raw (id UInt32, day Date) ENGINE=MergeTree ORDER BY id",
+      fill: "CREATE MATERIALIZED VIEW fill TO events AS SELECT id, day FROM raw",
+      hourly:
+        "CREATE MATERIALIZED VIEW hourly REFRESH EVERY 1 HOUR APPEND TO events AS SELECT id, day FROM raw",
+      ids: "CREATE VIEW ids AS SELECT id FROM events",
+    };
+    const p = yield* project([EVENTS, ...Object.values(others)].join(";\n"), {
+      ...others,
+      events: change(byTenant, [
+        "ttl_only_drop_parts = 1",
+        "ttl_only_drop_parts = 0",
+      ]),
+      more: "CREATE TABLE more (id UInt32) ENGINE=MergeTree ORDER BY id",
+    });
+    const { notes } = yield* p.create();
+    expect(notes).toEqual([
+      expect.stringContaining("other settings: ttl_only_drop_parts"),
+      expect.stringContaining("pause writes to raw too"),
+      expect.stringContaining("SYSTEM STOP VIEW hourly"),
+      expect.stringContaining("not in this migration: more"),
+    ]);
+    expect(yield* p.rest()).toEqual([
+      expect.stringContaining("CREATE TABLE more"),
+    ]);
+  }),
+);
+
+const table = (columns: string, tail: string, engine = "MergeTree") =>
+  `CREATE TABLE events (${columns}) ENGINE=${engine} ${tail}`;
+const refusals: Record<string, [string, string, RegExp]> = {
+  "no difference": [EVENTS, EVENTS, /agree on this table/],
+  "a change that needs no rebuild": [
+    EVENTS,
+    change(["ttl_only_drop_parts = 1", "ttl_only_drop_parts = 0"]),
+    /needs no rebuild/,
+  ],
+  "a wider column outside the keys": [
+    EVENTS,
+    change(["tenant UInt32", "tenant UInt64"]),
+    /needs no rebuild/,
+  ],
+  "an index, a codec and a new column": [
+    EVENTS,
+    change(
+      byTenant,
+      ["GRANULARITY 4", "GRANULARITY 2"],
+      ["ZSTD(3)", "ZSTD(4)"],
+      ["day Date,", "day Date, more String,"],
+    ),
+    /also changes column name, INDEX by_name, column more\./,
+  ],
+  "a constraint": [
+    EVENTS,
+    change(byTenant, ["id >= 0", "id >= 1"]),
+    /also changes CONSTRAINT positive\./,
+  ],
+  "the comment of the table": [
+    EVENTS,
+    change(byTenant, ["All events", "Some events"]),
+    /also changes the table comment\./,
+  ],
+  "a default beside a wider type": [
+    EVENTS,
+    change(byTenant, ["tenant UInt32 DEFAULT 7", "tenant UInt64 DEFAULT 8"]),
+    /also changes column tenant\./,
+  ],
+  "another order of columns": [
+    table("id UInt32, a String, b String", "ORDER BY id"),
+    table("id UInt32, b String, a String", "ORDER BY (a, id)"),
+    /also changes the order of the columns\./,
+  ],
+  "a TTL that changes": [
+    table("id UInt32, day Date", "ORDER BY id"),
+    table("id UInt32, day Date", "ORDER BY (day, id) TTL day + INTERVAL 1 DAY"),
+    /also changes TTL\./,
+  ],
+  "a table with a TTL": [
+    table("id UInt32, day Date", "ORDER BY id TTL day + INTERVAL 1 DAY"),
+    table("id UInt32, day Date", "ORDER BY (day, id) TTL day + INTERVAL 1 DAY"),
+    /events: A rebuild does not support a TTL/,
+  ],
+  "a Nested column": [
+    table("id UInt32, n Nested(a UInt8)", "ORDER BY id"),
+    table("id UInt32, n Nested(a UInt8)", "ORDER BY (id, n.a)"),
+    /events: A rebuild does not support Nested/,
+  ],
+  "a type without a comparison": [
+    table("id UInt32, a UInt8, j JSON", "ORDER BY id"),
+    table("id UInt32, a UInt8, j JSON", "ORDER BY (a, id)"),
+    /Column j has type JSON/,
+  ],
+  "another engine": [
+    table("id UInt32, a UInt8", "ORDER BY id"),
+    table("id UInt32, a UInt8", "ORDER BY id", "ReplacingMergeTree"),
+    /changes from MergeTree to ReplacingMergeTree/,
+  ],
+  "an engine that merges rows": [
+    table("id UInt32, a UInt8", "ORDER BY id", "ReplacingMergeTree"),
+    table("id UInt32, a UInt8", "ORDER BY (a, id)", "ReplacingMergeTree"),
+    /uses ReplacingMergeTree/,
+  ],
+  "a wider column of the old partition key": [
+    table("id UInt32, a UInt8", "PARTITION BY a ORDER BY id"),
+    table("id UInt32, a UInt16", "PARTITION BY a ORDER BY (a, id)"),
+    /a is in the partition key of the old table/,
+  ],
+};
+live(
+  "refuses before anything is written",
+  () =>
+    Effect.gen(function* () {
+      for (const [name, [before, after, reason]] of Object.entries(refusals)) {
+        const p = yield* project(before, { events: after });
+        const error = yield* Effect.flip(p.create());
+        expect(String((error as Error).message), name).toMatch(reason);
+        expect(yield* p.fs.readDirectory(p.root), name).toHaveLength(2);
+      }
+    }),
+  60_000,
+);
+
+live("refuses a new type under a view, and objects that are no table", () =>
+  Effect.gen(function* () {
+    const view = "CREATE VIEW ids AS SELECT id FROM events";
+    const p = yield* project(EVENTS + ";\n" + view, {
+      events: change(byTenant, ["id UInt32", "id UInt64"]),
+      ids: view,
+    });
+    const refused = (table: string) =>
+      Effect.map(Effect.flip(p.create(table)), (e) => (e as Error).message);
+    expect(yield* refused("events")).toMatch(/^events: View ids uses .*Drop/);
+    expect(yield* refused("ids")).toMatch(/This is a view/);
+    expect(yield* refused("nothing")).toMatch(/No migration creates/);
+  }),
+);
+
+live("generate names the command only where it helps", () =>
+  Effect.gen(function* () {
+    const reason = (before: string, after: string) =>
+      Effect.gen(function* () {
+        const p = yield* project(before, { events: after });
+        return ((yield* Effect.flip(p.rest())) as Error).message;
+      });
+    const create = "Run clickbox rebuild create events";
+    expect(yield* reason(EVENTS, change(byTenant))).toContain(create);
+    expect(yield* reason(EVENTS, change(["id UInt32", "id UInt64"]))).toContain(
+      create,
+    );
+    expect(
+      yield* reason(
+        EVENTS,
+        change(["index_granularity = 1024", "index_granularity = 2048"]),
+      ),
+    ).toContain(create);
+    for (const name of ["another engine", "an engine that merges rows"]) {
+      const text = yield* reason(refusals[name]![0], refusals[name]![1]);
+      expect(text).toContain("rebuild_required");
+      expect(text).not.toContain(create);
+    }
+  }),
+);

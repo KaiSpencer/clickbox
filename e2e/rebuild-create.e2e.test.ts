@@ -1,0 +1,347 @@
+import { readFileSync } from "node:fs";
+import { rename } from "node:fs/promises";
+import { join } from "node:path";
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { cli, run } from "./fixtures.ts";
+import { emptyProject, role, serverTests } from "./server.ts";
+
+const guide = readFileSync(
+  new URL("../docs/rebuilds.md", import.meta.url),
+  "utf8",
+);
+const blocks = (language: string) =>
+  [
+    ...guide.matchAll(new RegExp("^```" + language + "\\n([^]*?)^```", "gm")),
+  ].map((m) => m[1]!.trim());
+
+const EVENTS =
+  "CREATE TABLE events (id UInt32, tenant UInt32, day Date, name String DEFAULT 'none' CODEC(ZSTD(3)), INDEX by_name name TYPE bloom_filter GRANULARITY 1) ENGINE=MergeTree PARTITION BY toYYYYMM(day) ORDER BY id";
+const WANTED = EVENTS.replace("ORDER BY id", "ORDER BY (tenant, id)");
+const ROWS =
+  "INSERT INTO events (id, tenant, day) SELECT number, number % 3, toDate('2026-11-20') + number FROM numbers(30)";
+const project = Effect.fn("Test.project")(function* (
+  before = EVENTS,
+  desired: Record<string, string> = { events: WANTED },
+  rows = ROWS,
+) {
+  const p = yield* emptyProject;
+  yield* p.addMigration("initial", before);
+  yield* p.exec(["migrate", "apply"]);
+  if (rows) yield* p.command(rows);
+  for (const [name, sql] of Object.entries(desired))
+    yield* p.file(`schema/${name}.sql`, sql + ";\n");
+  const cmd = (args: string[], failure?: RegExp) =>
+    p.exec(args, failure) as Effect.Effect<any, unknown>;
+  const text = (args: string[]) =>
+    Effect.map(
+      run(
+        [process.execPath, cli, ...args, p.migrations],
+        p.url,
+        undefined,
+        p.cwd,
+      ),
+      (r) => r!.stdout,
+    );
+  const apply = Effect.gen(function* () {
+    const { confirmation } = yield* cmd(["migrate", "plan"]);
+    return yield* text([
+      "migrate",
+      "apply",
+      ...(confirmation ? ["--confirm", confirmation] : []),
+    ]);
+  });
+  const count = (table: string) =>
+    Effect.map(
+      p.rows(`SELECT toUInt32(count()) AS n FROM ${table}`),
+      (rows) => (rows as { n: number }[])[0]!.n,
+    );
+  return { ...p, cmd, text, apply, count };
+});
+
+serverTests("Rebuild create", (it) => {
+  it.effect("does what the guide says, with its own commands", () =>
+    Effect.gen(function* () {
+      const [definition] = blocks("sql schema/events\\.sql");
+      const before = definition!.replace(
+        "ORDER BY (tenant, id)",
+        "ORDER BY id",
+      );
+      expect(before).not.toBe(definition);
+      const p = yield* project(
+        before.replace(/;$/, ""),
+        { events: definition!.replace(/;$/, "") },
+        ROWS,
+      );
+      const [timing, , missing] = blocks("sql");
+      for (const sql of timing!.split(/;\s*/).filter(Boolean))
+        yield* sql.startsWith("SELECT") ? p.rows(sql) : p.command(sql);
+      let old = "";
+      let token = "";
+      let last = "";
+      const shell = (line: string, failure?: RegExp) =>
+        Effect.gen(function* () {
+          const words = line
+            .replace("events_old_20261223150000", () => old)
+            .replace("<token>", () => token)
+            .split(" ");
+          expect(words.slice(0, 2)).toEqual(["npx", "clickbox"]);
+          const command = [process.execPath, cli, ...words.slice(2)] as const;
+          const result = yield* run(command, p.url, failure, p.dir);
+          if (failure || typeof result !== "object") return;
+          last = result.stdout;
+          old = /events_old_\d{14}/.exec(last)?.[0] ?? old;
+          token = /pass --confirm (\w+)/.exec(last)?.[1] ?? token;
+        });
+      const lines = blocks("sh").flatMap((block) => block.split("\n"));
+      expect(lines).toEqual([
+        "npx clickbox rebuild create events",
+        "npx clickbox migrate plan",
+        "npx clickbox migrate apply",
+        "npx clickbox rebuild run events --ingestion-paused",
+        "npx clickbox rebuild status events",
+        "npx clickbox migrate plan",
+        "npx clickbox migrate apply --confirm <token>",
+        "npx clickbox migrate generate drop_events_old --drop-table events_old_20261223150000 --allow-destructive",
+        "npx clickbox migrate plan",
+        "npx clickbox migrate apply --confirm <token>",
+      ]);
+      const next = (failure?: RegExp) => shell(lines.shift()!, failure);
+      yield* next();
+      expect(last).toContain("events holds 30 rows");
+      expect(last).toMatch(/Created .*_rebuild_events\/migration\.sql/);
+      yield* next();
+      expect(last).toContain("Waiting for the copy of events");
+      yield* next(
+        /1 statements applied\. events holds 30 rows \(.* free\)\. Pause writes, then run clickbox rebuild run events --ingestion-paused\. Keep writes to events paused until clickbox migrate apply has swapped the tables\./,
+      );
+      yield* next();
+      expect(last).toContain("events · verified · 2/2 batches");
+      yield* next();
+      expect(last).toContain("events · verified");
+      yield* next();
+      yield* next();
+      expect(last).toContain(
+        `events has its new layout. Writes to it are safe again. The rebuild kept the old rows in ${old}.`,
+      );
+      expect(
+        yield* p.rows(
+          missing!.replace(/events_old_\d+/, old).replace(/;$/, ""),
+        ),
+      ).toEqual([]);
+      expect(yield* p.count("events")).toBe(30);
+      expect(yield* p.count(old)).toBe(30);
+      expect(
+        yield* p.rows(
+          "SELECT sorting_key AS k FROM system.tables WHERE database=currentDatabase() AND name='events'",
+        ),
+      ).toEqual([{ k: "tenant, id" }]);
+      // Nothing is left to change while the old table is there.
+      yield* shell("npx clickbox migrate check");
+      yield* shell("npx clickbox migrate generate nothing");
+      expect(last).toContain("No schema changes");
+      yield* next();
+      yield* next();
+      yield* next();
+      expect(lines).toEqual([]);
+      yield* shell("npx clickbox migrate check");
+      yield* shell("npx clickbox schema diff");
+      expect(last).toContain("No managed drift");
+      expect(
+        yield* p.rows(
+          "SELECT name FROM system.tables WHERE database=currentDatabase()",
+        ),
+      ).toEqual([{ name: "events" }]);
+    }),
+  );
+
+  it.effect("rebuilds twice, and push leaves the old tables alone", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const { old } = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
+      yield* p.apply;
+      yield* p.file(
+        "schema/events.sql",
+        EVENTS.replace("id UInt32", "id UInt64") + ";\n",
+      );
+      const second = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
+      expect(yield* p.apply).toContain(second.old);
+      expect(yield* p.count("events")).toBe(30);
+      for (const table of [old, second.old])
+        expect(yield* p.count(table)).toBe(30);
+      expect(yield* p.cmd(["schema", "push"])).toMatchObject({ sql: [] });
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+      yield* p.cmd(["migrate", "check"]);
+      // A change to the rebuilt table still works.
+      yield* p.file(
+        "schema/events.sql",
+        EVENTS.replace("id UInt32", "id UInt64").replace("ZSTD(3)", "ZSTD(4)") +
+          ";\n",
+      );
+      const { sql } = yield* p.cmd(["schema", "push"]);
+      expect(sql).toEqual([
+        "ALTER TABLE events MODIFY COLUMN name CODEC(ZSTD(4));",
+      ]);
+    }),
+  );
+
+  it.effect("rebuilds a table that has an index and a projection", () =>
+    Effect.gen(function* () {
+      const layout = (key: string) =>
+        `CREATE TABLE events (id UInt32, tenant UInt32, day Date, INDEX by_day day TYPE minmax GRANULARITY 1, PROJECTION totals (SELECT tenant, count() GROUP BY tenant)) ENGINE=MergeTree ORDER BY ${key}`;
+      const p = yield* project(layout("id"), {
+        events: layout("(tenant, id)"),
+      });
+      yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
+      yield* p.apply;
+      // The copy filled both.
+      expect(
+        yield* p.rows(
+          "SELECT (SELECT toUInt32(sum(rows)) FROM system.projection_parts WHERE active AND database=currentDatabase() AND table='events' AND name='totals') AS groups, (SELECT data_uncompressed_bytes > 0 FROM system.data_skipping_indices WHERE database=currentDatabase() AND table='events' AND name='by_day') AS indexed",
+        ),
+      ).toEqual([{ groups: 3, indexed: 1 }]);
+      expect(
+        yield* p.rows(
+          "SELECT tenant, toUInt32(count()) AS n FROM events GROUP BY tenant ORDER BY tenant SETTINGS force_optimize_projection = 1",
+        ),
+      ).toEqual([0, 1, 2].map((tenant) => ({ tenant, n: 10 })));
+      yield* p.cmd(["migrate", "check"]);
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  );
+
+  it.effect("names no table that a later statement moved or dropped", () =>
+    Effect.gen(function* () {
+      const p = yield* project(EVENTS, { events: WANTED }, "");
+      const { old, path } = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.addMigration("drop", `DROP TABLE ${old}`);
+      yield* p.addMigration("move", "RENAME TABLE events TO archive");
+      const done = yield* p.apply;
+      const last = done.trim().split("\n").at(-1);
+      expect(last).toBe(`Rebuild ${path.split("/").at(-2)} is done.`);
+      const status = (failure: RegExp) =>
+        p.cmd(["rebuild", "status", "events"], failure);
+      yield* status(/only in the old table\."/);
+      yield* p.addMigration("again", EVENTS);
+      yield* p.apply;
+      yield* status(/only in the old table\."/);
+    }),
+  );
+  it.effect("names the old table where a later statement put it", () =>
+    Effect.gen(function* () {
+      const p = yield* project(EVENTS, { events: WANTED }, "");
+      const { old } = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.addMigration("move", `RENAME TABLE ${old} TO archive`);
+      const done = yield* p.apply;
+      expect(done.trim().split("\n").at(-1)).toBe(
+        "events has its new layout. Writes to it are safe again. The rebuild kept the old rows in archive.",
+      );
+      yield* p.cmd(["rebuild", "status", "events"], /kept it as archive\./);
+    }),
+  );
+  // One apply can hold two rebuilds of a table.
+  it.effect("says once that a table has its new layout", () =>
+    Effect.gen(function* () {
+      const p = yield* project(EVENTS, { events: WANTED }, "");
+      const first = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.file("schema/events.sql", EVENTS + ";\n");
+      const second = yield* p.cmd(["rebuild", "create", "events"]);
+      const done = yield* p.apply;
+      expect(done.match(/has its new layout/g)).toHaveLength(1);
+      expect(done).toContain(
+        `is done. The rebuild kept the old rows in ${first.old}.`,
+      );
+      expect(done).toContain(
+        `safe again. The rebuild kept the old rows in ${second.old}.`,
+      );
+    }),
+  );
+
+  it.effect("refuses what the server would refuse later", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const refused = (reason: RegExp, url = p.url) =>
+        Effect.gen(function* () {
+          const before = yield* p.fs.readDirectory(p.migrations);
+          yield* run(
+            [
+              process.execPath,
+              cli,
+              "rebuild",
+              "create",
+              "events",
+              p.migrations,
+            ],
+            url,
+            reason,
+            p.cwd,
+          );
+          expect(yield* p.fs.readDirectory(p.migrations)).toEqual(before);
+        });
+      yield* p.command("CREATE ROW POLICY hide ON events USING id > 3 TO ALL");
+      yield* refused(/events: Row policy hide.* applies/);
+      yield* p.command("DROP ROW POLICY hide ON events");
+      const dependents = {
+        "DICTIONARY d":
+          "(id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'events')) LIFETIME(0) LAYOUT(FLAT())",
+        "VIEW other": "AS SELECT id FROM events",
+      };
+      for (const [object, rest] of Object.entries(dependents)) {
+        yield* p.command(`CREATE ${object} ${rest}`);
+        yield* refused(/does not manage that object/);
+        yield* p.command("DROP " + object);
+      }
+      const user = yield* role(p.url, [
+        `SELECT ON ${p.database}.*`,
+        `SHOW ON ${p.database}.*`,
+        `SHOW ROW POLICIES ON ${p.database}.*`,
+        "SELECT ON system.*",
+        "SELECT ON clickbox.*",
+      ]);
+      yield* refused(/more grants\. Grant SELECT, INSERT/, user.url);
+      yield* p.command("ALTER TABLE events ADD COLUMN by_hand UInt8");
+      yield* refused(/Managed schema drift/);
+      yield* p.command("ALTER TABLE events DROP COLUMN by_hand");
+      const create = yield* p.cmd(["rebuild", "create", "events", "--preview"]);
+      expect(create).toMatchObject({
+        path: null,
+        target: expect.stringMatching(/holds 30 rows .* are free/),
+      });
+    }),
+  );
+  it.effect("writes the migration without a server", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const create = (url?: string) =>
+        Effect.map(
+          run(
+            [
+              process.execPath,
+              cli,
+              "rebuild",
+              "create",
+              "events",
+              p.migrations,
+            ],
+            url,
+            undefined,
+            p.cwd,
+          ),
+          (r) => r!.stdout,
+        );
+      expect(yield* create()).toMatch(/no database was checked[^]*Created/);
+      const written = (yield* p.fs.readDirectory(p.migrations)).at(-1)!;
+      const away = join(p.dir, written);
+      yield* Effect.promise(() => rename(join(p.migrations, written), away));
+      expect(yield* create("http://127.0.0.1:9/x")).toMatch(
+        /Could not check the database[^]*Created/,
+      );
+    }),
+  );
+});

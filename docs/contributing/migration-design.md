@@ -168,7 +168,11 @@ It covers only `EXCHANGE TABLES`. A rename or drop does not look for running bac
 
 ### Rebuilds
 
-A rebuild gives a table another sorting or partition key. It is one migration with exactly four statements: create `t_new`, copy `t` into it, swap the names, and rename the old table. If the rebuild changes the type of a column, no managed view may read the table during the swap, because views keep the types that they were created with. Drop such a view in an earlier migration and create it again in a later one. The commands are not documented for users yet, because nothing generates the migration.
+A rebuild gives a table another sorting or partition key. It is one migration with exactly four statements: create `t_new`, copy `t` into it, swap the names, and rename the old table. If the rebuild changes the type of a column, no managed view may read the table during the swap, because views keep the types that they were created with. Drop such a view in an earlier migration and create it again in a later one. `clickbox rebuild create` writes the migration from `schema/`, and the [guide](../rebuilds.md) has the steps.
+
+`rebuild create` compares the two definitions of the table and allows only a change of the keys, the settings and integer types. Anything else would hide in a long `CREATE TABLE`, so it is named and refused. It then replays the migration and compares every object with `schema/`. With a connection, it runs the checks of `migrate plan` and the ones before the copy that do not need the new table.
+
+The old table stays in the history but not in `schema/`. So every comparison with `schema/` adds the tables that rebuilds have kept (`withKept`), until a migration drops, renames or swaps one.
 
 `migrate apply` never sends the `INSERT … SELECT`. If the old table has rows, it stops there, and `clickbox rebuild run` copies them in batches. The user pauses writes from the start of the copy until the swap has succeeded.
 

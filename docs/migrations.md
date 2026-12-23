@@ -182,13 +182,21 @@ A token covers one plan. If `apply` stops part way, or a migration has to wait f
 
 ## When a table needs rebuilding
 
-Changes to an existing sorting key, primary key, partition key, engine or key column require a rebuild. Clickbox reports the requirement and no flag enables automatic reconstruction. It never starts a copy or swaps tables unless you write that yourself.
+ClickHouse cannot change the sorting key, primary key or partition key of an existing table. `migrate generate` stops at such a change and names the command that writes the migration:
+
+```sh
+npx clickbox rebuild create events
+```
+
+It creates a table with the new keys, copies the rows and swaps the names. `migrate apply` never copies stored rows by itself: it stops and tells you to pause writes and start the copy. See [rebuild a table](rebuilds.md) for the steps, the time and disk space that it needs, and what it cannot do.
+
+A rebuild works for plain `MergeTree` tables. For another engine, or a change that a rebuild does not support:
 
 1. Create a side-by-side replacement table. Plan explicit column mappings and conversions.
-2. Pause ingestion or establish a separately verified delta strategy. Copy bounded batches with a [backfill](backfills.md) where it fits.
+2. Pause writes and copy the rows yourself, or with a [backfill](backfills.md) where it fits.
 3. Verify coverage, counts and value invariants. Review dependent views, queries and writers before cutover.
 4. Cut over in a separate migration with [`EXCHANGE TABLES`](migration-reference.md#swapping-two-tables), while writes are still paused. Keep the original table for recovery.
-5. Clean up only after validation, with a separately approved destructive migration.
+5. Drop it only after validation, with a separately approved destructive migration.
 
 ## Project layout
 
@@ -215,6 +223,7 @@ A project with no `.clickbox.json` uses the original layout of numbered single-s
 
 ## Next steps
 
+- [Rebuild a table](rebuilds.md) to change its sorting, primary or partition key.
 - [Backfills](backfills.md) fill a new materialized view with historical rows.
 - [Fix schema drift](drift.md) when a database was changed by hand.
 - [Recover from failures](recovery.md) when a migration stops part way.

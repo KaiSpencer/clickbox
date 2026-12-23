@@ -1,0 +1,200 @@
+# Rebuild a table
+
+ClickHouse cannot change the sorting key, primary key or partition key of a table that exists. A rebuild creates a second table with the new keys, copies the rows, and swaps the two names.
+
+**Writes to the table stay paused from the start of the copy until the swap.** On a large table that can take hours. Reads work all the time.
+
+> [!WARNING]
+> - A rebuild works for plain `MergeTree` tables on one server, in an `Atomic` database. It is not tested on ClickHouse Cloud, and Clickbox refuses the swap there.
+> - Clickbox cannot stop your writers. It looks for rows that were written during the pause and reports them, but **finding none is not proof** that nobody wrote. Make sure that writes are paused.
+> - The table needs about as much free disk space again, until you drop the old one.
+> - Once `migrate apply` has created the new table, later migrations wait until the rebuild is done. No command cancels it. You can stop the copy, resume writes and start again on another day.
+
+Try it on a copy of your data first.
+
+## Before you start
+
+**Estimate the time.** Clickbox reads and writes every row once, then reads both tables twice to compare them. Measure one partition, while writes continue:
+
+```sql
+CREATE TABLE events_timing AS events
+ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY (tenant, id);
+
+INSERT INTO events_timing SELECT * FROM events WHERE _partition_id = '202612';
+SELECT sum(cityHash64(*)) FROM events_timing;
+SELECT sum(cityHash64(*)) FROM events WHERE _partition_id = '202612';
+
+DROP TABLE events_timing;
+```
+
+Take the time of the `INSERT` plus twice the time of both `SELECT` statements, and multiply it by the number of partitions of that size. Leave room for the merges and queries that run at the same time.
+
+**Check the disk space.** `rebuild create`, `migrate plan` and `rebuild run` print the size of the table and the free space. They stop if the free space is less than 1.2 times the size of the table.
+
+**Check who writes.** That includes scheduled jobs, `Kafka` or `Buffer` tables, and materialized views that write to the table. `rebuild create` lists the views that Clickbox manages.
+
+**Check the grants** of the account that deploys:
+
+| On | Grant |
+| --- | --- |
+| `events` and `events_new` | `SELECT`, `INSERT`, `CREATE TABLE`, `DROP TABLE`, `SHOW ROW POLICIES` |
+| `events_old_<timestamp>` | `INSERT`, `CREATE TABLE` |
+| `system.*` | `SELECT` |
+
+Grant them on the whole database if you can, because the name of the old table is new each time.
+
+## 1. Create the migration
+
+Change the keys in `schema/events.sql`:
+
+```sql schema/events.sql
+CREATE TABLE events (
+  id UInt64,
+  tenant UInt32,
+  day Date,
+  name String CODEC(ZSTD(3))
+) ENGINE = MergeTree
+PARTITION BY toYYYYMM(day)
+ORDER BY (tenant, id);
+```
+
+Then let Clickbox write the migration:
+
+```sh
+npx clickbox rebuild create events
+```
+
+```sql
+CREATE TABLE events_new (…) ENGINE = MergeTree PARTITION BY toYYYYMM(day) ORDER BY (tenant, id);
+INSERT INTO events_new (id, tenant, day, name) SELECT id, tenant, day, name FROM events;
+EXCHANGE TABLES events AND events_new;
+RENAME TABLE events_new TO events_old_20261223150000;
+```
+
+The new table keeps everything else: codecs, comments, defaults, constraints, settings and indexes. Clickbox replays the migration offline and writes it only if the result is exactly what `schema/` defines.
+
+If `CLICKBOX_URL` is set, `create` also asks that database for everything that would stop the rebuild later, such as missing grants, row policies, or a dictionary that reads the table. It changes nothing there.
+
+Review the file and commit it with the change to `schema/`. Do not add statements to it.
+
+## 2. Create the new table
+
+```sh
+npx clickbox migrate plan
+npx clickbox migrate apply
+```
+
+If `events` holds rows, `apply` creates an empty `events_new` and stops there with exit code 1. That is expected:
+
+```text
+1 statements applied. events holds 12,400,000 rows (1.9 GiB, 80.0 GiB free). Pause writes, then run clickbox rebuild run events --ingestion-paused. Keep writes to events paused until clickbox migrate apply has swapped the tables.
+```
+
+Writes can continue until you start the copy. If `events` is empty, as in CI or a new environment, `apply` runs the whole migration and you are done.
+
+## 3. Copy the rows
+
+Pause all writes and wait for running inserts to end. Then start the copy:
+
+```sh
+npx clickbox rebuild run events --ingestion-paused
+```
+
+It copies one partition at a time and compares each one. A table without partitions is split by the first column of its sorting key, if that is an integer or a date. At the end, Clickbox compares the whole tables by their number of rows and a hash of all values.
+
+In another terminal, `rebuild status` shows the progress, and `rebuild pause` stops the copy after the current batch:
+
+```sh
+npx clickbox rebuild status events
+```
+
+**Keep writes paused**, also when the copy is verified. Rows that arrive now would not be in the new table.
+
+## 4. Swap the tables
+
+```sh
+npx clickbox migrate plan
+npx clickbox migrate apply --confirm <token>
+```
+
+`plan` prints the token. Right before the swap, `apply` checks that both tables are still the ones that were compared and that it sees no new rows.
+
+When `apply` says that writes are safe again, resume them. If it reports rows that are only in the old table, [add them first](#rows-that-are-only-in-the-old-table).
+
+## 5. Drop the old table
+
+The old rows stay in `events_old_<timestamp>`. Clickbox leaves that table out when it compares `schema/` with your migrations, so you do not need a file for it.
+
+Keep it until all of this is true:
+
+- `apply` finished and reported no rows that are only in the old table.
+- Your application writes to the new table, and its important queries return what you expect.
+- You have a backup, or you are sure that you do not need to go back. Rows that were written after the swap are only in the new table, so the old one is out of date from that moment.
+
+Then drop it with a migration of its own:
+
+```sh
+npx clickbox migrate generate drop_events_old --drop-table events_old_20261223150000 --allow-destructive
+npx clickbox migrate plan
+npx clickbox migrate apply --confirm <token>
+```
+
+ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to_drop` in its documentation.
+
+## If it stops
+
+`npx clickbox rebuild status events` says where the copy stands and what to do next. No command sends an insert, a swap or a rename twice when its outcome is unknown.
+
+| What happened | What to do |
+| --- | --- |
+| You paused the copy, or used `--batches` | Run `rebuild resume events --ingestion-paused` after a pause, or `rebuild run` again. Keep writes paused. |
+| You need to write again before the swap | Resume writes. The copy is then out of date. Later, run `rebuild restart events` and start again at step 3. |
+| "was written to after the copy started" | Find the writer and pause it. Then run `rebuild restart events` and start again at step 3. |
+| "Unknown outcome for batch", because the connection was lost or the command was stopped | Wait until the insert has ended, then run `rebuild resolve events`. It looks in the query log. If the insert succeeded, continue with `rebuild run`. If it failed, run `rebuild restart events`. |
+| "is not the same in both tables" | Something wrote during the copy. Pause it, then run `rebuild restart events`. |
+| A restart was interrupted | Run `rebuild resolve events`. It asks you to confirm that the restart is not running any more. Then run `rebuild restart events` again. |
+| A backfill has started and is not verified | Finish it first. A swap waits for every backfill of the project. |
+| The connection was lost during the swap or the rename | Keep writes paused and run `migrate resolve <attempt-id>` with the ID from the error. See [recovery](recovery.md#recover-from-a-lost-table-swap). |
+| `apply` stopped between the swap and the rename | Keep writes paused and run `migrate plan` and `migrate apply` again. Only the rename is left. |
+
+`rebuild restart` drops the unfinished copy and creates an empty `events_new`. It asks for a `--confirm` token first. `events` keeps all its rows.
+
+### Rows that are only in the old table
+
+If `apply` or `migrate resolve` says that the table was written to right before the swap, keep writes paused. Compare the two tables and insert the missing rows:
+
+```sql
+SELECT * FROM events_old_20261223150000 EXCEPT SELECT * FROM events;
+```
+
+`EXCEPT` does not show a row that is there twice in one table and once in the other. Compare the number of rows too.
+
+### What Clickbox can miss
+
+- An insert that ends after the last check goes to the old table without a message.
+- If the process ends between the rename and the check after it, nobody looks for late rows.
+- The check for running inserts sees only the queries that your account may see.
+
+This is why the pause is up to you.
+
+## What a rebuild supports
+
+It changes the sorting key, the primary key, the partition key, the sampling key and table settings. It can also change an integer column to a larger integer type, except a column of the old partition key.
+
+`rebuild create` stops and says why for:
+
+- other engines, such as `ReplacingMergeTree`, and tables with a TTL
+- `Nested`, `JSON`, `Object`, `Dynamic` and `AggregateFunction` columns
+- any other change to the table in `schema/`. Make it in a migration of its own, before or after the rebuild.
+- a new column type while a view that Clickbox manages reads the table. Drop the view in a migration before the rebuild, and create it again in one after it.
+
+With `CLICKBOX_URL`, it also stops for:
+
+- a row policy on the table, because a policy hides rows from the copy
+- views, dictionaries and tables that use this one and that Clickbox does not manage. Drop them before the rebuild and create them again after it.
+- missing grants, too little disk space, or a database that is not `Atomic`
+- a `DEFAULT` such as `now()` that older rows do not store
+
+Incremental views that read the table stay as they are. The copy does not run them, and after the swap they get new rows from the new table. A view with `REFRESH` that adds rows to the table is a writer: stop it with `SYSTEM STOP VIEW` when you pause writes, and start it after the swap.
+
+`migrate revert` refuses a rebuild, because a second swap would hide the rows that were written since. To go back, change `schema/` and rebuild again.

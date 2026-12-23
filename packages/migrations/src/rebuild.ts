@@ -34,7 +34,9 @@ import {
   recordsTables,
 } from "./journal.ts";
 import {
+  afterRebuild,
   jobLabel,
+  migrationOf,
   rebuildJob,
   rebuildOf,
   rebuildsIn,
@@ -72,7 +74,7 @@ const read = Effect.fn("Rebuild.read")(function* <
 });
 
 type Column = { name: string; type: string; kind: string; value: string };
-const inspect = Effect.fn("Rebuild.inspect")(function* (table: string) {
+export const inspect = Effect.fn("Rebuild.inspect")(function* (table: string) {
   const [found] = yield* read(
     {
       uuid: Schema.String,
@@ -436,6 +438,16 @@ const size = (bytes: bigint) => {
   return value.toFixed(unit ? 1 : 0) + " " + units[unit];
 };
 const number = (n: bigint) => n.toLocaleString("en-US");
+export const describeSize = ({
+  rows,
+  bytes,
+}: {
+  rows?: bigint;
+  bytes: bigint;
+}) =>
+  rows === undefined
+    ? size(bytes)
+    : `${number(rows)} rows (${size(bytes)} on disk)`;
 
 const freeSpace = Effect.fn("Rebuild.freeSpace")(function* (policy: string) {
   const [disks] = yield* read(
@@ -472,9 +484,23 @@ const checkAllRows = Effect.fn("Rebuild.checkAllRows")(function* (
   }
 });
 
+/** Why nothing can compare the values of a column, or undefined. */
+export const uncheckedType = (
+  columns: readonly { readonly name: string; readonly type: string }[],
+) => {
+  const column = columns.find((c) =>
+    /\b(JSON|Object|Dynamic|AggregateFunction)\b/.test(
+      c.type.replace(/'(?:[^'\\]|\\.)*'/g, ""),
+    ),
+  );
+  return column
+    ? `Column ${column.name} has type ${column.type}, which a rebuild cannot verify yet.`
+    : undefined;
+};
+
 // Everything about the source that would make the copy wrong, or that would stop
 // it only after a long time.
-const checkSource = Effect.fn("Rebuild.checkSource")(function* (
+export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
   r: Rebuild,
   source: Table,
   target: Table | undefined,
@@ -510,15 +536,8 @@ const checkSource = Effect.fn("Rebuild.checkSource")(function* (
       return yield* refuse(
         `The copy and the swap need more grants. Grant ${grant} on ${table}.`,
       );
-  const unsupported = source.columns.find((c) =>
-    /\b(JSON|Object|Dynamic|AggregateFunction)\b/.test(
-      c.type.replace(/'(?:[^'\\]|\\.)*'/g, ""),
-    ),
-  );
-  if (unsupported)
-    return yield* refuse(
-      `Column ${unsupported.name} has type ${unsupported.type}, which a rebuild cannot verify yet.`,
-    );
+  const unsupported = uncheckedType(source.columns);
+  if (unsupported) return yield* refuse(unsupported);
   // A part from before the column existed has no value, so every read computes
   // one. The copy keeps the first and could never be verified.
   const unstable = [];
@@ -762,6 +781,11 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   // A migration that is missing or different in this checkout can be a newer
   // rebuild, which needs writes to stay paused. Then the plan fails.
   const directories = new Set(steps.map((s) => s.path.split("/")[0]));
+  const ended = new Set(
+    events.flatMap((e) =>
+      ["succeeded", "verified", "accepted"].includes(e.phase) ? [e.path] : [],
+    ),
+  );
   if (
     last &&
     withoutRejections(events).every((e) =>
@@ -772,16 +796,21 @@ const pick = Effect.fn("Rebuild.pick")(function* (
           (s.path === e.path || s.path.startsWith(e.path + "/")),
       ),
     ) &&
-    events.some(
-      (e) =>
-        e.path === last.rename.path &&
-        (e.phase === "succeeded" || e.phase === "verified"),
-    )
-  )
+    ended.has(last.rename.path)
+  ) {
+    // A later migration can have moved or dropped a table again.
+    const { old } = afterRebuild(
+      last,
+      steps
+        .slice(steps.indexOf(last.rename) + 1)
+        .filter((s) => ended.has(s.path) || ended.has(migrationOf(s.path))),
+    );
     return yield* fault(
       table,
-      `This rebuild is done. Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in the old table. The rebuild kept it as ${last.old}.`,
+      `This rebuild is done. Writes are safe again, unless migrate apply or migrate resolve reported rows that are only in the old table.` +
+        (old ? ` The rebuild kept it as ${old}.` : ""),
     );
+  }
   const pending = yield* Effect.fromResult(plan(steps, events)).pipe(
     Effect.catch((error) => {
       // The copy belongs to a migration by its name.

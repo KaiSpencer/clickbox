@@ -121,9 +121,9 @@ EXCHANGE TABLES events AND events_new;
 RENAME TABLE events_new TO events_old;
 ```
 
-After this, `events` is the rebuilt table and `events_old` holds the original rows. Queries, views and grants follow the names, so they use the rebuilt table at once. `migrate generate` never writes this statement.
+After this, `events` is the rebuilt table and `events_old` holds the original rows. Queries, views and grants follow the names, so they use the rebuilt table at once. `migrate generate` never writes this statement. To change the keys of a `MergeTree` table, let [`rebuild create`](rebuilds.md) write the migration. It also copies and compares the rows. The rest of this section applies to both, except where it says otherwise.
 
-**Writes.** Pause writes to both tables before you copy the rows, and keep them paused until the swap has succeeded. An `INSERT` that is already running during the swap ends up in the original table. Clickbox does not copy rows and does not compare the two tables.
+**Writes.** Pause writes to both tables before you copy the rows, and keep them paused until the swap has succeeded. An `INSERT` that is already running during the swap ends up in the original table. Only in a [rebuild](rebuilds.md) does Clickbox copy the rows and compare the two tables.
 
 **Approval.** The swap always needs `--confirm`. The approval covers both tables, and the statement does not run if either was replaced after the plan.
 
