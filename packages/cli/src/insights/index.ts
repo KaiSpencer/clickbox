@@ -1,8 +1,10 @@
 import { DatabaseError } from "@clickbox/core";
 import { sourceHash } from "@clickbox/mapper/source-hash";
+import { loadModule } from "@clickbox/core/platform";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { config } from "../config.ts";
 import {
@@ -11,24 +13,37 @@ import {
   InputError,
   NoQueries,
   project,
+  selects,
 } from "../discovery.ts";
 import { warning } from "../server-version.ts";
-import { LogError, readLog } from "./log.ts";
-import { isOrder, period, summarize, text } from "./report.ts";
+import { history } from "./history.ts";
+import { LogError, readLog, readTable } from "./log.ts";
+import {
+  isOrder,
+  parameter,
+  period,
+  suggestion,
+  summarize,
+  text,
+} from "./report.ts";
 
 const usage =
-  "Usage: clickbox insights [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
+  "Usage: clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [--cluster <name>] [--untagged] [--suggest] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. Name one file to see each of its versions. Add --suggest to try a skip index for it, which runs your benchmarks and needs Docker. With --untagged, lists the queries that belong to no file instead. Reads one server, or all servers of a cluster with --cluster. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
 
 function options(args: string[]) {
-  let values;
+  let values, positionals;
   try {
-    ({ values } = parseArgs({
+    ({ values, positionals } = parseArgs({
       args,
+      allowPositionals: true,
       options: {
         project: { type: "string", short: "p" },
         since: { type: "string", default: "7d" },
         by: { type: "string", default: "time" },
         limit: { type: "string", default: "20" },
+        cluster: { type: "string" },
+        untagged: { type: "boolean" },
+        suggest: { type: "boolean" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -36,6 +51,17 @@ function options(args: string[]) {
   } catch {
     throw new InputError(usage);
   }
+  if (positionals.length > 1) throw new InputError(usage);
+  if (positionals.length && values.untagged)
+    throw new InputError(
+      "Name a file or use --untagged, not both. Untagged queries belong to no file.",
+    );
+  if (values.suggest && !positionals.length)
+    throw new InputError("Name the file to suggest an index for");
+  if (values.suggest && values.cluster !== undefined)
+    throw new InputError(
+      "Use --suggest without --cluster. It compares what a query reads with the size of the table on one server.",
+    );
   const { since, by, limit } = values;
   const seconds = period(since);
   if (seconds === undefined)
@@ -46,35 +72,117 @@ function options(args: string[]) {
     throw new InputError("Expected --by time, rows, bytes or memory");
   if (!/^[1-9]\d{0,3}$/.test(limit))
     throw new InputError("Expected --limit from 1 to 9999");
-  return { ...values, by, seconds, limit: Number(limit) };
+  // It is part of messages, so it has to be one that can be shown.
+  if (
+    values.cluster !== undefined &&
+    !/^[^\p{C}]{1,200}$/u.test(values.cluster)
+  )
+    throw new InputError("Expected --cluster with the name of a cluster");
+  return { ...values, by, seconds, limit: Number(limit), path: positionals[0] };
 }
 
 const run = Effect.fn("Insights.run")(function* (args: string[]) {
-  const { help, json, ...values } = options(args);
+  const { help, json, path, ...values } = options(args);
   if (help) return usage;
   const url = process.env.CLICKBOX_URL;
   if (!url)
     throw new InputError("Set CLICKBOX_URL to the server to read the log of");
   const target = project(values.project);
+  // Benchmarks can share a module with the config, and must not find the
+  // address in it. It is needed again to read the log.
+  if (values.suggest) delete process.env.CLICKBOX_URL;
   const settings = yield* config(target.root).pipe(
     Effect.mapError(() => new InputError("Invalid clickbox.config.ts")),
+    Effect.ensuring(
+      Effect.sync(() => {
+        process.env.CLICKBOX_URL = url;
+      }),
+    ),
   );
   if (settings.migrations) target.migrations = settings.migrations;
+  const benchmarks = settings.benchmarks?.directory;
   // Files with the same text share a hash.
   const files = new Map<string, string[]>();
-  for (const file of discover(target, [], settings.benchmarks?.directory)) {
-    const hash = sourceHash(readFileSync(file, "utf8"));
-    files.set(hash, [...(files.get(hash) ?? []), display(target.root, file)]);
+  let found: Iterable<string> = [];
+  try {
+    found = discover(target, [], benchmarks);
+  } catch (error) {
+    // The only query of a project can be the deleted one that was named.
+    if (path === undefined || !(error instanceof NoQueries)) throw error;
   }
-  const log = yield* readLog(values.seconds);
+  for (const file of found) {
+    const hash = sourceHash(readFileSync(file, "utf8"));
+    const same = files.get(hash);
+    if (same) same.push(display(target.root, file));
+    else files.set(hash, [display(target.root, file)]);
+  }
+  const log = yield* readLog(
+    values.seconds,
+    values.cluster,
+    values.untagged ? values.by : undefined,
+  );
   // The connection worked, so the URL is valid. Leave out its credentials.
   const { host } = new URL(url);
-  const insights = summarize(log, files, { ...values, host });
-  const message = warning(log.server.version);
-  if (message) console.error("Clickbox: " + message);
-  if (json) return JSON.stringify(insights);
+  const current = new Set([...files.values()].flat());
+  const file = path && display(target.root, resolve(path));
+  let only = file === undefined ? undefined : [file];
+  // Other files can have had the text of a current one, so Git is needed even
+  // when every tag matches the working tree.
+  const isQuery = selects(target, benchmarks);
+  const past =
+    log.usage.some((u) => u.hash) || (file !== undefined && !current.has(file))
+      ? history(target.root, (name) => current.has(name) || isQuery(name))
+      : undefined;
+  // A name that exists means that file, not one that had the name before.
+  if (file !== undefined && !current.has(file)) {
+    const names = past?.names.get(file);
+    if (!names)
+      throw new InputError(
+        `${file} is not a SQL file of this project` +
+          (past?.missing
+            ? `. Its history can be incomplete, because ${past.missing}.`
+            : ", now or in your checkout's history."),
+      );
+    // The files that had this name have others now.
+    only = [...names].sort();
+  }
+  // Only a file that exists can be tried.
+  const source = file !== undefined && current.has(file) && resolve(path!);
+  if (values.suggest && !source)
+    throw new InputError(
+      `${file} no longer exists, so there is nothing to try an index on.`,
+    );
+  const insights = summarize(log, files, { ...values, host, only }, past);
+  for (const message of new Set(log.servers.map((s) => warning(s.version))))
+    if (message) console.error("Clickbox: " + message);
+  if (values.suggest && source) {
+    const { suggest } = yield* loadModule(() => import("./suggest.ts"));
+    const context =
+      yield* Effect.context<Effect.Services<ReturnType<typeof readTable>>>();
+    const sql = readFileSync(source, "utf8");
+    insights.suggestion = yield* suggest({
+      target,
+      file: source,
+      sql,
+      benchmarks: settings.benchmarks,
+      usage: log.usage.find((u) => u.hash === sourceHash(sql)),
+      since: values.since,
+      database: log.database,
+      describe: (table) =>
+        readTable(table, log.serverId).pipe(Effect.provideContext(context)),
+    });
+  }
+  if (json) return JSON.stringify(insights, parameter);
   const tagged = log.usage.reduce((ms, u) => ms + (u.hash ? u.totalMs : 0), 0);
-  return text(insights, { tagged });
+  const shown = text(insights, {
+    tagged,
+    now: Math.max(...log.servers.map((s) => s.now)),
+    only,
+    listUntagged: values.untagged,
+  });
+  return insights.suggestion
+    ? shown + "\n\n" + suggestion(insights.suggestion)
+    : shown;
 });
 
 function failure(error: unknown) {

@@ -11,6 +11,7 @@ import {
   widening,
 } from "./model.ts";
 import {
+  breaksView,
   columnUses,
   commentOf,
   comparable,
@@ -18,15 +19,23 @@ import {
   indexes,
   keyColumns,
   names,
+  queryReads,
+  readsOnly,
+  readsOtherwise,
+  renameBreaksView,
   storageOf,
   tableTTL,
+  type Reads,
 } from "./facts.ts";
 import {
   emptyView,
+  ordinaryParts,
   readSettings,
   replacedIn,
   viewParts,
+  withoutColumns,
 } from "./definition.ts";
+import { creationOrder, ordered } from "./order.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -75,6 +84,12 @@ export type Options = {
   // Where MODIFY QUERY goes among the changes to tables, or whether to drop and
   // create the view instead.
   views?: "last" | "first" | "replace";
+  // Ordinary views to write with their columns, as their definitions do.
+  declaredViews?: ReadonlySet<string>;
+  // Ordinary views to drop and create, never with CREATE OR REPLACE VIEW.
+  recreatedViews?: ReadonlySet<string>;
+  // Ordinary views to replace even if their definition stays the same.
+  restatedViews?: ReadonlySet<string>;
   preview?: boolean;
   chooseRename?: (
     column: string,
@@ -88,6 +103,165 @@ const clauseName =
 const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
 
+const kindOf = (engine: string) =>
+  engine === "View"
+    ? "an ordinary view"
+    : engine === "MaterializedView"
+      ? "a materialized view"
+      : "a table";
+
+type Touched = {
+  readonly table: string;
+  readonly column?: string;
+  readonly to?: string;
+  readonly adds?: boolean;
+};
+// Replay refuses such a change while the view exists.
+const inTheWay = (reads: Reads, { table, column, to, adds }: Touched) =>
+  breaksView(readsOnly(reads), table, column, adds) ||
+  (to !== undefined && renameBreaksView(readsOnly(reads), table, to));
+
+export const readsOf = (view: Pick<Snapshot[number], "name" | "sql">) =>
+  parseSql(view.sql).pipe(
+    Effect.map((ast) => queryReads((ast as { select?: unknown }).select)),
+    Effect.mapError(() => fault(view.name, "Cannot read this view.")),
+  );
+
+// The ordinary views that another definition replaces, and all that read them.
+export const changedViews = Effect.fn("Schema.changedViews")(function* (
+  before: Snapshot,
+  after: Snapshot,
+) {
+  // A view that is missing leaves its readers broken until it is back.
+  const changed = new Set(
+    after
+      .filter(
+        (t) => t.engine === "View" && !before.some((o) => o.name === t.name),
+      )
+      .map((t) => t.name),
+  );
+  for (const view of yield* creationOrder(
+    before.filter((t) => t.engine === "View"),
+    ordered,
+  )) {
+    const next = after.find((t) => t.name === view.name);
+    if (next?.engine !== "View") continue;
+    if (
+      next.sql !== view.sql ||
+      [...(yield* readsOf(view)).tables].some((name) => changed.has(name))
+    )
+      changed.add(view.name);
+  }
+  return changed;
+});
+
+// The ordinary views that read, directly or not, something that may give them
+// other types now: a changed view, or a table with a column of another type.
+// Local replay cannot tell which types a view had or gets on a target with other
+// settings, so its types do not count.
+export const affectedReaders = Effect.fn("Schema.affectedReaders")(function* (
+  before: Snapshot,
+  after: Snapshot,
+) {
+  const changed = new Set(
+    after
+      .filter(({ name, engine, sql, columns }) => {
+        const previous = before.find((t) => t.name === name);
+        if (engine === "View") return previous?.sql !== sql;
+        const old = new Map(previous?.columns);
+        return columns.some(([c, type]) => old.has(c) && old.get(c) !== type);
+      })
+      .map((t) => t.name),
+  );
+  const readers = new Set<string>();
+  for (const view of yield* creationOrder(
+    after.filter((t) => t.engine === "View"),
+    ordered,
+  ))
+    if (
+      [...(yield* readsOf(view)).tables].some(
+        (name) => changed.has(name) || readers.has(name),
+      )
+    )
+      readers.add(view.name);
+  return readers;
+});
+
+// What happens to the ordinary views of both snapshots. Each statement creates
+// one view, and a view comes after the views that it reads.
+const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
+  before: Snapshot,
+  after: Snapshot,
+  touched: readonly Touched[],
+  declared: ReadonlySet<string>,
+  recreated: ReadonlySet<string>,
+  restated: ReadonlySet<string>,
+) {
+  const drops: string[] = [];
+  const views: string[] = [];
+  const warnings: string[] = [];
+  const ordinary = (snapshot: Snapshot) =>
+    creationOrder(
+      snapshot.filter((t) => t.engine === "View"),
+      ordered,
+    );
+  const old = yield* ordinary(before);
+  const wanted = yield* ordinary(after);
+  const dropped = new Set<string>();
+  const readers = new Set<string>();
+  for (const view of old) {
+    const next = wanted.find((v) => v.name === view.name);
+    const reads = yield* readsOf(view);
+    if (
+      !next ||
+      recreated.has(view.name) ||
+      touched.some((change) => inTheWay(reads, change))
+    ) {
+      dropped.add(view.name);
+      drops.unshift("DROP VIEW " + view.name + ";");
+      warnings.push(
+        view.name +
+          (next
+            ? ": the view is missing until it is created again, and queries that read it fail."
+            : ": queries that read the view will fail."),
+      );
+    } else if (
+      next.sql === view.sql &&
+      (restated.has(view.name) ||
+        [...reads.tables].some((source) => {
+          const [was, is] = [old, wanted].map((views) =>
+            views.find((v) => v.name === source)?.columns.map(([c]) => c),
+          );
+          return was && is && readsOtherwise(reads, source, was, is);
+        }))
+    )
+      readers.add(view.name);
+  }
+  for (const view of wanted) {
+    const previous = old.find((v) => v.name === view.name);
+    const { name } = view;
+    if (previous?.sql === view.sql && !readers.has(name) && !dropped.has(name))
+      continue;
+    const sql = declared.has(name) ? view.sql : yield* withoutColumns(view.sql);
+    const replaces = previous && !dropped.has(name);
+    views.push(replaces ? sql.replace(/^CREATE /, "CREATE OR REPLACE ") : sql);
+    if (!replaces) continue;
+    const [was, is] = yield* Effect.all([
+      ordinaryParts(previous.sql),
+      ordinaryParts(view.sql),
+    ]);
+    warnings.push(
+      name +
+        (was?.select !== is?.select
+          ? ": queries that read the view get the new result."
+          : was?.rest.join(" ") !== is?.rest.join(" ")
+            ? ": the view is replaced with the same query."
+            : ": the view is replaced, so that it matches what it reads now."),
+    );
+  }
+  return { drops, views, warnings };
+});
+
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
   after: Snapshot,
@@ -98,6 +272,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     views: string[] = [],
     queries: string[] = [],
     risks: string[] = [];
+  const touched: Touched[] = [];
   const hints = new Set(options.rename);
   const warnings: string[] = [];
   const renames = new Map<string, string>(),
@@ -145,6 +320,20 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const name = previous.name;
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
+    if (previous.engine === "View" || next?.engine === "View") {
+      if (next && previous.engine !== next.engine)
+        return yield* fault(
+          name,
+          `Clickbox cannot turn ${kindOf(previous.engine)} into ${kindOf(next.engine)} with the same name. Use another name, or remove ${name} in one migration and create it again in the next.`,
+        );
+      // A missing file alone never removes a view.
+      if (!next && !retired.delete(name))
+        return yield* fault(
+          name,
+          "Refusing automatic view deletion. Specify --drop-view name explicitly.",
+        );
+      continue;
+    }
     if (previous.engine === "MaterializedView") {
       const from = yield* viewParts(previous.sql);
       const to = next && (yield* viewParts(next.sql));
@@ -226,6 +415,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     if (!next && deletions.delete(name)) {
       risks.push(name + ": all stored rows will be lost.");
       edits.push("DROP TABLE " + name + ";");
+      touched.push({ table: name });
       continue;
     }
     const to = renames.get(name);
@@ -247,6 +437,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       renames.delete(name);
       warnings.push(name + ": old table references will break.");
       edits.push("RENAME TABLE " + name + " TO " + to + ";");
+      touched.push({ table: name });
       continue;
     }
     if (!next)
@@ -396,6 +587,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
         hints.delete(hint);
         added.delete(dest);
         renamed.set(c, dest);
+        touched.push({ table: name, column: c, to: dest });
         edits.push(
           "ALTER TABLE " + name + " RENAME COLUMN " + c + " TO " + dest + ";",
         );
@@ -428,6 +620,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
         ) ?? [...dropped][0]!;
       dropped.delete(c);
       edits.push("ALTER TABLE " + name + " DROP COLUMN " + c + ";");
+      touched.push({ table: name, column: c });
     }
     const uses = columnUses(definition);
     // A new column can only use columns that are already there.
@@ -449,6 +642,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const present = ([k]: readonly [string, string]) => !added.has(k);
       const anchor = next.columns.slice(0, index).findLast(present)?.[0];
       const last = !next.columns.slice(index + 1).some(present);
+      touched.push({ table: name, column: c, adds: true });
       const declared = written.columns.get(c);
       if (!declared || [c, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported column identifier.");
@@ -717,8 +911,18 @@ export const changes = Effect.fn("Schema.changes")(function* (
       edits.push(alter + ttl.to + "TTL " + ttl.wants!.sql + ";");
     edits.splice(firstEdit, 0, ...early);
   }
-  for (const t of after) {
+  const ordinary = yield* ordinaryChanges(
+    before,
+    after,
+    touched,
+    options.declaredViews ?? new Set(),
+    options.recreatedViews ?? new Set(),
+    options.restatedViews ?? new Set(),
+  );
+  warnings.push(...ordinary.warnings);
+  for (const t of yield* creationOrder(after, ordered)) {
     const previous = before.find((o) => o.name === t.name);
+    if (t.engine === "View") continue;
     if (
       t.engine === "MaterializedView" &&
       (previous?.sql !== t.sql || recreated.has(t.name))
@@ -755,9 +959,12 @@ export const changes = Effect.fn("Schema.changes")(function* (
   const first = options.views === "first";
   const sql = [
     ...drops,
+    // A view goes before a change that it is in the way of.
+    ...ordinary.drops,
     ...(first ? queries : []),
     ...edits,
     ...(first ? [] : queries),
+    ...ordinary.views,
     ...views,
   ];
   if (risks.length && !options.destructive && !options.preview)

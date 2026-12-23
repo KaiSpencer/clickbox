@@ -4,6 +4,7 @@ import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
 import { inPlaceChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
+import { blockedBy, separately, waiting } from "@clickbox/migrations/leftovers";
 import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
 import { externalSteps } from "@clickbox/migrations/source";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -348,7 +349,10 @@ const recreate = Effect.fn("Dev.recreate")(
               ? withFile(insert.file, (values) =>
                   target.insert!(table, values, insert.format),
                 )
-              : target.command(
+              : (insert.settings
+                  ? target.withSettings!(insert.settings)
+                  : target
+                ).command(
                   insert.sql,
                   undefined,
                   insert.batch && {
@@ -417,18 +421,21 @@ const alter = Effect.fn("Dev.alter")(function* (
     yield* run("history", applied);
     return true;
   }
+  const steps = yield* separately(statements);
   yield* begin(
     progress,
     entry(db, wanted.statements, position + 1, "creating"),
   );
   const done = yield* Effect.gen(function* () {
-    const target = yield* Database;
     for (const [i, sql] of statements.entries()) {
       const path = sql.trim().split("\n")[0]!;
       yield* identified(server, path);
       // To undo an edit that was applied can cost all rows, so look once more.
       if (i === 0 && !current()) return false;
-      yield* run(path, target.command(sql));
+      const sender = yield* waiting(steps[i]!);
+      if (sender.refused !== undefined)
+        return yield* fault(path, sender.refused);
+      yield* run(path, sender.db.command(sql));
     }
     return true;
   }).pipe(connected(server, database));
@@ -439,6 +446,23 @@ const alter = Effect.fn("Dev.alter")(function* (
   );
   return done;
 }, finishing);
+
+/**
+ * Someone can drop a view by hand and create a table with its name.
+ * CREATE OR REPLACE VIEW would delete that table without an error.
+ */
+const taken = Effect.fn("Dev.taken")(function* (views: readonly string[]) {
+  if (!views.length) return [];
+  const rows = yield* (yield* Database)
+    .rows(
+      `SELECT name FROM system.tables WHERE database = '${database}' AND engine != 'View' AND name IN (${views.map(text).join(", ")}) ORDER BY name`,
+    )
+    .pipe(Effect.flatMap(decode(Schema.Struct({ name: Schema.String }))));
+  return rows.map(
+    ({ name }) =>
+      `${name}: something in the database has this name and is not an ordinary view. The change could delete it with all its rows.`,
+  );
+});
 
 /** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
 export type Mode = "keep" | "reset" | "resetRisky";
@@ -484,10 +508,18 @@ export const apply = Effect.fn("Dev.apply")(function* (
       if (same(whole, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
       const plan = yield* inPlaceChanges(whole, wanted.statements);
+      const reasons = plan.safe
+        ? [
+            ...(yield* taken(plan.views)),
+            ...(yield* blockedBy(plan.statements).pipe(
+              connected(server, database),
+            )),
+          ]
+        : plan.reasons;
       if (!current()) return outcome({ is: "superseded" });
-      if (!plan.safe && mode === "keep")
-        return outcome({ is: "risky", reasons: plan.reasons });
-      if (plan.safe)
+      if (reasons.length && mode === "keep")
+        return outcome({ is: "risky", reasons });
+      if (plan.safe && !reasons.length)
         return outcome(
           (yield* alter(
             progress,
@@ -512,9 +544,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
         whole,
       );
       return outcome(
-        seeded
-          ? { is: "reset", reasons: plan.reasons, seeded }
-          : { is: "superseded" },
+        seeded ? { is: "reset", reasons, seeded } : { is: "superseded" },
       );
     }
     // The outcome of an unfinished creation is unknown, so do not repeat it.

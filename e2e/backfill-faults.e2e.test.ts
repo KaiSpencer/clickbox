@@ -164,7 +164,7 @@ serverTests("Backfill faults", (it) => {
         expect((yield* p.clickbox(["backfill", "resolve", "copy"])).code).toBe(
           1,
         );
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         for (const index of ["1", "0"])
           expect(
             (yield* p.clickbox([
@@ -257,7 +257,7 @@ serverTests("Backfill faults", (it) => {
         );
         expect(yield* p.entries).toEqual(blocked);
         yield* p.writeJob("copy", p.spec);
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         expect(
           (yield* p.clickbox(["backfill", "resolve", "copy"])).json,
         ).toMatchObject({
@@ -319,7 +319,7 @@ serverTests("Backfill faults", (it) => {
         expect(yield* p.entries).toEqual([...done(0), "copy/1 started"]);
         expect(yield* p.ids()).toEqual(range(1, 4));
         // The proxy never forwarded this request.
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         expect(
           yield* p.rows(
             `SELECT toUInt32(count()) AS n FROM system.query_log WHERE query_id='${attempt}'`,

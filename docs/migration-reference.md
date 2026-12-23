@@ -8,8 +8,10 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 
 - **New tables.** `CREATE TABLE` with a column list, on `MergeTree`, `ReplacingMergeTree`, `SummingMergeTree`, `AggregatingMergeTree`, `CollapsingMergeTree`, `VersionedCollapsingMergeTree` or `Memory`. See [table clauses](#table-clauses).
 - **Changes to existing tables.** Column additions, drops and renames, index additions and drops, TTL, setting, codec and comment changes, new queries and schedules for materialized views, literal defaults and integer widening. A literal default can also replace a default that is an expression, or the default can be removed. An added column can use everything that a column in a new table can, except `COLLATE` and `PRIMARY KEY`. See [added columns](#added-columns), [drops with `IF EXISTS`](#drops-with-if-exists), [several changes in one statement](#several-changes-in-one-statement), [waiting for a change](#waiting-for-a-change), [indexes](#indexes), [TTLs](#ttls), [settings](#settings), [codecs and comments](#codecs-and-comments), [view queries](#changing-a-view) and [schedules](#views-with-a-schedule). A changed default must be a quoted string for `String`, or an in-range decimal integer for the signed and unsigned 8, 16, 32 and 64-bit types. Clickbox cannot yet change the expression of a computed column, or the projections and constraints of an existing table. `migrate generate` names the clause it cannot change.
+- **Swapping two tables.** `EXCHANGE TABLES a AND b`, in a hand-written migration. See [swapping two tables](#swapping-two-tables).
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
-- **Views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
+- **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
@@ -94,6 +96,61 @@ ALTER TABLE events DROP COLUMN payload SETTINGS alter_sync = 2, mutations_sync =
 ```
 
 With `1` ClickHouse waits for the server that runs the statement, and with `2` for all replicas. Clickbox refuses `0`, because ClickHouse would then answer before the change is finished, and it refuses every other setting here.
+
+If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every `DROP COLUMN`, `RENAME COLUMN` and `DROP INDEX` that does not set it. If the account may not change the setting, Clickbox stops before it sends the statement. Allow the account to set `alter_sync` to 1, or set 1 in its settings profile.
+
+### Using a dropped name again
+
+ClickHouse deletes the files of a dropped column or index in the background. Until they are gone, a new index with the same name can hide rows. If the deletion was stopped, a new column with the same name shows the old values. So before Clickbox adds a column or an index, it checks that the server has no old files that the new one could read, and stops if it finds some. See [a stopped cleanup](recovery.md#a-stopped-cleanup).
+
+For a table with rows, the check reads system tables. Without these grants, Clickbox stops and names what is missing. If no migration used the name before, it only prints a warning, because then there are old files only if someone made a change by hand:
+
+| Statement | Grant `SELECT` on |
+| --- | --- |
+| `ADD COLUMN` with a name that was used before, and `migrate resolve` for a drop or a rename | `system.mutations` and `system.parts_columns` |
+| `ADD INDEX` with a name that was used before, and `migrate resolve` for a drop | `system.mutations`, `system.parts` and `system.data_skipping_indices` |
+
+The account must also see all rows of these tables, without a row policy. `schema push` and `schema restore` do not know which names were used before, so they need these grants for every column and index that they add to a table with rows.
+
+### Swapping two tables
+
+`EXCHANGE TABLES` swaps the names of two tables in one step. Use it to put a rebuilt table in place of the original:
+
+```sql
+EXCHANGE TABLES events AND events_new;
+RENAME TABLE events_new TO events_old;
+```
+
+After this, `events` is the rebuilt table and `events_old` holds the original rows. Queries, views and grants follow the names, so they use the rebuilt table at once. `migrate generate` never writes this statement.
+
+**Writes.** Pause writes to both tables before you copy the rows, and keep them paused until the swap has succeeded. An `INSERT` that is already running during the swap ends up in the original table. Clickbox does not copy rows and does not compare the two tables.
+
+**Approval.** The swap always needs `--confirm`. The approval covers both tables, and the statement does not run if either was replaced after the plan.
+
+**What Clickbox checks.** Your migrations must have created or adopted both tables, and neither can use the `Memory` engine. If a managed view reads or writes either one, both need the same columns with the same types and defaults, in the same order, and the same constraints. The sorting key, partition key and engine can differ, unless the view's query uses `FINAL`, `SAMPLE` or a virtual column such as `_partition_id`. Clickbox cannot compare definitions that contain text that is not valid UTF-8, such as `DEFAULT '\xFF'`. In these cases, drop the view first and create it again after the swap, while writes are paused. A table that a view with `REFRESH` replaces cannot be swapped.
+
+**Objects Clickbox does not manage.** `plan` and `apply` stop if any of them uses either table, or if Clickbox cannot tell, and name it. This covers every database that your account can see, except `system`. Drop it before the swap and create it again afterwards, while writes are paused. You can [adopt](existing-database.md) a supported materialized view instead. Nothing else can be adopted, such as an ordinary view, a dictionary or a `Buffer`, `Merge`, `Distributed` or `Alias` table. Between the drop and the recreate, the object does not exist, so every query that uses it fails. This includes applications and dashboards that read an ordinary view. Save its definition with `SHOW CREATE` first, and plan for that gap.
+
+**Two deploys after a refreshing view.** If a view with `REFRESH` but without `APPEND` still replaces one of the tables on your target, you cannot drop the view and swap the table in the same `apply`. Every refresh gives the table a new UUID, so the approval cannot cover it. Deploy the migration that drops the view first. Then add the migration with the swap, and plan again. A new database, where all migrations run at once, does not need this.
+
+**Two deploys at once.** Run one `migrate apply` at a time. If two start the same swap, at most one sends it, even if the migration has another name in one of them. The other stops, records that it sent nothing and says so. It also stops if another `apply` ran any other statement since it started. If both stop, neither sent it. Run `migrate plan` and `migrate apply` again.
+
+**Backfills.** A migration can [wait for a backfill](backfills.md) that fills the new table and then swap it. No swap runs while any other backfill of the project has started and is not verified, whatever tables it uses, because a view can carry its rows to other tables. Finish and verify it first. The same goes for a verified backfill whose history shows two inserts of the same batch, or one without an outcome, because it can have written rows twice. `backfill status` then says `blocked`. If you no longer need the backfill and neither swapped table holds a part of its rows or rows twice, delete `backfills/<job>`. A later migration cannot wait for a job whose tables were swapped after it ran, because they are no longer the ones it copied between.
+
+If an unverified backfill has no files where you run `migrate plan`, for example because you deleted them or it was started from another branch, `plan` names it and the approval covers it. Before you approve, check that neither table holds a part of its rows or rows twice, and that it is not running anywhere. If another such backfill starts later, the token is no longer valid.
+
+A swap and a backfill that overlap also look for each other before they change anything. The one that sees the other stops and sends nothing, and sometimes both do. A backfill that stalls and wakes up after the swap sends nothing more. If both stop, run the backfill until it is verified, then plan the swap again. Two cases are not covered:
+
+- an older version of Clickbox, which does not look for the other side, so use the same version everywhere
+- a backfill of a project with another ID that uses the same database
+
+Some settings of a ClickHouse user, such as `limit` or `result_overflow_mode = 'break'`, cut results short without an error, and these checks could then miss something. While a swap is pending, `migrate plan` and `migrate apply` set safe values for them. If the server doesn't allow that, both commands stop before the first statement, and the error names the values to set for your user.
+
+**Where it works.** The database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The deploying account needs `SELECT`, `INSERT`, `CREATE TABLE` and `DROP TABLE` on both names.
+
+**Undo.** `migrate revert` refuses a migration that contains a swap. Rows written since then are only in the new table, and a second swap would hide them. If you need the original table back, pause writes, compare both tables and write a new migration.
+
+If the connection drops during the swap, see [recovery](recovery.md#recover-from-a-lost-table-swap).
 
 ### Indexes
 
@@ -243,6 +300,62 @@ SELECT toDate(at) AS day, count() AS events, uniq(user_id) AS users FROM events 
 
 **Identity.** Every refresh gives the table a new UUID. While the view exists, Clickbox compares only the table's definition. It does not notice if someone swaps in another table with the same definition. `DROP VIEW`, or `schema accept` after someone dropped the view by hand, records the UUID that the table has then, and Clickbox checks it again from there.
 
+### Ordinary views
+
+An ordinary view stores a query, not rows. ClickHouse runs the query each time something reads the view.
+
+```sql
+CREATE VIEW active_users AS SELECT id, email FROM users WHERE deleted = 0;
+```
+
+Put the `CREATE VIEW` in `schema/` and run `migrate generate`, or write the migration by hand. Typed queries can read the view like a table.
+
+A view can read tables and other ordinary views of the same database, with joins, subqueries, `WITH`, `UNION`, `FINAL`, `SETTINGS` and a `COMMENT`. You can declare its columns with `CREATE VIEW v (id UInt64) AS …`. Use the names and types that the query returns.
+
+**Changing a view.** Use `CREATE OR REPLACE VIEW` with the whole new query. Replacing an existing view needs `--confirm`, because everything that reads the view gets the new result. `DROP VIEW` also needs it. ClickHouse has no other way to change an ordinary view.
+
+**Columns stay as they were created.** ClickHouse saves the columns and types of a view when it creates the view, and does not update them:
+
+- After you add a column to a table, a view with `SELECT *` does not show it until you replace the view. `migrate plan` names these views.
+- After you widen a column from `UInt8` to `UInt32`, the view still returns `UInt8`, so ClickHouse reads 100000 as 160 without an error. Clickbox refuses a migration that leaves a view like this. Replace every view that returns the column in the same migration, after the `ALTER`. If one view reads another, replace the one that is read first.
+
+Replacing a view can also change what another view returns, if the new query returns its columns in another order or has new ones. For example, `UNION ALL SELECT * FROM v` matches columns by position. Clickbox then asks you to replace the other view in the same migration too.
+
+**Types that depend on a server setting.** Some settings change the types that a query returns. For example, `toStartOfMonth` returns `Date32` instead of `Date` with `enable_extended_results_for_datetime_functions = 1`. The offline checks use the default settings, so `migrate plan` and `migrate apply` also ask the target. If a migration replaces a view or changes the type of a column, and a view that reads it would keep outdated types there, they stop before the first statement and name the view. Replace that view in the same migration, after the change. If a later migration waits for a backfill, a replacement after that point is too late, because `apply` can stop there. They also stop if a view declares other types in its column list than its query returns there. `migrate generate` works offline and cannot add this statement for you.
+
+In some cases the target cannot tell before the migration has run, for example if a view reads a new or changed table with `FINAL`, or uses `SELECT *` on one with an `ALIAS` or `MATERIALIZED` column, or if it has a subquery that gives one value, such as `(SELECT max(id) FROM t)`. The plan then has a warning, and `apply` looks again after the last statement. If a view has outdated types then, `apply` fails and names it, although all statements have run. Replace the view in a new migration. Until you do, every `apply` names it again. It may also refuse other migrations until then, because it cannot tell whether someone changed the view by hand. This second check needs `SELECT` on what the view reads. Without it, `apply` does not report outdated types.
+
+Until the last of these statements has run, the views can return wrong values, so stop reading them during the migration.
+
+**Generated changes.** `migrate generate` writes the statements above for you, in an order that works:
+
+- It replaces a view after the changes to the tables and views that it reads, and before the views that read it. This includes views whose files you did not edit, such as one that returns a widened column or uses `SELECT *` on a table with a new column.
+- If a view stands in the way of a change, such as a dropped column, it drops the view first and creates it again afterwards. Queries on the view fail in between.
+- It never drops a view only because its file is gone. Pass `--drop-view active_users`. A view with a new name is a new view, so pass the old name.
+- It does not turn a view into a table or a table into a view. Use a new name.
+
+If a view in `schema/` can no longer work, such as one that reads a dropped column, `generate` names it and stops.
+
+**Changing what a view reads.** Clickbox refuses to rename or drop a table, view or column that a managed view reads, or to add a column that changes the meaning of its query. `migrate generate` handles this. In a hand-written migration, drop the view first and create it again afterwards, or replace it with a query that does not need the object.
+
+**Tables with the same name.** `CREATE OR REPLACE VIEW` deletes a table or materialized view that has this name, with all its rows and without a warning. Clickbox refuses this offline and in `migrate plan`, and looks at the target again right before it sends the statement. It does this for every statement that creates an ordinary view, and needs `SHOW TABLES` for that. It stops unless it finds the same view as in the plan, or nothing if the view is new. ClickHouse cannot make this check part of the statement, so a table that someone creates under this name in the moment between the check and the statement is still lost. Do not create tables by hand under the name of a view during a deployment. A plain `CREATE VIEW` does not have this risk. `CREATE VIEW IF NOT EXISTS` keeps whatever someone creates in that moment. If that is a table or a materialized view, `apply` stops before the next statement. If it is another ordinary view, `apply` stops at the end, because the schema differs from your migrations, unless a later statement in the same run replaces or drops that view. `DROP VIEW` gets the same check, also for a materialized view, because it deletes any view that has the name. A materialized view without a `TO` table loses its rows then. Here too, the same moment remains between the check and the statement. `CREATE OR REPLACE VIEW` needs a database that gives views a UUID, so not one with the `Ordinary` engine. In such a database, Clickbox compares only the kind of view before `DROP VIEW`, so it cannot tell the planned view from another one of the same kind and name.
+
+If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery.md#recover-from-a-lost-view-replacement).
+
+**Views that Clickbox does not manage.** `plan` and `apply` stop before a view is dropped or replaced if an unmanaged object reads it, as described in [checks on dependent objects](#checks-on-dependent-objects).
+
+**Not supported.** Clickbox refuses these and names them:
+
+- query parameters, such as `{id:UInt64}`
+- `DEFINER` and `SQL SECURITY`
+- table functions, such as `merge()`, `remote()` or `numbers()`, and functions that read a dictionary or a table by name, such as `dictGet` or `joinGet`
+- names in another database, `WITH RECURSIVE`, and column names without types, as in `CREATE VIEW v (id) AS …`
+- `IN` followed by a table name. Write `IN (SELECT id FROM users)`
+- reading a materialized view by its name. Read its `TO` table
+- a materialized view that uses an ordinary view. ClickHouse does not run it when rows arrive in the tables behind the view
+
+`migrate adopt` can [take over existing views](existing-database.md#ordinary-views). If someone changed a view outside your migrations, see [views and drift](drift.md#ordinary-views).
+
 ### Older servers
 
 The offline check runs a newer ClickHouse than your server may have. `migrate plan` warns if the server does not know a setting that a migration sets or resets. On servers before 26.8 it also warns if a column has its `COMMENT` after its `CODEC`, or a view has its `COMMENT` after its query. Those servers also ignore `STATISTICS` and `SETTINGS` on an added column without an error. `migrate plan` warns about this, because the schema then shows drift. Other new syntax can still be rejected when you apply. A rejected `CREATE` changes nothing, and neither does `MODIFY SETTING` with a setting that the server does not know. Correct the migration and apply it again, unless an earlier statement in it already ran. See [recovery](recovery.md#recover-from-a-failed-migration).
@@ -251,12 +364,34 @@ The offline check can also be stricter than an older server. Since 26.8, ClickHo
 
 ## Checks on dependent objects
 
-Table renames and column modifications need tables with non-zero UUIDs, which rules out databases that use the `Ordinary` engine. `plan` and `apply` check this before the first statement runs.
+Table renames, swaps, column modifications and `CREATE OR REPLACE VIEW` need objects with non-zero UUIDs, which rules out databases that use the `Ordinary` engine. `plan` and `apply` check this before the first statement runs.
 
-Before a statement renames or drops a table, or changes, renames or drops one of its columns, the runner looks for objects that depend on the table and that Clickbox does not manage:
+Before a statement renames or drops a table, changes, renames or drops one of its columns, or drops or replaces an ordinary view, the runner looks for objects that depend on it and that Clickbox does not manage:
 
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
-- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see, including through `merge()`, `cluster()` or `remote()`
+- ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see except `system`, including through `merge()`, `cluster()` or `remote()`
+
+Before a statement renames or drops a table, or drops or replaces an ordinary view, it also looks for these objects that use it:
+
+- `Alias` tables, and tables made from a table function, such as `CREATE TABLE copy AS remote(…)`
+- dictionaries that read it, including through `merge()` or in a `WHERE`
+- window views
+- tables with a TTL, constraint, projection or default that reads it, such as `CHECK id IN (SELECT id FROM events)`
+
+If Clickbox cannot tell whether one of these uses the table, a rename or drop continues. Examples are a computed name, such as `concat('ev', 'ents')`, a `cluster()`, and a `remote()` or dictionary `HOST` other than `localhost` or `127.0.0.1`, which can be another server. Changes to a column do not look for them, except where the server itself lists them as dependents, because most keep working. If one of them uses the column that you rename or drop, change it yourself.
+
+For `EXCHANGE TABLES` it looks at both tables, whether or not they look alike, and at every kind of object. This includes dictionaries, window views, `Alias` tables, tables made from a table function, such as `CREATE TABLE copy AS remote(…)`, and tables with a TTL, constraint, projection or default that reads one of the two, such as `CHECK id IN (SELECT id FROM events)`.
+
+It also stops if it does not know the engine, table function or dictionary source of an object, or cannot read its definition or the table name in it, as with `mergeTreeIndex(currentDatabase(), concat(…))`. One such object in any database that your account can see, except `system`, stops every swap. The exception is a table that only stores rows or reads from another system, such as a `MergeTree` or `Kafka` table: if Clickbox can see its definition but cannot parse it, the swap stops only if the text contains the name of one of the two tables.
+
+Renames, drops and swaps do not check these, so review them yourself:
+
+- SQL functions and row policies
+- objects in the `system` database
+- dictionaries defined in the server's configuration files
+- tables, table functions and dictionaries that read another system or run a program, such as `URL`, `MySQL`, `PostgreSQL` and `HTTP`, if they point back at the same server
+
+See [swapping two tables](#swapping-two-tables).
 
 Adding a column can also break a view, or change what it returns. Clickbox stops if an unmanaged view reads the table and any of these is true:
 
@@ -336,7 +471,7 @@ If several replicas hold rows, or you cannot be sure, do not remove any of them 
 
 Each event stores the project, database, migration path, checksum, attempt ID and phase. Journals created by current versions also record server timestamps, a checksum version, the attempt ID as the statement's query ID and the elapsed milliseconds for completed attempts. Journals created by earlier versions keep their original columns and continue to work.
 
-New project journals record nonzero table UUIDs at creation or adoption. Renames carry the identity forward and drops retire it. Legacy projects, tables without UUIDs and historical events without recorded identities use definition comparisons only. To enable tracking for future creates and adoptions on an older project journal, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS table_ids String` with your journal's name. Clickbox cannot infer a past UUID from today's table. Upgrade all runners before accepting a replacement because earlier clients cannot read identity acknowledgements.
+New project journals record nonzero table UUIDs at creation or adoption. Renames carry the identity forward, `EXCHANGE TABLES` swaps two of them and drops retire them. Legacy projects, tables without UUIDs and historical events without recorded identities use definition comparisons only. To enable tracking for future creates and adoptions on an older project journal, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS table_ids String` with your journal's name. Clickbox cannot infer a past UUID from today's table. Upgrade all runners before accepting a replacement because earlier clients cannot read identity acknowledgements.
 
 Clickbox supports the journal layouts created by published releases. It never alters an existing journal. To record durations in a journal without the `duration_ms` column, run `ALTER TABLE clickbox.migrations ADD COLUMN IF NOT EXISTS duration_ms Nullable(UInt64)` with your journal's name. For a legacy project, run it on `_clickbox_migrations` in each target database. Durations start with the next event. Earlier rows keep working without one.
 

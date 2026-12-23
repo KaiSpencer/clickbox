@@ -48,7 +48,7 @@ serverTests("Gauntlet operations", (it) => {
           /uncertain|unknown/i,
           p.cwd,
         );
-        yield* command("SYSTEM FLUSH LOGS");
+        yield* command("SYSTEM FLUSH LOGS query_log");
         yield* exec(["backfill", "resolve", "nights"]);
         expect(
           (yield* exec(["backfill", "resume", "nights", "--ingestion-paused"]))

@@ -2,6 +2,7 @@ import { fault } from "@clickbox/migrations/changes";
 import { lstatSync, readdirSync, statSync } from "node:fs";
 import { dirname, extname, join } from "node:path";
 import * as Effect from "effect/Effect";
+import { database } from "./schema.ts";
 import { extensions, fixtureFile, inserts, type Insert } from "../fixtures.ts";
 
 /** What a SELECT with `{offset}` and `{size}` generates. */
@@ -38,6 +39,8 @@ export function seedKey(migrations: string) {
   }
 }
 
+const quoted = (name: string) => (/^\w+$/.test(name) ? name : "`" + name + "`");
+
 /** Read this before anything is deleted, so that a mistake costs nothing. */
 export const readSeeds = Effect.fn("Dev.seeds")(function* (
   migrations: string,
@@ -69,13 +72,21 @@ export const readSeeds = Effect.fn("Dev.seeds")(function* (
       },
       catch: () => fault(shown, "Clickbox cannot read this file."),
     });
-    seeds.push({
-      path: shown,
-      table,
-      inserts: yield* inserts(seed).pipe(
-        Effect.mapError(() => fault(shown, "Clickbox cannot read this SQL.")),
-      ),
-    });
+    const requests = yield* inserts(seed).pipe(
+      Effect.mapError(() => fault(shown, "Clickbox cannot read this SQL.")),
+    );
+    for (const insert of requests)
+      if (
+        "sql" in insert &&
+        insert.target &&
+        (insert.target.at(-1) !== table ||
+          insert.target.slice(0, -1).some((name) => name !== database))
+      )
+        return yield* fault(
+          shown,
+          `This INSERT is into ${insert.target.map(quoted).join(".")}, but the file is named after ${table}. Give the file the name of the table that it fills.`,
+        );
+    seeds.push({ path: shown, table, inserts: requests });
   }
   return seeds;
 });

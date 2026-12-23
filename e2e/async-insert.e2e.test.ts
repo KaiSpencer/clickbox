@@ -48,7 +48,9 @@ serverTests("Async INSERT", (it) => {
           expect(await stored.run(client, {})).toEqual(
             Array(5).fill({ id: 1n }),
           );
-          await admin.command({ query: "SYSTEM FLUSH LOGS" });
+          await admin.command({
+            query: "SYSTEM FLUSH LOGS asynchronous_insert_log",
+          });
           const log = await admin.query({
             query: `SELECT toUInt32(count()) AS calls,
                 toUInt32(uniqExact(flush_query_id)) AS flushes

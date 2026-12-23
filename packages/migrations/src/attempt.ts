@@ -1,9 +1,18 @@
+import { createHash } from "node:crypto";
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
-import type { jobJournal } from "./journal.ts";
-import type { Event } from "./plan.ts";
+import {
+  backfillTable,
+  checkVisible,
+  consistent,
+  type jobJournal,
+  JournalName,
+  MigrationJournal,
+} from "./journal.ts";
+import { jobKind, rebuildOf } from "./model.ts";
+import { Event, newAttempts, withoutRejections } from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
 // If either reconciliation request fails, leave the attempt unresolved.
@@ -27,6 +36,116 @@ export const startAttempt = Effect.fn("Attempt.start")(function* (
       }).pipe(Effect.ignore),
     ),
   );
+});
+
+// Stop a batch whose start is recorded and whose insert was never sent. Only the
+// process that made the attempt can know that.
+const unsent = Effect.fn("Attempt.unsent")(function* (
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+  reason: string,
+  advice: string,
+) {
+  const recorded = yield* Effect.isSuccess(
+    journal.append({ ...event, phase: "failed" }),
+  );
+  return yield* fault(
+    event.path,
+    reason +
+      " This batch was not sent. " +
+      (recorded
+        ? advice
+        : `Clickbox could not record that, so attempt ${event.attempt} stays uncertain and the job stays blocked.`),
+  );
+});
+
+const sameJob = Schema.decodeUnknownEffect(Schema.Array(Event));
+// Call this after the start of every batch is recorded and before its insert is
+// sent. Another run may have written the batch, or have finished or closed the
+// job, after which the name of the destination can belong to another table. The
+// argument is in docs/contributing/migration-design.md.
+export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
+  id: string,
+  job: string,
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+) {
+  const db = yield* Database;
+  const rebuild = rebuildOf(job) !== undefined;
+  const table = backfillTable(yield* JournalName);
+  // Only the rows that matter, by the sorting key: this runs for every batch.
+  const read = db
+    .rows(
+      "SELECT path, digest, attempt, phase FROM " +
+        table +
+        " WHERE project={id:UUID} AND database_name=currentDatabase() AND path IN ({batch:String},{verified:String},{closed:String})" +
+        consistent,
+      {
+        id,
+        batch: event.path,
+        verified: job + "/verified",
+        closed: job + "/closed",
+      },
+    )
+    .pipe(Effect.flatMap(sameJob));
+  // A row policy that hides only `closed` hid nothing before that row was there.
+  // Then restart can have replaced the table. The policy can also come or go
+  // next to the read, so look on both sides of it.
+  const visible = rebuild ? checkVisible(table) : Effect.void;
+  const found = yield* visible.pipe(
+    Effect.andThen(read),
+    Effect.tap(() => visible),
+    Effect.result,
+  );
+  if (
+    found._tag === "Failure" ||
+    // An answer without this attempt is too old to show the others.
+    !found.success.some((e) => e.attempt === event.attempt)
+  )
+    return yield* unsent(
+      journal,
+      event,
+      `Cannot read the history of this ${jobKind(job)} again.`,
+      `Run the ${jobKind(job)} again.`,
+    );
+  if (withoutRejections(found.success).some((e) => e.attempt !== event.attempt))
+    return yield* unsent(
+      journal,
+      event,
+      rebuild
+        ? "Another run is or was working on this copy, or clickbox rebuild restart has closed it."
+        : "Another run is or was working on this backfill.",
+      `Make sure that no other run is active, then check clickbox ${rebuild ? "rebuild status <table>" : "backfill status " + job}.`,
+    );
+});
+
+// A swap can start after a backfill has read the migrations and before it records
+// its first batch, and would not see the job. So the job looks again, after that
+// first start and before its insert. Later batches need only checkOtherRuns.
+export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
+  id: string,
+  known: readonly Event[],
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+) {
+  const migrations = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const history = yield* Effect.result(migrations.read);
+  if (history._tag === "Failure")
+    return yield* unsent(
+      journal,
+      event,
+      "Cannot read the migration journal again.",
+      `Check migrate status, then run the ${jobKind(event.path)} again.`,
+    );
+  if (newAttempts(history.success, new Set(known.map((e) => e.attempt))))
+    return yield* unsent(
+      journal,
+      event,
+      `A migration has run or started since this ${jobKind(event.path)} began.`,
+      `Check migrate status, then run the ${jobKind(event.path)} again.`,
+    );
 });
 
 // Which limit stopped a write, for the end of a message. ClickHouse can have
@@ -58,6 +177,14 @@ export const running = Effect.fn("Attempt.running")(function* (
   );
 });
 
+// The ID of an insert, with a part that shows in the query log which statement
+// had it. Anybody can use an ID again.
+const sqlHash = (sql: string) =>
+  createHash("sha256").update(sql).digest("hex").slice(0, 16);
+export const insertAttempt = (sql: string) =>
+  crypto.randomUUID() + ":" + sqlHash(sql);
+
+const loggedSql = "startsWith(lower(hex(SHA256(query))),{hash:String})";
 // A local log can prove a positive result. Absence, access errors, partial
 // execution, duplicate terminal records and replica lag prove nothing.
 export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
@@ -73,9 +200,10 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     return yield* fault(attempt, "INSERT is still running.");
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String}))) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String})) AND ${loggedSql}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
-      { attempt, target },
+      // The attempts of ordinary backfills and seeds have no hash.
+      { attempt, target, hash: attempt.split(":")[1] ?? "" },
     )
     .pipe(Effect.mapError(() => uncertain));
   if (
@@ -89,6 +217,22 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     )(rows)
   )
     return yield* uncertain;
+});
+
+// Proves that an INSERT has ended with an error. It can have written some rows.
+export const insertFailed = Effect.fn("Attempt.insertFailed")(function* (
+  attempt: string,
+) {
+  const db = yield* Database;
+  if (yield* running(attempt)) return false;
+  const rows = yield* db
+    .rows(
+      `SELECT type, toUInt8(current_database=currentDatabase() AND ${loggedSql}) AS matches
+    FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
+      { attempt, hash: attempt.split(":")[1] ?? "none" },
+    )
+    .pipe(Effect.catch(() => Effect.succeed([])));
+  return loggedException(rows);
 });
 
 // ClickHouse answered with an exception, so the request reached a verdict.
@@ -131,10 +275,12 @@ export const granted = Schema.is(
 );
 // Proves that a CREATE which ended in a server exception left nothing behind.
 // The caller supplies the exception. An existing object, IF NOT EXISTS
-// included, may or may not come from this attempt and proves nothing.
+// included, may or may not come from this attempt and proves nothing. For CREATE
+// OR REPLACE, give the UUID from before it, which only a replacement changes.
 export const createAbsent = Effect.fn("Attempt.createAbsent")(function* (
   attempt: string,
   target: string,
+  replaced?: string,
 ) {
   const db = yield* Database;
   return yield* Effect.gen(function* () {
@@ -146,14 +292,51 @@ export const createAbsent = Effect.fn("Attempt.createAbsent")(function* (
         `SELECT
         (SELECT engine FROM system.databases WHERE name=currentDatabase()) AS engine,
         (SELECT toUInt32(count()) FROM system.processes WHERE query_id={attempt:String}) AS active,
-        (SELECT toUInt32(count()) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS present`,
-        { attempt, target },
+        (SELECT toUInt32(groupArray(toString(uuid))!=arrayFilter(id -> id!='',[{replaced:String}])) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS present`,
+        { attempt, target, replaced: replaced ?? "" },
       ),
     );
   }).pipe(Effect.catch(() => Effect.succeed(false)));
 });
 
-const createException = Schema.is(
+const swap = Schema.is(
+  Schema.Tuple([
+    Schema.Struct({
+      // Only here does one server hold the whole outcome.
+      engine: Schema.Literal("Atomic"),
+      active: Schema.Literal(0),
+      a: Schema.String,
+      b: Schema.String,
+    }),
+  ]),
+);
+// Proves that an EXCHANGE TABLES which ended in a server exception swapped
+// nothing. The caller supplies the exception. Give the UUIDs from before it.
+export const exchangeAbsent = Effect.fn("Attempt.exchangeAbsent")(function* (
+  attempt: string,
+  step: { readonly target: string; readonly to: string },
+  before: readonly [string, string],
+) {
+  const db = yield* Database;
+  return yield* db
+    .rows(
+      `SELECT
+        (SELECT engine FROM system.databases WHERE name=currentDatabase()) AS engine,
+        (SELECT toUInt32(count()) FROM system.processes WHERE query_id={attempt:String}) AS active,
+        (SELECT toString(any(uuid)) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS a,
+        (SELECT toString(any(uuid)) FROM system.tables WHERE database=currentDatabase() AND name={to:String}) AS b`,
+      { attempt, target: step.target, to: step.to },
+    )
+    .pipe(
+      Effect.map(
+        (rows) =>
+          swap(rows) && rows[0].a === before[0] && rows[0].b === before[1],
+      ),
+      Effect.catch(() => Effect.succeed(false)),
+    );
+});
+
+const loggedException = Schema.is(
   Schema.Tuple([
     Schema.Struct({
       type: Schema.Literals([
@@ -168,18 +351,47 @@ const createException = Schema.is(
 // exception. A missing, inaccessible or conflicting record proves nothing.
 // A query ID can be reused, so the record must also hold this exact statement.
 // The log can shorten a statement or mask it. That proves nothing either.
+export const createLogged = (attempt: string, sql: string) =>
+  rejection(attempt, sql, "query_kind='Create'");
 export const createRejected = Effect.fn("Attempt.createRejected")(function* (
   attempt: string,
   target: string,
   sql: string,
+  replaced?: string,
+) {
+  return (
+    (yield* createLogged(attempt, sql)) &&
+    (yield* createAbsent(attempt, target, replaced))
+  );
+});
+export const exchangeRejected = Effect.fn("Attempt.exchangeRejected")(
+  function* (
+    attempt: string,
+    step: {
+      readonly target: string;
+      readonly to: string;
+      readonly sql: string;
+    },
+    before: readonly [string, string],
+  ) {
+    return (
+      (yield* rejection(attempt, step.sql)) &&
+      (yield* exchangeAbsent(attempt, step, before))
+    );
+  },
+);
+const rejection = Effect.fn("Attempt.rejection")(function* (
+  attempt: string,
+  sql: string,
+  kind = "1",
 ) {
   const db = yield* Database;
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Create' AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND ${kind} AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
       { attempt, sql: sql.replace(/^\s+|[\s;]+$/g, "") },
     )
     .pipe(Effect.catch(() => Effect.succeed([])));
-  return createException(rows) && (yield* createAbsent(attempt, target));
+  return loggedException(rows);
 });

@@ -13,7 +13,7 @@ const children = (value: unknown): readonly Node[] => {
 };
 const parts = (value: Node) =>
   Array.isArray(value.name_parts) ? value.name_parts.map(String) : [];
-const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
+export const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;
 
 function identifiers(value: unknown, found = new Set<string>()) {
   if (!value || typeof value !== "object") return found;
@@ -188,6 +188,56 @@ export function alteredSettings(ast: unknown) {
   };
 }
 
+// JSON writes -0 as 0, and both inf and nan as null.
+const everyNumber = (_: string, value: unknown) =>
+  Object.is(value, -0)
+    ? "-0"
+    : typeof value === "number" && !Number.isFinite(value)
+      ? String(value)
+      : value;
+const defaults = (table: unknown) =>
+  declarations(table).map(({ default_specifier, default_expression }) => [
+    default_specifier,
+    default_expression,
+  ]);
+const constraints = (table: unknown) =>
+  children(node(node(table).columns_list).constraints);
+// What a query that names only columns, or a view that writes, can depend on in
+// a CREATE TABLE, apart from the names and types of the columns.
+export const columnShape = (table: unknown) =>
+  JSON.stringify([defaults(table), constraints(table)], everyNumber);
+// What a query for which readsStorage is true can also depend on.
+export function storageShape(table: unknown) {
+  const storage = node(node(table).storage);
+  const { engine, sample_by, partition_by, order_by, primary_key } = storage;
+  const { indices, projections } = node(node(table).columns_list);
+  return JSON.stringify(
+    [
+      engine,
+      sample_by,
+      partition_by,
+      order_by,
+      primary_key,
+      indices,
+      projections,
+    ],
+    everyNumber,
+  );
+}
+// Whether a query asks for more than the columns of its tables.
+export function readsStorage(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(readsStorage);
+  const current = node(value);
+  return (
+    !!current.final ||
+    !!current.sample_size ||
+    (current.type === "Identifier" &&
+      virtualColumn.test(text(current.name).split(".").at(-1)!)) ||
+    Object.values(current).some(readsStorage)
+  );
+}
+
 // The columns that ALTER TABLE ... ADD COLUMN declares.
 export const declaredColumns = (value: unknown): readonly string[] =>
   declarations(value).map((column) => text(column.name));
@@ -217,29 +267,52 @@ type Scope = ReadonlyMap<
   { readonly query: unknown; readonly scope: Scope }
 >;
 const none: Scope = new Map();
-function within(select: Node, outer: Scope): Scope {
-  let scope = outer;
-  for (const element of children(select.with))
-    if (element.type === "WithElement")
-      scope = new Map(scope).set(text(element.name), {
-        query: element.subquery,
-        scope,
-      });
-  return scope;
-}
+// WITH [1, 2] AS a gives a name to a value. After IN it hides the table a, and
+// after FROM it does not. No table has a name like this one.
+const valueName = (name: string) => "\0" + name;
+const extend = (scope: Scope, element: Node): Scope =>
+  new Map(scope).set(
+    element.type === "WithElement"
+      ? text(element.name)
+      : valueName(text(element.alias)),
+    { query: element.subquery, scope },
+  );
+const within = (select: Node, outer: Scope): Scope =>
+  children(select.with).reduce(extend, outer);
 
 export type TableFunction = {
   readonly name: string;
   readonly arguments: readonly unknown[];
 };
+// An argument that names an alias or a query parameter gives a value that only
+// ClickHouse knows. Do not let it pass for the name of a table.
+const argument = (value: Node, named: ReadonlySet<string>): Node => {
+  if (value.type === "Function" && value.arguments)
+    return {
+      ...value,
+      arguments: {
+        ...node(value.arguments),
+        children: children(value.arguments).map((c) => argument(c, named)),
+      },
+    };
+  const name = text(value.name);
+  return value.type === "QueryParameter" ||
+    (value.type === "Identifier" &&
+      (!name || named.has(name) || named.has(parts(value)[0] ?? "")))
+    ? { type: "Unknown" }
+    : value;
+};
 // remote('host', merge('db', 'x')) nests one function in another.
-const tableFunctions = (value: unknown): readonly TableFunction[] => {
+const tableFunctions = (
+  value: unknown,
+  named: ReadonlySet<string>,
+): readonly TableFunction[] => {
   const current = node(value);
   if (current.type !== "Function") return [];
-  const args = children(current.arguments);
+  const args = children(current.arguments).map((c) => argument(c, named));
   return [
     { name: text(current.name), arguments: args },
-    ...args.flatMap(tableFunctions),
+    ...args.flatMap((arg) => tableFunctions(arg, named)),
   ];
 };
 
@@ -248,11 +321,14 @@ export type Reads = {
   readonly tables: ReadonlySet<string>;
   // Names after IN. Each may be a table, a column or an alias.
   readonly members: ReadonlySet<string>;
+  // Those of them that WITH does not define, so ClickHouse looks for a table.
+  readonly memberTables: ReadonlySet<string>;
   // Tables that must keep their number of columns: those after IN, and those
   // read with a wildcard where ClickHouse compares the number of columns.
   readonly width: ReadonlySet<string>;
   // Functions in FROM, such as merge('db', '^events_'), and those of them that
   // must keep their number of columns. Their arguments can name local tables.
+  // The first set also has every hasColumnInTable().
   readonly functions: ReadonlySet<TableFunction>;
   readonly functionWidth: ReadonlySet<TableFunction>;
   // Every name used as a column, without telling which table has it.
@@ -313,9 +389,34 @@ function compared(value: unknown): readonly Node[] {
   }
   return [...(grows(type) ? [value] : []), ...compared(Object.values(value))];
 }
+// A subquery that gives one value, as in x > (SELECT max(x) FROM t). ClickHouse
+// can run it to find the types of the query. Those in FROM, WITH and IN are
+// different.
+export function hasScalarSubquery(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasScalarSubquery);
+  if (!isNode(value)) return false;
+  const type = text(value.type);
+  if (type === "Subquery") return true;
+  const inside = (item: unknown) =>
+    isNode(item) && item.type === "Subquery"
+      ? hasScalarSubquery(item.children)
+      : hasScalarSubquery(item);
+  if (type === "TableExpression" || type === "WithElement")
+    return Object.values(value).some(inside);
+  if (
+    type === "Function" &&
+    /^(global)?(not)?(null)?in$/i.test(text(value.name))
+  ) {
+    const [left, ...right] = children(value.arguments);
+    return hasScalarSubquery(left) || right.some(inside);
+  }
+  return Object.values(value).some(hasScalarSubquery);
+}
 export function queryReads(query: unknown): Reads {
+  const aliased = new Set(aliases(query));
   const tables = new Set<string>();
   const members = new Set<string>();
+  const memberTables = new Set<string>();
   const width = new Set<string>();
   const columns = new Set<string>();
   const roots = new Set<string>();
@@ -329,7 +430,7 @@ export function queryReads(query: unknown): Reads {
     if (from.subquery) widen(from.subquery, scope);
     else if (named) widen(named.query, named.scope);
     else if (name) width.add(name);
-    for (const item of tableFunctions(from.table_function)) {
+    for (const item of tableFunctions(from.table_function, aliased)) {
       functionWidth.add(item);
       // view(SELECT ...) is a subquery.
       for (const query of item.arguments) widen(query, scope);
@@ -414,12 +515,7 @@ export function queryReads(query: unknown): Reads {
       const { with: elements, ...rest } = current;
       let inner = scope;
       for (const element of children(elements)) {
-        const next = new Map(inner);
-        if (element.type === "WithElement")
-          next.set(text(element.name), {
-            query: element.subquery,
-            scope: inner,
-          });
+        const next = extend(inner, element);
         const selects = children(
           node(children(element.subquery)[0]).list_of_selects,
         );
@@ -446,13 +542,18 @@ export function queryReads(query: unknown): Reads {
       return;
     }
     if (type === "TableExpression")
-      for (const item of tableFunctions(current.table_function))
+      for (const item of tableFunctions(current.table_function, aliased))
         functions.add(item);
     // c(a, b) AS (SELECT ...) must list every column.
     if (type === "WithElement" && current.aliases)
       widen(current.subquery, scope);
     if (type === "TableIdentifier" && !scope.has(text(current.name)))
       tables.add(text(current.name));
+    if (type === "Function" && /^hasColumnInTable$/i.test(text(current.name)))
+      functions.add({
+        name: text(current.name),
+        arguments: children(current.arguments).map((c) => argument(c, aliased)),
+      });
     if (type === "Function" && membership.test(text(current.name))) {
       const right = children(current.arguments)[1];
       if (right?.type === "Identifier") {
@@ -461,7 +562,10 @@ export function queryReads(query: unknown): Reads {
         if (named) widen(named.query, named.scope);
         else {
           members.add(name);
-          width.add(name);
+          if (!scope.has(valueName(name))) {
+            memberTables.add(name);
+            width.add(name);
+          }
         }
       }
     }
@@ -495,6 +599,7 @@ export function queryReads(query: unknown): Reads {
   return {
     tables,
     members,
+    memberTables,
     width,
     functions,
     functionWidth,
@@ -720,6 +825,27 @@ export function aliases(value: unknown): readonly string[] {
   const own = text(node(value).alias);
   return [...(own ? [own] : []), ...Object.values(value).flatMap(aliases)];
 }
+// An ordinary view writes nothing.
+export const readsOnly = (reads: Reads): ViewFacts => ({
+  reads: { ...reads, members: reads.memberTables },
+  destination: "",
+  writes: new Set(),
+  implicit: false,
+});
+// Whether the query of a view can mean something else after a view that it reads
+// got other columns or another order of them, with the same names and types in
+// its own result.
+export const readsOtherwise = (
+  reads: Reads,
+  source: string,
+  before: readonly string[],
+  after: readonly string[],
+) =>
+  (reads.width.has(source) &&
+    (before.length !== after.length ||
+      before.some((column, i) => column !== after[i]))) ||
+  after.some((c) => !before.includes(c) && clashes(reads, c)) ||
+  before.some((c) => !after.includes(c) && reads.columns.has(c));
 export function breaksView(
   view: ViewFacts,
   table: string,

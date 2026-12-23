@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "vitest";
@@ -12,6 +11,7 @@ import {
   start,
   until,
   type Project,
+  spawn,
 } from "./dev-project.ts";
 import { cli } from "./fixtures.ts";
 
@@ -118,6 +118,22 @@ test("applies safe saves in place and leaves the database alone otherwise", asyn
   );
   await said("CREATE TABLE users");
   expect(await query("SELECT count() FROM events")).toBe("1");
+
+  // CREATE OR REPLACE VIEW would delete a table that took the name.
+  await save(project, "CREATE VIEW named AS SELECT name FROM events", "named");
+  await said("CREATE VIEW named");
+  await query("DROP VIEW named");
+  await query("CREATE TABLE named (n UInt8) ENGINE = MergeTree ORDER BY n");
+  await query("INSERT INTO named VALUES (42)");
+  await save(project, "CREATE VIEW named AS SELECT id FROM events", "named");
+  expect(await said("Nothing was changed.")).toContain(
+    "named: something in the database has this name",
+  );
+  expect(await query("SELECT * FROM named")).toBe("42");
+  await query("DROP TABLE named");
+  await query("CREATE VIEW named AS SELECT name FROM events");
+  await rm(join(root, "schema/named.sql"));
+  await said("DROP VIEW named");
 
   session.child.kill("SIGTERM");
   expect(await session.code).toBe(143);

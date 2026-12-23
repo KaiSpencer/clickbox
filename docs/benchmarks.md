@@ -40,7 +40,7 @@ export default [
 
 ### Create sample data
 
-Write a `SELECT` that returns the table's columns in order. Clickbox splits the rows across five inserts using `offset` and `size`.
+Write a `SELECT` that returns the table's columns in order. Clickbox splits the rows across five inserts using `offset` and `size`. Use both: with `size` alone, every insert repeats the same rows.
 
 ```sql
 SELECT 1, number % 1000,
@@ -49,6 +49,10 @@ FROM numbers({offset:UInt64}, {size:UInt64})
 ```
 
 A single `INSERT`, or a `SELECT` without `size`, runs once. You can also load a local `.parquet`, `.csv` (no header), `.jsonl` or `.ndjson` file. Avoid current timestamps and random IDs if results depend on them.
+
+The number of fixture rows in the report is what the tables hold after loading. It can be lower than what you loaded, for example for a `Null` table, or when a `ReplacingMergeTree` table has merged rows. ClickHouse cannot count the rows of some tables, such as a `Set` table. For those, the number can be too high if the query filters rows.
+
+If a materialized view reads from the table, the insert rate for a data file, a single `INSERT` or a query that filters rows can be too high, because ClickHouse also counts the rows that the view writes.
 
 ### Check the results too
 

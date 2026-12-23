@@ -1096,6 +1096,17 @@ it.effect("replacing the rows of a table is destructive", () =>
       true,
       "none",
     ]);
+    // The token of schema push contains this, so it must stay the same.
+    const generated = (yield* steps([
+      table.replace("TABLE t", "TABLE e"),
+      table,
+      replace,
+    ])).map((step, i) => ({ ...step, path: "migration.sql#0000000" + i }));
+    const reviewed = yield* validateDeployment(generated);
+    expect(classify(generated[2]!, reviewed)).toMatchObject({
+      approval: true,
+      dataImpact: "destructive",
+    });
   }),
 );
 
@@ -1689,7 +1700,7 @@ it.effect("reads the names of a view with IF NOT EXISTS", () =>
 );
 
 const expected =
-  "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
+  "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE VIEW, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
 it.effect.each<readonly [string, string]>([
   [
     "INSERT INTO t SETTINGS async_insert=1 VALUES (1)",
@@ -1794,7 +1805,10 @@ it.effect.each<readonly [string, string]>([
     "CREATE OR REPLACE TABLE t (id UInt32) ENGINE=Memory",
     "CREATE OR REPLACE TABLE is not supported. " + expected,
   ],
-  ["CREATE VIEW v AS SELECT 1", "CREATE VIEW is not supported. " + expected],
+  [
+    "CREATE OR REPLACE MATERIALIZED VIEW v TO t AS SELECT 1",
+    "CREATE OR REPLACE MATERIALIZED is not supported. " + expected,
+  ],
   [
     "CREATE MATERIALIZED VIEW IF NOT EXISTS v REFRESH EVERY 1 HOUR ENGINE=Memory AS SELECT x FROM s ORDER BY x WITH FILL FROM 1 TO 5",
     "A view with REFRESH needs an explicit TO table after its schedule",

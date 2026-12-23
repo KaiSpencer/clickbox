@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -22,6 +21,7 @@ import {
   requests,
   sql,
   until,
+  spawn,
 } from "./dev-project.ts";
 import { cli } from "./fixtures.ts";
 
@@ -408,4 +408,64 @@ test("deletes rows only with --reset", async () => {
   expect(await dev(project, "--reset", "--", "true")).toMatchObject({
     code: 0,
   });
+}, 180_000);
+
+test("does not add a column over the values of a dropped one", async () => {
+  const project = await createProject();
+  const schema = (column: string) =>
+    writeFile(
+      join(project.root, "schema/t.sql"),
+      `CREATE TABLE t (id UInt64${column}) ENGINE = MergeTree ORDER BY id;\n`,
+    );
+  const values = "SELECT DISTINCT c FROM t";
+  await schema("");
+  expect(
+    await dev(
+      project,
+      ...sql("INSERT INTO t (id) SELECT number FROM numbers(1000)"),
+    ),
+  ).toMatchObject({ code: 0 });
+  await docker("start", project.name);
+  await until("the server", async () =>
+    inside(project.name, "SELECT 1").then(
+      () => true,
+      () => false,
+    ),
+  );
+  await inside(
+    project.name,
+    [
+      "ALTER TABLE dev.t ADD COLUMN c UInt8 DEFAULT 42",
+      "ALTER TABLE dev.t MATERIALIZE COLUMN c SETTINGS mutations_sync = 1",
+      "SYSTEM STOP MERGES dev.t",
+      "ALTER TABLE dev.t DROP COLUMN c SETTINGS alter_sync = 0",
+      "KILL MUTATION WHERE database = 'dev' FORMAT Null",
+      "SYSTEM START MERGES dev.t",
+    ].join("; "),
+  );
+  await docker("stop", project.name);
+  await schema(", c UInt8 DEFAULT 7");
+  const refused = await dev(project, ...sql(values));
+  expect(refused.code).toBe(1);
+  expect(refused.stderr).toContain("values of an earlier column c");
+  await schema("");
+  expect(await dev(project, ...sql("OPTIMIZE TABLE t FINAL"))).toMatchObject({
+    code: 0,
+  });
+  await schema(", c UInt8 DEFAULT 7");
+  expect(await dev(project, ...sql(values))).toMatchObject({
+    code: 0,
+    stdout: "7\n",
+  });
+
+  // Files with one statement need no semicolon.
+  for (const name of ["one", "two"])
+    await writeFile(
+      join(project.root, `schema/${name}.sql`),
+      `CREATE MATERIALIZED VIEW ${name} TO t AS SELECT id FROM events`,
+    );
+  const views =
+    "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name IN ('one', 'two')";
+  const added = await dev(project, ...sql(views));
+  expect(added, added.stderr).toMatchObject({ code: 0, stdout: "2\n" });
 }, 180_000);

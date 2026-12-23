@@ -447,7 +447,9 @@ it.live(
         [one, two],
         [two, one],
       ]) {
-        // The fifth request is the first look at the marker. Planning is done.
+        // This request is the first look at the marker. Planning is done, which
+        // takes two more to look for files of an earlier column.
+        const first = from === one ? 7 : 5;
         for (const written of [false, true]) {
           said.length = 0;
           const { server, writes, reads, replace } = yield* devServer(
@@ -459,7 +461,7 @@ it.live(
           const entries = from === one ? 1 : 2;
           let stop = () => {};
           reads.on = (count) => {
-            if (written ? writes.length < entries : count < 5) return;
+            if (written ? writes.length < entries : count < first) return;
             reads.on = undefined;
             // Before the answer, so the change can go no further than this.
             replace();
@@ -626,12 +628,28 @@ it.live(
     Effect.gen(function* () {
       const old = [{ path: "events.sql", sql: table("id UInt64") }];
       const wanted = { statements: old, notes: [], tables: ["events"] };
-      for (const [name, reason] of [
+      for (const [name, reason, source = "SELECT 1"] of [
         ["event.sql", "There is no table event in schema/."],
         ["events.json", "Expected <table>.sql"],
         ["events", "Expected <table>.sql"],
+        [
+          "events.sql",
+          "This INSERT is into users, but the file is named after events.",
+          "INSERT INTO users VALUES (1)",
+        ],
+        // Also with an error after the name.
+        [
+          "events.sql",
+          "This INSERT is into users, but the file is named after events.",
+          "INSERT INTO users SELECT 1 FRM numbers(1)",
+        ],
+        [
+          "events.sql",
+          "This INSERT is into `dev.events`, but",
+          "INSERT INTO `dev.events` VALUES (1)",
+        ],
       ] as const) {
-        const { seeds } = yield* seeded({ [name]: "SELECT 1" });
+        const { seeds } = yield* seeded({ [name]: source });
         const { server, writes } = yield* devServer("/project", old, () => {});
         const failure = yield* apply(
           server,

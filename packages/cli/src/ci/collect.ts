@@ -6,9 +6,14 @@ import { AnalysisEngine } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import { checkJob, checkPlan, readJob } from "@clickbox/migrations/backfill";
+import {
+  checkJob,
+  checkPlan,
+  readJob,
+  swappedBefore,
+} from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
-import { classify } from "@clickbox/migrations/model";
+import { classify, exchange } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
 import {
   adoptionSteps,
@@ -481,7 +486,7 @@ function covers(
     return (
       got?.arrived.has(job.source) ||
       (s.kind === "dropTable" && tables.includes(s.target)) ||
-      (s.kind === "renameTable" &&
+      ((s.kind === "renameTable" || s.kind === "exchangeTables") &&
         (tables.includes(s.target) || tables.includes(s.to)))
     );
   });
@@ -507,6 +512,11 @@ function withRows(
   // Views that a pending statement dropped. Writers wait while migrations
   // deploy, so a replacement misses nothing unless a migration adds rows.
   let dropped: ViewEdges[] = [];
+  // A view whose table a pending statement swapped, with the names that the
+  // tables have now whose rows it passed on.
+  const passed = new Map<string, ViewEdges>();
+  // Jobs that ran, while both of their tables still hold the same rows.
+  let copies: Job[] = [];
   // Views pass inserted rows on, also to other views.
   let live = false;
   const fill = (table: string, seen: Set<string>) => {
@@ -523,6 +533,7 @@ function withRows(
       const job = finished.get(step);
       const copied = new Set<string>();
       if (job && filled.has(job.source)) fill(job.destination, copied);
+      if (job) copies.push(job);
       // The job ran before this statement, which can be the replacement.
       dropped = dropped.filter((edge) => !copied.has(edge.source));
       const before = new Set(filled);
@@ -549,9 +560,10 @@ function withRows(
         if (view.refresh && pending.has(step)) fill(view.destination, arrived);
       }
       if (step.kind === "dropView") {
-        const edge = active.get(step.target);
+        const edge = passed.get(step.target) ?? active.get(step.target);
         if (edge && !edge.refresh && pending.has(step)) dropped.push(edge);
         active.delete(step.target);
+        passed.delete(step.target);
         // A table can get its name.
         if (pending.has(step)) filled.delete(step.target);
       }
@@ -572,11 +584,49 @@ function withRows(
           source: now(edge.source),
           destination: now(edge.destination),
         });
-        for (const [name, edge] of active) active.set(name, follow(edge));
+        for (const edges of [active, passed])
+          for (const [name, edge] of edges) edges.set(name, follow(edge));
         dropped = dropped.map(follow);
         if (pending.has(step) && filled.delete(step.target))
           filled.add(step.to);
       }
+      if (step.kind === "exchangeTables") {
+        const { target, to } = step;
+        const other = (table: string) =>
+          table === target ? to : table === to ? target : table;
+        const isCopy = (from: string, into: string) =>
+          copies.some((j) => j.source === from && j.destination === into);
+        // Views follow the names. The table that gets the name has other rows,
+        // unless a job copied them there.
+        const move = (edge: ViewEdges) => {
+          const { source, destination } = edge;
+          const [from, into] = [other(source), other(destination)];
+          return {
+            ...edge,
+            source: isCopy(source, from) ? source : from,
+            destination:
+              isCopy(destination, into) || isCopy(source, into)
+                ? destination
+                : into,
+          };
+        };
+        dropped = dropped.map(move);
+        if (pending.has(step))
+          for (const [name, edge] of active)
+            passed.set(name, move(passed.get(name) ?? edge));
+        if (pending.has(step) && filled.has(target) !== filled.has(to))
+          for (const table of [target, to])
+            if (!filled.delete(table)) filled.add(table);
+      }
+      copies = copies.filter(
+        ({ source, destination }) =>
+          ![source, destination].some(
+            (table) =>
+              arrived.has(table) ||
+              (/^(dropTable|renameTable|exchangeTables)$/.test(step.kind) &&
+                (step.target === table || ("to" in step && step.to === table))),
+          ),
+      );
       dropped = dropped.filter(
         ({ source, destination }) =>
           !arrived.has(source) &&
@@ -651,6 +701,8 @@ function writers(steps: MigrationSteps, views: ReadonlyMap<string, ViewEdges>) {
           destination: now(edge.destination),
         });
     }
+    // Views follow the names.
+    if (step.kind === "exchangeTables") exchange(written, step.target, step.to);
   }
   return [...before, written];
 }
@@ -1181,7 +1233,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     const managed = new Set<string>();
     for (const step of steps) {
       if (pending.includes(step)) continue;
-      if (step.kind === "create" || step.kind === "view")
+      if (/^(create|view|ordinaryView)$/.test(step.kind))
         managed.add(step.target);
       if (
         step.kind === "dropTable" ||
@@ -1215,6 +1267,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       const name =
         step.kind === "create" ||
         step.kind === "view" ||
+        step.kind === "ordinaryView" ||
         step.kind === "dropTable" ||
         step.kind === "dropView"
           ? step.target
@@ -1342,7 +1395,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
     // Deploying verifies a job again when its tables changed since it last did.
+    // It cannot do that once the same migration has swapped one of them.
     const changed = (job: Job, from: Step, to: Step) =>
+      !swappedBefore(steps, to, job) &&
       steps
         .slice(steps.indexOf(from), steps.indexOf(to))
         .some(
@@ -1444,7 +1499,7 @@ export const collect = Effect.fn("CI.collect")(function* (
           .some(
             (s) =>
               (s.kind === "dropTable" && tables.includes(s.target)) ||
-              (s.kind === "renameTable" &&
+              ((s.kind === "renameTable" || s.kind === "exchangeTables") &&
                 (tables.includes(s.target) || tables.includes(s.to))),
           )
       )

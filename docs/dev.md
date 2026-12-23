@@ -23,7 +23,7 @@ Save a file in `schema/` or `external/`, and Clickbox compares it with what the 
 | Your change | What happens |
 | --- | --- |
 | Keeps every row, such as a new column, table or view | It is applied at once |
-| Loses or rewrites rows, needs a new table or removes a view, such as a removed column or another `ORDER BY` | Nothing changes. Clickbox says why and waits for you to [reset](#reset-the-database). The same goes for any change that Clickbox cannot plan. |
+| Loses or rewrites rows, needs a new table or removes a materialized view, such as a removed column or another `ORDER BY` | Nothing changes. Clickbox says why and waits for you to [reset](#reset-the-database). The same goes for any change that Clickbox cannot plan. |
 | Is not valid | Nothing changes. Clickbox shows the error and waits for the next save. |
 
 After each valid schema change, your queries are checked against the new schema, as with [`clickbox check --source desired`](checks.md#preview-a-schema-change). Saving only a query does not start a check. The [editor](editor.md) and TypeScript do that.
@@ -34,18 +34,18 @@ A new materialized view only processes rows that arrive after it, unless it has 
 
 ## Add seed data
 
-Put one file per table in `seed/`, next to `schema/`. The file name is the table's name, and Clickbox reports the rows of that table.
+Put one file per table in `seed/`, next to `schema/`. The file name is the table's name.
 
 | File | Contents |
 | --- | --- |
-| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` into that table |
+| `seed/events.sql` | One `SELECT` that returns the table's columns in order, or one `INSERT` into that table. An `INSERT` into another table is refused before anything is deleted. |
 | `seed/events.csv` | Rows without a header |
 | `seed/events.jsonl` or `.ndjson` | One JSON object per line |
 | `seed/events.parquet` | A Parquet file |
 
 Files load in the order of their names. Add a number to change it, as in `01_users.sql` and `02_events.csv`. Rows also pass through your materialized views.
 
-These are the formats that [benchmarks](benchmarks.md#create-sample-data) use, so you can copy your sample data files. A `SELECT` with `{offset:UInt64}` and `{size:UInt64}` generates 1,000 rows in five inserts.
+These are the formats that [benchmarks](benchmarks.md#create-sample-data) use, so you can copy your sample data files. A `SELECT` with `{offset:UInt64}` and `{size:UInt64}` generates 1,000 rows in five inserts. Use both: with `{size:UInt64}` alone, every insert repeats the same rows.
 
 ```sql
 SELECT
@@ -70,7 +70,7 @@ A reset deletes **all** local rows, creates the database again from `schema/` an
 
 - In a terminal, without a command after `--`, type `r` and press Enter when Clickbox offers it.
 - With a command, stop it and run `npx clickbox dev --reset`.
-- `--reset-on-change` resets without asking for every valid schema change that Clickbox cannot apply in place. That deletes all rows even for a small change, such as a removed view. A changed seed file alone never causes a reset.
+- `--reset-on-change` resets without asking for every valid schema change that Clickbox cannot apply in place. That deletes all rows even for a small change, such as a removed materialized view. A changed seed file alone never causes a reset.
 
 If a change fails, nobody may know which part of it ran. Clickbox then applies nothing more until you reset, even with `--reset-on-change`.
 

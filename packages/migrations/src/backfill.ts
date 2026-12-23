@@ -1,4 +1,11 @@
-import { insertOutcome, running, startAttempt, stoppedBy } from "./attempt.ts";
+import {
+  checkMigrations,
+  checkOtherRuns,
+  insertOutcome,
+  running,
+  startAttempt,
+  stoppedBy,
+} from "./attempt.ts";
 import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
@@ -17,7 +24,14 @@ import {
 } from "./schema.ts";
 import { replacedBy } from "./definition.ts";
 import { replacingViews } from "./live-views.ts";
-import { activeTables, describe, literalText } from "./model.ts";
+import {
+  activeTables,
+  describe,
+  jobLabel,
+  literalText,
+  rebuildOf,
+  rebuildsIn,
+} from "./model.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   consistent,
@@ -35,7 +49,7 @@ import {
   planDefinition,
   type Planned,
 } from "./backfill/planner.ts";
-import { reduceBatches, unfinished } from "./backfill/progress.ts";
+import { openWrites, reduceBatches } from "./backfill/progress.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -295,9 +309,9 @@ export function progress(
     groups.size !== completed + Number(!!verified) ||
     (verified &&
       (completed !== total ||
-        verified.length !== 1 ||
-        verified[0]?.digest !== digest ||
-        verified[0].phase !== "verified"))
+        // Two runs can finish the job at the same time.
+        new Set(verified.map((e) => e.attempt)).size !== verified.length ||
+        verified.some((e) => e.digest !== digest || e.phase !== "verified")))
   )
     return { completed, state: "blocked" } as const;
   return {
@@ -308,7 +322,8 @@ export function progress(
 // Preserve evidence of acknowledged batches across schema-only changes.
 function jobStatus(records: Event[], digest: string, total: number) {
   const batches = records.filter((e) => !e.path.startsWith("reverified/"));
-  const original = batches[0]?.digest ?? digest;
+  // Rejected batches wrote nothing, so they do not tie the job to a schema.
+  const original = withoutRejections(batches)[0]?.digest ?? digest;
   const state = progress(batches, original, total);
   const [revision, identity] = digest.split(":");
   const [oldRevision, oldIdentity] = original.split(":");
@@ -397,6 +412,23 @@ const refuseReplaced = (
   return Effect.void;
 };
 
+type JobTables = { readonly source: string; readonly destination: string };
+const swaps = (s: MigrationSteps[number], job: JobTables) =>
+  s.kind === "exchangeTables" &&
+  [s.target, s.to].some((n) => n === job.source || n === job.destination);
+
+// Whether the migration of a statement has already swapped a table of the job it
+// waits for. The job was verified before that. It cannot be verified again, and
+// the rest of the migration must still be able to run.
+export const swappedBefore = (
+  steps: MigrationSteps,
+  step: MigrationSteps[number],
+  job: JobTables,
+) =>
+  steps
+    .slice(0, steps.indexOf(step))
+    .some((s) => s.digest === step.digest && swaps(s, job));
+
 /** Read a job and check everything about it that needs no schema or server. */
 export const checkJob = Effect.fn("Backfill.check")(function* (
   root: string,
@@ -421,8 +453,10 @@ export const checkJob = Effect.fn("Backfill.check")(function* (
   for (const [i, step] of steps.entries()) {
     if (step.requires !== name) continue;
     yield* refuseReplaced(step.path, job.spec, replacedBy(steps.slice(0, i)));
+    if (swappedBefore(steps, step, job.spec)) continue;
     const lost = steps.slice(gated, i).find(
       (s) =>
+        swaps(s, job.spec) ||
         // Creating a table that is already there changes nothing.
         (s.kind === "dropTable" &&
           (s.target === source || s.target === destination)) ||
@@ -495,23 +529,167 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
   );
 });
 
+// Jobs that have started and that the journal does not show as finished. That
+// includes a job whose only batch was rejected. A verified row alone is not
+// enough: another run of the same job can still insert, or have inserted twice.
+// This reads the same rules as the status of a job, but not its files or tables,
+// because a verified job stays finished when those change.
+export function unfinished(events: readonly Event[]) {
+  const names = events.flatMap((e) =>
+    e.path.includes("/") ? e.path.split("/")[0]! : [],
+  );
+  return [...new Set(names)]
+    .filter((name) => {
+      const records = eventsFor(events, name);
+      const base = records.filter((e) => !e.path.startsWith("reverified/"));
+      const sent = withoutRejections(base);
+      // Its table can be swapped without a copy, if the old one is empty by then.
+      // A run that comes later is refused, and nothing would finish the job.
+      if (rebuildOf(name) && !sent.length) return false;
+      // `rebuild restart` has given up this copy. The record alone does not
+      // show that nothing writes any more.
+      if (rebuildOf(name) && sent.some((e) => e.path === "closed"))
+        return openWrites(sent).length > 0;
+      const digest = sent[0]?.digest ?? "";
+      const indexes = sent.flatMap(
+        (e) => /^(?:v2\/(?:insert|check)\/)?(\d+)$/.exec(e.path)?.[1] ?? [],
+      );
+      const total = Math.max(-1, ...indexes.map(Number)) + 1;
+      const { state } = sent.some((e) => e.path.startsWith("v2/"))
+        ? reduceBatches(
+            records,
+            digest,
+            Array.from({ length: total }, () => ({ from: "", to: "" })),
+          )
+        : progress(base, digest, total);
+      return state !== "verified";
+    })
+    .sort();
+}
+// The files of a rebuild are its migration.
+export const withFiles = Effect.fn("Backfill.withFiles")(function* (
+  root: string,
+  names: readonly string[],
+) {
+  const fs = yield* FileSystem.FileSystem;
+  return yield* Effect.filter(names, (name) =>
+    fs.exists(
+      rebuildOf(name)
+        ? resolve(root, rebuildOf(name)!)
+        : resolve(root, "..", "backfills", name, "backfill.json"),
+    ),
+  );
+});
 // Started jobs whose files still exist. A job without files cannot resume.
 export const unfinishedJobs = Effect.fn("Backfill.unfinished")(function* (
   root: string,
   id: string,
 ) {
-  const fs = yield* FileSystem.FileSystem;
-  return yield* Effect.filter(unfinished(yield* jobJournal(id).read), (name) =>
-    fs.exists(resolve(root, "..", "backfills", name, "backfill.json")),
-  );
+  return yield* withFiles(root, unfinished(yield* jobJournal(id).read));
 });
 
 const count = (job: Job) =>
   Math.ceil((job.spec.to - job.spec.from) / job.spec.batchSize);
-const eventsFor = (events: readonly Event[], name: string) =>
-  events
-    .filter((e) => e.path.startsWith(name + "/"))
+export const eventsFor = (events: readonly Event[], name: string) => {
+  // Two commands can prove the same end of an attempt, and the second row can
+  // arrive after everything else.
+  const ends = new Set<string>();
+  return events
+    .filter((e) => {
+      if (!e.path.startsWith(name + "/")) return false;
+      if (e.phase !== "succeeded" && e.phase !== "failed") return true;
+      const end = JSON.stringify([e.path, e.attempt, e.phase, e.digest]);
+      return !ends.has(end) && !!ends.add(end);
+    })
     .map((e) => ({ ...e, path: e.path.slice(name.length + 1) }));
+};
+
+const replacesTable = (path: string, job: string, waiting: string) =>
+  fault(
+    path,
+    `EXCHANGE TABLES replaces a table of backfill ${job}, which has already started, and ${waiting} waits for that job. Give ${waiting} a new job that runs after the swap.`,
+  );
+// Jobs that have started and were never verified, by whether this checkout has
+// their files. Only their names in the journal are left of the others.
+const startedJobs = Effect.fn("Backfill.started")(function* (
+  root: string,
+  id: string | undefined,
+  pending: MigrationSteps,
+) {
+  if (!id || !pending.some((s) => s.kind === "exchangeTables"))
+    return { present: [], missing: [] };
+  const names = unfinished(yield* jobJournal(id).read).sort();
+  const present = yield* withFiles(root, names);
+  return { present, missing: names.filter((n) => !present.includes(n)) };
+});
+// The approval of a swap covers these, because nothing else can.
+export const jobsWithoutFiles = (
+  root: string,
+  id: string | undefined,
+  pending: MigrationSteps,
+) => Effect.map(startedJobs(root, id, pending), (jobs) => jobs.missing);
+
+export const finishRebuild =
+  "Check clickbox rebuild status <table>, then finish it with clickbox rebuild run <table>, or give up the copy with clickbox rebuild restart <table>.";
+// Its rows would reach the table while the rebuild copies it, and neither the
+// swap nor the backfill could finish first. A job that has sent something must be
+// able to continue. One with only refused attempts can wait, because the copy
+// can finish without it.
+const refuseDuringRebuild = (name: string, history: readonly Event[]) => {
+  const rebuild = unfinished(history).find(rebuildOf);
+  return rebuild && !withoutRejections(eventsFor(history, name)).length
+    ? Effect.fail(
+        fault(
+          name,
+          `${jobLabel(rebuild)} has started and is not verified, so no backfill can start. ${finishRebuild}`,
+        ),
+      )
+    : Effect.void;
+};
+
+// A swap must not put a table in place that a job has filled only in part. Views
+// can carry its rows to any table, and a table can have another name since. So
+// no swap runs while any job is unfinished, whatever tables it uses.
+export const checkUnfinished = Effect.fn("Backfill.checkUnfinished")(function* (
+  root: string,
+  id: string | undefined,
+  pending: MigrationSteps,
+  approved?: readonly string[],
+) {
+  const { present, missing } = yield* startedJobs(root, id, pending);
+  for (const name of present) {
+    // From the first statement that waits for it, the job is verified.
+    // Right before the swap is sent, that no longer holds by itself: another run
+    // of the job can have started since.
+    const waiting = approved
+      ? -1
+      : pending.findIndex((s) => s.requires === name);
+    const before = waiting < 0 ? pending : pending.slice(0, waiting);
+    if (waiting >= 0) {
+      const { spec } = yield* readJob(root, name);
+      const swap = before.find((s) => swaps(s, spec));
+      if (swap)
+        return yield* replacesTable(swap.path, name, pending[waiting]!.path);
+    }
+    const swap = before.find((s) => s.kind === "exchangeTables");
+    if (swap && rebuildOf(name))
+      return yield* fault(
+        swap.path,
+        `${jobLabel(name)} has started and is not verified. No swap can run until it is. ${finishRebuild}`,
+      );
+    if (swap)
+      return yield* fault(
+        swap.path,
+        `Backfill ${name} has started and is not verified, or its history shows inserts that overlap or have no outcome. No swap can run, because a table can hold only a part of its rows, or rows twice, also through a view. Check clickbox backfill status ${name}, then finish and verify it. If you no longer need it and neither swapped table holds such rows, delete backfills/${name}.`,
+      );
+  }
+  const unapproved = missing.find((name) => !approved?.includes(name));
+  if (approved && unapproved)
+    return yield* fault(
+      pending.find((s) => s.kind === "exchangeTables")!.path,
+      `${jobLabel(unapproved)} has started and is not verified, or has overlapping inserts, and the approval does not cover it, because its files are not in this checkout. Review migrate plan again.`,
+    );
+});
 
 export const gate = Effect.fn("Backfill.gate")(function* (
   root: string,
@@ -519,6 +697,7 @@ export const gate = Effect.fn("Backfill.gate")(function* (
   steps: MigrationSteps,
   pending: MigrationSteps,
 ) {
+  yield* checkUnfinished(root, id, pending);
   const gated = pending.filter((s) => s.requires);
   if (!gated.length) return;
   if (!id)
@@ -541,13 +720,19 @@ export const gate = Effect.fn("Backfill.gate")(function* (
       job.spec,
       replacedBy(steps.slice(0, steps.indexOf(step))),
     );
-    if (blocker) continue;
+    if (swappedBefore(steps, step, job.spec)) continue;
     const records = eventsFor(events, job.name);
+    const before = pending.slice(0, pending.indexOf(step));
+    // Fail before the swap, because the job can never continue after it. An
+    // earlier blocker does not stop the swap, so check this for every job.
+    const swap = before.find((s) => swaps(s, job.spec));
+    if (swap && records.length)
+      return yield* replacesTable(swap.path, job.name, step.path);
+    if (blocker) continue;
     if (!records.length) {
       blocker = { path: step.path, job: job.name };
       continue;
     }
-    const before = pending.slice(0, pending.indexOf(step));
     const projected = before.some(
       (s) =>
         s.kind !== "insert" &&
@@ -618,7 +803,7 @@ const safeSettings: Record<string, string> = {
 };
 
 // A connection that uses the safe settings. A server can forbid changing one.
-const safely = Effect.fn("Backfill.safely")(function* (name: string) {
+export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
   const safe = db.withSettings?.(safeSettings);
   if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some")
@@ -643,14 +828,14 @@ const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   if (wrong.length)
     return yield* fault(
       name,
-      "The settings of your ClickHouse user can make a copy or its check wrong without an error, and the server does not let Clickbox change them. Set " +
+      "The settings of your ClickHouse user can make a copy, a swap or its check wrong without an error, and the server does not let Clickbox change them. Set " +
         wrong
           .map(([setting, value]) => {
             const now = values.get(setting);
             return `${setting} = '${value}' (now ${now === undefined ? "unknown" : `'${now}'`})`;
           })
           .join(", ") +
-        ". Then run the same command again. The job continues where it stopped.",
+        ". Then run the same command again. A job that has started continues where it stopped.",
     );
   return db;
 });
@@ -689,6 +874,16 @@ const runAction = Effect.fn("Backfill.action")(function* (
     if (!activeTables(applied).has(table))
       return yield* fault(table, "Backfills require managed tables.");
   if (["plan", "run", "resume", "reverify"].includes(action)) {
+    // Only the copy may write here, and rebuild restart drops the table.
+    const rebuild = rebuildsIn(steps).find(
+      (r) =>
+        pending.includes(r.rename) && [source, destination].includes(r.fresh),
+    );
+    if (rebuild)
+      return yield* fault(
+        name,
+        `${rebuild.fresh} belongs to rebuild ${rebuild.migration} until its migration is applied, so no backfill can use it.`,
+      );
     yield* refuseReplaced(name, job.spec, replacedBy(applied));
     const views = yield* replacingViews([source, destination]);
     yield* refuseReplaced(
@@ -700,6 +895,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
 
   const history = yield* journal.read;
   const records = eventsFor(history, name);
+  if (action === "run" || action === "resume")
+    yield* refuseDuringRebuild(name, history);
   if (action === "pause" && !records.length)
     yield* checkReplicas({ project: true, jobs: true });
   const pauseKey = name + ".pause";
@@ -818,11 +1015,10 @@ const runAction = Effect.fn("Backfill.action")(function* (
           expected,
           applied,
           status.completed > 0,
-          records.length > 0,
         )
       : undefined;
   if (
-    !records.length &&
+    !withoutRejections(records).length &&
     // Another replica may hold rows this one has not fetched yet.
     (yield* db.rows("SELECT 1 FROM " + destination + " LIMIT 1" + consistent))
       .length
@@ -866,11 +1062,11 @@ const runAction = Effect.fn("Backfill.action")(function* (
       from: String(start),
       to: String(Math.min(to, start + batchSize)),
     };
-    yield* startAttempt(journal, {
-      path: name + "/" + completed,
-      attempt,
-      digest,
-    });
+    const event = { path: name + "/" + completed, attempt, digest };
+    yield* startAttempt(journal, event);
+    yield* checkOtherRuns(id, name, journal, event);
+    if (completed === status.completed)
+      yield* checkMigrations(id, migrationEvents, journal, event);
     const grant = yield* db.command(job.sql, attempt, params).pipe(
       Effect.as(undefined),
       // Only a recognised rejection proves that the batch wrote nothing.

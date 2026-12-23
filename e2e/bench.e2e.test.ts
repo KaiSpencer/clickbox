@@ -331,6 +331,22 @@ it.live(
       const columns = "(id UInt64, tenant UInt64) ENGINE=MergeTree ORDER BY id";
       yield* write("schema/events.sql", "CREATE TABLE events " + columns);
       yield* write("schema/lines.sql", "CREATE TABLE lines " + columns);
+      yield* write("schema/half.sql", "CREATE TABLE half " + columns);
+      // Loading lines writes to events too, after events was loaded.
+      yield* write(
+        "schema/view.sql",
+        "CREATE MATERIALIZED VIEW view TO events AS SELECT * FROM lines",
+      );
+      // ClickHouse cannot read this one.
+      yield* write(
+        "schema/known.sql",
+        "CREATE TABLE known (id UInt64) ENGINE=Set",
+      );
+      yield* write("benchmarks/known.sql", "SELECT number FROM numbers(3)");
+      yield* write(
+        "benchmarks/half.sql",
+        "SELECT number, 1 FROM numbers({offset:UInt64}, {size:UInt64}) WHERE number % 2 = 0",
+      );
       yield* write("benchmarks/events.csv", "1,1\n2,1\n3,2\n");
       yield* write(
         "benchmarks/lines.jsonl",
@@ -343,6 +359,8 @@ it.live(
  export default [
  {table:"events",source:"events.csv",rows:1},
  {table:"lines",source:"lines.jsonl",rows:1},
+ {table:"half",source:"half.sql",rows:1000},
+ {table:"known",source:"known.sql",rows:1},
  {name:"Lines",query:lines,params:{}}
  ]`,
       );
@@ -354,8 +372,12 @@ it.live(
       );
       expect(result.status, result.stderr).toBe(0);
       const { loads } = JSON.parse(result.stdout) as Report;
-      expect(loads.map(({ table }) => table)).toEqual(["events", "lines"]);
-      expect(loads[1]!.count).toBe(2);
+      expect(loads.map(({ table, count }) => [table, count])).toEqual([
+        ["events", 5],
+        ["lines", 2],
+        ["half", 500],
+        ["known", 3],
+      ]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   60_000,
 );

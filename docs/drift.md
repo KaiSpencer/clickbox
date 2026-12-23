@@ -34,11 +34,27 @@ If a table was renamed outside Clickbox, restore the original name before genera
 
 `schema accept` can record an integer widening that was made directly on the server, once every stored part holds the new type. While that rewrite is still running, or after it failed, `accept` stops and asks you to wait and inspect `system.mutations`. `restore` and `push` never change a column's type. Use a migration for that.
 
+## Ordinary views
+
+`schema accept` records a changed view in the new migration, with the columns that it has on the target. It does not touch the view. The migration also replaces the views that read a changed view or a column with another type, so that other targets give them the right types. If the view, or a view that reads a changed object, returns outdated types, fix it on the target first. `accept` can also refuse a correct view whose types depend on a server setting, such as `enable_extended_results_for_datetime_functions`. Then write a migration that creates the view without a column list. If someone dropped a view, pass `--drop-view active_users` to accept that.
+
+`schema restore` and `schema push` drop a changed view and create it again, together with the managed views that read it. Queries on these views fail in between. They do not use `CREATE OR REPLACE VIEW`, because it would delete a table that has taken the name. If another kind of object has the name, they stop, and you decide what to do with it.
+
+## If restore or push stops halfway
+
+These two commands keep no record of their statements. Right before each statement that changes or drops something, they check that the object is still the one from the preview. A short moment remains between the check and the statement. If a statement fails, no later one is sent, and the message says how many ran.
+
+If the response to a statement is lost, nobody knows yet whether it ran. Clickbox never sends it again by itself. The message has the query ID:
+
+1. Look for the ID in `system.processes`. While it is there, the statement is running.
+2. Then look in `system.query_log` on the server that ran it. A `QueryFinish` row means that it succeeded. If you find no row, the request may still arrive, so do not run the command again yet.
+3. When you know that it has ended, run `schema diff` and preview the command again. The preview starts from what the target has then.
+
 ## What counts as drift
 
 Definitions are compared by meaning, not by text. The order of table settings, the database name in front of a local table and the state versions that newer servers write inside `AggregateFunction` types are not drift. If a migration names a state version, it must match. A setting that exists on only one side is drift, even when its value equals the server default.
 
-If a view migration declares no column list, its live column types may differ from local replay as long as the server infers them from the same query. A declared list must match.
+If a view migration declares no column list, its live column types may differ from local replay as long as the server infers them from the same query. This also holds for an ordinary view that is older than a column of its table. A declared list must match.
 
 ### Replaced tables
 

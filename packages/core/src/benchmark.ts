@@ -1,5 +1,5 @@
 import * as E from "effect/Effect";
-import { createClient } from "@clickhouse/client";
+import { ClickHouseLogLevel, createClient } from "@clickhouse/client";
 import { text } from "node:stream/consumers";
 import { startContainer } from "../../clickbox/src/testing/docker.ts";
 import { withFile } from "./data-file.ts";
@@ -17,6 +17,8 @@ export const server = E.gen(function* () {
         url,
         password,
         request_timeout: 60000,
+        // Callers report errors. The client would also print their SQL.
+        log: { level: ClickHouseLogLevel.OFF },
         // Repeated predicates otherwise reuse warmup granule exclusions and mask full scans.
         clickhouse_settings: {
           max_threads: 2,
@@ -30,13 +32,18 @@ export const server = E.gen(function* () {
 });
 export const database = E.gen(function* () {
   const client = yield* server;
-  const cmd = (database: string, query: string, query_params = {}) =>
+  const cmd = (
+    database: string,
+    query: string,
+    query_params = {},
+    settings: Record<string, string> = {},
+  ) =>
     E.tryPromise((abort_signal) =>
       client.command({
         query,
         query_params,
         abort_signal,
-        clickhouse_settings: { database },
+        clickhouse_settings: { ...settings, database },
       }),
     );
   const rows = <T>(query: string, query_params = {}) =>
