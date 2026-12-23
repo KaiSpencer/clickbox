@@ -233,6 +233,16 @@ serverTests("Dictionaries", (it) => {
       /other uses d/,
     ],
     [
+      "a table of the Dictionary engine",
+      "CREATE TABLE other (id UInt64, name String) ENGINE=Dictionary('DB.d')",
+      /other uses d/,
+    ],
+    [
+      "the query of another dictionary",
+      "CREATE DICTIONARY other (id UInt64, x String) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id, dictGet(''DB.d'', ''name'', id) AS x FROM DB.src')) LAYOUT(FLAT()) LIFETIME(1)",
+      /other uses d/,
+    ],
+    [
       "a view with a computed name",
       "CREATE VIEW other AS SELECT dictGet(concat('', 'd'), 'name', id) AS x FROM src",
       /Cannot tell whether .*other .*uses d/,
@@ -245,10 +255,14 @@ serverTests("Dictionaries", (it) => {
           const p = yield* project;
           yield* p.add("d", yield* loadable(p));
           yield* p.apply();
-          yield* p.command(sql);
+          yield* p.command(sql.replaceAll("DB.", p.database + "."));
           yield* p.add("drop", "DROP DICTIONARY d");
           yield* p.run(["migrate", "plan"], reason);
-          yield* p.command("DROP TABLE other SYNC");
+          yield* p.command(
+            sql.startsWith("CREATE DICT")
+              ? "DROP DICTIONARY other"
+              : "DROP TABLE other SYNC",
+          );
           yield* p.apply();
           yield* p.clean;
         }),

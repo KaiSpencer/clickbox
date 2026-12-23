@@ -35,14 +35,21 @@ const otherKeys = new Set(
     " ",
   ),
 );
-const anySource = new RegExp(
-  `\\bsource\\b[^]*\\b(${[...Object.keys(sources), ...otherSources].join("|")})\\b\\W*\\(`,
-  "i",
-);
+const gap = String.raw`["\`]?(?:\s|/\*[^]*?\*/|(?:--|#)[^\n]*(?:\n|$))*`;
+// Any SQL that may hold a source, whatever is wrong with the rest of it. After
+// one of these words, SOURCE is the name of a table.
+const mayHold = [
+  /\b(create|replace|attach)\b[^]*\bdictionary\b/i,
+  new RegExp(
+    String.raw`(?<!\b(?:into|table|view|exists)\s+)\bsource\b${gap}\(`,
+    "i",
+  ),
+  new RegExp(String.raw`\bpassword\b${gap}['$]`, "i"),
+];
 const layouts =
   /^(FLAT|(COMPLEX_KEY_)?((SPARSE_)?HASHED|HASHED_ARRAY|RANGE_HASHED)|IP_TRIE)$/;
 const otherLayouts =
-  /^((COMPLEX_KEY_)?(SSD_)?CACHE|(COMPLEX_KEY_)?DIRECT|REGEXP_TREE|POLYGON\w*)$/;
+  /^((COMPLEX_KEY_)?(SSD_)?CACHE|(COMPLEX_KEY_)?DIRECT|REGEXP_TREE|POLYGON(_SIMPLE|_INDEX_(EACH|CELL))?)$/;
 
 const statement = "CREATE DICTIONARY";
 const plainName = /^[a-z_]\w*$/i;
@@ -322,7 +329,7 @@ export const hidesSource = (tokens: readonly Token[]) =>
         word(i + 1) === "DICTIONARY") ||
       (word(i) === "SOURCE" &&
         tokens[i + 1]?.text === "(" &&
-        (Object.hasOwn(sources, kind) || otherSources.has(kind)) &&
+        !!kind &&
         tokens[i + 3]?.text === "(")
     );
   });
@@ -333,7 +340,6 @@ export const hidesSource = (tokens: readonly Token[]) =>
  * can match other statements too.
  */
 export const syntaxMessage = (sql: string, message: string) =>
-  /\b(create|replace|attach)\b[^]*\bdictionary\b/i.test(sql) ||
-  anySource.test(sql)
+  mayHold.some((pattern) => pattern.test(sql))
     ? "Syntax error. Clickbox does not show the statement, because the definition of a dictionary can hold a password."
     : message;

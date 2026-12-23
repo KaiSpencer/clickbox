@@ -58,7 +58,7 @@ const project = Effect.fnUntraced(function* (add = ADD) {
   const sent = Effect.gen(function* () {
     yield* p.command("SYSTEM FLUSH LOGS query_log");
     const rows = yield* p.rows(
-      "SELECT toUInt32(count()) AS n FROM system.query_log WHERE type != 'QueryStart' AND current_database = currentDatabase() AND match(query, '^ALTER TABLE t (MATERIALIZE|CLEAR) PROJECTION')",
+      "SELECT toUInt32(uniqExact(query_id)) AS n FROM system.query_log WHERE current_database = currentDatabase() AND match(query, '^ALTER TABLE t (MATERIALIZE|CLEAR) PROJECTION')",
     );
     return (rows as { n: number }[])[0]!.n;
   });
@@ -78,8 +78,7 @@ const project = Effect.fnUntraced(function* (add = ADD) {
         run(["migrate", "resolve", attempt], failure),
       ),
     sent,
-    // The server logs a statement when it returns, which can be after its
-    // mutation is done.
+    // The server can log a statement after its mutation is done.
     sentOnce: Effect.gen(function* () {
       let n = yield* sent;
       for (let i = 0; !n && i < 100; i++) {

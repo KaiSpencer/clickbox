@@ -1019,8 +1019,9 @@ const usesTable = Effect.fnUntraced(function* (
 });
 const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
 // Everything that can call dictGet() or a function like it, read a dictionary as a
-// table, or be a table of the Dictionary engine. An empty definition is hidden.
-const dictionaryCalls = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND engine!='Dictionary' AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND (create_table_query='' OR match(create_table_query,'(?i)dict(get|has|isin|ionary)')) ORDER BY db,name`;
+// table, or be a table or dictionary of the Dictionary engine. An empty definition
+// is hidden.
+const dictionaryCalls = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND (create_table_query='' OR match(create_table_query,'(?i)dict(get|has|isin|ionary)')) ORDER BY db,name`;
 const dictionaryCall = Schema.is(
   Schema.Struct({
     name: Schema.String.check(Schema.isPattern(/^dict(ionary$|get|has|isin)/i)),
@@ -1047,6 +1048,41 @@ function callsDictionary(
   }
   return either(uses);
 }
+// The query of another dictionary is text in its definition.
+const queriesDictionary = Effect.fnUntraced(function* (
+  source: {
+    name: string;
+    elements: { children: readonly { first: string; second: unknown }[] };
+  },
+  home: string,
+  target: string,
+) {
+  const { name, elements } = source;
+  if (name.toLowerCase() !== "clickhouse") return false;
+  const uses: Use[] = [];
+  for (const { first, second } of elements.children) {
+    const key = first.toLowerCase();
+    if (!/^(query|invalidate_query|where)$/.test(key)) continue;
+    const sql = text(second);
+    const query = yield* Effect.option(
+      parseExact(
+        key === "where"
+          ? `SELECT 1 WHERE (${sql})`
+          : (sql ?? "").replaceAll("{condition}", "(1 = 1)"),
+      ),
+    );
+    uses.push(
+      query._tag === "None"
+        ? "unclear"
+        : callsDictionary(query.value, home, target),
+    );
+  }
+  const use = either(uses);
+  // It can ask another server, which can have a dictionary with this name.
+  return use && elements.children.some((e) => /^host$/i.test(e.first))
+    ? "unclear"
+    : use;
+});
 // ClickHouse itself refuses to drop a dictionary only if the default of a column
 // uses it. A view that uses it makes every later insert fail.
 const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
@@ -1059,10 +1095,17 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
     for (const row of rows) {
       const ast = yield* Effect.option(parseExact(row.sql));
       for (const [target, path] of dropped) {
+        if (row.db === row.local && row.name === target) continue;
         const use =
           ast._tag === "None"
             ? "unclear"
-            : callsDictionary(ast.value, row.local, target);
+            : dictionary(ast.value)
+              ? yield* queriesDictionary(
+                  ast.value.dictionary.source,
+                  row.local,
+                  target,
+                )
+              : callsDictionary(ast.value, row.local, target);
         if (use)
           return yield* fault(
             path,

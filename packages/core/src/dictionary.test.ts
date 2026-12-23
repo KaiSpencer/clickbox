@@ -155,6 +155,16 @@ it.effect.each<readonly [string, string, RegExp]>([
     /LAYOUT\(CACHE\(…\)\) is not supported/,
   ],
   [
+    "an unknown layout",
+    source("MYSQL(NAME my)", `LAYOUT(POLYGON_${secret}())`),
+    /^This LAYOUT is not supported/,
+  ],
+  [
+    "the wrong keyword and an unknown source",
+    source(`OTHER(${password})`).replace("DICTIONARY", "DICTIONRY"),
+    /contains the definition of a dictionary/,
+  ],
+  [
     "OR REPLACE",
     inline.replace("CREATE", "CREATE OR REPLACE"),
     /^CREATE OR REPLACE DICTIONARY is not supported yet/,
@@ -224,6 +234,22 @@ it.effect.each<readonly [string, string]>([
   ["quoted keywords", inline.replace("DICTIONARY", '"DICTIONARY"')],
   ["the wrong keyword", inline.replace("DICTIONARY", "DICTIONRY")],
   ["an unclosed string", inline.replace("'t'", "'t")],
+  [
+    "comments and the wrong keyword",
+    source(`MYSQL /* x */ (${password})`)
+      .replace("DICTIONARY", "DICTIONRY")
+      .replace("SOURCE", "SOURCE -- x\n"),
+  ],
+  [
+    "an unknown source and the wrong keyword",
+    source(`OTHER(${password})`).replace("DICTIONARY", "DICTIONRY"),
+  ],
+  [
+    "two wrong keywords",
+    source(`MYSQL(PASSWORD /**/ '${secret}')`)
+      .replace("DICTIONARY", "DICTIONRY")
+      .replace("SOURCE", "SORCE"),
+  ],
   ["a query before it", `SELECT 1\n${inline}`],
 ])("keeps %s out of a syntax error", ([, sql]) =>
   Effect.gen(function* () {
