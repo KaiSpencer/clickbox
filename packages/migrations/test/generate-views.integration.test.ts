@@ -112,7 +112,7 @@ const cases: Record<string, Case> = {
     before: [t(), u, join_],
     after: [longer, u, join_],
     sql: ["DROP VIEW v", "ALTER TABLE t ADD COLUMN n UInt8", join_],
-    risks: /v: the view is missing until this migration creates it again/,
+    risks: /v: the view is missing until it is created again/,
   },
   "a dropped column": {
     before: [t(), star, a],
@@ -245,6 +245,16 @@ it.live.each<readonly [string, string[], string[], Options, RegExp]>([
     [t("id UInt32, b String"), v],
     { destructive: true },
     /1\.sql: View v: Schema replay failed/,
+  ],
+  [
+    "an outdated view, without naming another one",
+    [t()],
+    [
+      t() + ";\nCREATE VIEW v (id UInt8) AS SELECT id FROM t",
+      "CREATE VIEW unrelated AS SELECT 1 AS n",
+    ],
+    {},
+    /\.sql(#\d+)?: View v has id as UInt8/,
   ],
   [
     "a view of a table function",

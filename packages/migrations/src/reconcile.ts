@@ -21,27 +21,37 @@ import {
   type Snapshot,
 } from "./schema.ts";
 import {
+  declaredViews,
   keepSettings,
   readSettings,
   replacedBy,
   replacedIn,
   viewParts,
 } from "./definition.ts";
+import { serverException } from "./attempt.ts";
 import { isView } from "./catalog.ts";
+import { changedViews } from "./changes.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
-import { load, projectId, createMigration } from "./source.ts";
+import {
+  load,
+  projectId,
+  createMigration,
+  type MigrationSteps,
+} from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
 import {
+  asPlanned,
   atomicOnly,
   liveDependencies,
   deploymentIdentity,
   rewriteState,
+  tableUuid,
 } from "./deploy.ts";
 import {
   verifiedChanges,
@@ -114,6 +124,80 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
     });
   }
   return { base, resets };
+});
+
+// Send statements that no journal records. Look at the target right before each
+// one, and never send one twice.
+const send = Effect.fn("Schema.send")(function* (
+  action: string,
+  statements: readonly (
+    | MigrationSteps[number]
+    | {
+        readonly target: string;
+        readonly sql: string;
+        readonly kind?: undefined;
+      }
+  )[],
+  // The UUIDs that were approved. A table that a view replaces has none.
+  approved: Map<string, string>,
+  actual: Snapshot,
+) {
+  const db = yield* Database;
+  for (const [i, step] of statements.entries()) {
+    const { target, kind } = step;
+    const sql = step.sql.trim();
+    const command = action.replace("-", " ");
+    const stopped = (reason: string) =>
+      fault(
+        target,
+        reason +
+          (i
+            ? ` Of ${statements.length} statements, the first ${i} ran.`
+            : "") +
+          (i + 1 < statements.length ? " No later statement was sent." : ""),
+      );
+    const uuid = approved.get(target);
+    const engine = actual.find((t) => t.name === target)?.engine;
+    yield* Effect.gen(function* () {
+      if (step.kind === "ordinaryView")
+        return yield* asPlanned(step, undefined);
+      if (step.kind === "dropView")
+        return yield* asPlanned(
+          step,
+          uuid,
+          engine === "View" ? "View" : "MaterializedView",
+        );
+      if (uuid === undefined || kind === "create" || kind === "view") return;
+      if ((yield* tableUuid(target)) !== uuid)
+        return yield* fault(target, "It was replaced after the preview.");
+    }).pipe(
+      Effect.mapError((error) =>
+        stopped(
+          (error._tag === "InvalidMigration"
+            ? error.reason
+            : "Cannot check what has this name. " + error.message) +
+            ` This statement was not sent: ${sql} Preview ${command} again.`,
+        ),
+      ),
+    );
+    const id = crypto.randomUUID();
+    yield* db
+      .command(sql, id)
+      .pipe(
+        Effect.mapError((error) =>
+          stopped(
+            serverException(error)
+              ? `ClickHouse answered with an error (${error.reason}): ${sql} Part of the statement can have run. See what the target has with schema diff before you preview ${command} again.`
+              : `The response was lost, so this statement may have run, or may still run later: ${sql} Clickbox does not send it again. Do not run it or ${command} until you know that it has ended. Its query ID is ${id}. Look for it in system.processes, and then in system.query_log on the server that ran it. If neither has it, the request may still arrive.${kind === "dropView" ? " It would then drop whatever view has this name." : ""} Then see what the target has with schema diff.`,
+          ),
+        ),
+      );
+    if (kind === "dropView" || kind === "dropTable") approved.delete(target);
+    if (kind === "renameTable" && uuid !== undefined) {
+      approved.delete(target);
+      approved.set(step.to, uuid);
+    }
+  }
 });
 
 export const reconcile = Effect.fn("Schema.reconcile")(function* (
@@ -246,18 +330,11 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   }
   if (!push)
     for (const { name } of differences(expected, actual)) {
-      const defined = expected.find((t) => t.name === name);
-      const wanted = defined?.engine;
+      const wanted = expected.find((t) => t.name === name)?.engine;
       const live = actual.find((t) => t.name === name)?.engine;
-      if (wanted !== "View" && live !== "View") continue;
-      if (wanted === "View" && (!live || live === "View"))
-        return yield* fault(
-          name,
-          "Clickbox cannot accept or restore ordinary views yet. " +
-            (live ? "Run DROP VIEW yourself and then this" : "Run this") +
-            " to get back the view from your migrations. Then write any change you want to keep in a new migration.\n" +
-            defined?.sql,
-        );
+      if (wanted === live || (wanted !== "View" && live !== "View")) continue;
+      // Nothing deletes it: restore creates the view again.
+      if (wanted === "View" && !live) continue;
       return yield* fault(
         name,
         `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`,
@@ -290,7 +367,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         );
   // A replaced view is dropped before any edits. Verify from the state
   // immediately after that drop, without executing the old query locally.
-  const replaced = new Set(
+  const rebuilt = new Set(
     current
       .filter(
         (t) =>
@@ -307,7 +384,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   // Dropping a view with its own inner table would also drop its data.
   // The parser can be older than the server, so the clauses must agree too.
   for (const view of current) {
-    if (!replaced.has(view.name)) continue;
+    if (!rebuilt.has(view.name)) continue;
     const parsed = yield* Effect.option(parseSql(view.sql));
     if (
       !(yield* viewParts(view.sql)) ||
@@ -318,6 +395,13 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         "Refusing to replace a materialized view without an explicit TO table.",
       );
   }
+  // CREATE OR REPLACE VIEW could delete a table that takes the name, now or when
+  // a lost request arrives late. DROP VIEW cannot delete a table, and CREATE VIEW
+  // replaces nothing.
+  const recreated = accept
+    ? new Set<string>()
+    : yield* changedViews(normalized, desired);
+  const replaced = new Set([...rebuilt, ...recreated]);
   const live = yield* creationOrder(
     (accept ? current : normalized).filter((t) => !replaced.has(t.name)),
     ordered,
@@ -348,32 +432,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         ...options,
         preview: true,
         // The base has no such view, so nothing can change it.
-        ...(replaced.size && { views: "replace" as const }),
+        ...(rebuilt.size && { views: "replace" as const }),
+        recreatedViews: recreated,
+        // A live or recorded view can be older than a column of its table.
+        declaredViews: push
+          ? yield* declaredViews(source)
+          : new Set(desired.map((t) => t.name)),
       },
       replay.at,
       replaced,
     ),
   );
-  const undo = accept
-    ? "."
-    : ": " +
-      verified.changes
-        .flatMap(({ kind, sql }) => (/view/i.test(kind) ? [] : [sql.trim()]))
-        .join(" ");
-  // These statements would run without a journal and without a check right
-  // before each one.
-  for (const { kind, target } of verified.changes)
-    if (
-      kind === "ordinaryView" ||
-      (kind === "dropView" &&
-        current.find((t) => t.name === target)?.engine === "View")
-    )
-      return yield* fault(
-        target,
-        push
-          ? "schema push cannot change ordinary views yet. Use migrate generate and migrate apply."
-          : `This change needs the view ${target} to be dropped or replaced, which schema accept and schema restore cannot do yet. Undo the change to the table by hand${undo} To keep the change, undo it first, and then make it with migrate generate and migrate apply.`,
-      );
   // Such a setting may decide what a TTL deletes, so neither order is safe.
   const expires = new Set<string>();
   if (resets.length)
@@ -454,6 +523,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       reset.target + ": resetting a table setting restores the server default.",
     );
   const identity = yield* deploymentIdentity(id, actual, refreshed);
+  const identities = identity.objects.filter(
+    Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String })),
+  );
   const token = hash([
     action,
     identity,
@@ -501,13 +573,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       (table) => !still.has(table),
     );
     const ids = tableIds(
-      identity.objects
-        .filter(
-          Schema.is(
-            Schema.Struct({ name: Schema.String, uuid: Schema.String }),
-          ),
-        )
-        .filter((row) => released.includes(row.name)),
+      identities.filter((row) => released.includes(row.name)),
     );
     yield* journal.prepare;
     yield* journal.append({
@@ -527,7 +593,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       confirmation: null,
     };
   }
-  for (const sql of result.sql) yield* db.command(sql);
+  yield* send(
+    action,
+    [
+      ...resets,
+      ...(verified.sql.length
+        ? yield* Effect.scoped(parseChanges(verified.sql))
+        : []),
+    ],
+    new Map(identities.map((row) => [row.name, row.uuid])),
+    actual,
+  );
   const managed = new Set([...current, ...desired].map((t) => t.name));
   if (
     differences(desired, yield* inspectAgainst(desired, source, managed)).length

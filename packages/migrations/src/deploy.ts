@@ -189,7 +189,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
         (!drops && step.replace
           ? ", and CREATE OR REPLACE VIEW would delete it."
           : ".") +
-        " Review migrate plan again.",
+        " Review the change again.",
     );
 });
 export const createdIdentity = Effect.fn("Migration.createdIdentity")(
