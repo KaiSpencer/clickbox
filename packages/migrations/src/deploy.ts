@@ -148,10 +148,11 @@ export const nothingCreated = (
         Effect.orElseSucceed(() => false),
       );
 // CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
-// rows, and IF NOT EXISTS keeps it. Call this right before the statement, with
-// the UUID of the view that it may replace, or none if nothing may have the name.
-export const creatable = Effect.fn("Migration.creatable")(function* (
-  step: Extract<MigrationSteps[number], { kind: "ordinaryView" }>,
+// rows, IF NOT EXISTS keeps it, and DROP VIEW also deletes a materialized view
+// with its rows. Call this right before the statement, with the UUID of the view
+// that it may replace or drop, or none if nothing may have the name.
+export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
+  step: Extract<MigrationSteps[number], { kind: "ordinaryView" | "dropView" }>,
   expected: string | undefined,
 ) {
   const db = yield* Database;
@@ -170,17 +171,22 @@ export const creatable = Effect.fn("Migration.creatable")(function* (
       { target },
     ),
   );
+  const drops = step.kind === "dropView";
+  const none = !drops && expected === undefined;
   if (
-    expected === undefined
+    none
       ? found.length || (yield* tableExists(target))
-      : found[0]?.engine !== "View" || found[0].uuid !== expected
+      : found[0]?.engine !== "View" ||
+        (expected !== undefined && found[0].uuid !== expected)
   )
     return yield* fault(
       step.path,
-      (expected === undefined
+      (none
         ? target + " exists, but no migration created it"
         : target + " is not the view that was planned") +
-        (step.replace ? ", and CREATE OR REPLACE VIEW would delete it." : ".") +
+        (!drops && step.replace
+          ? ", and CREATE OR REPLACE VIEW would delete it."
+          : ".") +
         " Review migrate plan again.",
     );
 });

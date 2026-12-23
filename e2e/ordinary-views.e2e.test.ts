@@ -394,6 +394,68 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  // Runs the changes after apply recorded that the drop started, and before it
+  // sends the drop.
+  const dropRace = Effect.fnUntraced(function* (
+    url: string,
+    apply: (url: string, failure: RegExp) => Effect.Effect<any, unknown>,
+    changes: Effect.Effect<unknown, unknown>,
+  ) {
+    const arrived = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const slow = yield* proxy(url, {
+      rules: [
+        {
+          match: /"phase":"started"/,
+          once: true,
+          fault: {
+            holdRequest: () => {
+              arrived.resolve();
+              return gate.promise;
+            },
+          },
+        },
+      ],
+    });
+    yield* Effect.all(
+      [
+        apply(
+          slow.url,
+          /v is not the view that was planned.* This statement was not sent/,
+        ),
+        Effect.gen(function* () {
+          yield* Effect.promise(() => arrived.promise);
+          yield* changes;
+          gate.resolve();
+        }),
+      ],
+      { concurrency: 2 },
+    );
+    expect(slow.sent(/^DROP VIEW/)).toHaveLength(0);
+  });
+  const stored = (name: string) =>
+    `CREATE MATERIALIZED VIEW ${name} ENGINE=MergeTree ORDER BY x POPULATE AS SELECT 42 AS x`;
+
+  it.effect("drops only the view that was planned", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", create);
+      yield* p.apply();
+      const path =
+        (yield* p.addMigration("drop", "DROP VIEW v")) + "/migration.sql";
+      yield* dropRace(
+        p.url,
+        p.apply,
+        Effect.gen(function* () {
+          yield* p.command("DROP VIEW v");
+          yield* p.command(stored("v"));
+        }),
+      );
+      expect(yield* p.rows("SELECT x FROM v")).toEqual([{ x: 42 }]);
+      expect(yield* p.phases(path)).toEqual(["failed", "started"]);
+    }),
+  );
+
   // An account that cannot see v in system.tables.
   const blind = Effect.fnUntraced(function* (
     p: Effect.Success<typeof project>,
@@ -753,6 +815,24 @@ serverTests("ordinary views", (it) => {
         const { confirmation } = yield* run(["migrate", "plan"]);
         yield* run(["migrate", "apply", "--confirm", confirmation]);
         expect(yield* p.rows(`SELECT x FROM ${name}.v`)).toEqual([{ x: 2 }]);
+        // Every object has the same zero UUID here, so the engine decides.
+        yield* p.addMigration("drop", "DROP VIEW v");
+        const { confirmation: drop } = yield* run(["migrate", "plan"]);
+        yield* dropRace(
+          target.href,
+          (url, failure) =>
+            clickboxJson(
+              ["migrate", "apply", "--confirm", drop, p.migrations],
+              url,
+              failure,
+              p.cwd,
+            ),
+          Effect.gen(function* () {
+            yield* p.command(`DROP VIEW ${name}.v`);
+            yield* p.command(stored(name + ".v"));
+          }),
+        );
+        expect(yield* p.rows(`SELECT x FROM ${name}.v`)).toEqual([{ x: 42 }]);
       }),
     );
 

@@ -22,7 +22,7 @@ import {
   awaitRewrite,
   preflight,
   provenAbsent,
-  creatable,
+  asPlanned,
   nothingCreated,
   tableIdentity,
   tableUuid,
@@ -72,6 +72,8 @@ type Live = {
   replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
+  // Statements on ordinary views.
+  ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
   attempts: Set<string>;
   // A backfill can start between two statements.
@@ -240,8 +242,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
       ),
     );
   }
-  if (live && step.kind === "ordinaryView")
-    yield* creatable(step, old).pipe(
+  const drops =
+    step.kind === "dropView" && !nothing && live?.ordinary.has(step.path);
+  if (
+    live &&
+    (step.kind === "ordinaryView" || (step.kind === "dropView" && drops))
+  )
+    yield* asPlanned(step, drops ? approved : old).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           const recorded = yield* Effect.isSuccess(record("failed"));
@@ -490,6 +497,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
+    ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
       checkUnfinished(root, id, [step], missingJobs).pipe(
