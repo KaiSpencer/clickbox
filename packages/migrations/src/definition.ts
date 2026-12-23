@@ -427,15 +427,18 @@ export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
   const values: (readonly [number, number])[] = [];
   for (const [start, token] of tokens.entries()) {
     if (upper(token) !== "SETTINGS") continue;
-    // SETTINGS a = 1, b = 2
-    for (let i = start + 1; tokens[i + 1]?.text === "="; i += 4) {
-      const value = tokens[i + 2];
+    // SETTINGS a = 1, b = -1
+    for (let i = start + 1; tokens[i + 1]?.text === "=";) {
+      const signed = /^[-+]$/.test(tokens[i + 2]?.text ?? "");
+      const value = tokens[signed ? i + 3 : i + 2];
       if (
         value &&
         /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text)
       )
-        values.push([value.begin, value.end]);
-      if (tokens[i + 3]?.text !== ",") break;
+        values.push([tokens[i + 2]!.begin, value.end]);
+      i += signed ? 4 : 3;
+      if (tokens[i]?.text !== ",") break;
+      i++;
     }
   }
   return values.reduceRight((query, at) => splice(query, at, "1"), select);

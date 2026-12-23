@@ -1477,6 +1477,37 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  it.effect("does not judge a view by rows that the run changes", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "base",
+        "CREATE TABLE t (k UInt32) ENGINE=MergeTree ORDER BY k",
+      );
+      yield* p.apply();
+      yield* p.command("INSERT INTO t VALUES (123)");
+      yield* p.addMigration(
+        "views",
+        [
+          "INSERT INTO t (k) VALUES (0)",
+          "CREATE VIEW a (x UInt32) AS SELECT CAST(k, if((SELECT min(k) FROM t) > 0, 'UInt64', 'UInt32')) AS x FROM t",
+        ].join(";\n"),
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toMatch(undecided);
+      yield* p.exec(["migrate", "apply"]);
+      // Another migration does not affect the view.
+      yield* p.addMigration(
+        "next",
+        "CREATE TABLE u (k UInt32) ENGINE=MergeTree ORDER BY k",
+      );
+      const next = yield* p.exec(["migrate", "plan"]);
+      expect(next.statements.at(-1).warning ?? "").not.toMatch(/target/i);
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+    }),
+  );
+
   it.effect.skipIf(!createUsers)("checks the types that a view declares", () =>
     Effect.gen(function* () {
       const p = yield* project;

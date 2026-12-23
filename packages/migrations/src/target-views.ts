@@ -69,6 +69,8 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
 const returns = Effect.fn("Schema.returns")(function* (
   view: View,
   later: Names,
+  // A pending statement creates the view or changes what it reads.
+  affected: boolean,
 ) {
   const db = yield* Database;
   const parts = yield* ordinaryParts(view.sql);
@@ -83,8 +85,12 @@ const returns = Effect.fn("Schema.returns")(function* (
     if (!source || (source.hides && reads.star)) return undefined;
     found.push([name, source]);
   }
-  // Its value can decide a type, and the stand-ins do not have the real rows.
-  if (found.length && hasScalarSubquery(yield* parseSql(parts.select)))
+  // Its value can decide a type. The stand-ins do not have the real rows, and
+  // the pending statements can write others.
+  if (
+    (affected || found.length) &&
+    hasScalarSubquery(yield* parseSql(parts.select))
+  )
     return undefined;
   const standIns = found.map(([name, { columns }]) => {
     // materialize() because a function can return another type for a constant.
@@ -192,7 +198,7 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
       const local = state.find((t) => t.name === name)?.columns ?? [];
       const types = (yield* ordinaryParts(sql))?.columns.length
         ? new Map(local)
-        : new Map(yield* returns({ name, sql }, later));
+        : new Map(yield* returns({ name, sql }, later, true));
       const columns = local.flatMap(([column]) => {
         const type = types.get(column);
         return type === undefined ? [] : [[column, type] as const];
@@ -212,7 +218,7 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
     const view = proposed.find((t) => t.name === name);
     if (!view) continue;
     const columns = frozen.get(name);
-    const now = yield* returns(view, later);
+    const now = yield* returns(view, later, paths.has(path));
     const outdated = columns && now && (yield* problem(columns, now));
     if (outdated && paths.has(path))
       return yield* fault(
