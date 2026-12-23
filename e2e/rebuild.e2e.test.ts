@@ -755,7 +755,7 @@ serverTests("Rebuild", (it) => {
       const p = yield* created();
       yield* p.command("SYSTEM STOP MERGES events");
       yield* p.command("ALTER TABLE events UPDATE v = 'x' WHERE id = 1");
-      yield* p.rebuild("run", paused, /mutation is still running/);
+      yield* p.rebuild("run", paused, /mutation of events is still running/);
       yield* p.command("SYSTEM START MERGES events");
       yield* p.command(
         "ALTER TABLE events UPDATE v = 'y' WHERE id = 1 SETTINGS mutations_sync = 1",
