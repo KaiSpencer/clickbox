@@ -943,21 +943,14 @@ const validate = Effect.fn("Migration.validate")(function* (
         const { name } = adds ? command.index_decl : command.index;
         const clause = indexClause(name);
         if (!table) return true;
-        if (table.uses.some((use) => use.clause === clause) === adds)
-          return (
-            (adds ? command.if_not_exists : command.if_exists) ||
-            (adds
-              ? "Index " +
-                step.target +
-                "." +
-                name +
-                " already exists at this point."
-              : "No index " +
-                step.target +
-                "." +
-                name +
-                " exists at this point.")
-          );
+        if (table.uses.some((use) => use.clause === clause) === adds) {
+          if (!(adds ? command.if_not_exists : command.if_exists))
+            return adds
+              ? `Index ${step.target}.${name} already exists at this point.`
+              : `No index ${step.target}.${name} exists at this point.`;
+          noop.add(step);
+          return true;
+        }
         table.uses = adds
           ? [
               ...table.uses,

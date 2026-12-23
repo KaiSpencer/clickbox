@@ -159,6 +159,8 @@ If the connection drops during the swap, see [recovery](recovery.md#recover-from
 
 `ALTER TABLE … ADD INDEX`, with `IF NOT EXISTS`, `FIRST` or `AFTER`, and `ALTER TABLE … DROP INDEX`, with `IF EXISTS`, are supported. `migrate generate` replaces an index whose definition changed: it drops the old one and adds the new one. If you rename a column, its indexes follow by themselves.
 
+With `IF EXISTS` or `IF NOT EXISTS`, a statement can have nothing to change. `migrate plan` says so, and Clickbox records the statement without sending it to the server.
+
 A new index covers only rows that are inserted or merged later. To index the rows that are already stored, run `ALTER TABLE … MATERIALIZE INDEX` yourself. It reads the whole table, so Clickbox does not accept it in a migration. Dropping an index loses no rows and needs no approval, but queries that relied on it may be slower.
 
 ### Projections
