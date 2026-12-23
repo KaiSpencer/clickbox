@@ -594,6 +594,8 @@ export default [
           url,
         );
         expect(unkeyed.status, unkeyed.stdout + unkeyed.stderr).toBe(0);
+        // The SQL of the trial that failed is not part of the output.
+        expect(unkeyed.stdout + unkeyed.stderr).not.toContain("throwIf");
         const { suggestion } = JSON.parse(unkeyed.stdout);
         expect(suggestion).toMatchObject({
           result: "index",
