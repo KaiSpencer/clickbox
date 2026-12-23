@@ -1,6 +1,6 @@
 # Production query costs
 
-`clickbox insights` shows which of your `.sql` files cost the most on a running server. It reads the server's query log, matches the queries to your files and ranks them. The command needs `clickbox-cli` 0.9.0 or later.
+`clickbox insights` shows which of your `.sql` files cost the most on a running server. It reads the server's query log, matches the queries to your files, ranks them and compares them with the period before. The command needs `clickbox-cli` 0.9.0 or later.
 
 ```sh
 CLICKBOX_URL=https://insights:password@db.example.com:8443/app npx clickbox insights
@@ -9,10 +9,10 @@ CLICKBOX_URL=https://insights:password@db.example.com:8443/app npx clickbox insi
 ```text
 db.example.com:8443, database app, last 7d, by total time
 
-File                          Runs  Failed    Total     p95   Rows      Read  Peak memory
-queries/daily_report.sql       168       2  14m 21s   9.8 s  41.2B  612.4 GiB      3.1 GiB
-queries/events.sql          91,204       0   9m 7s    14 ms   747M   21.9 GiB     18.4 MiB
-queries/search.sql           2,310      11   3m 2s   240 ms   5.1B   96.7 GiB      212 MiB
+File                        Runs  Failed    Total       p95   Rows       Read  Peak memory      Time per run vs previous 7d
+queries/daily_report.sql     168       2  14m 21s  ≤ 9.8 s  41.2B  612.4 GiB      3.1 GiB  +38% (new version 3 days ago)
+queries/events.sql        91,204       0    9m 7s    14 ms   747M   21.9 GiB     18.4 MiB                           same
+queries/search.sql         2,310      11     3m 2s   240 ms   5.1B   96.7 GiB      212 MiB                           -21%
 
 Untagged: 1,872 queries, 23% of the query time in this database.
 No runs logged for 4 files of this project.
@@ -40,23 +40,48 @@ It needs no access to your tables. `CLICKBOX_URL` must name the database that yo
 > [!WARNING]
 > Do not grant `SELECT` on the whole of `system.query_log` without need. The log keeps the text of every query on the server, including parameter values such as customer names.
 
+## Look at one file
+
+Every edit to a file makes a new version of its query. Name the file to see what each version cost:
+
+```sh
+npx clickbox insights queries/daily_report.sql
+```
+
+```text
+db.example.com:8443, database app, last 7d
+
+queries/daily_report.sql
+Version                               First seen  Runs  Failed    Total    p95   Rows       Read  Peak memory
+5f0c1d9a7be24e13 (current)  2026-12-19 09:12 UTC    72       2   7m 54s  9.8 s  17.7B  262.5 GiB      3.1 GiB
+c84b2e6f0a9d7715            2026-12-08 18:00 UTC    96       0   6m 27s    6 s  23.5B  349.9 GiB      2.2 GiB
+Failed: 0 before running, 2 while running.
+Time per run vs previous 7d: +38% (new version 3 days ago)
+
+Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own log, so queries that ran on others are not included.
+```
+
+**First seen** is the version's first run in the days that the command read, which can be later than its first run ever. A file's old name works too, and so does the name of a deleted file. If several files had an old name, you see all of them. The name of a file that exists always means that file, not one that had the name before.
+
 ## Options
 
 | Option | Effect |
 | --- | --- |
 | `--since <period>` | How far back to look, in hours or days, such as `12h` or `30d`. The default is `7d` and the maximum is `366d`. |
 | `--by <cost>` | Rank by `time` (total time, the default), `rows` (total rows read), `bytes` (total bytes read) or `memory` (highest peak of one run) |
-| `--limit <n>` | List this many queries. The default is 20. |
+| `--limit <n>` | List this many queries. The default is 20. Has no effect when you name a file. |
 | `-p`, `--project` | Use a specific `tsconfig.json` or the one in a directory |
 | `--json` | Print one [JSON document](cli.md#insights) to stdout |
 
 ## Read the result
 
-- **Total** is the time ClickHouse spent on all runs together, and **p95** is the time that 95% of runs stayed under. Neither includes the network or your application.
+- Each line adds up all versions of a file that ran in the period.
+- **Total** is the time ClickHouse spent on all runs together, and **p95** is the time that 95% of runs stayed under. Neither includes the network or your application. ClickHouse estimates p95, so it is approximate. With `≤`, several versions ran and this is the highest p95 among them, rounded up. The p95 of all runs together is not higher, apart from that estimate.
 - **Failed** counts runs that ended in an error, including those that ClickHouse refused to start. They are part of **Runs** and the totals.
-- **`unknown version`** is a query from a file that is not in your working tree. Every edit to a file makes a new version, so this is often the deployed one. Check out the deployed commit to see its name.
+- **`(deleted)`** marks a file that is only in your Git history.
+- **`(not in your checkout's history)`** marks a query whose text Clickbox did not find, and shows its version instead of a file name. Pull, or check out the branch that you deploy from. The query can also belong to another project that uses the same database, or to a version that was never committed.
 - **Untagged** covers everything else in the same database: other applications, dashboards, migrations, queries without a SQL import, and SQL imports built before 0.8.0.
-- Files with the same text share one line.
+- Files with the same text share one line. So do files that had the same text in the past, for the runs of that version. The command names all of them, because the log does not show which one ran.
 
 The totals can be lower than what your application really did. The command says so when it can tell:
 
@@ -66,12 +91,41 @@ The totals can be lower than what your application really did. The command says 
 
 New queries reach the log within a few seconds.
 
+## Changes over time
+
+The last column compares the cost of one run with the period of the same length before. It follows `--by`: time, rows or bytes per run, or the highest peak memory. More traffic alone does not change the first three. Changes under 10% show as `same`.
+
+There is no comparison:
+
+- For a file with fewer than 20 runs in either period. The column says `too few runs`.
+- For a file whose cost went up from zero, such as one that read no rows before. The column says `was 0`.
+- When the log does not go back to the start of the previous period. The command looks at the oldest entry in the log, not at how long the server is set to keep entries.
+- When reading both periods needs more time, memory or rows than allowed. The command then reads only the current period.
+
+When the whole comparison is missing, a note gives the reason, and the other numbers are still shown.
+
+**New version** shows when a changed file first ran in production. It appears only when the log shows that another version ran before, and your Git history shows that this version is the newer one. A rollback to an earlier version is not new. There is no date when the Git history is incomplete, such as in a shallow clone, when the log can miss earlier runs, or when the command read only the current period. There is also none when the history has a version both before and after the other, for example after a revert.
+
+With several servers, all of this is about the one that answered. If its log is shorter than the others', you get no comparison from it, even if another server could give one. If your load balancer picks a different server next time, the numbers change too.
+
+## How old versions are found
+
+The command searches the local Git history of the branch that you have checked out, and follows renames. It does not look at other branches, so run it where you deploy from. A merged or squashed branch counts as one change: you see the version that was merged, not the steps before it. A path means one file, even if you deleted it and later wrote a different query there. The command only names files that your project includes, with their versions from before they moved there. It never downloads anything, and it runs no programs from your Git configuration.
+
+Some versions can stay unknown. A note says so whenever the history is incomplete:
+
+- A shallow or partial clone does not have every version. In GitHub Actions, use `fetch-depth: 0` with `actions/checkout`.
+- The search takes at most ten seconds and reads at most 50,000 versions, newest first. This only affects very large repositories.
+- SQL files over 1 MB are skipped.
+
+Without Git, or outside a repository, only the current versions have a name. Everything else works.
+
 ## Load on the server
 
-One `SELECT` reads the log, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+One `SELECT` reads the log, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
 ## Sharing the output
 
-The output has no SQL text, parameter values, account names or passwords. It does name the server's address and host, the database and your files, so check that before you post it publicly.
+The output has no SQL text, parameter values, account names or passwords. It does name the server's address and host, the database and your files. File names can come from your Git history, including deleted files. Check them before you paste the output into a ticket or post it publicly.

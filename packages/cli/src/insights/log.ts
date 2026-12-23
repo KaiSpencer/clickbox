@@ -1,17 +1,26 @@
 import { reader } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 
-/** One imported file version, or everything without a tag when hash is empty. */
-export type Usage = {
-  hash: string;
+/** What the runs of a query cost in the period before. */
+export type Previous = {
   runs: number;
-  failed: number;
   totalMs: number;
-  p95Ms: number;
   readRows: number;
   readBytes: number;
   peakMemory: number;
-  /** Unix seconds. */
+};
+export type Cost = Previous & {
+  /** Runs that ended in an error. */
+  failed: number;
+  /** The part of `failed` that ClickHouse refused to start. */
+  refused: number;
+};
+/** One version of a file, or everything without a tag when hash is empty. */
+export type Usage = Cost & {
+  hash: string;
+  p95Ms: number;
+  previous: Previous;
+  /** Its first run in both periods, in Unix seconds. */
   first: number;
 };
 export type Server = {
@@ -20,6 +29,8 @@ export type Server = {
   version: string;
   /** Unix seconds. */
   now: number;
+  /** The oldest entry of the log, or 0 if it is older than both periods. */
+  logStart: number;
   logQueries: boolean;
   logProbability: number;
   logMinMs: number;
@@ -29,6 +40,10 @@ export type Server = {
 };
 export type Log = {
   server: Server;
+  /** False when reading the previous period too went over a limit. */
+  compared: boolean;
+  /** Reading both periods was given up, and the server may not have stopped. */
+  abandoned: boolean;
   /** Whether these limits or tighter ones applied, ours or the account's. */
   limits: { time: boolean; memory: boolean; threads: boolean };
   usage: Usage[];
@@ -109,10 +124,20 @@ export function fit(constraints: Constraint[]) {
   return settings;
 }
 
+// Zero means no limit, and can be all that an account allows.
+const hasTimeLimit = (settings: Settings) =>
+  Number(settings["max_execution_time"] ?? 0) > 0;
+
 const code = (cause: unknown) =>
   cause instanceof Error && "code" in cause ? String(cause.code) : "";
 const refusesSettings = (cause: unknown) =>
   ["164", "452"].includes(code(cause));
+
+// Limits on time, memory, rows, bytes and the size of the result.
+const overLimit = ["158", "159", "160", "241", "307", "396"];
+
+const timedOut = (cause: unknown) =>
+  cause instanceof Error && cause.message === "Timeout error.";
 
 // Server messages can quote SQL, values and account names. Never print them.
 export function explainFailure(cause: unknown, limited: boolean) {
@@ -132,14 +157,10 @@ export function explainFailure(cause: unknown, limited: boolean) {
     case "194":
     case "516":
       return "ClickHouse refused the credentials in CLICKBOX_URL.";
-    case "158":
-    case "159":
-    case "160":
-    case "241":
-    case "307":
-      return "Reading the query log needed more time, memory or rows than allowed. Try a shorter period, such as --since 1d.";
   }
-  if (cause instanceof Error && cause.message === "Timeout error.")
+  if (overLimit.includes(code(cause)))
+    return "Reading the query log needed more time, memory or rows than allowed. Try a shorter period, such as --since 1d.";
+  if (timedOut(cause))
     return (
       "ClickHouse did not answer in time. Try a shorter period, such as --since 1d." +
       (limited
@@ -153,41 +174,59 @@ export function explainFailure(cause: unknown, limited: boolean) {
     : "Could not connect to ClickHouse.";
 }
 
-// The values of each Usage, in the order that parseUsage reads them.
-const measures = [
-  "extract(query_id, '^clickbox-([0-9a-f]{16})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$') AS hash",
-  "toString(count())",
-  "toString(countIf(type != 'QueryFinish'))",
-  "toString(sum(query_duration_ms))",
-  "toString(toUInt64(quantileTDigest(0.95)(query_duration_ms)))",
-  "toString(sum(read_rows))",
-  "toString(sum(read_bytes))",
-  "toString(max(memory_usage))",
-  "toString(toUnixTimestamp(min(event_time)))",
-].join(",\n    ");
+const isCurrent = (period: number) =>
+  `event_time >= now() - INTERVAL ${period} SECOND`;
+// The values of each Usage, in the order that parseUsage reads them. A setting
+// can make them null instead of 0, and joining them would leave those out.
+const measures = (period: number) => {
+  const now = isCurrent(period);
+  const both = (value: string, combine: string) =>
+    [now, `NOT (${now})`].map((when) => `${combine}If(${value}, ${when})`);
+  const [time, timeBefore] = both("query_duration_ms", "sum");
+  const [rows, rowsBefore] = both("read_rows", "sum");
+  const [bytes, bytesBefore] = both("read_bytes", "sum");
+  const [peak, peakBefore] = both("memory_usage", "max");
+  return [
+    `countIf(${now})`,
+    `countIf(${now} AND type != 'QueryFinish')`,
+    `countIf(${now} AND type = 'ExceptionBeforeStart')`,
+    time,
+    `toUInt64(ceil(ifNotFinite(quantileTDigestIf(0.95)(query_duration_ms, ${now}), 0)))`,
+    rows,
+    bytes,
+    peak,
+    "toUnixTimestamp(min(event_time))",
+    `countIf(NOT (${now}))`,
+    timeBefore,
+    rowsBefore,
+    bytesBefore,
+    peakBefore,
+  ];
+};
+const tag =
+  "extract(query_id, '^clickbox-([0-9a-f]{16})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$')";
 function parseUsage(line: string): Usage {
-  const [hash, ...values] = line.split(" ");
-  const [runs, failed, totalMs, p95Ms, readRows, readBytes, peakMemory, first] =
-    values.map(Number) as [
-      number,
-      number,
-      number,
-      number,
-      number,
-      number,
-      number,
-      number,
-    ];
+  const [hash, ...text] = line.split(" ");
+  const values = text.map(Number);
+  const at = (index: number) => values[index]!;
   return {
     hash: hash!,
-    runs,
-    failed,
-    totalMs,
-    p95Ms,
-    readRows,
-    readBytes,
-    peakMemory,
-    first,
+    runs: at(0),
+    failed: at(1),
+    refused: at(2),
+    totalMs: at(3),
+    p95Ms: at(4),
+    readRows: at(5),
+    readBytes: at(6),
+    peakMemory: at(7),
+    first: at(8),
+    previous: {
+      runs: at(9),
+      totalMs: at(10),
+      readRows: at(11),
+      readBytes: at(12),
+      peakMemory: at(13),
+    },
   };
 }
 
@@ -200,9 +239,16 @@ const isWithin = (name: string, most: number) =>
 // Everything is text, because settings of the account change how JSON shows
 // numbers and tuples. event_date is the partition and sorting key, so older
 // days are not read. It is in the time zone of the server, not of the account.
-const statement = (period: number) => `SELECT
+const statement = (period: number, compare: boolean) => {
+  const window = compare ? 2 * period : period;
+  const day = `toDate(now() - INTERVAL ${window} SECOND, serverTimezone())`;
+  return `SELECT
   hostName() AS name, currentDatabase() AS database, version() AS version,
   toString(toUnixTimestamp(now())) AS now,
+  (SELECT min(event_date) > toDate(0) AND min(event_date) < ${day}
+    ? '1' : '0' FROM system.query_log) AS older,
+  (SELECT toString(toUnixTimestamp(min(event_time)))
+    FROM system.query_log WHERE event_date >= ${day}) AS start,
   ${setting("log_queries")} IN ('1', 'true') ? '1' : '0' AS logQueries,
   ${setting("log_queries_probability")} AS logProbability,
   toString(toFloat64(getSetting('log_queries_min_query_duration_ms'))) AS logMinMs,
@@ -217,21 +263,29 @@ const statement = (period: number) => `SELECT
   ${isWithin("max_execution_time", seconds)} ? '1' : '0' AS timeLimit,
   ${isWithin("max_memory_usage", memory)} ? '1' : '0' AS memoryLimit,
   ${isWithin("max_threads", threads)} ? '1' : '0' AS threadLimit,
-  (SELECT arrayStringConcat(groupArray(line), '\n') FROM (
-  SELECT arrayStringConcat([
-    ${measures}
-  ], ' ') AS line
+  (SELECT arrayStringConcat(groupArray(line), '\\n') FROM (
+  SELECT concat(${tag} AS hash, ' ', arrayStringConcat([
+    ${measures(period)
+      .map((value) => `toString(ifNull(${value}, 0))`)
+      .join(",\n    ")}
+  ], ' ')) AS line
   FROM system.query_log
-  WHERE event_date >= toDate(now() - INTERVAL ${period} SECOND, serverTimezone())
-    AND event_time >= now() - INTERVAL ${period} SECOND
+  WHERE event_date >= ${day}
+    AND event_time >= now() - INTERVAL ${window} SECOND
     AND type != 'QueryStart' AND is_initial_query
     AND current_database = currentDatabase()
   GROUP BY hash
 )) AS lines`;
+};
 
 // A setting can make lines null instead of empty when nothing is logged.
 type Row = Record<
-  keyof Server | "timeLimit" | "memoryLimit" | "threadLimit",
+  | keyof Server
+  | "older"
+  | "start"
+  | "timeLimit"
+  | "memoryLimit"
+  | "threadLimit",
   string
 > & { lines: string | null };
 
@@ -241,20 +295,37 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
   const read = yield* reader;
   let settings: Settings = wanted;
   const query = Effect.gen(function* () {
-    const attempt = Effect.suspend(() => read(statement(period), settings));
+    let compared = true;
+    let abandoned = false;
+    const attempt = Effect.suspend(() =>
+      read(statement(period, compared), settings),
+    );
     const refused = (error: { cause: unknown }) => refusesSettings(error.cause);
+    const tooMuch = (error: { cause: unknown }) =>
+      overLimit.includes(code(error.cause)) || timedOut(error.cause);
     const [row] = (yield* attempt.pipe(
       Effect.catchIf(refused, () =>
         read(describeSettings, {}).pipe(
-          Effect.flatMap((rows) => {
+          Effect.map((rows) => {
             const [{ lines }] = rows as [{ lines: string }];
-            settings = fit(lines.split("\n").map(parseConstraint));
+            return fit(lines.split("\n").map(parseConstraint));
+          }),
+          // The log can still be readable with the account's own settings.
+          Effect.catch(() => Effect.succeed<Settings>({})),
+          Effect.flatMap((accepted) => {
+            settings = accepted;
             return attempt;
           }),
         ),
       ),
       Effect.catchIf(refused, () => {
         settings = {};
+        return attempt;
+      }),
+      // This period alone is worth more than no answer.
+      Effect.catchIf(tooMuch, (error) => {
+        abandoned = timedOut(error.cause) && !hasTimeLimit(settings);
+        compared = false;
         return attempt;
       }),
     )) as [Row];
@@ -264,12 +335,15 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         database: row.database,
         version: row.version,
         now: Number(row.now),
+        logStart: row.older === "1" ? 0 : Number(row.start) || Number(row.now),
         logQueries: row.logQueries === "1",
         logProbability: Number(row.logProbability),
         logMinMs: Number(row.logMinMs),
         logMinType: row.logMinType,
         mayStopEarly: row.mayStopEarly === "1",
       },
+      compared,
+      abandoned,
       limits: {
         time: row.timeLimit === "1",
         memory: row.memoryLimit === "1",
@@ -281,9 +355,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
   return yield* query.pipe(
     Effect.mapError(
       (error) =>
-        new LogError(
-          explainFailure(error.cause, "max_execution_time" in settings),
-        ),
+        new LogError(explainFailure(error.cause, hasTimeLimit(settings))),
     ),
   );
 });
