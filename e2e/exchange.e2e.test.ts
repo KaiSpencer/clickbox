@@ -938,6 +938,7 @@ serverTests("EXCHANGE TABLES", (it) => {
       // None of these can use the tables.
       for (const sql of [
         "VIEW x AS SELECT id FROM source",
+        "MATERIALIZED VIEW x ENGINE=MergeTree ORDER BY id AS SELECT id FROM source",
         "TABLE x (events UInt32) ENGINE=Memory",
         `TABLE x (events UInt32, d Date DEFAULT events, CONSTRAINT k CHECK events IN (SELECT id FROM ${db}.source)) ENGINE=MergeTree ORDER BY events TTL d + INTERVAL 1 DAY DELETE WHERE events IN (1, 2)`,
         "TABLE x AS numbers(3)",

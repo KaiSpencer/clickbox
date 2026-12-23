@@ -618,6 +618,12 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "MaterializedView",
   ],
   [
+    "a materialized view with its own table",
+    "CREATE MATERIALIZED VIEW other.o (id UInt32) ENGINE = MergeTree ORDER BY id AS SELECT id FROM other.x",
+    undefined,
+    "MaterializedView",
+  ],
+  [
     "a materialized view with an unknown destination",
     "CREATE MATERIALIZED VIEW other.o TO {x:Identifier} (id UInt32) AS SELECT id FROM other.x",
     "Cannot tell whether",

@@ -19,6 +19,8 @@ export const destinationView = Schema.is(
             kind: Schema.String,
             table_database: Schema.optional(Schema.String),
             table_name: Schema.optional(Schema.String),
+            // The view keeps its rows in a hidden table of its own.
+            inner_engine: Schema.optional(Schema.Unknown),
           }),
         ),
       }),

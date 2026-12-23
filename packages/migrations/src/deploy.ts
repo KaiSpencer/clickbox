@@ -679,7 +679,8 @@ const usesTable = Effect.fnUntraced(function* (
   if (row.engine !== "MaterializedView" || !destinationView(ast))
     return "unclear";
   const written = (ast.targets?.targets ?? []).filter((t) => t.kind === "To");
-  if (written.some((to) => !to.table_name)) return "unclear";
+  if (written.some((to) => !to.table_name && !to.inner_engine))
+    return "unclear";
   return written.some(
     (to) =>
       to.table_name === table && (to.table_database || row.db) === row.local,
