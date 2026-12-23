@@ -546,10 +546,10 @@ export default [{ name: "State", query, params: { state: "closed" } }];
         });
         yield* p.fs.remove(join(p.dir, "benchmarks/state.bench.ts"));
 
-        // A table without a key, a silenced warning, and a value that is read
-        // more than once.
+        // A table without a key, a silenced warning, a value that is read more
+        // than once, and an index whose trial fails.
         const byAmount =
-          "-- clickbox-ignore sorting-key\nSELECT count() FROM orders WHERE amount > {least:Decimal(18, 2)}\n";
+          "-- clickbox-ignore sorting-key\nSELECT count() FROM orders WHERE id >= 0 AND amount > {least:Decimal(18, 2)}\n";
         const orders =
           "CREATE TABLE orders (id UInt64, amount Decimal(18, 2), INDEX id_mm id TYPE minmax GRANULARITY 1) ENGINE = MergeTree PARTITION BY id % 2 ORDER BY tuple()";
         yield* p.file("queries/orders.sql", byAmount);
@@ -560,7 +560,7 @@ export default [{ name: "State", query, params: { state: "closed" } }];
         );
         yield* p.file(
           "benchmarks/orders.sql",
-          "SELECT number, number FROM numbers({offset:UInt64}, {size:UInt64})\n",
+          "SELECT number, number FROM numbers({offset:UInt64}, {size:UInt64}) WHERE throwIf((SELECT count() FROM system.data_skipping_indices WHERE name = 'id_minmax') > 0) = 0\n",
         );
         yield* p.file(
           "benchmarks/orders.bench.ts",
@@ -587,6 +587,14 @@ export default [
           (b: { own: boolean }) => b.own,
         );
         expect(Number(shown.params.least)).toBeLessThan(499_010);
+        // The server might not accept an index that works in the project.
+        yield* p.command(
+          "ALTER TABLE orders MODIFY COLUMN amount Decimal(20, 2)",
+        );
+        expect(suggestFor("queries/orders.sql")).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining("The amount column of orders on"),
+        });
         yield* p.fs.remove(join(p.dir, "benchmarks/orders.bench.ts"));
         yield* p.fs.remove(join(p.dir, "schema/orders.sql"));
 

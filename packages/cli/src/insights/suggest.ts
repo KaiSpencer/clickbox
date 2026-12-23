@@ -135,6 +135,8 @@ export function candidates(
     if (declared === undefined || !/^[A-Za-z_]\w*$/.test(column)) continue;
     const element = /^Array\((.*)\)$/s.exec(declared)?.[1];
     if ((name === "has") !== (element !== undefined)) continue;
+    // ClickHouse has no bloom_filter for these arrays either.
+    if (element?.startsWith("Nullable(")) continue;
     const compared = inner(element ?? declared);
     if (!simple.test(compared) && !(range && ordered.test(compared))) continue;
     const candidate: Candidate = {
@@ -152,7 +154,11 @@ export function candidates(
 /** What decides which data a query reads. The formatting does not matter. */
 export const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
   const { columns_list: list, storage } = (yield* parseSql(ddl)) as {
-    columns_list?: { indices?: unknown; projections?: unknown };
+    columns_list?: {
+      columns?: unknown;
+      indices?: unknown;
+      projections?: unknown;
+    };
     storage?: Record<string, unknown>;
   };
   const key = storage?.["order_by"];
@@ -172,6 +178,18 @@ export const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
         .filter((n) => n.type === "Identifier")
         .map((n) => String(n.name)),
     ),
+    /** What decides which index a column can have. */
+    columns: new Map(
+      [...nodes(list?.columns)]
+        .filter((n) => n.type === "ColumnDeclaration")
+        .map((n) => {
+          const { data_type: type, default_specifier: kind } = n as {
+            data_type?: unknown;
+            default_specifier?: unknown;
+          };
+          return [String(n.name), JSON.stringify([type, kind === "ALIAS"])];
+        }),
+    ),
     names: [...nodes(list?.indices)]
       .filter((n) => n.type === "IndexDeclaration")
       .map((n) => String(n.name)),
@@ -185,13 +203,16 @@ export const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
     ].map(([name, part]) => [name as string, JSON.stringify(part)] as const),
   };
 });
-/** The first of these that differs between two definitions of a table. */
+/** What differs first between two definitions of a table, as ClickHouse prints them. */
 export const difference = Effect.fn("Suggest.difference")(function* (
   one: string,
   two: string,
+  filtered: readonly string[] = [],
 ) {
   const [a, b] = yield* Effect.all([layout(one), layout(two)]);
-  return a.parts.find(([, part], i) => part !== b.parts[i]![1])?.[0];
+  const part = a.parts.find(([, part], i) => part !== b.parts[i]![1])?.[0];
+  const column = filtered.find((c) => a.columns.get(c) !== b.columns.get(c));
+  return part ?? (column && `${column} column`);
 });
 
 /** What a table's index kept, from the text of `EXPLAIN indexes = 1`. */
@@ -427,16 +448,18 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `Your project has no MergeTree table ${name}, so there is nothing to try an index on.`,
     );
-  const differs = yield* difference(ddl, info.ddl).pipe(
-    Effect.catch(() => Effect.succeed("definition")),
-  );
+  const { names, served } = yield* layout(ddl);
+  const possible = candidates(tree, columns, served);
+  const differs = yield* difference(
+    ddl,
+    info.ddl,
+    possible.map((c) => c.column),
+  ).pipe(Effect.catch(() => Effect.succeed("definition")));
   if (differs)
     return answer(
       "unknown",
       `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff ${migrations}\`.`,
     );
-  const { names, served } = yield* layout(ddl);
-  const possible = candidates(tree, columns, served);
   if (!possible.length)
     return answer(
       "unknown",
@@ -475,6 +498,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       label: "without the index",
     };
     const results = [];
+    const failed: string[] = [];
     for (const { column, type } of possible) {
       let index = `${column}_${type === "minmax" ? "minmax" : "bloom"}`;
       while (names.includes(index)) index += "_2";
@@ -486,7 +510,12 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
         base,
         options.iterations ?? 10,
         options.warmup ?? 2,
-      );
+      ).pipe(orElse(undefined));
+      // One index that fails does not say anything about the others.
+      if (!report) {
+        failed.push(definition);
+        continue;
+      }
       results.push({
         ...judge(report, work, file, name, index, options),
         version: report.version,
@@ -495,9 +524,9 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
         migration,
       });
     }
-    return { results };
+    return { results, failed };
   }).pipe(orElse(undefined));
-  if (!tried)
+  if (!tried || tried.results?.length === 0)
     return answer(
       "unknown",
       `The trial did not finish. It needs Docker and benchmarks that work. Run \`npx clickbox bench${inProject}\` to see why.`,
@@ -514,7 +543,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `The benchmark "${tried.unchecked}" has \`results: "ignore"\`, so Clickbox cannot check that the query returns the same rows with an index.`,
     );
-  const { results } = tried;
+  const { results, failed } = tried;
   const rows = (r: (typeof results)[number]) =>
     r.benchmarks.reduce((sum, b) => sum + (b.own ? b.rows.after : 0), 0);
   const [best] = results.toSorted(
@@ -535,6 +564,12 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     return answer(
       "unknown",
       `Your sample data has ${number(r.sampled)} rows for ${name}. Use at least ${number(minRows)}, or an index has nothing to skip.`,
+      shown,
+    );
+  if (!r.helps && !r.changed && failed.length)
+    return answer(
+      "unknown",
+      `The trial of ${failed.map((x) => `\`${x}\``).join(", ")} did not finish, and no other index made this query read clearly fewer rows without making it slower.`,
       shown,
     );
   if (!r.helps)

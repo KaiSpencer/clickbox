@@ -22,6 +22,7 @@ const types = new Map(
     id: "UInt64",
     at: "DateTime64(3, 'UTC')",
     tags: "Array(LowCardinality(String))",
+    maybe: "Array(Nullable(String))",
     data: "JSON",
     amount: "Nullable(Decimal(18, 2))",
     day: "Date32",
@@ -40,6 +41,7 @@ it.effect.each<[string, string[]]>([
   ["amount > 100 AND day < {d:Date32}", ["amount minmax", "day minmax"]],
   ["active = {a:Bool}", ["active bloom_filter"]],
   // A bloom_filter does not take these types.
+  ["has(maybe, 'a')", []],
   ["amount = 100 AND day = {d:Date32}", []],
   // Not every row has to pass these.
   ["email = 'a' OR id = 1", []],
@@ -125,6 +127,18 @@ it.effect("compares what decides how much of a table is read", () =>
       ],
     ] as const)
       expect(yield* difference(table(index), other), other).toBe(expected);
+    // Columns that the query does not filter may differ.
+    const day = (type: string) => table(`, d ${type}, e String`);
+    for (const other of ["Date32", "Date ALIAS toDate(id)"]) {
+      expect(yield* difference(day("Date"), day(other))).toBeUndefined();
+      expect(yield* difference(day("Date"), day(other), ["e", "d"])).toBe(
+        "d column",
+      );
+    }
+    expect(
+      yield* difference(day("Date"), day("Date DEFAULT today()"), ["d"]),
+    ).toBeUndefined();
+    expect(yield* difference(day("Date"), table(""), ["d"])).toBe("d column");
   }),
 );
 
