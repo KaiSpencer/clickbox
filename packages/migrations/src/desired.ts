@@ -1,8 +1,9 @@
 import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
-import { upperKeywords } from "@clickbox/core/parser";
+import { parseSql, upperKeywords } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
 import { eagerView, replacedIn, viewParts } from "./definition.ts";
+import { declaredColumns, names } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
 import { classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
@@ -77,51 +78,50 @@ function reasons(
   return [...losses, ...dropped, ...others];
 }
 
-/** `x` for the columns `x.a` and `x.b` of `x Nested(a …, b …)`. */
-export const nestedName = (column: string) => column.split(".")[0]!;
+type Planned = readonly Pick<
+  ReturnType<typeof classify>,
+  "kind" | "target" | "sql" | "column" | "actions"
+>[];
+const single = (statements: Planned) =>
+  statements.flatMap((statement) => statement.actions ?? [statement]);
 
 /**
- * Tables, views and columns that the planned statements create. A column of a
- * Nested one that is new has `nested`, because ClickHouse compares that name.
+ * Tables, views and columns that the planned statements create. A column has the
+ * name that its statement declares. For a Nested one, no column is stored under
+ * that name, but ClickHouse looks for it.
  */
-const additions = (
+const additions = Effect.fn("Schema.additions")(function* (
+  statements: Planned,
   from: Snapshot,
   to: Snapshot,
-): { table: string; column?: string; nested?: boolean }[] =>
-  to.flatMap(({ name, engine, columns }) => {
-    const old = from.find((table) => table.name === name);
-    if (!old) return [{ table: name }];
-    if (engine === "MaterializedView") return [];
-    const known = new Set(old.columns.map(([column]) => column));
-    const parents = new Set([...known].map(nestedName));
-    return columns.flatMap(([column]) =>
-      known.has(column)
-        ? []
-        : [{ table: name, column, nested: !parents.has(nestedName(column)) }],
-    );
-  });
+) {
+  const added: { table: string; column?: string }[] = to
+    .filter(({ name }) => !from.some((table) => table.name === name))
+    .map(({ name }) => ({ table: name }));
+  for (const { kind, target, sql } of single(statements)) {
+    const old = from.find((table) => table.name === target);
+    if (kind !== "addColumn" || !old) continue;
+    for (const column of declaredColumns(yield* parseSql(sql)))
+      // The definitions themselves skip it if they have it already.
+      if (!old.columns.some(([name]) => names(name, column)))
+        added.push({ table: target, column });
+  }
+  return added;
+});
 
 /**
  * The columns that these statements modify, with the type that the plan expects
  * them to have. With another type, the same statement could rewrite values.
  */
-const modified = (
-  statements: readonly Pick<
-    ReturnType<typeof classify>,
-    "kind" | "target" | "column" | "actions"
-  >[],
-  from: Snapshot,
-) =>
-  statements
-    .flatMap((statement) => statement.actions ?? [statement])
-    .flatMap(({ kind, target, column }) => {
-      const type =
-        kind === "modifyColumn" &&
-        from
-          .find((table) => table.name === target)
-          ?.columns.find(([name]) => name === column)?.[1];
-      return column && type ? [{ table: target, column, type }] : [];
-    });
+const modified = (statements: Planned, from: Snapshot) =>
+  single(statements).flatMap(({ kind, target, column }) => {
+    const type =
+      kind === "modifyColumn" &&
+      from
+        .find((table) => table.name === target)
+        ?.columns.find(([name]) => name === column)?.[1];
+    return column && type ? [{ table: target, column, type }] : [];
+  });
 
 /**
  * How a disposable database gets from one set of definitions to another without
@@ -177,7 +177,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     );
     return {
       safe: true as const,
-      adds: additions(from, to),
+      adds: yield* additions(result.changes, from, to),
       modifies: modified(result.changes, from),
       statements,
       notes: [
@@ -453,6 +453,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       };
     const replay = yield* openReplay();
     const from = yield* replay.at(steps.slice(0, done.length));
+    const planned = fresh.map((step) => classify(step));
     // The migrations never made what this drops, but the user may have.
     const needless = (step: (typeof fresh)[number]) =>
       reviewed.absent.has(step.at);
@@ -472,11 +473,8 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     });
     return {
       safe: true as const,
-      adds: additions(from, yield* replay.at(steps)),
-      modifies: modified(
-        fresh.map((step) => classify(step)),
-        from,
-      ),
+      adds: yield* additions(planned, from, yield* replay.at(steps)),
+      modifies: modified(planned, from),
       statements: fresh
         .filter((step) => !needless(step))
         .map((step) => step.sql),

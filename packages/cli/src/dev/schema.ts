@@ -3,11 +3,7 @@ import { withFile } from "@clickbox/core/data-file";
 import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
-import {
-  inPlaceChanges,
-  migrationChanges,
-  nestedName,
-} from "@clickbox/migrations/desired";
+import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
 import {
   checkOwnership,
@@ -255,8 +251,6 @@ const Column = Schema.Struct({
 type Planned = {
   readonly table: string;
   readonly column?: string;
-  /** Whether any column of that Nested name is in the way. */
-  readonly nested?: boolean;
 };
 /**
  * What the user changed in the database so that this plan could do something
@@ -273,13 +267,12 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
       `SELECT table, name, type FROM system.columns WHERE database = '${database}'`,
     )
     .pipe(Effect.flatMap(decode(Column)));
-  const has = ({ table, column, nested }: Planned) =>
+  const has = ({ table, column }: Planned) =>
     found.find(
       ({ table: other, name }) =>
         other === table &&
-        (!column ||
-          name === column ||
-          (nested && nestedName(name) === nestedName(column))),
+        // A column x.a also takes the name x.
+        (!column || name === column || name.startsWith(column + ".")),
     );
   return [
     ...adds.flatMap((add) =>
@@ -291,7 +284,9 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
         : [],
     ),
     ...modifies.flatMap((change) => {
-      const type = has(change)?.type;
+      const type = found.find(
+        (c) => c.table === change.table && c.name === change.column,
+      )?.type;
       return type === change.type
         ? []
         : [

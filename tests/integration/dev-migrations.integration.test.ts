@@ -755,8 +755,8 @@ it.live(
       ).toMatchObject({
         is: "risky",
         reasons: [
-          expect.stringMatching(/^events\.x: this already exists here/),
           expect.stringMatching(/^mine: this already exists here/),
+          expect.stringMatching(/^events\.x: this already exists here/),
         ],
       });
       expect(
@@ -776,18 +776,17 @@ it.live(
   () =>
     Effect.gen(function* () {
       const nested = "ALTER TABLE events ADD COLUMN IF NOT EXISTS";
+      const dotted = events.replace("a String", "`x.b` Array(UInt8)");
       for (const [before, there, fresh, is] of [
         [events, "x.a", nested + " x UInt8", "risky"],
-        [events, "x", nested + " `x.a` Array(UInt8)", "risky"],
-        [events, "x.b", nested + " `x.a` Array(UInt8)", "risky"],
+        [events, "x.b", nested + " x Nested(a UInt8)", "risky"],
+        [events, "x", nested + " x Nested(a UInt8)", "risky"],
+        [dotted, "x.a.c", nested + " `x.a` Array(UInt8)", "risky"],
+        // ClickHouse creates the new column beside each of these.
+        [events, "x", nested + " `x.a` Array(UInt8)", "altered"],
+        [events, "x.b", nested + " `x.a` Array(UInt8)", "altered"],
+        [dotted, "x.b", nested + " `x.a` Array(UInt8)", "altered"],
         [events, "xx.a", nested + " x UInt8", "altered"],
-        // The definitions made the other one.
-        [
-          events.replace("a String", "`x.b` Array(UInt8)"),
-          "x.b",
-          nested + " `x.a` Array(UInt8)",
-          "altered",
-        ],
       ] as const) {
         const { server, columns } = yield* devServer(
           "/project",
