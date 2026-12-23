@@ -229,7 +229,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
     yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
     // A backfill can have recorded its first batch since the plan. One
     // that records it later sees this attempt and stops: see checkMigrations.
+    // From here on `rebuild restart` sees it too, so the tables are final.
     yield* live.unfinished(step).pipe(
+      Effect.andThen(
+        Effect.gen(function* () {
+          yield* unchanged(step.target, yield* tableUuid(step.target));
+          yield* unchanged(step.to, yield* tableUuid(step.to));
+        }),
+      ),
       Effect.catch((error) =>
         Effect.gen(function* () {
           const recorded = yield* Effect.isSuccess(record("failed"));

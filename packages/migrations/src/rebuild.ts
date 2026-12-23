@@ -1066,7 +1066,7 @@ const resolve = Effect.fn("Rebuild.resolve")(function* (
         : "No insert has an unknown outcome.",
     );
   const closed = records.some((e) => e.path === "closed");
-  const failed = yield* insertFailed(event.attempt);
+  const failed = yield* insertFailed(event.attempt, r.fresh);
   if (failed && !closed)
     return yield* fault(
       r.table,
@@ -1280,13 +1280,32 @@ const restart = Effect.fn("Rebuild.restart")(function* (
         r.fresh,
         "This table is not empty or not as the migration defines it, so it was not used for the copy. Review schema diff.",
       );
-    yield* migrations.append({
-      path: r.create.path,
-      digest: r.create.digest,
-      phase: "identity",
-      attempt: revision + ":" + crypto.randomUUID(),
-      table_ids: JSON.stringify([[r.fresh, uuid]]),
-    });
+    // This row can also arrive late, and a second one with the same revision
+    // makes the journal unreadable for every command.
+    sent = true;
+    yield* migrations
+      .append({
+        path: r.create.path,
+        digest: r.create.digest,
+        phase: "identity",
+        attempt: revision + ":" + crypto.randomUUID(),
+        table_ids: JSON.stringify([[r.fresh, uuid]]),
+      })
+      .pipe(
+        Effect.tapError((error) =>
+          Effect.sync(() => {
+            if (error._tag === "DatabaseError" && serverException(error))
+              sent = false;
+          }),
+        ),
+        Effect.mapError(() =>
+          fault(
+            r.fresh,
+            `${r.fresh} is empty again, but nobody knows whether Clickbox could record that. Run clickbox rebuild resolve ${r.table}.`,
+          ),
+        ),
+      );
+    sent = false;
   });
   yield* replace.pipe(
     Effect.tapError(() =>

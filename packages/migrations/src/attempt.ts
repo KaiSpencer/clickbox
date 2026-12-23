@@ -201,14 +201,15 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
 // Proves that an INSERT has ended with an error. It can have written some rows.
 export const insertFailed = Effect.fn("Attempt.insertFailed")(function* (
   attempt: string,
+  target: string,
 ) {
   const db = yield* Database;
   if (yield* running(attempt)) return false;
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase()) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND startsWith(trimLeft(query),{insert:String})) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
-      { attempt },
+      { attempt, insert: `INSERT INTO ${target} ` },
     )
     .pipe(Effect.catch(() => Effect.succeed([])));
   return loggedException(rows);

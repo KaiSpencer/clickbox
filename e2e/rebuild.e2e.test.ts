@@ -664,6 +664,25 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("does not take the error of another query for the insert", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, { match: COPY, fault: "close" });
+      yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+      const other = yield* connect(p.url);
+      yield* Effect.promise(() =>
+        other
+          .command({
+            query: "SELECT throwIf(1)",
+            query_id: net.requests.find((r) => r.fault)!.queryId!,
+          })
+          .catch(() => {}),
+      );
+      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.rebuild("resolve", [], /Cannot prove INSERT outcome/);
+    }),
+  );
+
   const withJobs = Effect.gen(function* () {
     const p = yield* project();
     const job = (name: string, destination = name + "_ids") =>
@@ -815,7 +834,7 @@ serverTests("Rebuild", (it) => {
       const ends = (yield* p.jobs)
         .filter((j) => j.path.endsWith("/restart"))
         .map((j) => j.phase);
-      const lost = [ASIDE, DROP, CREATE].includes(match as RegExp);
+      const lost = [ASIDE, DROP, CREATE, IDENTITY].includes(match as RegExp);
       if (lost) expect(ends).toEqual(["started"]);
       else expect(ends).not.toEqual(["started"]);
       if (lost) {
@@ -1005,6 +1024,32 @@ serverTests("Rebuild", (it) => {
       swap.release();
       yield* Effect.promise(() => apply);
       expect(yield* p.count("events")).toBe(4);
+    }),
+  );
+  it.effect("does not swap in a table that nobody approved", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      const { confirmation } = yield* p.cmd(["migrate", "plan"]);
+      const slow = yield* hold(
+        p.url,
+        (sql) => STARTED.test(sql) && /#00000003"/.test(sql),
+      );
+      const apply = start(p, slow.url, [
+        "migrate",
+        "apply",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      yield* p.restart();
+      yield* p.rebuild("run", paused);
+      slow.release();
+      expect(yield* Effect.promise(() => apply)).toMatch(
+        /events_new was replaced after approval/,
+      );
+      expect(slow.sent(/^\s*EXCHANGE/)).toHaveLength(0);
+      yield* p.finish();
     }),
   );
   it.effect("does not drop a table that somebody else put there", () =>
@@ -1371,6 +1416,13 @@ serverTests("Rebuild", (it) => {
         "A migration has run or started since this copy began",
       );
       expect(slow.sent(COPY)).toHaveLength(0);
+      // What is left of that copy does not stop another swap.
+      yield* p.addMigration(
+        "again",
+        rebuildSql().replace("events_old_1", "events_old_2"),
+      );
+      yield* p.apply();
+      expect(yield* p.cmd(["migrate", "status"])).toMatchObject({ pending: 0 });
     }),
   );
   it.effect.each([

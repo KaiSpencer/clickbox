@@ -543,6 +543,9 @@ export function unfinished(events: readonly Event[]) {
       const records = eventsFor(events, name);
       const base = records.filter((e) => !e.path.startsWith("reverified/"));
       const sent = withoutRejections(base);
+      // Its table can be swapped without a copy, if the old one is empty by then.
+      // A run that comes later is refused, and nothing would finish the job.
+      if (rebuildOf(name) && !sent.length) return false;
       // `rebuild restart` has given up this copy. The record alone does not
       // show that nothing writes any more.
       if (rebuildOf(name) && sent.some((e) => e.path === "closed"))
