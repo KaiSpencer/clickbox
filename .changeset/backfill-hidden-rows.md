@@ -15,7 +15,7 @@ If none of these applies to you, your jobs are not affected.
 
 **How to find out:** compare the destination with the source, as described in [Check a job from version 0.8.0 or earlier](https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier). Row counts of the source are not enough.
 
-**How to repair:** [fill a new destination](https://clickbox.dev/docs/backfills#fill-a-new-destination). For simple counts you can also [insert the missing rows](https://clickbox.dev/docs/backfills#insert-the-missing-rows). Don't empty the old destination, because it can have rows that the source no longer has.
+**How to repair:** [fill a new destination](https://clickbox.dev/docs/backfills#fill-a-new-destination). Don't empty the old destination, because it can have rows that the source no longer has.
 
 **What changes:** a job now counts its rows with and without its filter, and stops if ClickHouse skips some. Jobs that have started get this check when you resume them. Their files and history stay valid.
 

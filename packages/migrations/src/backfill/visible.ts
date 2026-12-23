@@ -188,7 +188,7 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
       index === undefined
         ? causes
         : index
-          ? `${wrong}, then resume. If the final check then fails, insert what is missing as described in ${docs}backfills#insert-the-missing-rows and resume again.`
+          ? `${wrong}, then resume. If the final check then fails, fill a new destination as described in ${docs}backfills#fill-a-new-destination.`
           : `${moved} Copy ${source} for the backfill as described in ${docs}backfills#copy-the-source, and use a new destination.`,
     reverify: `${index === undefined ? causes : index ? wrong + ", then reverify." : moved} ${kept}`,
   }[next];

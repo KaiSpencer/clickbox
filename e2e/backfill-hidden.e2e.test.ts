@@ -440,10 +440,6 @@ serverTests("Rows that ClickHouse skips", (it) => {
       const docs = yield* Effect.promise(() =>
         readFile(new URL("../docs/backfills.md", import.meta.url), "utf8"),
       );
-      const repair = /```sql\n\s*(INSERT INTO event_counts [^]*?)```/
-        .exec(docs)![1]!
-        .replaceAll("event_counts", "visit_counts")
-        .replace("FROM events", "FROM visits");
       const published =
         /### Check a job from version 0\.8\.0 or earlier[^]*?```sql\n([^]*?)```/
           .exec(docs)![1]!
@@ -469,7 +465,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
       expect(yield* differences).toEqual([[1000, 0]]);
       yield* reload(f.url, "visits", "America/New_York");
       expect(yield* differences).toEqual([[1000, 0]]);
-      // The repair from the docs, while ClickHouse still skips rows.
+      // It also finds them while ClickHouse still skips rows.
       yield* f.command("TRUNCATE TABLE visits");
       for (const insert of visits) yield* f.command(insert);
       yield* reload(f.url, "visits", "UTC");
@@ -499,27 +495,25 @@ serverTests("Rows that ClickHouse skips", (it) => {
       short.search =
         "?clickhouse_setting_max_rows_to_read=1&clickhouse_setting_read_overflow_mode=break";
       const cut = createClient({ url: short });
-      for (const sql of [published, repair])
-        expect(
-          yield* Effect.promise(() =>
-            cut.command({ query: sql }).then(
-              () => "finished",
-              (error: { type?: string }) => error.type,
-            ),
+      expect(
+        yield* Effect.promise(() =>
+          cut.command({ query: published }).then(
+            () => "finished",
+            (error: { type?: string }) => error.type,
           ),
-        ).toBe("TOO_MANY_ROWS");
+        ),
+      ).toBe("TOO_MANY_ROWS");
       yield* Effect.promise(() => cut.close());
-      expect(yield* f.copied).toBe(1000);
-      yield* f.command(repair);
-      expect(yield* differences).toEqual([]);
-      expect(yield* f.copied).toBe(2000);
+      // Nothing is missing now, but the second group is there twice.
       yield* f.command(
         "INSERT INTO visit_counts SELECT ts, count() FROM visits GROUP BY ts",
       );
-      expect(yield* differences).toEqual([
-        [1000, 2000],
-        [1000, 2000],
-      ]);
+      expect(yield* differences).toEqual([[1000, 2000]]);
+      yield* f.command("TRUNCATE TABLE visit_counts");
+      yield* f.command(
+        "INSERT INTO visit_counts SELECT ts, count() FROM visits GROUP BY ts",
+      );
+      expect(yield* differences).toEqual([]);
     }),
   );
 
@@ -789,7 +783,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
       yield* reload(f.url, "visits", "UTC");
       yield* f.job("resume", undefined, [
         /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips /,
-        /An index of visits holds wrong values.*then resume\. If the final check then fails, insert what is missing/,
+        /An index of visits holds wrong values.*then resume\. If the final check then fails, fill a new destination/,
       ]);
       expect((yield* f.state).state).toBe("paused");
       // The first batch had found its rows, so nothing is missing.
