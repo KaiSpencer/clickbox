@@ -185,6 +185,40 @@ it.effect("a table of the same migration needs no approval", () =>
   }),
 );
 
+it.effect.each<readonly [string, string, string, RegExp]>([
+  ["", ", PROJECTION p (SELECT n ORDER BY n)", "", /DELETE FROM t fails/],
+  [
+    "",
+    ", PROJECTION p (SELECT n ORDER BY n)",
+    `${deletes} = 'rebuild'`,
+    /^(?!.*DELETE FROM)/,
+  ],
+  // It failed before.
+  [
+    ", PROJECTION p (SELECT n ORDER BY n)",
+    ", PROJECTION q (SELECT n ORDER BY n)",
+    "",
+    /^(?!.*DELETE FROM)/,
+  ],
+  // The new name gets the old table, and nobody uses that name yet.
+  [", PROJECTION p (SELECT n ORDER BY n)", "", "", /^(?!.*DELETE FROM)/],
+])(
+  "warns if a swap brings the first projection: %s to %s %s",
+  ([before, after, settings, warning]) =>
+    Effect.gen(function* () {
+      const steps = (yield* read([
+        table("MergeTree", before),
+        table("MergeTree", after, settings).replace("TABLE t", "TABLE t_new"),
+        "EXCHANGE TABLES t AND t_new",
+      ])).map((step, i) => ({
+        ...step,
+        path: `${Math.min(i, 1)}/migration.sql#0000000${i}`,
+      }));
+      const reviewed = yield* validateDeployment(steps);
+      expect(review(steps[2]!, reviewed).warnings.join(" ")).toMatch(warning);
+    }),
+);
+
 const server = (rows: (sql: string) => unknown[]) => ({
   rows: (sql: string) => Effect.succeed(rows(sql)),
   command: () => Effect.die("Unexpected write"),
