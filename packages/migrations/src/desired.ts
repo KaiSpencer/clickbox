@@ -1,7 +1,8 @@
 import { classifyMigration } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import { replacedIn } from "./definition.ts";
+import { isView } from "./catalog.ts";
+import { declaredViews, replacedIn } from "./definition.ts";
 import { verifiedChanges } from "./generate.ts";
 import type { classify } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
@@ -17,16 +18,11 @@ const parsed = (definitions: readonly Definition[]) =>
       ),
     ),
   );
-const isView = (table: Snapshot[number]) => table.engine === "MaterializedView";
 
 /** Advice about migrations, which a database without any cannot follow. */
 const plain = (reason: string) =>
   reason
     .replace("rebuild_required: ", "")
-    .replace(
-      /^Clickbox cannot write changes to ordinary views yet\..*$/,
-      "an ordinary view cannot be added, changed or removed in place yet.",
-    )
     .replace(/ Create a replacement and verify a backfill\.$/, "");
 
 /**
@@ -41,6 +37,8 @@ function reasons(
     "kind" | "target" | "sql" | "dataImpact"
   >[],
   after: Snapshot,
+  // These hold no rows.
+  ordinary: ReadonlySet<string>,
 ) {
   const losses = risks.filter((risk) =>
     /will be (lost|deleted|replaced)|: .* deletes |can rewrite stored data/.test(
@@ -48,7 +46,9 @@ function reasons(
     ),
   );
   const dropped = changes
-    .filter((change) => change.kind === "dropView")
+    .filter(
+      (change) => change.kind === "dropView" && !ordinary.has(change.target),
+    )
     .map(
       ({ target }) =>
         target +
@@ -92,12 +92,16 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         noRename: true,
         // A new query in a view leaves the stored results as they are.
         preserve: true,
-        dropTable: gone.filter((t) => !isView(t)).map((t) => t.name),
-        dropView: gone.filter(isView).map((t) => t.name),
+        declaredViews: yield* declaredViews(wanted),
+        dropTable: gone.filter((t) => !isView(t.engine)).map((t) => t.name),
+        dropView: gone.filter((t) => isView(t.engine)).map((t) => t.name),
       },
       (steps, unapplied) => replay.at(steps, unapplied),
     );
-    const causes = reasons(result.risks, result.changes, to);
+    const ordinary = new Set(
+      [...from, ...to].filter((t) => t.engine === "View").map((t) => t.name),
+    );
+    const causes = reasons(result.risks, result.changes, to, ordinary);
     if (causes.length || result.destructive || result.rewrite)
       return {
         safe: false as const,
@@ -114,6 +118,14 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
           ? wanted.find((step) => step.target === change.target)!.sql
           : change.sql,
       ),
+      // These statements delete whatever has the name of the view.
+      views: result.changes
+        .filter(
+          ({ kind, target }) =>
+            kind === "ordinaryView" ||
+            (kind === "dropView" && ordinary.has(target)),
+        )
+        .map((change) => change.target),
       notes: [
         // Its table holds only the result of the view, and any refresh replaces
         // that. A reset would delete more, so say it instead of stopping.
@@ -128,7 +140,10 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
           }),
         ),
         ...result.risks.filter(
-          (note) => !created.some((v) => note.startsWith(v.target + ": ")),
+          (note) =>
+            !created.some((v) => note.startsWith(v.target + ": ")) &&
+            // Nobody else reads the views of this database.
+            ![...ordinary].some((name) => note.startsWith(name + ": ")),
         ),
         ...created
           .filter((view) =>

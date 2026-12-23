@@ -4,7 +4,12 @@ import * as Schema from "effect/Schema";
 import { readSchema, replayReason } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { clashes, columnShape, readsStorage, storageShape } from "./facts.ts";
+import {
+  columnShape,
+  readsOtherwise,
+  readsStorage,
+  storageShape,
+} from "./facts.ts";
 import {
   appendingView,
   definedViews,
@@ -189,13 +194,7 @@ const checkSources = Effect.fn("Schema.checkSources")(function* (
     if (!now.has(name) || !reads) continue;
     for (const [source, before] of sources) {
       const after = now.get(source) ?? [];
-      const changed =
-        (reads.width.has(source) &&
-          (before.length !== after.length ||
-            before.some((column, i) => column !== after[i]))) ||
-        after.some((c) => !before.includes(c) && clashes(reads, c)) ||
-        before.some((c) => !after.includes(c) && reads.columns.has(c));
-      if (changed)
+      if (readsOtherwise(reads, source, before, after))
         return yield* fault(
           path,
           `View ${name} reads ${source}, which now has other columns or another order of columns. The query of ${name} can then return something else without an error. Drop ${name} in this migration and create it again, or replace it with CREATE OR REPLACE VIEW after ${source}.`,

@@ -85,7 +85,7 @@ serverTests("ClickHouse Server", (it) => {
           db.command("ALTER TABLE events ADD COLUMN extra String"),
         ).pipe(Effect.provide(drift.db));
         yield* Effect.flatMap(Database, (db) =>
-          db.command("CREATE VIEW unrelated AS SELECT 1"),
+          db.command("CREATE VIEW unrelated AS SELECT number FROM numbers(1)"),
         ).pipe(Effect.provide(source.db));
         yield* cli(source.url, ["adopt"], /unrelated/);
         yield* Effect.flatMap(Database, (db) =>

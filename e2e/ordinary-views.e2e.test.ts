@@ -22,10 +22,14 @@ const memory = {
   body: "Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)",
 };
 
-// events holds the rows 1 to 3.
-const project = Effect.gen(function* () {
-  const p = yield* fixture;
-  yield* p.command("INSERT INTO events VALUES (1), (2), (3)");
+const withViews = Effect.fnUntraced(function* <E, R>(
+  base: Effect.Effect<
+    Effect.Success<typeof fixture | typeof emptyProject>,
+    E,
+    R
+  >,
+) {
+  const p = yield* base;
   const at =
     (url: string) =>
     (args: string[], failure?: RegExp): Effect.Effect<any> =>
@@ -66,6 +70,12 @@ const project = Effect.gen(function* () {
       });
     }),
   };
+});
+// events holds the rows 1 to 3.
+const project = Effect.gen(function* () {
+  const p = yield* withViews(fixture);
+  yield* p.command("INSERT INTO events VALUES (1), (2), (3)");
+  return p;
 });
 
 serverTests("ordinary views", (it) => {
@@ -165,9 +175,9 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
-  it.effect("keeps the desired schema and generated migrations working", () =>
+  it.effect("generates changes to views and applies them", () =>
     Effect.gen(function* () {
-      const p = yield* emptyProject;
+      const p = yield* withViews(emptyProject);
       yield* p.ddl(", n UInt8");
       yield* p.exec(["migrate", "generate", "initial"]);
       const query = "CREATE VIEW v AS SELECT id FROM events";
@@ -200,30 +210,64 @@ serverTests("ordinary views", (it) => {
       });
       yield* check("SELECT id + 1 AS next FROM v WHERE id = {id:UInt32}");
       yield* check("SELECT n FROM v", /UNKNOWN_IDENTIFIER/);
-      // The view stays as it is.
+      yield* p.apply();
+      // The view does not return the column, so it stays as it is.
       yield* p.ddl(", n UInt32");
-      const { sql } = yield* p.exec([
-        "migrate",
-        "generate",
-        "widen",
-        "--allow-rewrite",
+      const generate = Effect.fnUntraced(function* (...flags: string[]) {
+        const { sql } = yield* p.exec([
+          "migrate",
+          "generate",
+          "change",
+          ...flags,
+        ]);
+        yield* p.exec(["migrate", "check"]);
+        return sql;
+      });
+      expect(yield* generate("--allow-rewrite")).toEqual([
+        "ALTER TABLE events MODIFY COLUMN n UInt32;",
       ]);
-      expect(sql).toEqual(["ALTER TABLE events MODIFY COLUMN n UInt32;"]);
-      yield* p.exec(["migrate", "check"]);
-      // Clickbox does not write changes to views yet.
-      yield* p.file(
-        "schema/a_view.sql",
-        query.replace("id FROM", "n FROM") + ";",
-      );
-      yield* p.exec(
-        ["migrate", "generate", "change"],
-        /cannot write changes to ordinary views yet/,
-      );
-      yield* p.fs.remove(p.dir + "/schema/a_view.sql");
+      yield* p.apply();
+      yield* p.file("schema/a_view.sql", query.replace("id", "*") + ";");
+      yield* p.file("schema/b.sql", "CREATE VIEW b AS SELECT * FROM v;");
+      const push = /schema push cannot change ordinary views yet/;
+      yield* p.exec(["schema", "push"], push);
+      const chain = [
+        "CREATE OR REPLACE VIEW v AS SELECT * FROM events;",
+        "CREATE VIEW b AS SELECT * FROM v;",
+      ];
+      expect(yield* generate()).toEqual(chain);
+      yield* p.apply();
+
+      // The migration stops between the two views, and continues later.
+      yield* p.ddl(", n UInt64");
+      expect(yield* generate("--allow-rewrite")).toEqual([
+        "ALTER TABLE events MODIFY COLUMN n UInt64;",
+        chain[0],
+        "CREATE OR REPLACE VIEW b AS SELECT * FROM v;",
+      ]);
+      const faulty = yield* proxy(p.url, {
+        rules: [
+          { match: /^\s*CREATE OR REPLACE VIEW b/, fault: memory, once: true },
+        ],
+      });
+      yield* p.apply(faulty.url, /rejected this statement .* changed nothing/);
+      const left = yield* p.exec(["migrate", "plan"]);
+      expect(left.statements.map((s: any) => s.target)).toEqual(["b"]);
+      yield* p.apply();
+      yield* p.command("INSERT INTO events VALUES (1, 5000000000)");
+      expect(yield* p.rows("SELECT toString(n) AS n FROM b")).toEqual([
+        { n: "5000000000" },
+      ]);
+      yield* p.clean;
+
+      yield* p.fs.remove(p.dir + "/schema/b.sql");
       yield* p.exec(
         ["migrate", "generate", "remove"],
-        /cannot write changes to ordinary views yet/,
+        /b: Refusing automatic view deletion/,
       );
+      expect(yield* generate("--drop-view", "b")).toEqual(["DROP VIEW b;"]);
+      yield* p.apply();
+      yield* p.clean;
     }),
   );
 
@@ -868,6 +912,57 @@ serverTests("ordinary views", (it) => {
       yield* p.addMigration("drop", "DROP VIEW v;\nDROP TABLE moved");
       yield* p.apply();
       yield* p.clean;
+    }),
+  );
+
+  // Moving the change of v to the end changes what w reads by position, while
+  // every definition stays the same.
+  it.effect("does not rebase a change that another view would misread", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const v = (columns: string) => "CREATE VIEW v AS SELECT " + columns;
+      const w =
+        "CREATE VIEW w AS SELECT 0 AS a, 0 AS b UNION ALL SELECT * FROM v";
+      const other = "2 AS b, 1 AS a";
+      yield* p.addMigration("view", v("1 AS a, 2 AS b"));
+      yield* p.apply();
+      yield* p.addMigration("reader", w);
+      yield* p.apply();
+      const branch = "20200101000000_branch";
+      yield* p.fs.makeDirectory(`${p.migrations}/${branch}`);
+      yield* p.file(
+        `migrations/${branch}/migration.sql`,
+        v(other).replace("CREATE", "CREATE OR REPLACE"),
+      );
+      yield* p.file("schema/v.sql", v(other));
+      yield* p.file("schema/w.sql", w);
+      yield* p.exec(
+        ["migrate", "rebase", branch],
+        /View w reads v, which now has other columns or another order/,
+      );
+    }),
+  );
+
+  // Restoring the table needs v to go first, and nothing guards that yet.
+  it.effect("does not touch a view to restore or push a table", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const star = "CREATE VIEW v AS SELECT * FROM events";
+      yield* p.addMigration("view", star);
+      yield* p.apply();
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      yield* p.exec(
+        ["schema", "restore"],
+        /v: This change needs the view v to be dropped or replaced.*Undo the change to the table by hand: ALTER TABLE events DROP COLUMN extra;/,
+      );
+      yield* p.command("ALTER TABLE events DROP COLUMN extra");
+      yield* p.clean;
+      yield* p.command("DROP VIEW v");
+      yield* p.exec(
+        ["schema", "restore"],
+        /v: Clickbox cannot accept or restore/,
+      );
+      expect(yield* p.rows("EXISTS TABLE v")).toEqual([{ result: 0 }]);
     }),
   );
 
