@@ -168,8 +168,16 @@ const send = Effect.fn("Schema.send")(function* (
     yield* Effect.gen(function* () {
       if (step.kind === "ordinaryView") {
         yield* asPlanned(step, undefined);
-        const outdated =
-          listed.has(target) && (yield* outdatedColumns(db, step.sql));
+        if (!listed.has(target)) return;
+        const outdated = yield* outdatedColumns(db, step.sql).pipe(
+          Effect.mapError((error) =>
+            fault(
+              target,
+              "Cannot check which columns the query of this view returns. " +
+                error.message,
+            ),
+          ),
+        );
         if (outdated) return yield* fault(target, outdated);
         return;
       }

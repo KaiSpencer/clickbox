@@ -30,10 +30,10 @@ const columns = Schema.Array(
   }),
 );
 
-const quoteIdentifier = (name: string) =>
+export const quoteIdentifier = (name: string) =>
   "`" + name.replace(/[\\`]/g, "\\$&") + "`";
 
-const quoteString = (value: string) =>
+export const quoteString = (value: string) =>
   "'" + value.replace(/[\\']/g, "\\$&") + "'";
 
 // ClickHouse creates a view whose results cannot be converted to the types of

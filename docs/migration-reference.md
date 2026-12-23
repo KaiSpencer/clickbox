@@ -304,6 +304,10 @@ A view can read tables and other ordinary views of the same database, with joins
 
 Replacing a view can also change what another view returns, if the new query returns its columns in another order or has new ones. For example, `UNION ALL SELECT * FROM v` matches columns by position. Clickbox then asks you to replace the other view in the same migration too.
 
+**Types that depend on a server setting.** Some settings change the types that a query returns. For example, `toStartOfMonth` returns `Date32` instead of `Date` with `enable_extended_results_for_datetime_functions = 1`. The offline checks use the default settings, so `migrate plan` and `migrate apply` also ask the target. If a migration replaces a view, and a view that reads it would keep outdated types there, they stop before the first statement and name the view. Replace that view in the same migration, after the one that it reads. `migrate generate` works offline and cannot add this statement for you.
+
+In some cases the target cannot tell before the migration has run, for example if a view reads a new table with `FINAL`. The plan then has a warning, and `apply` looks again after the last statement. If a view has outdated types then, `apply` fails and names it, although all statements have run. Replace the view in a new migration. This second check needs `SELECT` on what the view reads. Without it, `apply` does not report outdated types.
+
 Until the last of these statements has run, the views can return wrong values, so stop reading them during the migration.
 
 **Generated changes.** `migrate generate` writes the statements above for you, in an order that works:

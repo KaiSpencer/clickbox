@@ -1,3 +1,4 @@
+import { checkAppliedViews } from "./target-views.ts";
 import {
   createAbsent,
   exchangeAbsent,
@@ -558,6 +559,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         path: "apply",
         reason: "Target verification failed after apply. Inspect schema diff.",
       });
+    if (approved.views) yield* checkAppliedViews(approved.views.kept);
   }
   return completed;
 });
@@ -640,6 +642,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 missingJobs,
               )
             : undefined;
+          const unclear = approved?.views?.unclear ?? new Map<string, string>();
           const applied = steps.length - pending.length;
           const older = preview
             ? yield* olderServer(pending)
@@ -664,8 +667,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 path,
                 kind,
                 warning:
-                  [...warnings, older.get(path)].filter(Boolean).join(" ") ||
-                  undefined,
+                  [...warnings, older.get(path), unclear.get(path)]
+                    .filter(Boolean)
+                    .join(" ") || undefined,
                 target,
                 sql,
                 state:

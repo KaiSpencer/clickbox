@@ -323,13 +323,20 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
           Effect.flatMap(Schema.decodeUnknownEffect(described)),
           Effect.orElseSucceed(() => []),
         );
-      if (inferred.length !== live.columns.length) return view;
-      for (const [i, column] of live.columns.entries())
+      const ordinary = view.engine === "View";
+      if (!ordinary && inferred.length !== live.columns.length) return view;
+      for (const [i, column] of live.columns.entries()) {
+        // The query of an ordinary view that is older than a column of its table
+        // returns more columns than the view.
+        const now = ordinary
+          ? inferred.find((c) => c.name === column.name)
+          : inferred[i];
         if (
-          inferred[i]!.name !== column.name ||
-          !(yield* sameType(inferred[i]!.type, column.type, exact))
+          now?.name !== column.name ||
+          !(yield* sameType(now.type, column.type, exact))
         )
           return view;
+      }
       return { ...view, sql: other.sql, columns: other.columns };
     }),
   );
@@ -343,15 +350,28 @@ export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
 ) {
   const view = yield* ordinaryParts(sql);
   if (!view?.columns.length) return undefined;
-  const now = new Map(
-    (yield* db
-      .rows("DESCRIBE TABLE (" + view.select + ")")
-      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)))).map((c) => [
-      c.name,
-      c.type,
-    ]),
+  return yield* outdatedColumn(
+    view.columns.map((c) => [c.name, c.type]),
+    yield* returnedColumns(db, view.select),
   );
-  for (const { name, type } of view.columns) {
+});
+// The columns that the target infers for a query. It runs nothing.
+export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
+  db: Pick<DatabaseShape, "rows">,
+  select: string,
+) {
+  const rows = yield* db
+    .rows("DESCRIBE TABLE (" + select + ")")
+    .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)));
+  return rows.map((c) => [c.name, c.type] as const);
+});
+// Compares the columns that a view keeps with those that its query returns.
+export const outdatedColumn = Effect.fn("Schema.outdatedColumn")(function* (
+  kept: Snapshot[number]["columns"],
+  returns: Snapshot[number]["columns"],
+) {
+  const now = new Map(returns);
+  for (const [name, type] of kept) {
     const returned = now.get(name);
     if (returned === undefined || !(yield* sameType(returned, type, exact)))
       return `It has ${name} as ${type}, but on the target its query returns ${returned ?? "no such column"}. ClickHouse converts the values without an error, so they can be wrong.`;

@@ -54,7 +54,7 @@ If the response to a statement is lost, nobody knows yet whether it ran. Clickbo
 
 Definitions are compared by meaning, not by text. The order of table settings, the database name in front of a local table and the state versions that newer servers write inside `AggregateFunction` types are not drift. If a migration names a state version, it must match. A setting that exists on only one side is drift, even when its value equals the server default.
 
-If a view migration declares no column list, its live column types may differ from local replay as long as the server infers them from the same query. A declared list must match.
+If a view migration declares no column list, its live column types may differ from local replay as long as the server infers them from the same query. This also holds for an ordinary view that is older than a column of its table. A declared list must match.
 
 ### Replaced tables
 

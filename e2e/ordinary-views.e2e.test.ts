@@ -1179,6 +1179,162 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
+  // With the setting of the extended user, toStartOfMonth() of a DateTime64
+  // returns Date32. Local replay always sees Date.
+  const dates = {
+    table: "CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts",
+    v: "VIEW v AS SELECT toDate(ts) AS ts FROM t",
+    a: "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM v",
+    b: "VIEW b AS SELECT x FROM a",
+    change: "CREATE OR REPLACE VIEW v AS SELECT ts FROM t",
+  };
+  const outdated =
+    /change\/migration.sql.*: View (a|b) reads what this statement replaces. It has x as Date, but on the target its query returns Date32.* Replace \1 after this statement with CREATE OR REPLACE VIEW/;
+
+  it.effect.skipIf(!createUsers)(
+    "refuses to leave a view with types that only the target can see",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const url = yield* extended(p);
+        const at = p.at(url);
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            ...[dates.v, dates.a, dates.b].map((view) => "CREATE " + view),
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        const uuids =
+          "SELECT name, uuid FROM system.tables WHERE database = currentDatabase() ORDER BY name";
+        const before = yield* p.rows(uuids);
+        const again = [dates.a, dates.b].map((v) => "CREATE OR REPLACE " + v);
+        // Each reader has to follow, also the reader of a reader.
+        for (const statements of [[], again.slice(0, 1)]) {
+          const dir = yield* p.addMigration(
+            "change",
+            [dates.change, ...statements].join(";\n"),
+          );
+          yield* at(["migrate", "plan"], outdated);
+          yield* at(["migrate", "apply"], outdated);
+          expect(yield* p.rows(uuids)).toEqual(before);
+          yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+        }
+        yield* p.addMigration("change", [dates.change, ...again].join(";\n"));
+        yield* p.apply(url);
+        yield* p.command("INSERT INTO t VALUES ('2200-03-05 00:00:00')");
+        expect(
+          yield* p.rows(
+            "SELECT toString(x) AS x FROM b SETTINGS enable_extended_results_for_datetime_functions = 1",
+          ),
+        ).toEqual([{ x: "2200-03-01" }]);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "judges a view that the same run creates by the target too",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.addMigration(
+          "base",
+          [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+        );
+        yield* p.addMigration("change", dates.change);
+        const at = p.at(yield* extended(p));
+        yield* at(["migrate", "plan"], outdated);
+        yield* at(["migrate", "apply"], outdated);
+        expect(yield* p.rows("EXISTS TABLE t")).toEqual([{ result: 0 }]);
+        // With the default settings, the same migrations are right.
+        const plan = yield* p.exec(["migrate", "plan"]);
+        expect(plan.statements.at(-1).warning).not.toMatch(/target/);
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "looks again after the last statement if the target cannot tell before",
+    () =>
+      Effect.gen(function* () {
+        // Nothing can stand in for a table that is read with FINAL.
+        const sql = [
+          "CREATE TABLE r (ts DateTime64(3)) ENGINE=ReplacingMergeTree ORDER BY ts",
+          "CREATE OR REPLACE VIEW v AS SELECT ts FROM r FINAL",
+        ].join(";\n");
+        for (const setting of [false, true]) {
+          const p = yield* project;
+          const url = setting ? yield* extended(p) : p.url;
+          yield* p.addMigration(
+            "base",
+            [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+          );
+          yield* p.at(url)(["migrate", "apply"]);
+          yield* p.addMigration("change", sql);
+          const plan = yield* p.at(url)(["migrate", "plan"]);
+          expect(plan.statements.at(-1).warning).toMatch(
+            /The target cannot tell yet whether a keeps the right types/,
+          );
+          yield* p.apply(
+            url,
+            setting
+              ? /a: All statements ran, but this view needs another migration. It has x as Date, but on the target its query returns Date32/
+              : undefined,
+          );
+          expect((yield* p.at(url)(["migrate", "status"])).pending).toBe(0);
+        }
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "accepts the types of the target in a view that is older than a column",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        yield* p.addMigration(
+          "older",
+          dates.table +
+            ";\nCREATE VIEW older AS SELECT *, toStartOfMonth(ts) AS x FROM t;\nALTER TABLE t ADD COLUMN n UInt8",
+        );
+        yield* at(["migrate", "apply"]);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+        yield* p.addMigration("next", "ALTER TABLE t ADD COLUMN m UInt8");
+        yield* at(["migrate", "apply"]);
+        // This one really has other types than its query returns.
+        yield* p.command(
+          "CREATE OR REPLACE VIEW older (ts DateTime64(3), x DateTime) AS SELECT *, toStartOfMonth(ts) AS x FROM t",
+        );
+        yield* at(["schema", "diff"], /older/);
+      }),
+  );
+
+  it.effect("names the check that failed before it restores a view", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "older",
+        star + ";\nALTER TABLE events ADD COLUMN n UInt8",
+      );
+      yield* p.apply();
+      yield* p.command("DROP VIEW v");
+      // The table changes too, so the preview leaves the check for later.
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      const flags = ["schema", "restore", "--allow-destructive"];
+      const { confirmation } = yield* p.exec(flags);
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: /^DESCRIBE TABLE/, fault: "close" }],
+      });
+      yield* p.at(faulty.url)(
+        [...flags, "--confirm", confirmation],
+        /v: Cannot check which columns the query of this view returns\. .* This statement was not sent/,
+      );
+      expect(faulty.sent(/^\s*CREATE VIEW/)).toHaveLength(0);
+    }),
+  );
+
   it.effect.skipIf(!createUsers)(
     "accept checks the views that read a changed view",
     () =>
