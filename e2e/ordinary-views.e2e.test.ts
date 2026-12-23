@@ -1294,6 +1294,37 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
+  it.effect.skipIf(!createUsers)(
+    "sees a table that takes the name of a view that is still read",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            "CREATE VIEW v AS SELECT toStartOfMonth(ts) AS x FROM t",
+            "CREATE VIEW a AS SELECT * FROM v",
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        const table = (name: string) =>
+          `CREATE TABLE ${name} (x Date) ENGINE=MergeTree ORDER BY tuple()`;
+        for (const statements of [
+          ["DROP VIEW v", table("v")],
+          [table("w"), "DROP VIEW v", "RENAME TABLE w TO v"],
+        ]) {
+          const dir = yield* p.addMigration("change", statements.join(";\n"));
+          yield* at(
+            ["migrate", "plan"],
+            /View a reads what this statement changes. It has x as Date32, but on the target its query returns Date\./,
+          );
+          yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+        }
+      }),
+  );
+
   it.effect("does not refuse views that are right at every point", () =>
     Effect.gen(function* () {
       const p = yield* project;

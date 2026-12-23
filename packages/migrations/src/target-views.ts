@@ -41,11 +41,20 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
       views.delete(step.target);
       kept.delete(step.target);
     }
-    const view = step.kind === "ordinaryView";
-    if (!view && !retyped.has(step.path)) continue;
+    // What a view finds under a name can be something else from here on. Both
+    // tables of an EXCHANGE TABLES have the same columns if a view reads one.
+    const changed =
+      step.kind === "renameTable"
+        ? step.to
+        : step.kind === "ordinaryView" ||
+            step.kind === "create" ||
+            retyped.has(step.path)
+          ? step.target
+          : undefined;
+    if (changed === undefined) continue;
     for (const [name, tables] of views)
-      if (tables.has(step.target)) kept.set(name, step.path);
-    if (!view) continue;
+      if (tables.has(changed)) kept.set(name, step.path);
+    if (step.kind !== "ordinaryView") continue;
     const { tables } = yield* readsOf({ name: step.target, sql: step.sql });
     views.set(step.target, tables);
     kept.delete(step.target);
