@@ -529,10 +529,7 @@ const validate = Effect.fn("Migration.validate")(function* (
   const refreshing = new Map<string, boolean>();
   const replacing = new Map<string, Replacing>();
   const absent = new Set<string>();
-  const ordinary = new Map<
-    string,
-    { reads: ReadonlySet<string>; replaces: boolean }
-  >();
+  const ordinary = new Map<string, { reads?: Reads; replaces: boolean }>();
   const unseen = new Map<string, Set<string>>();
   const views: ValidatedViews = Object.assign(new Map<string, ViewEdges>(), {
     rewrites,
@@ -675,7 +672,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (step.ifExists && tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";
         if (ordinaryViews.delete(step.target)) {
-          ordinary.set(step.path, { reads: new Set(), replaces: false });
+          ordinary.set(step.path, { replaces: false });
           refreshed(step.path, step.target);
           return true;
         }
@@ -956,7 +953,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         refreshed(step.path, target);
         if (replaces) missColumns(step.path, target);
         ordinaryViews.set(target, reads);
-        ordinary.set(step.path, { reads: reads.tables, replaces });
+        ordinary.set(step.path, { reads, replaces });
         return true;
       }
       if (step.kind !== "view") {

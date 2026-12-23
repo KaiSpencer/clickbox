@@ -1,5 +1,6 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import { storageSettings } from "./definition.ts";
+import type { Reads } from "./facts.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // A DEFAULT that is the same for every row.
@@ -382,10 +383,10 @@ export type Reviewed = {
   refreshing: ReadonlyMap<string, boolean>;
   // Statements on views whose refresh replaces the TO table, and what they do.
   replacing: ReadonlyMap<string, Replacing>;
-  // Statements on ordinary views, with the tables and views that a new one reads.
+  // Statements on ordinary views, with what a new one reads.
   ordinary: ReadonlyMap<
     string,
-    { readonly reads: ReadonlySet<string>; readonly replaces: boolean }
+    { readonly reads?: Reads; readonly replaces: boolean }
   >;
   // Views that select * and so do not show the columns that a statement adds.
   unseen: ReadonlyMap<string, ReadonlySet<string>>;

@@ -57,10 +57,14 @@ Clickbox never sends `CREATE OR REPLACE VIEW` again after an unknown outcome, be
 
 - **The view is new and has the definition from the migration.** Clickbox records the statement. Run `migrate plan` and `migrate apply` for the rest of the migration.
 - **It is still the old view, and `system.query_log` shows that ClickHouse refused the statement.** Clickbox records the rejection. Correct the cause and apply again.
-- **It is still the old view, and there is no such record.** The attempt stays blocked, because the request could still arrive. If no proxy or load balancer still holds it, run the statement from the migration yourself and resolve the attempt again. If it does arrive later, it creates the same view again.
+- **It is still the old view, and there is no such record.** The attempt stays blocked, because the request could still arrive. See below.
 - **The name now has another view or a table.** The attempt stays blocked. Find out who created it before you continue. Do not run the statement over a table, because that deletes its rows.
 
-Until the attempt is resolved, do not create a table with the name of the view. The first request would delete it.
+If the view is new in this migration and does not exist, the attempt also stays blocked until `system.query_log` shows that ClickHouse refused the statement.
+
+In the blocked cases, do not run the statement yourself until you have ruled out that the first request can still arrive. A request that arrives later puts this version of the view back, or deletes a table that has taken its name by then. Follow the first four steps for [a lost table swap](#recover-from-a-lost-table-swap). If `migrate resolve` still reports the old view or no view after that, run the statement from the migration once and resolve the attempt again.
+
+If you cannot rule it out, leave the attempt blocked, and do not create a table with the name of the view.
 
 ## Undo or reorder a migration
 

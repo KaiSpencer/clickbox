@@ -4,7 +4,7 @@ import { expect } from "@effect/vitest";
 import { clickboxJson, run } from "./fixtures.ts";
 
 import { proxy, type Rule } from "./proxy.ts";
-import { emptyProject, fixture, serverTests } from "./server.ts";
+import { connect, emptyProject, fixture, serverTests } from "./server.ts";
 
 const REPLACE = /^CREATE OR REPLACE VIEW/;
 const create = "CREATE VIEW v AS SELECT id FROM events WHERE id > 1";
@@ -249,11 +249,12 @@ serverTests("ordinary views", (it) => {
       )!.queryId!;
       yield* p.exec(
         ["migrate", "resolve", attempt],
-        /still the view from before this statement/,
+        /still the view from before this statement.* Do not run the statement yourself until/,
       );
       yield* p.exec(["migrate", "apply"], /Unknown outcome/);
       expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
-      // Another view does not prove it, and the intended one does.
+      // Another view does not prove it, and the intended one does. The proxy is
+      // closed, so the first request cannot arrive any more.
       yield* p.command("CREATE OR REPLACE VIEW v AS SELECT id FROM events");
       yield* p.exec(
         ["migrate", "resolve", attempt],
@@ -340,6 +341,47 @@ serverTests("ordinary views", (it) => {
       );
     }),
   );
+
+  // An external target may not allow databases without table UUIDs.
+  if (!process.env.CLICKBOX_E2E_URL)
+    it.effect("needs a UUID for each view that it may replace", () =>
+      Effect.gen(function* () {
+        const p = yield* emptyProject;
+        const admin = yield* connect(p.url);
+        const name = "cb_ordinary_" + crypto.randomUUID().replaceAll("-", "");
+        yield* Effect.acquireRelease(
+          Effect.promise(() =>
+            admin.command({
+              query: "CREATE DATABASE " + name + " ENGINE = Ordinary",
+              clickhouse_settings: { allow_deprecated_database_ordinary: 1 },
+            }),
+          ),
+          () =>
+            Effect.promise(() =>
+              admin.command({ query: "DROP DATABASE " + name }),
+            ),
+        );
+        const target = new URL(p.url);
+        target.pathname = "/" + name;
+        yield* p.addMigration(
+          "views",
+          "CREATE VIEW v AS SELECT 1 AS x;\nCREATE OR REPLACE VIEW v AS SELECT 2 AS x",
+        );
+        for (const command of ["plan", "apply"])
+          yield* clickboxJson(
+            ["migrate", command, p.migrations],
+            target.href,
+            /CREATE OR REPLACE VIEW needs a database that gives views a UUID/,
+            p.cwd,
+          );
+        // The first statement did not run either.
+        expect(
+          yield* p.rows(
+            `SELECT name FROM system.tables WHERE database = '${name}'`,
+          ),
+        ).toEqual([]);
+      }),
+    );
 
   it.effect("finds unmanaged objects that read a view", () =>
     Effect.gen(function* () {

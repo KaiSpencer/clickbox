@@ -338,6 +338,10 @@ const widen = "ALTER TABLE t MODIFY COLUMN a UInt32";
 const again = "CREATE OR REPLACE VIEW v AS SELECT id, a FROM t";
 const w = "CREATE VIEW w AS SELECT a FROM v";
 const wAgain = "CREATE OR REPLACE VIEW w AS SELECT a FROM v";
+const pair = "CREATE VIEW v AS SELECT 1 AS a, 2 AS b";
+const reversed = "CREATE OR REPLACE VIEW v AS SELECT 2 AS b, 1 AS a";
+const union =
+  "CREATE VIEW w AS SELECT 0 AS a, 0 AS b UNION ALL SELECT * FROM v";
 it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
   ["the view alone", [[v]], true],
   [
@@ -403,6 +407,60 @@ it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
     "a dropped view that another reads",
     [[v, w], ["DROP VIEW v"]],
     "View w cannot be read",
+  ],
+  // UNION matches columns by position, so w would swap a and b.
+  [
+    "another order of columns under a UNION",
+    [[pair, union], [reversed]],
+    "View w reads v, which now has other columns or another order of columns.",
+  ],
+  [
+    "another order after a drop",
+    [
+      [pair, union],
+      ["DROP VIEW v", "CREATE VIEW v AS SELECT 2 AS b, 1 AS a"],
+    ],
+    "View w reads v",
+  ],
+  [
+    "another order and a new reader",
+    [
+      [pair, union],
+      [reversed, union.replace("CREATE", "CREATE OR REPLACE")],
+    ],
+    true,
+  ],
+  [
+    "the same order under a UNION",
+    [[pair, union], ["CREATE OR REPLACE VIEW v AS SELECT 3 AS a, 4 AS b"]],
+    true,
+  ],
+  [
+    "another order that is read by name",
+    [[pair, "CREATE VIEW w AS SELECT * FROM v"], [reversed]],
+    true,
+  ],
+  [
+    "a new column with a name that a reader uses",
+    [
+      [
+        "CREATE VIEW v AS SELECT id FROM t",
+        "CREATE VIEW w AS SELECT v.id, a FROM v INNER JOIN u ON v.id = u.id",
+      ],
+      ["CREATE OR REPLACE VIEW v AS SELECT id, a FROM t"],
+    ],
+    "View w reads v",
+  ],
+  [
+    "a new column that no reader uses",
+    [
+      [
+        "CREATE VIEW v AS SELECT id FROM t",
+        "CREATE VIEW w AS SELECT v.id, a FROM v INNER JOIN u ON v.id = u.id",
+      ],
+      ["CREATE OR REPLACE VIEW v AS SELECT id, s FROM t"],
+    ],
+    true,
   ],
   [
     "declared columns",

@@ -302,11 +302,13 @@ A view can read tables and other ordinary views of the same database, with joins
 - After you add a column to a table, a view with `SELECT *` does not show it until you replace the view. `migrate plan` names these views.
 - After you widen a column from `UInt8` to `UInt32`, the view still returns `UInt8`, so ClickHouse reads 100000 as 160 without an error. Clickbox refuses a migration that leaves a view like this. Replace every view that returns the column in the same migration, after the `ALTER`. If one view reads another, replace the one that is read first.
 
+Replacing a view can also change what another view returns, if the new query returns its columns in another order or has new ones. For example, `UNION ALL SELECT * FROM v` matches columns by position. Clickbox then asks you to replace the other view in the same migration too.
+
 Until the last of these statements has run, the views can return wrong values, so stop reading them during the migration.
 
 **Changing what a view reads.** Clickbox refuses to rename or drop a table, view or column that a managed view reads, or to add a column that changes the meaning of its query. Drop the view first and create it again afterwards, or replace it with a query that does not need the object.
 
-**Tables with the same name.** `CREATE OR REPLACE VIEW` deletes a table or materialized view that has this name, with all its rows and without a warning. Clickbox refuses this offline and in `migrate plan`, and looks at the target again right before it sends the statement. It needs `SHOW TABLES` for that. It stops unless it finds the same view as in the plan, or nothing if the view is new. ClickHouse cannot make this check part of the statement, so a table that someone creates under this name in the moment between the check and the statement is still lost. Do not create tables by hand under the name of a view during a deployment. A plain `CREATE VIEW` does not have this risk.
+**Tables with the same name.** `CREATE OR REPLACE VIEW` deletes a table or materialized view that has this name, with all its rows and without a warning. Clickbox refuses this offline and in `migrate plan`, and looks at the target again right before it sends the statement. It needs `SHOW TABLES` for that. It stops unless it finds the same view as in the plan, or nothing if the view is new. ClickHouse cannot make this check part of the statement, so a table that someone creates under this name in the moment between the check and the statement is still lost. Do not create tables by hand under the name of a view during a deployment. A plain `CREATE VIEW` does not have this risk. The statement needs a database that gives views a UUID, so not one with the `Ordinary` engine.
 
 If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery.md#recover-from-a-lost-view-replacement).
 

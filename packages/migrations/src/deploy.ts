@@ -1218,6 +1218,22 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     );
   }
   const names = new Set(expected.map((o) => o.name));
+  // It may replace a view that is created in the same run.
+  const replacing = pending.find((s) => s.kind === "ordinaryView" && s.replace);
+  if (replacing) {
+    const [database] = yield* Schema.decodeUnknownEffect(
+      Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
+    )(
+      yield* (yield* Database).rows(
+        "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+      ),
+    );
+    if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
+      return yield* fault(
+        replacing.path,
+        `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
+      );
+  }
   // Renames and changes in place prove identity by UUID. Refuse before the
   // first statement, not after part of the migration has run.
   for (const target of new Set(
@@ -1524,7 +1540,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   if (old && (yield* tableUuid(step.target)) === old)
     return yield* fault(
       path,
-      `${step.target} is still the view from before this statement, but ClickHouse has no record that it refused it, so the request may still arrive. If system.query_log on the executing server gets its exception, resolve again. If not, run the statement yourself and then resolve. No history was recorded.`,
+      `${step.target} is still the view from before this statement, but ClickHouse has no record that it refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
     );
   const replay = yield* openReplay(root);
   const before = yield* replay.at(steps.slice(0, index));
@@ -1544,6 +1560,9 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     return yield* fault(
       path,
       "Cannot prove the intended change is present." +
+        (step.kind === "ordinaryView" && step.replace
+          ? " The request may still arrive and would then delete whatever has this name. See the recovery guide before you run it yourself."
+          : "") +
         (created && !old
           ? " A rejected CREATE can be cleared once " +
             step.target +

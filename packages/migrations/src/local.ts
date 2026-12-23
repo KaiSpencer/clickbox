@@ -17,6 +17,8 @@ import {
   checkNewQuery,
   checkOrdinaryViews,
   checkViewWrites,
+  recordSources,
+  type SourceColumns,
   uncertainQueries,
   viewChecks,
 } from "./view-writes.ts";
@@ -59,6 +61,7 @@ export const localAnalysis = (
               : [],
           );
           const frozen = viewChecks(batches, checkViews ? batches : []);
+          const sources: SourceColumns = new Map();
           let applied = 0;
           const applyUntil = (end: number) =>
             Effect.suspend(() => {
@@ -98,9 +101,13 @@ export const localAnalysis = (
                 applyUntil(i + 1),
               );
             }
+            if (checkViews && kind === "ordinaryView") {
+              yield* applyUntil(i + 1);
+              yield* recordSources(step, edges, sources);
+            }
             if (frozen.has(path)) {
               yield* applyUntil(i + 1);
-              yield* checkOrdinaryViews(path);
+              yield* checkOrdinaryViews(batches, path, edges, sources);
             }
           }
           yield* applyUntil(batches.length);
