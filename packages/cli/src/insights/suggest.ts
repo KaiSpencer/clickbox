@@ -12,7 +12,7 @@ import * as Layer from "effect/Layer";
 import { existsSync, globSync, realpathSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { run as trial, type Report } from "../bench/engine.ts";
-import { median, verdict } from "../bench/report.ts";
+import { leastMs, median, share, verdict } from "../bench/report.ts";
 import { snapshot, workload, type Workload } from "../bench/workload.ts";
 import type { Options } from "../config.ts";
 import { display, type project } from "../discovery.ts";
@@ -25,7 +25,7 @@ const minShare = 0.5;
 /** An index cannot skip much of a table with fewer. */
 const minGranules = 10;
 const mostCandidates = 3;
-/** The share of runs in which an index has to be slower to count as slower. */
+/** The share of slower runs that makes a small slowdown count. */
 const slowerRuns = 0.7;
 
 export type Benchmark = {
@@ -285,9 +285,12 @@ export function judge(
   // The times of a fast query vary by more than an index changes them, so the
   // median alone can go up by chance. Both sides of a run follow each other.
   const slower = ({ i, ms }: Benchmark & { i: number }) => {
+    const more = ms.after - ms.before;
+    const limit = ms.before * share(options.thresholds?.duration);
+    if (more >= Math.max(leastMs, limit)) return true;
     const { baseline, candidate } = report.cases[i]!;
     const worse = baseline.filter((s, run) => candidate[run]!.ms > s.ms);
-    return ms.after > ms.before && worse.length >= slowerRuns * baseline.length;
+    return more > 0 && worse.length >= slowerRuns * baseline.length;
   };
   const own = benchmarks.flatMap((b, i) => (b.own ? [{ ...b, i }] : []));
   // Fewer rows can have another cause, so the plan has to show the index too.

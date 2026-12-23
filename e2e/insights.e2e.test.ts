@@ -329,11 +329,10 @@ serverTests("clickbox insights", (it) => {
           Effect.promise(() => p.admin.command({ query }));
         const users = (index = "") =>
           `CREATE TABLE users (id UInt64, created DateTime, userEmail String, state Enum8('open' = 1, 'closed' = 2)${index}) ENGINE = MergeTree ORDER BY id`;
-        // Each row that a trial reads takes a moment, so an index that skips
-        // nearly all of them is faster on a busy machine too.
-        const slowly = (seconds: string) =>
-          `PREWHERE sleepEachRow(${seconds}) = 0`;
-        const byEmail = `SELECT count() FROM users ${slowly("0.0000002")} WHERE userEmail = {email:String}\n`;
+        // Each row that a trial reads takes a microsecond. That is at least
+        // 0.1 s without an index, and next to nothing with one.
+        const slowly = "PREWHERE sleepEachRow(0.000001) = 0";
+        const byEmail = `SELECT count() FROM users ${slowly} WHERE userEmail = {email:String}\n`;
         yield* p.file("queries/user.sql", byEmail);
         yield* p.file("schema/users.sql", users() + ";\n");
         yield* p.command(users());
@@ -416,12 +415,12 @@ export default [
           index: null,
           message: expect.stringContaining("sample data has 1,000 rows"),
         });
-        yield* sample(500_000, ', results: "ignore"');
+        yield* sample(100_000, ', results: "ignore"');
         expect(suggest()).toMatchObject({
           result: "unknown",
           message: expect.stringContaining('"User" has `results: "ignore"`'),
         });
-        yield* sample(500_000);
+        yield* sample(100_000);
         // The migration for the index would have to hold this too.
         yield* p.file(
           "schema/users.sql",
@@ -443,14 +442,14 @@ export default [
           migration: `ALTER TABLE users ADD ${definition};`,
           trial: {
             samples: [
-              { table: "users", file: "benchmarks/users.sql", rows: 500_000 },
+              { table: "users", file: "benchmarks/users.sql", rows: 100_000 },
             ],
             benchmarks: [
               {
                 name: "User",
                 own: true,
                 params: { email: "u123@example.com" },
-                rows: { before: 500_000 },
+                rows: { before: 100_000 },
               },
             ],
           },
@@ -462,9 +461,9 @@ export default [
         );
         const text = p.start(["queries/user.sql", "--suggest"], url);
         expect(text.stdout).toMatch(
-          /^User +email = "u123@example\.com" +\d+ → \d+ +500,000 → /m,
+          /^User +email = "u123@example\.com" +\d+ → \d+ +100,000 → /m,
         );
-        expect(text.stdout).toContain("benchmarks/users.sql (500,000 rows)");
+        expect(text.stdout).toContain("benchmarks/users.sql (100,000 rows)");
         expect(text.stderr).not.toContain("address");
 
         expect(yield* files).toEqual(before);
@@ -568,7 +567,7 @@ export default [{ name: "State", query, params: { state: "closed" } }];
 
         // A table without a key, a silenced warning, a value that is read more
         // than once, and an index whose trial fails.
-        const byAmount = `-- clickbox-ignore sorting-key\nSELECT count() FROM orders ${slowly("0.000001")} WHERE id >= 0 AND amount > {least:Decimal(18, 2)}\n`;
+        const byAmount = `-- clickbox-ignore sorting-key\nSELECT count() FROM orders ${slowly} WHERE id >= 0 AND amount > {least:Decimal(18, 2)}\n`;
         const orders =
           "CREATE TABLE orders (id UInt64, amount Decimal(18, 2), day Date, INDEX id_mm id TYPE minmax GRANULARITY 1) ENGINE = MergeTree PARTITION BY id % 2 ORDER BY tuple() SETTINGS index_granularity = 1024";
         yield* p.file("queries/orders.sql", byAmount);

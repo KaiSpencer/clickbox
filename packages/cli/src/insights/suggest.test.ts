@@ -317,9 +317,9 @@ test("suggests an index only when the plan and the rows agree", () => {
 
 test("tells a slower query from times that vary", () => {
   const base = [3, 4, 9, 3, 12, 5, 7, 3, 6, 4];
-  const helps = (after: number[]) =>
+  const helps = (after: number[], before = base) =>
     judged({
-      before: base.map((ms) => samples(1_000_000, ms)[0]!),
+      before: before.map((ms) => samples(1_000_000, ms)[0]!),
       after: after.map((ms) => samples(1000, ms)[0]!),
     }).helps;
   // The median goes from 4.5 to 8 ms, but only six runs are slower.
@@ -329,6 +329,18 @@ test("tells a slower query from times that vary", () => {
   // As fast in every run, and slower in most runs with a lower median.
   expect(helps(base)).toBe(true);
   expect(helps([4, 5, 4, 4, 4, 6, 4, 4, 7, 4.4])).toBe(true);
+  // Twice as slow in six runs, and as fast in the others.
+  const often = (ms: number, more: number) =>
+    helps(
+      base.map((_, i) => (i < 6 ? more : ms)),
+      base.map(() => ms),
+    );
+  expect(often(100, 200)).toBe(false);
+  expect(often(100, 125)).toBe(false);
+  expect(often(100, 124)).toBe(true);
+  // At least 5 ms, as in `clickbox bench`.
+  expect(often(4, 8)).toBe(true);
+  expect(often(4, 9)).toBe(false);
   // By 10%, far below the threshold of `clickbox bench`.
   expect(helps(base.map((ms) => ms * 1.1))).toBe(false);
 });
