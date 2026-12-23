@@ -196,6 +196,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const sender =
     live && !nothing ? yield* waiting(step) : { db, refused: undefined };
   if (sender.refused !== undefined) return yield* unsent(sender.refused);
+  if (live) {
+    // Before it is sent, so that a lost reply cannot hide this.
+    const notes = yield* reused(
+      new Map([[step.path, live.added.get(step.path) ?? []]]),
+      [step],
+      (path) => live.earlier.has(path),
+    );
+    for (const note of notes.values())
+      yield* Console.error("Clickbox: " + note);
+  }
   const attempt = [crypto.randomUUID(), identity, other, old]
     .filter(Boolean)
     .join(":");
@@ -440,19 +450,6 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (released && settled) {
     live?.replaced.delete(step.target);
     live?.identities.set(released, settled);
-  }
-  if (live) {
-    // The statement has run, so nothing here may fail it.
-    const notes = yield* Effect.option(
-      reused(
-        new Map([[step.path, live.added.get(step.path) ?? []]]),
-        [step],
-        (path) => live.earlier.has(path),
-      ),
-    );
-    if (notes._tag === "Some")
-      for (const note of notes.value.values())
-        yield* Console.error("Clickbox: " + note);
   }
   if (step.kind === "exchangeTables" && live)
     exchange(live.identities, step.target, step.to);

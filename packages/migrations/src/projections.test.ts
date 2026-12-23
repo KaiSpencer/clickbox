@@ -3,7 +3,7 @@ import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { parseChanges } from "./generate.ts";
-import { additions, reused } from "./leftovers.ts";
+import { additions, notCleaned, reused } from "./leftovers.ts";
 import { classify } from "./model.ts";
 import { olderServer } from "./older-server.ts";
 import { review } from "./review.ts";
@@ -266,6 +266,29 @@ it.effect("a projection does not hide a column with the same name", () =>
     expect(added.get(steps[3]!.path)).toMatchObject([
       { kind: "column", name: "x", known: true },
     ]);
+  }),
+);
+
+it.effect("looks for files only of a projection that was there", () =>
+  Effect.gen(function* () {
+    const both = "ALTER TABLE t DROP PROJECTION IF EXISTS p, DROP PROJECTION q";
+    const steps = yield* read([T, ADD.replace("N p", "N q"), both]);
+    const { idle } = yield* validateDeployment(steps);
+    const asked: unknown[] = [];
+    const reason = yield* notCleaned(steps[2]!, idle).pipe(
+      Effect.provideService(Database, {
+        ...server(() => []),
+        rows: (sql, parameters) =>
+          Effect.sync(() => {
+            if (sql.startsWith("SELECT engine"))
+              return [{ engine: "MergeTree", empty: 0 }];
+            asked.push(parameters?.name);
+            return [{ files: 0, running: 0, visible: 1, total: 1 }];
+          }),
+      }),
+    );
+    expect(reason).toBeUndefined();
+    expect(new Set(asked)).toEqual(new Set(["q"]));
   }),
 );
 

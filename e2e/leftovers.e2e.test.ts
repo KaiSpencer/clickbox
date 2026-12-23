@@ -559,6 +559,36 @@ serverTests("files of dropped columns and indexes", (it) => {
       }),
     );
 
+  it.effect("names old files even if the reply to the ADD is lost", () =>
+    Effect.gen(function* () {
+      const p = yield* project(", " + projection("a"));
+      yield* p.addMigration("drop", "ALTER TABLE t DROP PROJECTION p");
+      yield* p.apply();
+      yield* p.addMigration("add", `ALTER TABLE t ADD ${projection("b")}`);
+      const { confirmation } = yield* p.at(p.url)(["migrate", "plan"]);
+      const link = yield* proxy(p.url, {
+        rules: [
+          { match: /^ALTER TABLE t ADD PROJECTION/, fault: "loseResponse" },
+          // Without an answer, the table can have rows.
+          {
+            match: /^SELECT name FROM system.tables .*total_rows=0/,
+            fault: { status: 500 },
+          },
+        ],
+      });
+      const { stdout, stderr } = yield* clickbox(
+        ["migrate", "apply", "--confirm", confirmation, p.migrations],
+        link.url,
+        p.cwd,
+      );
+      expect(stdout + stderr).toMatch(/Unknown outcome/);
+      expect(stderr).toMatch(/t had a projection p before/);
+      const { attempt } = yield* p.at(p.url)(["migrate", "status"]);
+      yield* p.at(p.url)(["migrate", "resolve", attempt]);
+      yield* p.clean;
+    }),
+  );
+
   it.effect("says nothing about old files of an empty table", () =>
     Effect.gen(function* () {
       const p = yield* project(", " + projection("b"));

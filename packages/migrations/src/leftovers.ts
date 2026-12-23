@@ -91,6 +91,10 @@ const addedBy = Effect.fn("Leftovers.addedBy")(function* (step: SingleStep) {
   return kind && { kind, name: yield* nameIn(step.sql) };
 });
 
+// A column or an index can have the name of such a projection.
+const changesNothing = (idle: Reviewed["idle"], path: string, part: Part) =>
+  part.kind === "projection" && idle.has(idleKey(path, part.name));
+
 const overlap = (a: Part, b: Part) =>
   a.kind === b.kind &&
   (a.name === b.name ||
@@ -106,9 +110,6 @@ export const additions = Effect.fn("Leftovers.additions")(function* (
 ) {
   const gone = new Map<string, Part[]>();
   const added = new Map<string, Part[]>();
-  // A column or an index can have the name of such a projection.
-  const nothing = (path: string, part: Part) =>
-    part.kind === "projection" && idle.has(idleKey(path, part.name));
   for (const step of effective(steps)) {
     if (absent.has(step.path)) continue;
     if (step.kind === "create" || step.kind === "dropTable")
@@ -120,10 +121,10 @@ export const additions = Effect.fn("Leftovers.additions")(function* (
     if (step.kind === "exchangeTables") exchange(gone, step.target, step.to);
     const parts = gone.get(step.target) ?? [];
     const removed = yield* removedBy(step);
-    if (removed && !nothing(step.path, removed))
+    if (removed && !changesNothing(idle, step.path, removed))
       gone.set(step.target, [...parts, { ...removed, by: step.path }]);
     const part = yield* addedBy(step);
-    if (!part || nothing(step.path, part)) continue;
+    if (!part || changesNothing(idle, step.path, part)) continue;
     const before = parts.findLast((p) => overlap(p, part));
     added.set(step.path, [
       ...(added.get(step.path) ?? []),
@@ -401,13 +402,19 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
   });
   if (!found.length) return notes;
   const db = yield* Database;
-  const rows = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ name: Schema.String })),
-  )(
-    yield* db.rows(
+  const rows = yield* db
+    .rows(
       "SELECT name FROM system.tables WHERE database=currentDatabase() AND total_rows=0",
-    ),
-  );
+    )
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.Array(Schema.Struct({ name: Schema.String })),
+        ),
+      ),
+      // A note too many is better than none.
+      Effect.orElseSucceed(() => []),
+    );
   const empty = new Set(rows.map((row) => row.name));
   for (const { path, target, table, names } of found) {
     if (empty.has(table)) continue;
@@ -427,10 +434,14 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
 /** Why the files of what this statement removed are not gone yet. */
 export const notCleaned = Effect.fn("Leftovers.notCleaned")(function* (
   step: MigrationSteps[number],
+  idle: Reviewed["idle"],
 ) {
   for (const single of singleSteps([step])) {
     const part = yield* removedBy(single);
-    const reason = part && (yield* leftover(step.target, part));
+    const reason =
+      part &&
+      !changesNothing(idle, step.path, part) &&
+      (yield* leftover(step.target, part));
     if (reason) return reason;
   }
   return undefined;

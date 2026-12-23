@@ -1732,7 +1732,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  const { rewrites, absent } = yield* validateDeployment(steps);
+  const { rewrites, absent, idle } = yield* validateDeployment(steps);
   if (absent.has(path)) {
     // It was never sent, so there is nothing to compare.
     const verified = {
@@ -1896,7 +1896,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         " No history was recorded.",
     );
   // The definition changes first, and the files go later.
-  const uncleaned = yield* notCleaned(step);
+  const uncleaned = yield* notCleaned(step, idle);
   if (uncleaned)
     return yield* fault(path, uncleaned + " No history was recorded.");
   if (
