@@ -23,6 +23,7 @@ import {
   columnsIn,
   declaredColumns,
   breaksView,
+  readsOnly,
   renameBreaksView,
   startsWriting,
   aliases,
@@ -309,14 +310,6 @@ const undone = (path: string, view: string, table: string) =>
     path,
     reason: `View ${view} replaces ${table} on every refresh, which can undo this change. Drop the view first, then create it again.`,
   });
-
-// An ordinary view writes nothing.
-const readsOnly = (reads: Reads): ViewFacts => ({
-  reads: { ...reads, members: reads.memberTables },
-  destination: "",
-  writes: new Set(),
-  implicit: false,
-});
 
 // What a view writes to, and the table whose inserts run it.
 type WrittenEdge = {

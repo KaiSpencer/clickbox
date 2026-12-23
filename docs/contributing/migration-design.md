@@ -55,6 +55,10 @@ Generate, adopt, reconcile and the desired schema create objects in one order, f
 
 ClickHouse freezes the columns and types of an ordinary view when it creates the view, and converts what the query returns to them without an error. After each migration that could leave a view behind, replay compares the frozen columns with those of the query. A migration is the unit, because a later statement in it can replace the view.
 
+Generate has to write what replay would otherwise refuse. It drops a view first only if ClickHouse or replay would refuse a table change while the view exists, readers before what they read. All other views are replaced in creation order after the table changes. A view needs replacing if its definition differs, or if it reads a changed view by position. The column list stays out of the statement unless `schema/` declares it, because a rendered list would freeze the old types.
+
+Adoption replays the baseline twice, with the column lists of the live views and without them. The first proves that the baseline matches the target. The second shows which views are older than their tables.
+
 `CREATE OR REPLACE VIEW` deletes whatever has the name, including a table with rows. The planned UUID goes into the attempt, and the runner reads the name again between the `started` event and the request. ClickHouse has no conditional form, so a small race remains and the user docs say so. After a lost response, only a new UUID with the intended definition proves that the statement ran. The old UUID proves nothing without a recorded exception, so the attempt stays blocked and the statement is never sent again.
 
 Within a command, one chDB session replays the history once and continues when the expected schema only gains statements, so approval, preflight and the final check compare the live target with one expectation. The cache holds only that expected schema. Anything read from the target (definitions, identities, journal, mutations and grants) is read again at every step and never kept.

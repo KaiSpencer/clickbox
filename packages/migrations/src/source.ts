@@ -285,7 +285,7 @@ export const adoptionSteps = Effect.fn("Migrations.adoption")(function* (
     /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
   );
   for (const step of baseline)
-    if (step.kind !== "create" && step.kind !== "view")
+    if (!/^(create|view|ordinaryView)$/.test(step.kind))
       return yield* new InvalidMigration({
         path: step.path,
         reason: "An adoption baseline must contain only object definitions.",

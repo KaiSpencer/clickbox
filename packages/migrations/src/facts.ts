@@ -802,6 +802,27 @@ export function aliases(value: unknown): readonly string[] {
   const own = text(node(value).alias);
   return [...(own ? [own] : []), ...Object.values(value).flatMap(aliases)];
 }
+// An ordinary view writes nothing.
+export const readsOnly = (reads: Reads): ViewFacts => ({
+  reads: { ...reads, members: reads.memberTables },
+  destination: "",
+  writes: new Set(),
+  implicit: false,
+});
+// Whether the query of a view can mean something else after a view that it reads
+// got other columns or another order of them, with the same names and types in
+// its own result.
+export const readsOtherwise = (
+  reads: Reads,
+  source: string,
+  before: readonly string[],
+  after: readonly string[],
+) =>
+  (reads.width.has(source) &&
+    (before.length !== after.length ||
+      before.some((column, i) => column !== after[i]))) ||
+  after.some((c) => !before.includes(c) && clashes(reads, c)) ||
+  before.some((c) => !after.includes(c) && reads.columns.has(c));
 export function breaksView(
   view: ViewFacts,
   table: string,
