@@ -70,8 +70,12 @@ const visits = [
   "INSERT INTO visits SELECT toDateTime('2025-01-20 12:00:00', 'UTC'), number FROM numbers(1000)",
 ];
 // Rows from a server in New York that now runs in UTC.
-const moved = Effect.fn(function* (storage: string) {
-  const f = yield* counted({ type: "DateTime", storage, create: january });
+const moved = Effect.fn(function* (
+  storage: string,
+  type = "DateTime",
+  create = january,
+) {
+  const f = yield* counted({ type, storage, create });
   yield* reload(f.url, "visits", "America/New_York");
   for (const insert of visits) yield* f.command(insert);
   yield* f.command("TRUNCATE TABLE visit_counts");
@@ -171,20 +175,31 @@ serverTests("Rows that ClickHouse skips", (it) => {
     120_000,
   );
 
-  it.effect("checks a job that a released version started", () =>
-    Effect.gen(function* () {
-      const { job, released, copied, rows, backfills } = yield* moved(
-        "PARTITION BY toYYYYMM(ts) ORDER BY id",
-      );
-      yield* job("run", released, undefined, "--batches 1");
-      yield* job("resume", undefined, skips);
-      expect(yield* copied).toBe(1000);
-      expect(
-        yield* rows(
-          `SELECT path FROM ${backfills} WHERE path LIKE '%verified%' OR path LIKE '%zone%'`,
-        ),
-      ).toEqual([]);
-    }),
+  it.effect.each([
+    ["DateTime", "toYYYYMM(ts)", january],
+    [
+      "UInt32",
+      "toYYYYMM(toDateTime(ts))",
+      "--from 1735689600 --to 1738281600 --batch-size 1296000",
+    ],
+  ] as const)(
+    "checks a job by %s that a released version started",
+    ([type, month, create]) =>
+      Effect.gen(function* () {
+        const { job, released, copied, rows, backfills } = yield* moved(
+          `PARTITION BY ${month} ORDER BY id`,
+          type,
+          create,
+        );
+        yield* job("run", released, undefined, "--batches 1");
+        yield* job("resume", undefined, skips);
+        expect(yield* copied).toBe(1000);
+        expect(
+          yield* rows(
+            `SELECT path FROM ${backfills} WHERE path LIKE '%verified%' OR path LIKE '%zone%'`,
+          ),
+        ).toEqual([]);
+      }),
   );
 
   it.effect("finds skipped rows when it verifies a finished job again", () =>
