@@ -334,6 +334,11 @@ serverTests("clickbox insights", (it) => {
         yield* p.file("queries/user.sql", byEmail);
         yield* p.file("schema/users.sql", users() + ";\n");
         yield* p.command(users());
+        const events = yield* p.fs.readFileString(
+          join(p.dir, "schema/events.sql"),
+        );
+        yield* p.addMigration("events", events.replace(";", ""));
+        yield* p.addMigration("users", users());
         yield* p.command(
           "INSERT INTO users SELECT number, now(), toString(number), 1 FROM numbers(200000)",
         );
@@ -411,6 +416,16 @@ export default [
           message: expect.stringContaining('"User" has `results: "ignore"`'),
         });
         yield* sample(500_000);
+        // The migration for the index would have to hold this too.
+        yield* p.file(
+          "schema/users.sql",
+          users().replace("DateTime,", "DateTime DEFAULT now(),") + ";\n",
+        );
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining("npx clickbox migrate check migrat"),
+        });
+        yield* p.file("schema/users.sql", users() + ";\n");
         const definition =
           "INDEX userEmail_bloom userEmail TYPE bloom_filter GRANULARITY 1";
         const files = p.fs.readDirectory(p.dir, { recursive: true });
@@ -509,6 +524,7 @@ export default [{ name: "Id", query, params: { id: "123456" } }];
             `CREATE TABLE ${table} ${ddl};\n`,
           );
           yield* p.command(`CREATE TABLE ${table} ${ddl}`);
+          yield* p.addMigration(table, `CREATE TABLE ${table} ${ddl}`);
           yield* p.command(
             `INSERT INTO ${table} SELECT number, '' FROM numbers(200000)`,
           );
@@ -516,7 +532,6 @@ export default [{ name: "Id", query, params: { id: "123456" } }];
           expect(suggestFor(`queries/${table}.sql`).message, table).toContain(
             "No benchmark runs this file",
           );
-          yield* p.fs.remove(join(p.dir, `schema/${table}.sql`));
         }
         // The application matches an Enum by name, not by number. Nearly all
         // rows are closed, so an index cannot help.
@@ -555,6 +570,7 @@ export default [{ name: "State", query, params: { state: "closed" } }];
         yield* p.file("queries/orders.sql", byAmount);
         yield* p.file("schema/orders.sql", orders + ";\n");
         yield* p.command(orders);
+        yield* p.addMigration("orders", orders);
         yield* p.command(
           "INSERT INTO orders SELECT number, number, today() FROM numbers(200000)",
         );
@@ -594,7 +610,6 @@ export default [
           message: expect.stringContaining("The day column of orders on"),
         });
         yield* p.fs.remove(join(p.dir, "benchmarks/orders.bench.ts"));
-        yield* p.fs.remove(join(p.dir, "schema/orders.sql"));
 
         // Without schema/, the statement goes into a new migration.
         // Another schema for the analysis does not change what is compared.
@@ -605,7 +620,6 @@ export default [
         );
         const schema = join(p.dir, "schema");
         yield* p.fs.rename(schema, schema + "-off");
-        yield* p.addMigration("users", users());
         expect(suggest()).toMatchObject({
           result: "index",
           migration: found.migration,
@@ -636,11 +650,18 @@ export default [
         const [, command] = /npx clickbox (migrate generate [^`]*)/.exec(
           other.stdout,
         )!;
+        yield* p.file("schema/users.sql", users(", " + definition) + ";\n");
         const generated = elsewhere(...command!.split(" "));
         expect(generated.status, generated.stdout + generated.stderr).toBe(0);
-        expect(yield* p.fs.readDirectory(p.migrations)).toContainEqual(
-          expect.stringMatching(/_users_useremail_index$/),
+        const written = (yield* p.fs.readDirectory(p.migrations)).find((name) =>
+          name.endsWith("_users_useremail_index"),
         );
+        const change = yield* p.fs.readFileString(
+          join(p.migrations, written!, "migration.sql"),
+        );
+        expect(change.match(/^(?:ALTER|CREATE) .*/gm)).toEqual([
+          expect.stringContaining("ADD INDEX userEmail_bloom"),
+        ]);
 
         // 200,000 rows are few granules here.
         yield* p.command("RENAME TABLE users TO kept");
@@ -654,7 +675,6 @@ export default [
         yield* p.command("RENAME TABLE kept TO users");
 
         // The project is ahead of the server.
-        yield* p.file("schema/users.sql", users(", " + definition) + ";\n");
         expect(suggest()).toMatchObject({
           result: "unknown",
           message: expect.stringContaining(

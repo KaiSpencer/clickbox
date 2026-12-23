@@ -4,6 +4,8 @@ import { bindEnums } from "@clickbox/analyzer/query";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { parseSql } from "@clickbox/core/parser";
 import { platform } from "@clickbox/core/platform";
+import { checkDesired } from "@clickbox/migrations/generate";
+import { load } from "@clickbox/migrations/source";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -457,6 +459,21 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff ${migrations}\`.`,
     );
+  // Otherwise the migration for the index would hold other changes too, and
+  // some of them cannot be generated.
+  const alone =
+    !saved ||
+    (yield* load(target.migrations).pipe(
+      Effect.flatMap((history) => checkDesired(target.migrations, history)),
+      Effect.scoped,
+      Effect.provide(platform),
+      orElse(false),
+    ));
+  if (!alone)
+    return answer(
+      "unknown",
+      `Your saved schema does not match your migrations, so a migration for an index would hold other changes too. Run \`npx clickbox migrate check ${migrations}\` to see what differs.`,
+    );
   const { names, served } = yield* layout(ddl);
   const possible = candidates(tree, columns, served);
   if (!possible.length)
@@ -577,7 +594,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     return answer(
       r.changed ? "unknown" : "none",
       r.changed
-        ? "The query returned different rows with the index than without it, so its times do not compare. Check whether its result depends on the order of the rows."
+        ? `The query returned different rows with the index than without it, so its times do not compare. Check whether its result depends on the order of the rows.${failed.length ? ` The trial of ${all(failed)} did not finish.` : ""}`
         : `Clickbox tried ${all(results.map((x) => x.definition))}. On your sample data, none made this query read clearly fewer rows without making it slower.`,
       shown,
     );

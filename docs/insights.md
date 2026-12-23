@@ -146,7 +146,7 @@ GRANT SHOW COLUMNS ON app.* TO insights;
 
 Clickbox changes nothing. It does not add the index to the server, write a migration, or run your query on the server.
 
-**Add the index with a migration.** An index that you add on the server by hand is [drift](drift.md). With a `schema/` directory, add the line to the table and run `migrate generate`. Without one, Clickbox prints the statement for a new migration.
+**Add the index with a migration.** An index that you add on the server by hand is [drift](drift.md). With a `schema/` directory, add the line to the table and run `migrate generate`. The directory has to match your migrations first, so that the new one holds only the index. Without one, Clickbox prints the statement for a new migration.
 
 **Stored rows.** A new index covers only rows that are inserted or merged later. Clickbox does not accept `MATERIALIZE INDEX` [in a migration](migration-reference.md#indexes), because it reads the whole table. You can run it yourself once the migration is applied. It does not change the table's definition, so it causes no drift.
 
