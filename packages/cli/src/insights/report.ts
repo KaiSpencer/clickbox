@@ -129,7 +129,8 @@ function same(by: Order, now: Previous, before: Previous) {
 
 /** The servers as one, with the least that any of their logs can show. */
 const weakest = (servers: Server[]) => ({
-  now: Math.max(...servers.map((s) => s.now)),
+  // Clocks differ, and the earliest asks the most of every log.
+  now: Math.min(...servers.map((s) => s.now)),
   logStart: Math.max(...servers.map((s) => s.logStart)),
   logQueries: servers.every((s) => s.logQueries),
   logProbability: Math.min(...servers.map((s) => s.logProbability)),

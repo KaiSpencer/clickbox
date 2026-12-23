@@ -883,6 +883,22 @@ test.each([
   );
 });
 
+test("does not let another server's clock hide a gap in a log", () => {
+  // The first log misses two seconds. The other clock is three seconds ahead.
+  const short = { ...server, logStart: now - 2 * week + 2 };
+  const ahead = { ...server, name: "ch-2", now: now + 3 };
+  for (const servers of [
+    [short, ahead],
+    [ahead, short],
+  ])
+    expect(
+      summarize(pair({}, { servers }), files, options, past),
+    ).toMatchObject({
+      compared: false,
+      queries: [{ change: null, newVersionSince: null }],
+    });
+});
+
 test("explains failures of a cluster", () => {
   const explain = (code: string, cluster?: string) =>
     explainFailure(
