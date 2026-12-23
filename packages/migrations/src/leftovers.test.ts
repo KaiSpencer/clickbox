@@ -125,7 +125,9 @@ it.effect("finds index files while inserts change the sizes", () =>
       yield* TestClock.adjust("1 minute");
       return yield* Fiber.join(fiber);
     });
-    expect(yield* check(3)).toMatch(/run OPTIMIZE TABLE t FINAL/);
+    expect(yield* check(3)).toMatch(
+      /run OPTIMIZE TABLE t FINAL SETTINGS optimize_skip_merged_partitions = 0,/,
+    );
     for (const known of [true, false])
       expect(yield* check(Infinity, known)).toMatch(
         /changed during every check/,

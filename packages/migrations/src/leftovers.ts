@@ -226,9 +226,11 @@ const rewriteAdvice = Effect.fn("Leftovers.rewriteAdvice")(function* (
   const columns = found._tag === "Success" ? found.success : [];
   return (
     (columns.length
-      ? `The table has stored values of ${columns.join(", ")}, which it does not define. If a rename of such a column was stopped, they are its only copy`
-      : "If a rename of a column in this table was stopped too, the files have the only copy of its values") +
-    `, and OPTIMIZE TABLE would delete them, so repair the rename first. Otherwise, run OPTIMIZE TABLE ${table} FINAL, which rewrites the whole table without the old files, then try again. See "A stopped cleanup" in the recovery guide.`
+      ? `The table has stored values of ${columns.join(", ")}, which it does not define. `
+      : "") +
+    // With optimize_skip_merged_partitions, the server can skip a part without
+    // an error, and the old files stay.
+    `If a rename of a column in this table was stopped, the files have the only copy of its values, and OPTIMIZE TABLE would delete them, so repair the rename first. Otherwise, run OPTIMIZE TABLE ${table} FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1, which rewrites the whole table without the old files, then try again. See "A stopped cleanup" in the recovery guide.`
   );
 });
 

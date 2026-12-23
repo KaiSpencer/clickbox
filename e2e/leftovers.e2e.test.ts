@@ -122,6 +122,8 @@ const sync = (url: string, value: 0 | 1 = 0) => {
   target.searchParams.set("clickhouse_setting_alter_sync", String(value));
   return target.href;
 };
+const REPAIR =
+  "OPTIMIZE TABLE t FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1";
 const B = 1428;
 
 serverTests("files of dropped columns and indexes", (it) => {
@@ -220,7 +222,7 @@ serverTests("files of dropped columns and indexes", (it) => {
             resolve,
             /t still has the files of an index.*run OPTIMIZE TABLE t FINAL/,
           );
-          yield* p.command("OPTIMIZE TABLE t FINAL");
+          yield* p.command(REPAIR);
         }
         yield* p.at(p.url)(resolve);
         yield* p.apply();
@@ -245,7 +247,7 @@ serverTests("files of dropped columns and indexes", (it) => {
       yield* p.command("ALTER TABLE t ADD INDEX y b TYPE minmax GRANULARITY 1");
       expect(yield* p.found).toBe(B);
       yield* p.command("ALTER TABLE t DROP INDEX y");
-      yield* p.command("OPTIMIZE TABLE t FINAL");
+      yield* p.command(REPAIR);
       yield* p.apply();
       expect(yield* p.found).toBe(B);
       yield* p.clean;
@@ -275,13 +277,31 @@ serverTests("files of dropped columns and indexes", (it) => {
     Effect.gen(function* () {
       const p = yield* project("");
       yield* p.command(`ALTER TABLE t ADD ${index("a")}`);
+      // One merged part, which OPTIMIZE can skip.
+      yield* p.command("OPTIMIZE TABLE t FINAL");
       yield* p.command(
         "ALTER TABLE t MATERIALIZE INDEX x SETTINGS mutations_sync=1",
       );
       yield* p.interrupted("ALTER TABLE t DROP INDEX x");
       yield* p.addMigration("add", `ALTER TABLE t ADD ${index("b")}`);
+      yield* p.apply(
+        p.url,
+        new RegExp(
+          `files of an index that it no longer defines.*run ${REPAIR}, which`,
+          "s",
+        ),
+      );
+      const url = new URL(p.url);
+      url.searchParams.set(
+        "clickhouse_setting_optimize_skip_merged_partitions",
+        "1",
+      );
+      const skipping = yield* connect(url.href);
+      const repair = (query: string) =>
+        Effect.promise(() => skipping.command({ query }));
+      yield* repair("OPTIMIZE TABLE t FINAL");
       yield* p.apply(p.url, /files of an index that it no longer defines/);
-      yield* p.command("OPTIMIZE TABLE t FINAL");
+      yield* repair(REPAIR);
       yield* p.apply();
       expect(yield* p.found).toBe(B);
       yield* p.clean;
@@ -355,7 +375,7 @@ serverTests("files of dropped columns and indexes", (it) => {
         p.url,
         /values of an earlier column c.*stored values of c,.*repair the rename first.*OPTIMIZE TABLE t FINAL/s,
       );
-      yield* p.command("OPTIMIZE TABLE t FINAL");
+      yield* p.command(REPAIR);
       yield* p.apply();
       expect(yield* p.rows("SELECT DISTINCT toUInt32(c) AS c FROM t")).toEqual([
         { c: 7 },
