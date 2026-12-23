@@ -78,7 +78,7 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
-// Other statements that are never sent only name projections. The comparison
+// Other statements that are never sent only name indexes and projections. The comparison
 // with the recorded schema covers those.
 const dropsObject = ({ kind }: MigrationSteps[number]) =>
   kind === "dropTable" || kind === "dropView" || kind === "dropColumn";

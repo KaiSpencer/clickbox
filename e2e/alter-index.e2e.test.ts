@@ -37,6 +37,8 @@ serverTests("Index changes", (it) => {
         (s: { warning?: string }) => s.warning,
       );
       expect(warnings[0]).toMatch(/covers only new and merged rows/);
+      expect(warnings[1]).toMatch(/Nothing to change/);
+      expect(warnings[4]).toMatch(/Nothing to change/);
       expect(warnings[2]).toMatch(/slower without the index/);
       yield* project.exec(["migrate", "apply"]);
       expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
@@ -62,6 +64,9 @@ serverTests("Index changes", (it) => {
       for (const [name, change] of [
         ["add", "ADD INDEX b s TYPE bloom_filter"],
         ["drop", "DROP INDEX a"],
+        // Neither changes anything, so the schema cannot prove that it ran.
+        ["add_again", "ADD INDEX IF NOT EXISTS b s TYPE bloom_filter"],
+        ["drop_again", "DROP INDEX IF EXISTS a"],
       ] as const) {
         yield* project.addMigration(name, "ALTER TABLE t " + change);
         yield* project.exec(["migrate", "apply"]);

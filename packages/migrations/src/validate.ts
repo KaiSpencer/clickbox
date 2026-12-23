@@ -74,6 +74,8 @@ const alike = (sql: string) =>
   /\\x[89a-f][0-9a-f]|\uFFFD/i.test(sql)
     ? ", or one whose name differs only in bytes that are not UTF-8. Clickbox cannot tell these names apart."
     : ".";
+const onlyAlike =
+  ", only one whose name differs in bytes that are not UTF-8. Clickbox cannot tell these names apart.";
 
 export const engines = [
   "MergeTree",
@@ -701,8 +703,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       partition: ReadonlySet<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
-      // The names of its projections, with every byte.
-      projections: Set<string>;
+      // The names of its indexes and projections, with every byte.
+      clauses: Set<string>;
       // The settings that decide what happens to projections.
       modes: Map<string, string>;
       // The migration that certainly created it, so any rows are from there.
@@ -711,6 +713,9 @@ const validate = Effect.fn("Migration.validate")(function* (
       written?: boolean;
     }
   >();
+
+  // The tables that were there before the migration of the current statement.
+  let batch: { key: string; names: ReadonlySet<string> } | undefined;
 
   // SELECT * leaves out computed columns. Assume that an unknown table has any.
   const has = (name: string, column: string) =>
@@ -728,6 +733,8 @@ const validate = Effect.fn("Migration.validate")(function* (
   for (const [i, original] of steps.entries()) {
     // These give a view that exists another definition.
     const step = defined[i]!;
+    if (batch?.key !== migration(step.path))
+      batch = { key: migration(step.path), names: new Set(tables.keys()) };
     const alters =
       original.kind === "modifyQuery" || original.kind === "modifyRefresh";
     if (!localName(step.target))
@@ -890,8 +897,8 @@ const validate = Effect.fn("Migration.validate")(function* (
           partition: keyColumns(partitionOnly(ast.storage)),
           columns,
           uses,
-          projections: new Set(
-            projectionsOf(columnUses(yield* parseExact(step.sql))),
+          clauses: new Set(
+            columnUses(yield* parseExact(step.sql)).map((use) => use.clause),
           ),
           modes,
           ...(!ast.if_not_exists && { created: migration(step.path) }),
@@ -956,22 +963,25 @@ const validate = Effect.fn("Migration.validate")(function* (
         const { name } = adds ? command.index_decl : command.index;
         const clause = indexClause(name);
         if (!table) return true;
-        if (table.uses.some((use) => use.clause === clause) === adds)
-          return (
-            (adds ? command.if_not_exists : command.if_exists) ||
-            (adds
-              ? "Index " +
-                step.target +
-                "." +
-                name +
-                " already exists at this point" +
-                alike(step.sql)
-              : "No index " +
-                step.target +
-                "." +
-                name +
-                " exists at this point.")
-          );
+        const written = yield* parseExact(step.sql);
+        if (!alterIndex(written)) return refused;
+        const [same] = written.command_list.children;
+        const exact = (
+          same.command_type === "ADD_INDEX" ? same.index_decl : same.index
+        ).name;
+        const present = table.uses.some((use) => use.clause === clause);
+        // Another name that only looks the same.
+        const unclear = present && !table.clauses.has(indexClause(exact));
+        if (present === adds || unclear) {
+          if (unclear || !(adds ? command.if_not_exists : command.if_exists))
+            return adds
+              ? `Index ${step.target}.${exact} already exists at this point${alike(name)}`
+              : `No index ${step.target}.${exact} exists at this point${unclear ? onlyAlike : "."}`;
+          noop.add(step);
+          return true;
+        }
+        if (adds) table.clauses.add(indexClause(exact));
+        else table.clauses.delete(indexClause(exact));
         table.uses = adds
           ? [
               ...table.uses,
@@ -1002,25 +1012,26 @@ const validate = Effect.fn("Migration.validate")(function* (
         ).name;
         const present = projectionsOf(table.uses);
         if (!bare.has(step.path)) bare.set(step.path, !present.length);
-        const missing = (projection: string) =>
-          `No projection ${target}.${projection} exists at this point.`;
+        const missing = (projection: string, end = ".") =>
+          `No projection ${target}.${projection} exists at this point${end}`;
         if (table.engine === "Memory")
           return (
             "A projection needs a MergeTree table. " + target + " uses Memory."
           );
-        if (present.includes(name) === adds) {
-          // Another name that only looks the same.
-          const unclear = adds && !table.projections.has(exact);
+        const found = present.includes(name);
+        // Another name that only looks the same.
+        const unclear = found && !table.clauses.has(projectionClause(exact));
+        if (found === adds || unclear) {
           if (unclear || !(adds ? command.if_not_exists : command.if_exists))
             return adds
               ? `Projection ${target}.${exact} already exists at this point${alike(name)}`
-              : missing(exact);
+              : missing(exact, unclear ? onlyAlike : undefined);
           idle.add(idleKey(step.path, name));
           noop.add(step);
           return true;
         }
-        if (adds) table.projections.add(exact);
-        else table.projections.delete(exact);
+        if (adds) table.clauses.add(projectionClause(exact));
+        else table.clauses.delete(projectionClause(exact));
         if (!adds) {
           note(step.path, "Queries may be slower without the projection.");
           table.uses = table.uses.filter(
@@ -1165,6 +1176,21 @@ const validate = Effect.fn("Migration.validate")(function* (
               " uses Memory."
             );
         }
+        const refuses = (name: string) => {
+          const { uses, modes } = tables.get(name)!;
+          return projectionsOf(uses).length > 0 && refusesDelete(modes);
+        };
+        for (const [name, other] of [
+          [step.target, step.to],
+          [step.to, step.target],
+        ] as const)
+          if (
+            !refuses(name) &&
+            refuses(other) &&
+            // Nothing can depend on a name that this migration made up.
+            batch?.names.has(name)
+          )
+            note(step.path, noDelete(name));
         exchange(tables, step.target, step.to);
         return true;
       }
