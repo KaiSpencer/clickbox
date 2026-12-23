@@ -542,7 +542,7 @@ const checkQuiet = Effect.fn("Rebuild.checkQuiet")(function* (
   // which only the check for late writes sees.
   const word = `(^|\\W)${r.table}(\\W|$)`;
   const writing = yield* db.rows(
-    "SELECT 1 FROM system.processes WHERE query_kind='Insert' AND current_database=currentDatabase() AND match(query,{word:String}) AND query NOT LIKE '%_backfills%' LIMIT 1",
+    "SELECT 1 FROM system.processes WHERE query_kind='Insert' AND current_database=currentDatabase() AND match(query,{word:String}) LIMIT 1",
     { word },
   );
   const queued = writing.length

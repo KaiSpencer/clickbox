@@ -210,7 +210,7 @@ A late rename can still move another table away from `t_new`. No rows are lost, 
 
 #### Rebuilds and backfills together
 
-From the `CREATE TABLE` of a rebuild until its rename, no backfill can use `t_new`, because `restart` would drop its rows. Before that, the name can belong to another table.
+No backfill can use `t_new` until the migration of the rebuild is applied, because `restart` would drop its rows. No other table may have had the name before either, only the new table of an earlier rebuild. Otherwise a backfill that stalled before a rename could write to the new table, or read it as if it were its source.
 
 `rebuild run` does not start while another job is unfinished, because the swap would wait for it. It looks before it asks the user to pause writes, and again after that. For jobs without files in the checkout, it asks for an approval. A backfill without any record does not start while a copy is unfinished. Jobs with a record, even of a refused batch, can always continue, or both would wait for each other.
 

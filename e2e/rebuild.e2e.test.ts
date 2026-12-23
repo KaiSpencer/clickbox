@@ -34,7 +34,6 @@ const project = Effect.fn("Rebuild.project")(function* (
     table?: string;
     rows?: string;
     before?: string;
-    between?: string;
     sql?: string;
   } = {},
 ) {
@@ -72,7 +71,6 @@ const project = Effect.fn("Rebuild.project")(function* (
     yield* p.addMigration("before", options.before);
     yield* apply();
   }
-  if (options.between) yield* p.addMigration("between", options.between);
   const rebuilds = yield* p.addMigration(
     "rebuild",
     options.sql ?? rebuildSql(),
@@ -601,6 +599,36 @@ serverTests("Rebuild", (it) => {
         yield* p.rebuild("run", paused, undefined, user.url);
       }),
   );
+  it.effect("waits for a running insert", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.command(
+        "CREATE TABLE staging_backfills ENGINE=Memory AS SELECT number FROM numbers(60)",
+      );
+      const other = yield* connect(p.url);
+      const running = other
+        .command({
+          query:
+            "INSERT INTO events SELECT 1, '2026-01-01', toString(sleepEachRow(1)) FROM staging_backfills WHERE 0 = sleepEachRow(1) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0",
+          query_id: p.database + "-slow",
+        })
+        .catch(() => {});
+      yield* p
+        .rows(
+          `SELECT 1 FROM system.processes WHERE query_id = '${p.database}-slow'`,
+        )
+        .pipe(
+          Effect.repeat({
+            until: (rows) => rows.length > 0,
+            schedule: Schedule.spaced("50 millis"),
+          }),
+          Effect.timeout("10 seconds"),
+        );
+      yield* p.rebuild("run", paused, /still running or queued/);
+      yield* p.command(`KILL QUERY WHERE query_id = '${p.database}-slow' SYNC`);
+      yield* Effect.promise(() => running);
+    }),
+  );
   it.effect("waits for a mutation", () =>
     Effect.gen(function* () {
       const p = yield* created();
@@ -750,38 +778,16 @@ serverTests("Rebuild", (it) => {
     return { p, job };
   });
 
-  it.effect("lets a backfill use the name before the rebuild has it", () =>
+  it.effect("does not take a table that is in the way for the copy", () =>
     Effect.gen(function* () {
-      const p = yield* project({
-        table:
-          "CREATE TABLE events (id UInt32, day Date, v String) ENGINE=MergeTree PARTITION BY day ORDER BY id;\nCREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id",
-        between: "RENAME TABLE events_new TO filled",
-      });
-      const dir = join(p.dir, "backfills", "first");
-      yield* p.fs.makeDirectory(dir, { recursive: true });
-      yield* p.fs.writeFileString(
-        join(dir, "backfill.json"),
-        JSON.stringify({
-          source: "events",
-          destination: "events_new",
-          from: 0,
-          to: 4,
-          batchSize: 4,
-        }),
+      const p = yield* project();
+      yield* p.command(
+        "CREATE TABLE events_new ENGINE=MergeTree ORDER BY id AS SELECT id FROM events",
       );
-      const range = "WHERE id >= {from:UInt64} AND id < {to:UInt64}";
-      yield* p.fs.writeFileString(
-        join(dir, "backfill.sql"),
-        `INSERT INTO events_new SELECT id FROM events ${range}`,
-      );
-      yield* p.fs.writeFileString(
-        join(dir, "verify.sql"),
-        `SELECT (SELECT count() FROM events_new ${range}) = (SELECT count() FROM events ${range}) AS ok`,
-      );
-      yield* p.cmd(["backfill", "run", "first", ...paused]);
-      yield* p.apply(p.url, waiting);
-      expect(yield* p.count("filled")).toBe(4);
-      yield* p.finish();
+      const answer = yield* Effect.flip(p.cmd(["migrate", "apply"]));
+      expect(String(answer)).toMatch(/events_new/);
+      expect(String(answer)).not.toMatch(/rebuild restart/);
+      expect(yield* p.count("events_new")).toBe(4);
     }),
   );
   it.effect("lets two jobs finish that were both refused at first", () =>

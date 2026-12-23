@@ -85,7 +85,12 @@ it.layer(NodeServices.layer)("rebuild migrations", (it) => {
       "a table that can be there already",
       [create.replace("TABLE", "TABLE IF NOT EXISTS"), copy, swap, rename],
       /must create events_new itself/,
-      events + ";\n" + create,
+    ],
+    [
+      "a name that another table had",
+      [create, copy, swap, rename],
+      /events_new was the name of another table/,
+      events + ";\n" + create + ";\nRENAME TABLE events_new TO other",
     ],
     [
       "a condition",

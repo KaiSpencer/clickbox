@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 
 import { InvalidMigration } from "./changes.ts";
-import { rebuildsIn } from "./model.ts";
+import { rebuildsIn, singleSteps } from "./model.ts";
 export { InvalidMigration };
 
 const list = Effect.fn("MigrationSource.list")(function* (
@@ -150,7 +150,8 @@ export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
 ) {
   const steps = yield* parseSteps(root, groups);
   // Later a history can end in the middle of a migration, so check this here.
-  const rebuilds = new Set<unknown>(rebuildsIn(steps).map((r) => r.copy));
+  const found = rebuildsIn(steps);
+  const rebuilds = new Set<unknown>(found.map((r) => r.copy));
   const copy = steps.find(
     (s) => s.kind === "insert" && s.copy && !rebuilds.has(s),
   );
@@ -160,6 +161,22 @@ export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
       reason:
         "Clickbox copies a table only as part of a rebuild. Its migration has exactly these statements: CREATE TABLE t_new, INSERT INTO t_new (…) SELECT … FROM t, EXCHANGE TABLES t AND t_new, RENAME TABLE t_new TO another name. It cannot wait for a backfill.",
     });
+  // A backfill that stalls while its table is renamed or dropped writes to
+  // whatever has that name later. No backfill can use the table of a rebuild, so
+  // another rebuild may have the same name again.
+  const names = new Map<string, string>();
+  for (const step of singleSteps(steps)) {
+    const rebuild = found.find((r) => r.create.path === step.path);
+    const before = rebuild && names.get(rebuild.fresh);
+    if (rebuild && before)
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: `${rebuild.fresh} was the name of another table in ${before}. Give the new table a name that no other table has had.`,
+      });
+    if (rebuild) continue;
+    if (step.kind === "create") names.set(step.target, step.path);
+    if (step.kind === "renameTable") names.set(step.to, step.path);
+  }
   return steps;
 });
 
