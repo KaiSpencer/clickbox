@@ -58,7 +58,7 @@ const declaration = Schema.Struct({
 // Inspect the upstream AST but always send the original statement to chDB.
 // The parser's tree is text, which shows all these bytes as one character.
 const alike = (sql: string) =>
-  /\\x[89a-f][0-9a-f]/i.test(sql)
+  /\\x[89a-f][0-9a-f]|\uFFFD/i.test(sql)
     ? ", or one whose name differs only in bytes that are not UTF-8. Clickbox cannot tell these names apart."
     : ".";
 

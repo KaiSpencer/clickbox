@@ -165,16 +165,27 @@ it.live("tells column names with such bytes apart", () =>
       "ALTER TABLE i DROP INDEX `x\\xFF`;",
       "ALTER TABLE i ADD COLUMN n UInt8 AFTER `i\\xFF`;",
     ]);
-    // The parser's tree shows both of these as one name.
-    const name = yield* createMigration(
-      root,
-      "alike",
-      "ALTER TABLE i ADD COLUMN `i\\xFE` UInt8;",
+    yield* fs.writeFileString(
+      file,
+      "CREATE TABLE i (`i\\xFF` UInt8, n UInt8, `m\\xFF` UInt8, b UInt8, INDEX `y\\xFF` b TYPE minmax) ENGINE = MergeTree ORDER BY tuple();" +
+        before,
     );
-    expect(
-      String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
-    ).toContain("Clickbox cannot tell these names apart.");
-    yield* fs.remove(dirname(name), { recursive: true });
+    expect((yield* generate(root, "added", {})).sql).toEqual([
+      "ALTER TABLE i ADD COLUMN `m\\xFF` UInt8 AFTER n;",
+      "ALTER TABLE i ADD INDEX `y\\xFF` b TYPE minmax GRANULARITY 1;",
+    ]);
+    // The parser's tree shows these and the column above as one name.
+    for (const other of ["i\\xFE", "i\uFFFD"]) {
+      const path = yield* createMigration(
+        root,
+        "alike",
+        "ALTER TABLE i ADD COLUMN `" + other + "` UInt8;",
+      );
+      expect(
+        String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
+      ).toContain("Clickbox cannot tell these names apart.");
+      yield* fs.remove(dirname(path), { recursive: true });
+    }
     // Only text shows the columns of a query, so these two look the same.
     yield* fs.writeFileString(
       file,

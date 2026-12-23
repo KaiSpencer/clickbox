@@ -311,8 +311,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const added = new Map(next.columns.filter(([c]) => !oldCols.has(c)));
     for (const [c, type] of previous.columns) {
       const dest = newCols.get(c),
-        was = old.defaults.get(c),
-        value = desired.defaults.get(c);
+        was = old.defaults.get(unmarked(c)),
+        value = desired.defaults.get(unmarked(c));
       if (
         [...keys].some((key) => names(key, c)) &&
         (type !== dest || was !== value)
@@ -451,7 +451,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       const present = ([k]: readonly [string, string]) => !added.has(k);
       const anchor = next.columns.slice(0, index).findLast(present)?.[0];
       const last = !next.columns.slice(index + 1).some(present);
-      const declared = written.columns.get(c);
+      const declared = written.columns.get(unmarked(c));
       if (!declared || [c, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported column identifier.");
       const clauses = declarations(definition).find(
@@ -491,7 +491,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const gone = [...had.keys()].filter(
       (k) =>
         had.get(k) !== wants.get(k) ||
-        former.indexes.get(k)?.numbers !== written.indexes.get(k)?.numbers,
+        former.indexes.get(unmarked(k))?.numbers !==
+          written.indexes.get(unmarked(k))?.numbers,
     );
     if (gone.some((k) => /[`\\]/.test(k)))
       return yield* fault(name, "Unsupported index identifier.");
@@ -508,7 +509,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const order = [...wants.keys()];
     for (const [i, k] of order.entries()) {
       if (kept.has(k)) continue;
-      const declared = written.indexes.get(k);
+      const declared = written.indexes.get(unmarked(k));
       const anchor = order[i - 1];
       if (!declared || [k, anchor ?? ""].some((n) => /[`\\]/.test(n)))
         return yield* fault(name, "Unsupported index identifier.");
