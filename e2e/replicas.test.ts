@@ -7,7 +7,7 @@ import { it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import range from "../compatibility.json" with { type: "json" };
-import { columns } from "../packages/cli/src/insights/log.ts";
+import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
 import { cli, clickbox, clickboxJson, root } from "./fixtures.ts";
 
@@ -411,6 +411,72 @@ it.effect("reads the query logs of a cluster", () =>
     const text = (yield* read("pair")).stdout;
     expect(text).toMatch(/^queries\/one\.sql +60 .* ≤ 200 ms .* \+50%$/m);
     expect(text).toContain("Read from 2 servers of cluster pair: replica1 (");
+
+    // The same untagged query on both servers.
+    for (const server of [0, 1] as const) {
+      yield* send(
+        server,
+        `INSERT INTO system.query_log (type, event_date, event_time,
+            query_duration_ms, query_id, current_database, is_initial_query,
+            query_kind, tables, normalized_query_hash)
+          SELECT 'QueryFinish', toDate(event_time), now() - INTERVAL 5 HOUR AS event_time,
+            ${100 + server}, toString(generateUUIDv4(number)), 'logged', 1,
+            'Select', ['logged.t${server}'], 18446744073709551615 FROM numbers(30)`,
+      );
+      // One that moved from the second server to the first.
+      yield* send(
+        server,
+        `INSERT INTO system.query_log (type, event_date, event_time,
+            query_duration_ms, query_id, current_database, is_initial_query,
+            query_kind, tables, normalized_query_hash)
+          SELECT 'QueryFinish', toDate(event_time), now() - INTERVAL ${server ? 240 : 5} HOUR AS event_time,
+            100, toString(generateUUIDv4(number)), 'logged', 1,
+            'Select', [], 42 FROM numbers(30)`,
+      );
+      if (server === 0)
+        yield* send(
+          0,
+          `GRANT SELECT(${untaggedColumns.join(", ")}) ON system.query_log TO insights`,
+        );
+    }
+    // Only the second server lacks a grant.
+    const lacking = yield* read("pair", "--untagged");
+    expect(lacking.stderr).toContain(
+      `run on every server\n  GRANT SELECT(${untaggedColumns.join(", ")}) ON`,
+    );
+    expect(lacking.stderr).not.toContain("READ ON REMOTE");
+    yield* send(
+      1,
+      `GRANT SELECT(${untaggedColumns.join(", ")}) ON system.query_log TO insights`,
+    );
+    // All columns, but not the other server.
+    yield* send(0, "REVOKE READ ON REMOTE FROM insights");
+    const alone = yield* read("pair", "--untagged");
+    expect(alone.stderr).toContain(
+      "cannot read other servers. Ask an administrator to run on every server\n  GRANT READ ON REMOTE TO <account>\n",
+    );
+    yield* send(0, "GRANT READ ON REMOTE TO insights");
+    const listed = yield* read("pair", "--untagged", "--json");
+    expect(listed.exitCode, listed.stdout).toBe(0);
+    expect(JSON.parse(listed.stdout).untagged.queries).toContainEqual(
+      expect.objectContaining({
+        hash: "42",
+        runs: 30,
+        previous: expect.objectContaining({ runs: 30, totalMs: 3000 }),
+        change: 0,
+      }),
+    );
+    expect(JSON.parse(listed.stdout).untagged.queries).toContainEqual(
+      expect.objectContaining({
+        hash: "18446744073709551615",
+        kind: "Select",
+        tables: ["logged.t0", "logged.t1"],
+        runs: 60,
+        totalMs: 6030,
+        p95Ms: 101,
+        servers: 2,
+      }),
+    );
 
     // What a server on its own reports about its log.
     yield* send(

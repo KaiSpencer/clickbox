@@ -1,5 +1,6 @@
 import { reader } from "@clickbox/core";
 import * as Effect from "effect/Effect";
+import type { Order } from "./report.ts";
 
 /** What the runs of a query cost in the period before. */
 export type Previous = {
@@ -25,6 +26,15 @@ export type Usage = Cost & {
   previous: Previous;
   /** Its first run in both periods, in Unix seconds. */
   first: number;
+};
+/** Runs without a tag that ClickHouse gives the same hash. */
+export type Untagged = Omit<Usage, "hash"> & {
+  /** Text, because it is above 2^53. */
+  hash: string;
+  /** Such as Select. Null when ClickHouse could not tell. */
+  kind: string | null;
+  /** At most `mostTables` for each server. */
+  tables: string[];
 };
 export type Server = {
   name: string;
@@ -57,6 +67,12 @@ export type Log = {
   /** Whether these limits or tighter ones applied, ours or the account's. */
   limits: { time: boolean; memory: boolean; threads: boolean };
   usage: Usage[];
+  /** Only when asked for. */
+  untagged?: {
+    queries: Untagged[];
+    /** Whether a server had more than `mostUntagged`, and left the rest out. */
+    cut: boolean;
+  };
 };
 
 /** A message that is safe to print. */
@@ -77,6 +93,17 @@ export const columns = [
   "memory_usage",
 ];
 
+// Only for a list of the untagged queries. The normalized text of a query would
+// tell more, but its account could then read the values too.
+export const untaggedColumns = [
+  "query_kind",
+  "tables",
+  "normalized_query_hash",
+];
+/** The untagged queries that each server returns, the most expensive first. */
+export const mostUntagged = 10_000;
+export const mostTables = 100;
+
 const seconds = 20;
 const memory = 1_000_000_000;
 const threads = 2;
@@ -90,6 +117,7 @@ const wanted = {
   read_overflow_mode: "throw",
   read_overflow_mode_leaf: "throw",
   group_by_overflow_mode: "throw",
+  sort_overflow_mode: "throw",
   use_query_cache: 0,
 } as const;
 type Settings = { [name: string]: string | number };
@@ -160,6 +188,8 @@ export function explainFailure(
   cause: unknown,
   limited: boolean,
   cluster?: string,
+  /** What the account can be missing. */
+  missing = { columns, remote: cluster !== undefined },
 ) {
   if (cluster !== undefined)
     switch (code(cause)) {
@@ -181,14 +211,21 @@ export function explainFailure(
     }
   switch (code(cause)) {
     case "497":
-      return (
-        "This account cannot read the query log. Ask an administrator to run" +
-        (cluster === undefined ? "" : " on every server") +
-        "\n  GRANT SELECT(" +
-        columns.join(", ") +
-        ") ON system.query_log TO <account>" +
-        (cluster === undefined ? "" : "\n  GRANT READ ON REMOTE TO <account>")
-      );
+      return [
+        (!missing.columns.length
+          ? "This account cannot read other servers."
+          : missing.columns.every((name) => untaggedColumns.includes(name))
+            ? "This account cannot read what --untagged needs."
+            : "This account cannot read the query log.") +
+          " Ask an administrator to run" +
+          (cluster === undefined ? "" : " on every server"),
+        ...(missing.columns.length
+          ? [
+              `GRANT SELECT(${missing.columns.join(", ")}) ON system.query_log TO <account>`,
+            ]
+          : []),
+        ...(missing.remote ? ["GRANT READ ON REMOTE TO <account>"] : []),
+      ].join("\n  ");
     case "60":
       return "This server has no system.query_log. Query logging may be off, or nothing has been logged yet.";
     case "81":
@@ -275,6 +312,55 @@ function parseUsage(line: string): Usage {
   };
 }
 
+// Leaves out temporary tables and the inner tables of views, whose names say
+// nothing, and system.one, which is what a SELECT without a table reads.
+const listed = `arrayFilter(name -> NOT match(name,
+    '^(_temporary_and_external_tables\\\\.|system\\\\.one$)|\\\\.\`\\\\.(inner|tmp)'), tables)`;
+const mostExpensive = {
+  time: "sumIf(query_duration_ms, ",
+  rows: "sumIf(read_rows, ",
+  bytes: "sumIf(read_bytes, ",
+  memory: "maxIf(memory_usage, ",
+};
+const untaggedLines = (
+  period: number,
+  by: Order,
+  where: string,
+  onCluster: boolean,
+) => {
+  const now = isCurrent(period);
+  return `(SELECT arrayStringConcat(groupArray(line), '\\n') FROM (
+  SELECT concat(toString(normalized_query_hash), ' ',
+    ifNull(toString(anyIf(query_kind, query_kind NOT IN ('', 'None'))), ''), ' ',
+    arrayStringConcat([
+    ${measures(period)
+      .map((value) => `toString(ifNull(${value}, 0))`)
+      .join(",\n    ")}
+  ], ' '), ' ', ifNull(toJSONString(arraySort(groupUniqArrayArray(${mostTables})(${listed}))), '[]')) AS line
+  FROM system.query_log
+  WHERE ${where} AND ${tag} = ''
+  GROUP BY normalized_query_hash${
+    // One that only ran in the period before can have run in this one on
+    // another server.
+    onCluster ? "" : `\n  HAVING countIf(${now}) > 0`
+  }
+  ORDER BY ${mostExpensive[by]}${now}) DESC, normalized_query_hash
+  LIMIT ${mostUntagged + 1}
+))`;
+};
+function parseUntagged(line: string): Untagged {
+  const [hash, kind, ...rest] = line.split(" ");
+  // The tables come last, because a name can have spaces.
+  const values = rest.slice(0, 14);
+  return {
+    ...parseUsage([hash, ...values].join(" ")),
+    kind: kind || null,
+    tables: (JSON.parse(rest.slice(14).join(" ")) as string[]).map((name) =>
+      name.replace(/^_table_function\.(.*)$/s, "$1()"),
+    ),
+  };
+}
+
 const setting = (name: string) => `toString(getSetting('${name}'))`;
 const isSet = (name: string) => `toFloat64(getSetting('${name}')) > 0`;
 const isWithin = (name: string, most: number) =>
@@ -333,7 +419,12 @@ const quote = (text: string) =>
 // Everything is text, because settings of the account change how JSON shows
 // numbers and tuples. event_date is the partition and sorting key, so older
 // days are not read. It is in the time zone of the server, not of the account.
-const statement = (period: number, compare: boolean, database?: string) => {
+const statement = (
+  period: number,
+  compare: boolean,
+  database?: string,
+  untaggedBy?: Order,
+) => {
   const window = compare ? 2 * period : period;
   // On a cluster, ClickHouse 26.12 does not accept serverTimezone() here. A day
   // less than in UTC is never too late.
@@ -341,6 +432,10 @@ const statement = (period: number, compare: boolean, database?: string) => {
     database === undefined
       ? `toDate(now() - INTERVAL ${window} SECOND, serverTimezone())`
       : `toDate(now() - INTERVAL ${window} SECOND, 'UTC') - 1`;
+  const where = `event_date >= ${day}
+    AND event_time >= now() - INTERVAL ${window} SECOND
+    AND type != 'QueryStart' AND is_initial_query
+    AND current_database = ${database === undefined ? "currentDatabase()" : quote(database)}`;
   return `SELECT
   hostName() AS name, ${
     database === undefined
@@ -358,7 +453,14 @@ const statement = (period: number, compare: boolean, database?: string) => {
       AND ${setting("read_overflow_mode")} != 'throw')
     OR ((${isSet("max_rows_to_read_leaf")} OR ${isSet("max_bytes_to_read_leaf")})
       AND ${setting("read_overflow_mode_leaf")} != 'throw')
-    OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')
+    OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')${
+      // Nothing else is sorted.
+      untaggedBy
+        ? `
+    OR ((${isSet("max_rows_to_sort")} OR ${isSet("max_bytes_to_sort")})
+      AND ${setting("sort_overflow_mode")} != 'throw')`
+        : ""
+    }
     ? '1' : '0' AS mayStopEarly,
   ${isWithin("max_execution_time", seconds)} ? '1' : '0' AS timeLimit,
   ${isWithin("max_memory_usage", memory)} ? '1' : '0' AS memoryLimit,
@@ -370,12 +472,10 @@ const statement = (period: number, compare: boolean, database?: string) => {
       .join(",\n    ")}
   ], ' ')) AS line
   FROM system.query_log
-  WHERE event_date >= ${day}
-    AND event_time >= now() - INTERVAL ${window} SECOND
-    AND type != 'QueryStart' AND is_initial_query
-    AND current_database = ${database === undefined ? "currentDatabase()" : quote(database)}
+  WHERE ${where}
   GROUP BY hash
-)) AS lines`;
+)) AS lines,
+  ${untaggedBy ? untaggedLines(period, untaggedBy, where, database !== undefined) : "''"} AS untagged`;
 };
 // The columns of the statement on each server of a cluster.
 const fields = [
@@ -395,6 +495,7 @@ const fields = [
   "memoryLimit",
   "threadLimit",
   "lines",
+  "untagged",
 ] as const;
 // A view, because reading the table itself through a cluster takes access to
 // all of its columns, also the ones with SQL text. Each server adds up its own.
@@ -428,6 +529,7 @@ type Row = Record<
   string
 > & {
   lines: string | null;
+  untagged: string | null;
   /** Only without a cluster. */
   database?: string;
   /** Only on a cluster. */
@@ -439,11 +541,35 @@ type Reader = Pick<
   "logQueries" | "logProbability" | "logSample" | "logMinMs" | "logMinType"
 > & { database: string; reader: string; sent: string | null };
 
+function untagged(rows: Row[]) {
+  const lists = rows.map((row) =>
+    row.untagged ? row.untagged.split("\n").map(parseUntagged) : [],
+  );
+  const known = new Map<string, { kind: string | null; tables: Set<string> }>();
+  for (const { hash, kind, tables } of lists.flat()) {
+    const found = known.get(hash) ?? { kind, tables: new Set() };
+    found.kind ??= kind;
+    for (const table of tables) found.tables.add(table);
+    known.set(hash, found);
+  }
+  return {
+    queries: merge(lists.flat())
+      .filter((u) => u.runs > 0)
+      .map((u): Untagged => {
+        const { kind, tables } = known.get(u.hash)!;
+        return { ...u, kind, tables: [...tables].sort() };
+      }),
+    cut: lists.some((list) => list.length > mostUntagged),
+  };
+}
+
 const identify = (row: Row) => row.name + " " + row.id;
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
   cluster?: string,
+  /** Lists the untagged queries too, the most expensive first. */
+  untaggedBy?: Order,
 ) {
   const read = yield* reader;
   const all: Settings = cluster === undefined ? wanted : wantedOnCluster;
@@ -456,7 +582,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
     let skips = false;
     let settingsHidden = false;
     const once = Effect.suspend(() => {
-      const sql = statement(period, compared, database);
+      const sql = statement(period, compared, database, untaggedBy);
       if (cluster === undefined)
         return read(sql, settings).pipe(Effect.map((rows) => rows as [Row]));
       // A reset is a change of settings, which readonly=1 does not accept.
@@ -593,14 +719,55 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
           row.lines ? row.lines.split("\n").map(parseUsage) : [],
         ),
       ),
+      ...(untaggedBy && { untagged: untagged(rows) }),
     } satisfies Log;
   });
-  const explained = Effect.mapError((error: LogError | { cause: unknown }) =>
-    error instanceof LogError
-      ? error
-      : new LogError(
-          explainFailure(error.cause, hasTimeLimit(settings), cluster),
+  const needed = {
+    columns: [...columns, ...untaggedColumns],
+    remote: cluster !== undefined,
+  };
+  // Asks for each column, without reading anything. An account can see a column
+  // in system.columns that it cannot read.
+  const findMissing = Effect.gen(function* () {
+    const denied = (sql: string) =>
+      read(sql, {}).pipe(
+        Effect.as(false),
+        Effect.catchIf(
+          (error) => code(error.cause) === "497",
+          () => Effect.succeed(true),
         ),
+      );
+    const everywhere = (name: string, view: string) =>
+      `SELECT ${name} FROM clusterAllReplicas(${quote(cluster!)}, view(${view}))`;
+    const remote =
+      cluster !== undefined &&
+      (yield* denied(everywhere("one", "SELECT 1 AS one")));
+    const missing: string[] = [];
+    for (const name of needed.columns) {
+      const none = `SELECT ${name} FROM system.query_log WHERE 0`;
+      // Without access to the others, only this server can tell.
+      if (
+        yield* denied(
+          cluster === undefined || remote ? none : everywhere(name, none),
+        )
+      )
+        missing.push(name);
+    }
+    return missing.length || remote ? { columns: missing, remote } : needed;
+  }).pipe(Effect.catch(() => Effect.succeed(needed)));
+  const explained = Effect.catch((error: LogError | { cause: unknown }) =>
+    Effect.gen(function* () {
+      if (error instanceof LogError) return yield* Effect.fail(error);
+      const missing =
+        untaggedBy && code(error.cause) === "497"
+          ? yield* findMissing
+          : undefined;
+      return yield* Effect.fail(
+        new LogError(
+          explainFailure(error.cause, hasTimeLimit(settings), cluster, missing),
+        ),
+      );
+    }),
   );
   if (cluster === undefined) return yield* query().pipe(explained);
   // The other servers have a current database and settings of their own.
