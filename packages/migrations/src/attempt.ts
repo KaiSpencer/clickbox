@@ -306,6 +306,8 @@ const loggedException = Schema.is(
 // exception. A missing, inaccessible or conflicting record proves nothing.
 // A query ID can be reused, so the record must also hold this exact statement.
 // The log can shorten a statement or mask it. That proves nothing either.
+export const createLogged = (attempt: string, sql: string) =>
+  rejection(attempt, sql, "query_kind='Create'");
 export const createRejected = Effect.fn("Attempt.createRejected")(function* (
   attempt: string,
   target: string,
@@ -313,7 +315,7 @@ export const createRejected = Effect.fn("Attempt.createRejected")(function* (
   replaced?: string,
 ) {
   return (
-    (yield* rejection(attempt, sql, "query_kind='Create'")) &&
+    (yield* createLogged(attempt, sql)) &&
     (yield* createAbsent(attempt, target, replaced))
   );
 });

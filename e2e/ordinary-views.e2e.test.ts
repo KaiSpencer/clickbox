@@ -481,8 +481,49 @@ serverTests("ordinary views", (it) => {
         yield* p.command("SYSTEM FLUSH LOGS");
         yield* p.at(hidden)(
           ["migrate", "resolve", attempt],
-          /Cannot prove the intended change/,
+          /ClickHouse refused this statement, so it did not create v/,
         );
+        // Not even an equal view that this account can see.
+        yield* p.command("CREATE OR REPLACE VIEW v AS SELECT 1 AS x");
+        yield* p.exec(
+          ["migrate", "resolve", attempt],
+          /ClickHouse refused this statement, so it did not create v/,
+        );
+        yield* p.command("DROP VIEW v");
+        yield* p.exec(["migrate", "resolve", attempt]);
+        expect(yield* p.phases(dir + "/migration.sql")).toEqual([
+          "failed",
+          "started",
+          "unknown",
+        ]);
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "does not take a view that a row policy hides for absent",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.command("CREATE VIEW v AS SELECT 2 AS x");
+        const dir = yield* p.addMigration("drop", "DROP VIEW IF EXISTS v");
+        const hidden = yield* blind(p);
+        const refused = /v exists, but no migration created it/;
+        yield* p.at(hidden)(["migrate", "apply"], refused);
+        expect(yield* p.phases(dir + "/migration.sql")).toEqual([]);
+        expect(yield* p.rows("SELECT x FROM v")).toEqual([{ x: 2 }]);
+        // Resolve looks again. The acknowledgement of the attempt is lost.
+        yield* p.command("RENAME TABLE v TO aside");
+        const lossy = yield* proxy(hidden, {
+          rules: [{ match: /"phase":"succeeded"/, fault: "close" }],
+        });
+        yield* p.at(lossy.url)(["migrate", "apply"], /./);
+        yield* p.command("RENAME TABLE aside TO v");
+        const [row] = (yield* p.rows(
+          `SELECT attempt FROM ${p.journal} WHERE database_name = currentDatabase() AND path = '${dir}/migration.sql'`,
+        )) as { attempt: string }[];
+        yield* p.at(hidden)(["migrate", "resolve", row!.attempt], refused);
       }),
   );
 

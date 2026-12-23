@@ -1,4 +1,5 @@
 import {
+  createLogged,
   createRejected,
   exchangeRejected,
   granted,
@@ -103,7 +104,10 @@ export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
       : "SELECT 1 FROM system.columns WHERE database=currentDatabase() AND table={table:String} AND (name={column:String} OR startsWith(name,concat({column:String},'.'))) LIMIT 1",
     { table: step.target, ...(column !== undefined && { column }) },
   );
-  if (found.length)
+  if (
+    found.length ||
+    (column === undefined && (yield* tableExists(step.target)))
+  )
     return yield* fault(
       step.path,
       (column === undefined ? step.target : step.target + "." + column) +
@@ -1752,6 +1756,16 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       pinned: pinned(events, step.digest),
     };
   }
+  // Someone else can have created the same view.
+  if (
+    step.kind === "ordinaryView" &&
+    !old &&
+    (yield* createLogged(attempt, step.sql))
+  )
+    return yield* fault(
+      path,
+      `ClickHouse refused this statement, so it did not create ${step.target}. The attempt can be cleared once ${step.target} is absent, which cannot be proved on ClickHouse Cloud or a Replicated database. Find out who created it before you rename or drop it, then resolve again. No history was recorded.`,
+    );
   const present = old ? yield* tableUuid(step.target) : undefined;
   if (old && present === old)
     return yield* fault(
