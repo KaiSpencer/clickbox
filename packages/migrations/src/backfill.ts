@@ -36,8 +36,6 @@ import {
   type Planned,
 } from "./backfill/planner.ts";
 import { reduceBatches, unfinished } from "./backfill/progress.ts";
-import { daysOf } from "./backfill/ranges.ts";
-import { withoutProjections } from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -602,7 +600,7 @@ export const gate = Effect.fn("Backfill.gate")(function* (
 // With other values, ClickHouse can leave out rows, or bring back deleted or old
 // ones, without an error. An insert and its check would then be wrong in the
 // same way. The query cache can answer a check with an older result.
-const commonSettings: Record<string, string> = {
+const safeSettings: Record<string, string> = {
   read_overflow_mode: "throw",
   read_overflow_mode_leaf: "throw",
   group_by_overflow_mode: "throw",
@@ -622,13 +620,16 @@ const commonSettings: Record<string, string> = {
   apply_patch_parts: "1",
   skip_unavailable_shards: "0",
   use_query_cache: "0",
+  // Projections, and grouping by stored order or partition, can use a day that
+  // was computed in an older time zone. See "Stored days" in the design notes.
+  optimize_use_projections: "0",
+  optimize_use_implicit_projections: "0",
+  optimize_aggregation_in_order: "0",
+  allow_aggregate_partitions_independently: "0",
 };
 
 // A connection that uses the safe settings. A server can forbid changing one.
-const safely = Effect.fn("Backfill.safely")(function* (
-  name: string,
-  safeSettings: Record<string, string>,
-) {
+const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
   const safe = db.withSettings?.(safeSettings);
   if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some")
@@ -937,22 +938,12 @@ const runAction = Effect.fn("Backfill.action")(function* (
   return { ...summary, completed, state: "verified" };
 });
 
-const readsDays = Effect.fn("Backfill.readsDays")(function* (
-  root: string,
-  name: string,
-) {
-  const job = yield* readJob(root, name);
-  return "ast" in job && daysOf(job.spec.range) !== undefined;
-});
 export const runJob = Effect.fn("Backfill.run")(function* (
   ...args: Parameters<typeof runAction>
 ) {
   const [, name, action] = args;
   const db = ["run", "resume", "reverify"].includes(action)
-    ? yield* safely(name, {
-        ...commonSettings,
-        ...((yield* readsDays(args[0], name)) ? withoutProjections : {}),
-      })
+    ? yield* safely(name)
     : yield* Database;
   return yield* runAction(...args).pipe(Effect.provideService(Database, db));
 });

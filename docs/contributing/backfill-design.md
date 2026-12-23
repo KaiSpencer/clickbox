@@ -34,6 +34,25 @@ Version 2 records insert attempts under `v2/insert/<index>` and checks under `v2
 
 Check `requires` against the project's journal on the selected target before running. If the migration is missing or incomplete, show the prerequisite and block the job. Applying the migration never starts the job. Standalone corrections can omit `requires`.
 
+## Stored days
+
+ClickHouse stores values that it computed when a row was written or a part was merged, such as `toDate(ts)` in a partition key, a sorting key, a skip index or a projection. If the time zone changes later, those days are old. A batch and its check would then agree on a wrong result, because both read through them. The rule is that nothing stored earlier may decide which rows count, or which day they have.
+
+**Rows that ClickHouse skips.** `checkVisible` counts the rows of the whole job with and without `WHERE`, before the first batch and right before the final check. This needs no list of features: whatever skips rows makes the count with `WHERE` smaller. Skip indexes therefore stay on, and batches stay fast. The order at the end matters: compare the time zone, compare the counts, run the final check, compare the time zone again. As long as the time zone stays, merges only repair stored days, so rows that the comparison finds are found by the final check too. That check then finds every row that an earlier batch missed.
+
+**Values that ClickHouse replaces.** These settings are off for every query of a job, in `safeSettings`:
+
+| Setting | Why |
+| --- | --- |
+| `optimize_use_projections` | A projection can answer a query with days that it stored. |
+| `optimize_use_implicit_projections` | The same for the values of the partition key. |
+| `optimize_aggregation_in_order` | Grouping in the order of `(toDate(ts), id)` puts rows on a wrong day if the order comes from old days. |
+| `allow_aggregate_partitions_independently` | It assumes that one day lies in one partition. No wrong result is known. |
+
+This part is a list, so look at it for every new ClickHouse version: search `system.settings_changes` for new optimizations that use stored keys, projections or statistics to replace or group values.
+
+**Not covered:** a time zone that changes and changes back within one insert, or between the comparison and the final check.
+
 ## Deployment dependencies
 
 A job can require a migration, and a later migration can require verified completion of that job. For example, add a replacement column, backfill and verify it, then allow the migration that removes the old column.

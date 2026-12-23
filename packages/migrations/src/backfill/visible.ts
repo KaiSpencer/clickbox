@@ -7,12 +7,8 @@ import { consistent } from "../journal.ts";
 import type { Planned } from "./planner.ts";
 import { dayOf, daysOf, params, predicate } from "./ranges.ts";
 
-// A projection can hold days that were computed in an older time zone. Only
-// settings of the whole statement count. ClickHouse ignores these in a subquery.
-export const withoutProjections = {
-  optimize_use_projections: "0",
-  optimize_use_implicit_projections: "0",
-};
+export const alreadyCopied = (destination: string) =>
+  `${destination} already has rows of this job, but they are not verified.`;
 
 // The time zone that a DateTime without one uses. It is the one of the session
 // that created the table, and the server's once the table is loaded again.
@@ -35,39 +31,42 @@ export const columnZone = Effect.fn("Backfill.columnZone")(function* (
 
 // A partition key, a sorting key or an index with toDate(ts) keeps the day from
 // when a row was written. If the time zone changed since, ClickHouse skips rows
-// by the old day, in a batch and in its check. A read without WHERE skips none.
-export const checkVisible = Effect.fn("Backfill.checkVisible")(function* ({
-  name,
-  spec: { source, range },
-  full,
-}: Planned) {
+// by the old day, in a batch and in its check. A read without WHERE skips none,
+// so it counts more rows, whatever ClickHouse used to skip them. Both reads must
+// see the same parts, or rows that arrive in between would look skipped.
+export const checkVisible = Effect.fn("Backfill.checkVisible")(function* (
+  { name, spec: { source, destination, range }, full }: Planned,
+  copied: boolean,
+) {
   const zone = daysOf(range);
   if (zone === undefined) return;
   const db = yield* Database;
-  const day = dayOf(range.column, zone);
   const where = predicate(range);
-  const filtered = `SELECT ${day}, count() FROM ${source} WHERE ${where} GROUP BY ${day}`;
-  const all = `SELECT ${day}, countIf(${where}) FROM ${source} GROUP BY ${day} HAVING countIf(${where}) > 0`;
-  const settings = Object.entries(withoutProjections)
-    .map(([setting, value]) => `, ${setting} = ${value}`)
-    .join("");
-  const [row] = yield* db
+  const state = copied ? alreadyCopied(destination) : "Nothing was copied.";
+  const same = db
     .rows(
-      `SELECT NOT EXISTS (${filtered} EXCEPT ALL ${all}) AND NOT EXISTS (${all} EXCEPT ALL ${filtered}) AS ok${consistent}${settings}`,
+      `SELECT (SELECT countIf(${where}) FROM ${source} WHERE ${where}) = (SELECT countIf(${where}) FROM ${source}) AS ok${consistent}, enable_shared_storage_snapshot_in_query = 1`,
       params(range.type, full),
     )
     .pipe(
       Effect.mapError((error) =>
         fault(
           name,
-          `Could not read ${source}.${range.column} to check that ClickHouse finds every row by its day. Nothing was copied.` +
+          `${state} Could not read ${source}.${range.column} to check that ClickHouse finds every row by its day.` +
             stoppedBy(error),
         ),
       ),
+      Effect.map(([row]) =>
+        Schema.is(Schema.Struct({ ok: Schema.Literals([1, true]) }))(row),
+      ),
     );
-  if (!Schema.is(Schema.Struct({ ok: Schema.Literals([1, true]) }))(row))
-    return yield* fault(
-      name,
-      `ClickHouse skips some rows of ${source} when it filters by ${day}, because they were stored under another time zone. Nothing was copied. Copy ${source} into a new table and create the job for that.`,
-    );
+  // Stop only if the difference stays.
+  if ((yield* same) || (yield* same)) return;
+  return yield* fault(
+    name,
+    `${state} ClickHouse skips some rows of ${source} when it filters by ${dayOf(range.column, zone)}, because they were stored under another time zone. ` +
+      (copied
+        ? `Empty ${destination}, copy ${source} into a new table and create a new job for that under another name.`
+        : `Copy ${source} into a new table and create the job for that.`),
+  );
 });

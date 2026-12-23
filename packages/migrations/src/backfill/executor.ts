@@ -14,7 +14,7 @@ import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
 import { daysOf, params, type Checked } from "./ranges.ts";
-import { checkVisible, columnZone } from "./visible.ts";
+import { alreadyCopied, checkVisible, columnZone } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
@@ -233,12 +233,9 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             verify: job.verify,
             spec,
             comparesDefinitions: !!context.checked,
-            // The first run reads this column of the whole table.
+            // A run reads this column of the whole table.
             readsAll:
-              daysOf(spec.range) !== undefined &&
-              status.batches.every(
-                (b) => b.phase === "pending" || b.phase === "rejected",
-              )
+              daysOf(spec.range) !== undefined
                 ? `${spec.source}.${spec.range.column}`
                 : undefined,
           }
@@ -272,9 +269,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   );
   if (changes.length)
     return yield* fault(name, "Schema drift. Run schema diff.");
-  const unwritten = status.batches.every(
-    (b) => b.phase === "pending" || b.phase === "rejected",
-  );
+  const nothingCopied = () =>
+    status.batches.every(
+      (b) => b.phase === "pending" || b.phase === "rejected",
+    );
+  const unwritten = nothingCopied();
   const view =
     context.checked && action !== "reverify"
       ? yield* compareDefinitions(
@@ -310,13 +309,13 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     if (now !== zone)
       return yield* fault(
         name,
-        `The time zone of ${source}.${range.column} was ${zone} when this job started and is now ${now}, so days would begin at another time. If the server's time zone changed, set it back and ${action === "reverify" ? "reverify" : "resume"}. Otherwise empty ${spec.destination} and create a new job under another name.`,
+        `${nothingCopied() ? "" : alreadyCopied(spec.destination) + " "}The time zone of ${source}.${range.column} was ${zone} when this job started and is now ${now}, so days would begin at another time. If the server's time zone changed, set it back and ${action === "reverify" ? "reverify" : "resume"}. Otherwise empty ${spec.destination} and create a new job under another name.`,
       );
   });
   // A check in another time zone would fail without naming the reason.
   yield* sameZone;
   if (unwritten) {
-    yield* checkVisible(job);
+    yield* checkVisible(job, false);
     yield* sameZone;
     // If this fails, no batch has started. The next run reads the journal.
     if (zone !== undefined && recorded === undefined)
@@ -470,6 +469,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   };
   if (stopped || status.completed < total) return result;
   if (yield* pauseRequested) return { ...result, pauseRequested: true };
+  // An index can be built again during a pause, with the days of another time
+  // zone. Compare before the final check: as long as the time zone stays, rows
+  // that ClickHouse finds now are also found by that check.
+  yield* sameZone;
+  yield* checkVisible(job, true);
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,

@@ -3,7 +3,7 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { proxy } from "./proxy.ts";
 import { clickboxJson } from "./fixtures.ts";
-import { createUsers, database, fixture, serverTests } from "./server.ts";
+import { createUsers, database, fixture, role, serverTests } from "./server.ts";
 import { userName } from "./setup.ts";
 
 // Applies tables and a view, and creates a job for the view.
@@ -72,6 +72,8 @@ const reload = Effect.fn(function* (url: string, table: string, zone: string) {
 });
 // The first line of verify.sql, not of the check before the first batch.
 const verifying = /^SELECT NOT EXISTS \(\s+-- Groups/;
+// The comparison with a read of the whole table.
+const comparing = /^SELECT \(SELECT countIf/;
 const asksZone = "timeZoneOf(any(ts))";
 // Another answer to that question, also for no rows.
 const answers = (zone: string) => (sql: string) =>
@@ -134,7 +136,21 @@ serverTests("Days of a backfill", (it) => {
           `INSERT INTO sales SELECT toDateTime(${start} - 86400 + number * 1800, 'UTC'), number % 7, number % 7 - 3 FROM numbers(336)`,
         );
         yield* f.command("TRUNCATE TABLE daily");
-        expect((yield* f.job("run")).state).toBe("verified");
+        const server = yield* proxy(f.url);
+        expect((yield* f.job("run", server.url)).state).toBe("verified");
+        // Both comparisons use the filter and the bounds of the final check.
+        const final = server.sent(verifying).at(-1)!;
+        const filter = /FROM sales\s+WHERE (.*?)\s+GROUP BY/s.exec(
+          final.sql,
+        )![1]!;
+        const compared = server.sent(comparing);
+        expect(compared).toHaveLength(2);
+        for (const { sql, params } of compared) {
+          expect(sql).toContain(`FROM sales WHERE ${filter})`);
+          expect(sql.split(filter)).toHaveLength(4);
+          for (const bound of ["param_from", "param_to"])
+            expect(params.get(bound)).toBe(final.params.get(bound));
+        }
         const totals =
           engine === "AggregatingMergeTree"
             ? "sum(n) AS n, sumMerge(total) AS total, uniqExactMerge(ids) AS ids"
@@ -186,7 +202,7 @@ serverTests("Days of a backfill", (it) => {
     return { ...f, zone };
   });
   const changed =
-    /time zone of sales\.ts was UTC when this job started and is now Asia\/Tokyo.*set it back and re(sume|verify)\. Otherwise empty daily and create a new job under another name/;
+    /daily already has rows of this job, but they are not verified\. The time zone of sales\.ts was UTC when this job started and is now Asia\/Tokyo.*set it back and re(sume|verify)\. Otherwise empty daily and create a new job under another name/;
   const days = [
     { day: "2025-01-01", n: 1 },
     { day: "2025-01-02", n: 1 },
@@ -292,6 +308,13 @@ serverTests("Days of a backfill", (it) => {
                 `INSERT INTO s${i} SELECT toDateTime('2025-01-01 01:00:00', 'UTC'), number FROM numbers(1000)`,
               );
               yield* f.command("TRUNCATE TABLE d" + i);
+              // The query condition cache now knows that no granule matches.
+              for (const _ of [1, 2])
+                expect(
+                  yield* f.rows(
+                    `SELECT id FROM s${i} WHERE toDate(ts) >= toDate('2025-01-01') AND toDate(ts) < toDate('2025-01-03')`,
+                  ),
+                ).toEqual([]);
               yield* zone("UTC");
             }),
           { concurrency: 4 },
@@ -325,7 +348,7 @@ serverTests("Days of a backfill", (it) => {
               )) as [{ n: number }];
               return exit._tag === "Success"
                 ? row.n
-                : /ClickHouse skips some rows of s\d+ when it filters by toDate\(ts\).*Nothing was copied/.test(
+                : /Nothing was copied\. ClickHouse skips some rows of s\d+ when it filters by toDate\(ts\)/.test(
                       String(exit.cause),
                     )
                   ? "stopped with " + row.n
@@ -347,21 +370,20 @@ serverTests("Days of a backfill", (it) => {
           Effect.sync(() => createClient({ url: f.url })),
           (c) => Effect.promise(() => c.close()),
         );
-        const checks = server.sent(/countIf\(toDate/);
-        expect(checks).toHaveLength(sources.length);
-        for (const { sql } of checks) {
-          const full =
-            /EXCEPT ALL (SELECT toDate\(ts\), countIf.*?)\) AND/s.exec(
-              sql,
-            )![1]!;
-          const settings =
-            /optimize_use_projections = 0.*?(?=\s*(FORMAT|$))/s.exec(sql)![0];
+        // Twice for each job: before and after the copy, or again to be sure.
+        const checks = server.sent(comparing);
+        expect(checks).toHaveLength(2 * sources.length);
+        for (const { sql, params } of checks) {
+          const full = /\) = \((SELECT .*?)\) AS ok/s.exec(sql)![1]!;
           const read = yield* Effect.promise(() =>
             client
               .query({
-                query: `${full} SETTINGS ${settings}`,
+                query: full,
                 query_params: { from: "2025-01-01", to: "2025-01-03" },
                 format: "JSON",
+                clickhouse_settings: Object.fromEntries(
+                  [...params].filter(([name]) => name.startsWith("optimize_")),
+                ),
               })
               .then((r) => r.json()),
           );
@@ -369,6 +391,170 @@ serverTests("Days of a backfill", (it) => {
         }
       }),
     120_000,
+  );
+
+  it.effect("finds an index that was built again during a pause", () =>
+    Effect.gen(function* () {
+      const { job, url, command, stored, journaled } = yield* project({
+        ...plain,
+        column: "DateTime, INDEX x toDate(ts) TYPE minmax GRANULARITY 1",
+      });
+      yield* reload(url, "sales", "UTC");
+      yield* command(
+        "INSERT INTO sales SELECT toDateTime('2025-01-03 20:00:00', 'UTC'), number, 1 FROM numbers(1000)",
+      );
+      yield* command("TRUNCATE TABLE daily");
+      yield* job("run", undefined, undefined, "--batches 2");
+      // The server runs in another time zone for a while, and merges.
+      yield* reload(url, "sales", "Asia/Tokyo");
+      yield* job("resume", undefined, changed);
+      yield* command("OPTIMIZE TABLE sales FINAL");
+      yield* reload(url, "sales", "UTC");
+      const skips =
+        /daily already has rows of this job, but they are not verified\. ClickHouse skips some rows of sales .*Empty daily, copy sales into a new table and create a new job for that under another name/;
+      yield* job("resume", undefined, skips);
+      yield* job("resume", undefined, skips);
+      expect(yield* stored).toEqual([]);
+      expect((yield* journaled).map((e) => e.path)).not.toContain(
+        "job/verified",
+      );
+      // With the index repaired, the check finds what the last batch missed.
+      yield* command(
+        "ALTER TABLE sales MATERIALIZE INDEX x SETTINGS mutations_sync = 1",
+      );
+      yield* job("resume", undefined, /Full-range verification failed/);
+    }),
+  );
+
+  // A job can also group by a day and split its batches by another key.
+  for (const [from, order, projection, settings] of [
+    [
+      "a projection",
+      "ts",
+      ", PROJECTION p (SELECT toDate(ts), id, count() GROUP BY toDate(ts), id)",
+      "optimize_use_projections = 1, force_optimize_projection = 1",
+    ],
+    [
+      "stored order",
+      "(toDate(ts), id)",
+      "",
+      "optimize_aggregation_in_order = 1",
+    ],
+  ] as const)
+    it.effect.skipIf(!createUsers)(`does not take old days from ${from}`, () =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        yield* f.file(
+          "schema/sales.sql",
+          `CREATE TABLE sales (ts DateTime, id UInt32${projection}) ENGINE = MergeTree ORDER BY ${order};
+         CREATE TABLE daily (day Date, id UInt32, n UInt64) ENGINE = MergeTree ORDER BY day;
+         CREATE MATERIALIZED VIEW daily_mv TO daily AS SELECT toDate(ts) AS day, id, count() AS n FROM sales GROUP BY day, id;`,
+        );
+        yield* f.exec(["migrate", "generate", "sales"]);
+        yield* f.exec(["migrate", "apply"]);
+        yield* reload(f.url, "sales", "America/New_York");
+        yield* f.command(
+          "INSERT INTO sales SELECT toDateTime('2025-01-01 00:00:00', 'UTC') + number, number % 1000 FROM numbers(259200)",
+        );
+        yield* reload(f.url, "sales", "UTC");
+        yield* f.command("TRUNCATE TABLE daily");
+        yield* f.exec(
+          "backfill create job --view daily_mv --range-column id --from 0 --to 1000 --strategy range --batch-size 500".split(
+            " ",
+          ),
+        );
+        const user = yield* role(f.url, [
+          `SELECT, INSERT ON ${f.database}.*`,
+          `SELECT ON ${f.journal}`,
+          `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        yield* f.command(`ALTER USER ${user.name} SETTINGS ${settings}`);
+        const done = yield* clickboxJson(
+          ["backfill", "run", "job", "--ingestion-paused", f.migrations],
+          user.url,
+          undefined,
+          f.cwd,
+        );
+        expect(done.state).toBe("verified");
+        expect(
+          yield* f.rows(
+            "SELECT day, toUInt32(count()) AS ids, toUInt32(sum(n)) AS n FROM daily GROUP BY day ORDER BY day",
+          ),
+        ).toEqual(
+          ["2025-01-01", "2025-01-02", "2025-01-03"].map((day) => ({
+            day,
+            ids: 1000,
+            n: 86400,
+          })),
+        );
+      }),
+    );
+
+  it.effect("goes on if rows arrive while it compares", () =>
+    Effect.gen(function* () {
+      const { job, url, command, stored } = yield* filled;
+      // Rows of the job arrive after the first read and before the second.
+      const arriving = Effect.runPromiseWith(yield* Effect.context<never>());
+      const inserts: Promise<unknown>[] = [];
+      let copying = false;
+      const server = yield* proxy(url, {
+        rules: [
+          {
+            match: (r) => {
+              if (r.sql.startsWith("INSERT INTO daily ")) copying = true;
+              return comparing.test(r.sql) && !copying;
+            },
+            fault: {
+              rewrite: (sql) => {
+                inserts.push(
+                  arriving(
+                    Effect.delay(
+                      Effect.andThen(
+                        command(
+                          "INSERT INTO sales SELECT toDateTime('2025-01-03 12:00:00', 'UTC'), 100, 1",
+                        ),
+                        // The view has written it too.
+                        command("TRUNCATE TABLE daily"),
+                      ),
+                      "300 millis",
+                    ),
+                  ),
+                );
+                const slow = sql.replace(
+                  / WHERE (.*?)\) = /,
+                  " WHERE $1 AND sleepEachRow(0.05) = 0) = ",
+                );
+                expect(slow).not.toBe(sql);
+                return slow;
+              },
+            },
+          },
+        ],
+      });
+      expect((yield* job("run", server.url)).state).toBe("verified");
+      yield* Effect.promise(() => Promise.all(inserts));
+      expect(inserts).toHaveLength(1);
+      expect(yield* stored).toEqual([...days, { day: "2025-01-03", n: 25 }]);
+    }),
+  );
+
+  it.effect("compares again before it stops", () =>
+    Effect.gen(function* () {
+      const { job, url, stored } = yield* filled;
+      const server = yield* proxy(url, {
+        rules: [
+          {
+            match: comparing,
+            once: true,
+            fault: { rewrite: (sql) => sql.replace(") = (", ") + 1 = (") },
+          },
+        ],
+      });
+      expect((yield* job("run", server.url)).state).toBe("verified");
+      expect(server.sent(comparing)).toHaveLength(3);
+      expect(yield* stored).toEqual([...days, { day: "2025-01-03", n: 24 }]);
+    }),
   );
 
   // Reports another zone from the first statement that matches on.
@@ -397,16 +583,15 @@ serverTests("Days of a backfill", (it) => {
       const { job, url, exec, stored, journaled } = yield* filled;
       const plan = exec(["backfill", "plan", "job"]);
       expect((yield* plan).readsAll).toBe("sales.ts");
-      const check = /countIf\(toDate/;
-      const reason = /Could not read sales\.ts .* Nothing was copied/;
+      const reason = /Nothing was copied\. Could not read sales\.ts /;
       const lost = yield* proxy(url, {
-        rules: [{ match: check, fault: "close" }],
+        rules: [{ match: comparing, fault: "close" }],
       });
       yield* job("run", lost.url, reason);
       const limited = yield* proxy(url, {
         rules: [
           {
-            match: check,
+            match: comparing,
             fault: {
               rewrite: (sql) =>
                 sql
@@ -419,15 +604,24 @@ serverTests("Days of a backfill", (it) => {
       yield* job(
         "run",
         limited.url,
-        /Nothing was copied\. ClickHouse stopped it with TOO_MANY_ROWS/,
+        /Nothing was copied\. .*ClickHouse stopped it with TOO_MANY_ROWS/,
       );
       expect(yield* stored).toEqual([]);
       expect(yield* journaled).toEqual([]);
       yield* job("run", undefined, undefined, "--batches 1");
-      expect((yield* plan).readsAll).toBeUndefined();
-      const later = yield* proxy(url);
-      yield* job("run", later.url);
-      expect(later.sent(check)).toEqual([]);
+      // The same at the end, when the destination has rows.
+      const after = yield* proxy(url, {
+        rules: [{ match: comparing, fault: "close" }],
+      });
+      yield* job(
+        "run",
+        after.url,
+        /daily already has rows of this job, but they are not verified\. Could not read sales\.ts /,
+      );
+      expect((yield* journaled).map((e) => e.path)).not.toContain(
+        "job/verified",
+      );
+      expect((yield* job("resume")).state).toBe("verified");
     }),
   );
 
@@ -456,6 +650,16 @@ serverTests("Days of a backfill", (it) => {
         { path: "job/v2/zone/UTC", phase: "accepted" },
       ]);
       expect((yield* job("run")).state).toBe("verified");
+    }),
+  );
+
+  // The comparison would give a wrong reason in another time zone.
+  it.effect("compares the time zone before the comparison at the end", () =>
+    Effect.gen(function* () {
+      const { job, url } = yield* filled;
+      const server = yield* changesAt(url, verifying, 3);
+      yield* job("run", server.url, changed);
+      expect(server.sent(comparing)).toHaveLength(1);
     }),
   );
 
@@ -491,7 +695,7 @@ serverTests("Days of a backfill", (it) => {
 
   it.effect("compares the time zone before it verifies a job again", () =>
     Effect.gen(function* () {
-      const { job, zone, addMigration, exec, journaled } = yield* filled;
+      const { job, url, zone, addMigration, exec, journaled } = yield* filled;
       yield* job("run");
       yield* addMigration("note", "ALTER TABLE sales ADD COLUMN note UInt8");
       yield* exec(["migrate", "apply"]);
@@ -501,6 +705,10 @@ serverTests("Days of a backfill", (it) => {
         (yield* journaled).some((e) => e.path.includes("/reverified/")),
       ).toBe(false);
       yield* zone("UTC");
+      const lost = yield* proxy(url, {
+        rules: [{ match: comparing, fault: "close" }],
+      });
+      yield* job("reverify", lost.url, /Could not read sales\.ts /);
       expect((yield* job("reverify")).state).toBe("verified");
     }),
   );
