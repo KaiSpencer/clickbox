@@ -98,6 +98,7 @@ The steps below are only for a table where all of these are true:
 - **The engine is `MergeTree`.** Engines such as `ReplacingMergeTree` and `CollapsingMergeTree` can use the order in which rows were inserted to decide which ones stay. A copy does not keep that order, so a later merge could keep an older row.
 - **No other column is computed from a renamed column,** with `DEFAULT`, `MATERIALIZED` or `ALIAS`. Rows that do not store such a column compute it from the wrong default, and the copy would store the result.
 - **It has no `MATERIALIZED` columns,** because the copy computes them again.
+- **No column is called `_part`,** now or before the rename. The copy uses the `_part` of ClickHouse, which names the part of a row, and a column with that name would replace it.
 
 For any other table, keep merges stopped and restore the table from a backup from before the rename, or work out a copy that fits its engine and columns. Do not delete the original until you have compared every column.
 
@@ -123,7 +124,7 @@ ALTER TABLE t DROP COLUMN a; -- and every other column that you added
 ALTER TABLE t ATTACH PARTITION ALL FROM t_new;
 ```
 
-Drop `t_new` when `t` is right.
+Drop `t_new` when `t` is right, and keep the backup until then.
 
 **The name is already in use again.** An older version of Clickbox, or a statement that you ran yourself, can have added the name before the files were gone.
 
