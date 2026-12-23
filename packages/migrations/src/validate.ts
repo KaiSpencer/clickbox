@@ -16,6 +16,7 @@ import {
   integer,
   literal,
   batchKey,
+  changesParts,
   idleKey,
   quotedName,
   widening,
@@ -133,6 +134,13 @@ const alterProjection = Schema.is(
   Schema.Struct({
     type: Schema.Literal("AlterQuery"),
     table: Schema.String,
+    settings_ast: Schema.optional(
+      Schema.Struct({
+        changes: Schema.Array(
+          Schema.Struct({ value: Schema.Struct({ value: Schema.Unknown }) }),
+        ),
+      }),
+    ),
     command_list: Schema.Struct({
       children: Schema.Tuple([
         Schema.Union([
@@ -144,10 +152,14 @@ const alterProjection = Schema.is(
             projection: Schema.optional(Schema.Struct({ name: Schema.String })),
           }),
           Schema.Struct({
-            command_type: Schema.Literal("DROP_PROJECTION"),
+            command_type: Schema.Literals([
+              "DROP_PROJECTION",
+              "MATERIALIZE_PROJECTION",
+            ]),
             clear_projection: Schema.Literal(false),
             if_exists: Schema.Boolean,
             projection: Schema.Struct({ name: Schema.String }),
+            partition: Schema.optional(Schema.Unknown),
           }),
         ]),
       ]),
@@ -608,6 +620,9 @@ const refusedTogether = Effect.fn("Migration.refusedTogether")(function* (
         (action.kind === "modifyQuery" ? "MODIFY QUERY" : "MODIFY REFRESH") +
         " must be in a statement of its own."
       );
+    // If its mutation fails, the other actions have already run.
+    if (changesParts(action.kind))
+      return "MATERIALIZE PROJECTION must be in a statement of its own.";
     for (const name of yield* changedNames(action)) {
       if (seen.some((other) => names(other, name) || names(name, other)))
         return (
@@ -696,6 +711,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       uses: readonly ColumnUse[];
       // The settings that decide what happens to projections.
       modes: Map<string, string>;
+      // What the statements that added projections say about older rows, by name.
+      uncovered?: Map<string, { path: string; text: string }>;
       // The migration that certainly created it, so any rows are from there.
       created?: string;
       // Whether anything in the migrations has written to it.
@@ -966,7 +983,11 @@ const validate = Effect.fn("Migration.validate")(function* (
           : table.uses.filter((use) => use.clause !== clause);
         return true;
       }
-      if (step.kind === "addProjection" || step.kind === "dropProjection") {
+      if (
+        step.kind === "addProjection" ||
+        step.kind === "dropProjection" ||
+        step.kind === "materializeProjection"
+      ) {
         const refused = refusedAlter(ast);
         if (refused || !alterProjection(ast) || ast.table !== step.target)
           return refused;
@@ -977,6 +998,18 @@ const validate = Effect.fn("Migration.validate")(function* (
         const adds = command.command_type === "ADD_PROJECTION";
         const { name } = adds ? command.projection_decl : command.projection;
         const present = projectionsOf(table.uses);
+        const parts = changesParts(step.kind);
+        if (parts && !adds && command.partition)
+          return "Not supported: IN PARTITION.";
+        // Clickbox follows the mutation on one server, so it could not tell
+        // whether the others are done.
+        if (
+          parts &&
+          ast.settings_ast?.changes.some(
+            (set) => String(set.value.value) === "2",
+          )
+        )
+          return "This statement cannot wait for all replicas. Use SETTINGS mutations_sync = 1, or leave SETTINGS out. To see when the other replicas are done, look at system.mutations on each of them.";
         if (!bare.has(step.path)) bare.set(step.path, !present.length);
         const missing = (projection: string) =>
           `No projection ${target}.${projection} exists at this point.`;
@@ -993,6 +1026,24 @@ const validate = Effect.fn("Migration.validate")(function* (
           noop.add(step);
           return true;
         }
+        const covers = `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards, also in a migration. It reads the whole table.`;
+        const mode = table.modes.get(mergeMode) ?? "throw";
+        const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
+        if (step.kind === "materializeProjection") {
+          if (mode === "ignore") return `${wrongProjections} ${choose}`;
+          // The statement that added it need not say what to do next.
+          const added = table.uncovered?.get(name);
+          if (added && migration(added.path) === migration(step.path))
+            notes.set(
+              added.path,
+              notes.get(added.path)!.filter((text) => text !== added.text),
+            );
+          note(
+            step.path,
+            "ClickHouse builds the projection for the rows that are already stored, and can read the whole table for it. No rows change. On a large table this can take hours. It needs free disk space for the projection, and for up to twice its size while it builds it.",
+          );
+          return true;
+        }
         if (!adds) {
           note(step.path, "Queries may be slower without the projection.");
           table.uses = table.uses.filter(
@@ -1004,15 +1055,12 @@ const validate = Effect.fn("Migration.validate")(function* (
         const anchor = command.projection?.name;
         if (anchor !== undefined && !present.includes(anchor))
           return missing(anchor);
-        const mode = table.modes.get(mergeMode) ?? "throw";
-        const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
         if (mode === "ignore") return `${wrongProjections} ${choose}`;
         if (table.engine !== "MergeTree" && mode === "throw")
           return `ClickHouse refuses projections on a ${table.engine} table while ${mergeMode} is 'throw', which is the default. ${choose}`;
-        note(
-          step.path,
-          `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards. It reads the whole table.`,
-        );
+        note(step.path, covers);
+        table.uncovered ??= new Map();
+        table.uncovered.set(name, { path: step.path, text: covers });
         adding.add(step.path);
         if (bare.get(step.path) && refusesDelete(table.modes))
           undeletable.set(step.path, table.created !== migration(step.path));

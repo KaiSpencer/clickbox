@@ -165,7 +165,7 @@ it.live("says what a new projection and a stored view leave out", () =>
     );
     const text = (yield* pr.run(0)).writes[0]!;
     for (const sentence of [
-      "The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE events MATERIALIZE PROJECTION `by_day` afterwards.",
+      "The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE events MATERIALIZE PROJECTION `by_day` afterwards, also in a migration.",
       "DELETE FROM events fails while the table has a projection. To allow it, run ALTER TABLE events MODIFY SETTING `lightweight_mutation_projection_mode` = 'rebuild'",
       "A view with SELECT `*` keeps the columns it was created with.",
     ])
