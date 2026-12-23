@@ -31,7 +31,7 @@ import {
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
-import { changedViews, readsOf } from "./changes.ts";
+import { changedViews, readsOf, retypedReaders } from "./changes.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
@@ -495,6 +495,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         )
       : [];
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
+  // Other targets need these views again, even if their definitions are the same.
+  const restated = accept
+    ? yield* retypedReaders(expected, desired)
+    : new Set<string>();
   const attempt = (declaredViews: ReadonlySet<string>) =>
     named(
       verifiedChanges(
@@ -507,6 +511,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           // The base has no such view, so nothing can change it.
           ...(rebuilt.size && { views: "replace" as const }),
           recreatedViews: recreated,
+          restatedViews: restated,
           declaredViews,
         },
         replay.at,
@@ -522,10 +527,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       (error) => !push && views.length > 0 && error instanceof InvalidMigration,
       () =>
         Effect.gen(function* () {
-          // The columns of a live view are checked on the target in any case.
-          const needed = accept
-            ? new Set(views)
-            : yield* neededColumns(desired, replay.at);
+          const needed = yield* neededColumns(desired, replay.at);
           listed = new Set([...needed].filter((name) => !declared.has(name)));
           return yield* attempt(new Set([...declared, ...needed]));
         }),

@@ -88,6 +88,8 @@ export type Options = {
   declaredViews?: ReadonlySet<string>;
   // Ordinary views to drop and create, never with CREATE OR REPLACE VIEW.
   recreatedViews?: ReadonlySet<string>;
+  // Ordinary views to replace even if their definition stays the same.
+  restatedViews?: ReadonlySet<string>;
   preview?: boolean;
   chooseRename?: (
     column: string,
@@ -153,6 +155,35 @@ export const changedViews = Effect.fn("Schema.changedViews")(function* (
   return changed;
 });
 
+// The ordinary views that read, directly or not, an object with a column that has
+// another type now. Local replay may give them the same types as before, but
+// with other settings a target can give them others.
+export const retypedReaders = Effect.fn("Schema.retypedReaders")(function* (
+  before: Snapshot,
+  after: Snapshot,
+) {
+  const retyped = new Set(
+    after
+      .filter(({ name, columns }) => {
+        const old = new Map(before.find((t) => t.name === name)?.columns);
+        return columns.some(([c, type]) => old.has(c) && old.get(c) !== type);
+      })
+      .map((t) => t.name),
+  );
+  const readers = new Set<string>();
+  for (const view of yield* creationOrder(
+    after.filter((t) => t.engine === "View"),
+    ordered,
+  ))
+    if (
+      [...(yield* readsOf(view)).tables].some(
+        (name) => retyped.has(name) || readers.has(name),
+      )
+    )
+      readers.add(view.name);
+  return readers;
+});
+
 // What happens to the ordinary views of both snapshots. Each statement creates
 // one view, and a view comes after the views that it reads.
 const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
@@ -161,6 +192,7 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
   touched: readonly Touched[],
   declared: ReadonlySet<string>,
   recreated: ReadonlySet<string>,
+  restated: ReadonlySet<string>,
 ) {
   const drops: string[] = [];
   const views: string[] = [];
@@ -192,12 +224,13 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
       );
     } else if (
       next.sql === view.sql &&
-      [...reads.tables].some((source) => {
-        const [was, is] = [old, wanted].map((views) =>
-          views.find((v) => v.name === source)?.columns.map(([c]) => c),
-        );
-        return was && is && readsOtherwise(reads, source, was, is);
-      })
+      (restated.has(view.name) ||
+        [...reads.tables].some((source) => {
+          const [was, is] = [old, wanted].map((views) =>
+            views.find((v) => v.name === source)?.columns.map(([c]) => c),
+          );
+          return was && is && readsOtherwise(reads, source, was, is);
+        }))
     )
       readers.add(view.name);
   }
@@ -881,6 +914,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     touched,
     options.declaredViews ?? new Set(),
     options.recreatedViews ?? new Set(),
+    options.restatedViews ?? new Set(),
   );
   warnings.push(...ordinary.warnings);
   for (const t of yield* creationOrder(after, ordered)) {

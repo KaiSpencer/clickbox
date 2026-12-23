@@ -1189,9 +1189,15 @@ serverTests("ordinary views", (it) => {
         const month = "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM v";
         yield* p.addMigration(
           "views",
-          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW v AS SELECT toDate(ts) AS ts FROM t;\nCREATE ${month};\nCREATE VIEW b AS SELECT x FROM a`,
+          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW v AS SELECT toDate(ts) AS ts FROM t;\nCREATE ${month};\nCREATE VIEW b AS SELECT x FROM a;\nCREATE VIEW older AS SELECT ts FROM t`,
         );
         yield* at(["migrate", "apply"]);
+        // Another target with the same history and setting.
+        const other = yield* withViews(emptyProject);
+        const otherUrl = yield* extended(other);
+        const there = (args: string[]) =>
+          clickboxJson([...args, p.migrations], otherUrl, undefined, other.cwd);
+        yield* there(["migrate", "apply"]);
         const user = yield* connect(url);
         const run = (query: string) =>
           Effect.tryPromise(() => user.command({ query }));
@@ -1206,11 +1212,32 @@ serverTests("ordinary views", (it) => {
           /b: It has x as Date, but on the target its query returns Date32/,
         );
         yield* run("CREATE OR REPLACE VIEW b AS SELECT x FROM a");
-        // Local replay gives a and b other types than the target does.
+        // This one needs its columns in the migration. The others must not get
+        // them, because local replay gives a and b other types than the target.
+        yield* run("CREATE OR REPLACE VIEW older AS SELECT * FROM t");
+        yield* run("ALTER TABLE t ADD COLUMN n UInt8");
         const { confirmation, sql } = yield* at(["schema", "accept"]);
-        expect(sql).toEqual(["CREATE OR REPLACE VIEW v AS SELECT ts FROM t;"]);
+        expect(sql).toEqual([
+          "ALTER TABLE t ADD COLUMN n UInt8;",
+          "CREATE OR REPLACE VIEW v AS SELECT ts FROM t;",
+          "CREATE OR REPLACE " + month + ";",
+          "CREATE OR REPLACE VIEW b AS SELECT x FROM a;",
+          "CREATE OR REPLACE VIEW older (`ts` DateTime64(3)) AS SELECT * FROM t;",
+        ]);
+        const uuids =
+          "SELECT name, uuid FROM system.tables WHERE database = currentDatabase() AND engine = 'View' ORDER BY name";
+        const before = yield* p.rows(uuids);
         yield* at(["schema", "accept", "--confirm", confirmation]);
+        expect(yield* p.rows(uuids)).toEqual(before);
         expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+        const plan = yield* there(["migrate", "plan"]);
+        yield* there(["migrate", "apply", "--confirm", plan.confirmation]);
+        const types =
+          "SELECT table, type FROM system.columns WHERE database = currentDatabase() AND name = 'x' ORDER BY table";
+        expect(yield* other.rows(types)).toEqual([
+          { table: "a", type: "Date32" },
+          { table: "b", type: "Date32" },
+        ]);
       }),
   );
 
