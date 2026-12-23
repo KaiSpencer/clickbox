@@ -672,17 +672,18 @@ export const rehearseCopy = Effect.fn("Rebuild.rehearseCopy")(function* (
   // the others have.
   const lengthOf = (range: { source: string; target: string }) =>
     range.source.length + range.target.length;
-  const [longest] = (yield* split(
-    source,
-    definition.partition ?? "",
-    content,
-  )).sort((a, b) => lengthOf(b) - lengthOf(a));
+  const ranges = yield* split(source, definition.partition ?? "", content);
+  // Somebody can have deleted all rows since.
+  const longest = ranges.sort((a, b) => lengthOf(b) - lengthOf(a))[0] ?? {
+    source: "1",
+    target: "1",
+  };
   const parts = [
-    checksum(r.table, values, `0 AND (${longest!.source})`),
+    checksum(r.table, values, `0 AND (${longest.source})`),
     checksum(
       r.table,
       source.columns.map((c) => quote(c.name)),
-      `0 AND (${longest!.target})`,
+      `0 AND (${longest.target})`,
     ),
     checksum(r.table, values, "0"),
   ];
@@ -1681,7 +1682,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
           ? `Unknown whether ClickHouse will still ${what}. Nothing else was sent. Run clickbox rebuild resolve ${r.table}.`
           : `ClickHouse refused to ${what} (${reason}). ` +
               (reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT"
-                ? "Review the size guard max_table_lengthOfto_drop"
+                ? "Review the size guard max_table_size_to_drop"
                 : reason === "ACCESS_DENIED"
                   ? "RENAME TABLE needs SELECT, INSERT, CREATE TABLE and DROP TABLE for both names. Grant what is missing"
                   : "Correct the cause") +
