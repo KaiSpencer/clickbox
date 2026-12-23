@@ -227,8 +227,8 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
             `CREATE VIEW declared (e ${type}, \`a\\xFF\` String) AS SELECT e, \`a\\xFF\` FROM names`,
           ].join(";\n"),
         );
-        const { warnings } = yield* exec(["migrate", "plan"]);
-        expect(JSON.stringify(warnings ?? [])).not.toContain("cannot tell");
+        const planned = yield* exec(["migrate", "plan"]);
+        expect(JSON.stringify(planned)).not.toContain("cannot tell");
         yield* exec(["migrate", "apply"]);
         expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
 

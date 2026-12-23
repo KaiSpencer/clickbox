@@ -269,27 +269,32 @@ it.effect("a projection does not hide a column with the same name", () =>
   }),
 );
 
-it.effect("looks for files only of a projection that was there", () =>
-  Effect.gen(function* () {
-    const both = "ALTER TABLE t DROP PROJECTION IF EXISTS p, DROP PROJECTION q";
-    const steps = yield* read([T, ADD.replace("N p", "N q"), both]);
-    const { idle } = yield* validateDeployment(steps);
-    const asked: unknown[] = [];
-    const reason = yield* notCleaned(steps[2]!, idle).pipe(
-      Effect.provideService(Database, {
-        ...server(() => []),
-        rows: (sql, parameters) =>
-          Effect.sync(() => {
-            if (sql.startsWith("SELECT engine"))
-              return [{ engine: "MergeTree", empty: 0 }];
-            asked.push(Buffer.from(parameters?.hex ?? "", "hex").toString());
-            return [{ files: 0, running: 0, visible: 1, total: 1 }];
-          }),
-      }),
-    );
-    expect(reason).toBeUndefined();
-    expect(new Set(asked)).toEqual(new Set(["q"]));
-  }),
+it.effect.each([
+  ["p", "q", "71"],
+  ["`p\\xFF`", "`q\\xFF`", "71ff"],
+] as const)(
+  "looks for files only of a projection that was there: %s",
+  ([p, q, hex]) =>
+    Effect.gen(function* () {
+      const both = `ALTER TABLE t DROP PROJECTION IF EXISTS ${p}, DROP PROJECTION ${q}`;
+      const steps = yield* read([T, ADD.replace("N p", "N " + q), both]);
+      const { idle } = yield* validateDeployment(steps);
+      const asked: unknown[] = [];
+      const reason = yield* notCleaned(steps[2]!, idle).pipe(
+        Effect.provideService(Database, {
+          ...server(() => []),
+          rows: (sql, parameters) =>
+            Effect.sync(() => {
+              if (sql.startsWith("SELECT engine"))
+                return [{ engine: "MergeTree", empty: 0 }];
+              asked.push(parameters?.hex);
+              return [{ files: 0, running: 0, visible: 1, total: 1 }];
+            }),
+        }),
+      );
+      expect(reason).toBeUndefined();
+      expect(new Set(asked)).toEqual(new Set([hex]));
+    }),
 );
 
 it.effect("says that an older server cannot filter a projection", () =>

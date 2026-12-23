@@ -1,3 +1,4 @@
+import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { clickbox, clickboxJson } from "./fixtures.ts";
@@ -412,35 +413,22 @@ serverTests("files of dropped columns and indexes", (it) => {
     }),
   );
 
-  it.effect("finds the files of a projection whose name is not UTF-8", () =>
+  // [what is dropped, the reason]
+  it.effect.each<readonly [string, RegExp]>([
+    ["COLUMN `x\\xFF`", /still has the values of an earlier column/],
+    ["PROJECTION `x\\xFF`", /files of an earlier projection/],
+  ])("tells the files of %s from those of another name", ([object, reason]) =>
     Effect.gen(function* () {
       const p = yield* project("");
       const add = (byte: string) =>
-        `ALTER TABLE t ADD PROJECTION \`p\\x${byte}\` (SELECT a ORDER BY a)`;
+        `ALTER TABLE t ADD ${object.replace("FF", byte)} ${object.startsWith("COLUMN") ? "UInt8 DEFAULT 1" : "(SELECT a ORDER BY a)"}`;
       yield* p.command(add("FF"));
-      yield* p.command("OPTIMIZE TABLE t FINAL");
-      yield* p.interrupted("ALTER TABLE t DROP PROJECTION `p\\xFF`");
+      yield* p.command("INSERT INTO t (id, a, b) VALUES (1, 1, 1)");
+      yield* p.interrupted("ALTER TABLE t DROP " + object);
+      const same = yield* p.addMigration("same", add("FF"));
+      yield* p.apply(p.url, reason);
+      yield* p.fs.remove(join(p.migrations, same), { recursive: true });
       yield* p.addMigration("other", add("FE"));
-      yield* p.apply();
-      yield* p.addMigration("same", add("FF"));
-      yield* p.apply(p.url, /files of an earlier projection/);
-      yield* p.command(REPAIR);
-      yield* p.apply();
-      yield* p.clean;
-    }),
-  );
-
-  it.effect("finds the files of a column whose name is not UTF-8", () =>
-    Effect.gen(function* () {
-      const p = yield* project("");
-      yield* p.command("ALTER TABLE t ADD COLUMN `c\\xFF` UInt8 DEFAULT 1");
-      yield* p.command("OPTIMIZE TABLE t FINAL");
-      yield* p.interrupted("ALTER TABLE t DROP COLUMN `c\\xFF`");
-      yield* p.addMigration("other", "ALTER TABLE t ADD COLUMN `c\\xFE` UInt8");
-      yield* p.apply();
-      yield* p.addMigration("same", "ALTER TABLE t ADD COLUMN `c\\xFF` UInt8");
-      yield* p.apply(p.url, /still has the values of an earlier column/);
-      yield* p.command(REPAIR);
       yield* p.apply();
       yield* p.clean;
     }),

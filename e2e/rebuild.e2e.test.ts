@@ -1712,7 +1712,7 @@ serverTests("Rebuild", (it) => {
     Effect.gen(function* () {
       const p = yield* created();
       const net = yield* faulty(p.url, {
-        match: /^SELECT name, type, default_kind AS kind/,
+        match: /default_kind AS kind/,
         fault: {
           status: 200,
           body: ["id UInt32", "day Date"]
@@ -1729,7 +1729,7 @@ serverTests("Rebuild", (it) => {
     }),
   );
   const EMPTY = /total_rows=0/;
-  const DEFINITION = /create_table_query AS sql, cols/;
+  const DEFINITION = / AS sql, cols AS columns/;
   it.effect.each<[string, string, string, RegExp]>([
     [
       "with rows that gets the name",
