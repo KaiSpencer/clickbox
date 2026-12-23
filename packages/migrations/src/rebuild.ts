@@ -273,6 +273,15 @@ const misfit = (r: Rebuild, source: Table, target: Table) => {
     : undefined;
 };
 
+// A cleanup that was stopped can leave files of an older index or projection.
+// The copy and its checks would then miss the same rows or see the same old
+// values.
+const readSettings =
+  "use_skip_indexes = 0, optimize_use_projections = 0, optimize_use_implicit_projections = 0";
+// These keep values and rows that ClickHouse would otherwise compute again,
+// refuse or leave out as duplicates.
+const copySettings = `insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0, ${readSettings}`;
+
 // Every value of a row, so that NULL and an empty value, or a value that moved to
 // the next column, count as different. The sum has room for 2^128 rows.
 const checksum = (table: string, values: readonly string[], where: string) =>
@@ -295,11 +304,9 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
       : `CAST(${quote(c.name)}, ${literal(c.type)})`;
   });
   const same = (range: { source: string; target: string }) =>
-    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok`;
+    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok SETTINGS ${readSettings}`;
   const batches = ranges.map((range) => ({
-    // The settings keep values and rows that ClickHouse would otherwise compute
-    // again, refuse or leave out as duplicates.
-    sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0`,
+    sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS ${copySettings}`,
     verify: same(range),
   }));
   return {
@@ -538,6 +545,17 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
       return yield* refuse(
         `The copy and the swap need more grants. Grant ${grant} on ${table}.`,
       );
+  // A server can forbid an account to change a setting.
+  const allowed = yield* db.rows(`SELECT 1 SETTINGS ${copySettings}`).pipe(
+    Effect.as(true),
+    Effect.catch((error) =>
+      serverException(error) ? Effect.succeed(false) : Effect.fail(error),
+    ),
+  );
+  if (!allowed)
+    return yield* refuse(
+      `The server does not let this account use the settings of the copy. Allow it to set ${copySettings}.`,
+    );
   // `rebuild run` creates this table and writes to it.
   const jobs = backfillTable(yield* JournalName);
   if (

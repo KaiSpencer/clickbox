@@ -3,6 +3,8 @@ import { rename } from "node:fs/promises";
 import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
+import { journalDdl } from "@clickbox/migrations/journal";
+import { projectId } from "@clickbox/migrations/source";
 import { cli, run } from "./fixtures.ts";
 import { emptyProject, role, serverTests } from "./server.ts";
 
@@ -124,13 +126,21 @@ serverTests("Rebuild create", (it) => {
       expect(last).toContain(
         `events has its new layout. Writes to it are safe again. The rebuild kept the old rows in ${old}.`,
       );
-      expect(
-        yield* p.rows(
-          missing!.replace(/events_old_\d+/, old).replace(/;$/, ""),
-        ),
-      ).toEqual([]);
       expect(yield* p.count("events")).toBe(30);
-      expect(yield* p.count(old)).toBe(30);
+      // Rows that came too late, which a view has counted already.
+      yield* p.command("CREATE TABLE seen (n UInt64) ENGINE=Log");
+      yield* p.command(
+        "CREATE MATERIALIZED VIEW sees TO seen AS SELECT count() AS n FROM events",
+      );
+      const late = `INSERT INTO ${old} (id, tenant, day) VALUES (100, 1, '2026-11-20'), (101, 1, '2027-01-20')`;
+      yield* p.command(late);
+      for (const sql of missing!.split(/;\s*/).filter(Boolean))
+        yield* p.command(sql.replace(/events_old_\d+/, old));
+      expect(yield* p.count("events")).toBe(32);
+      expect(yield* p.count("seen")).toBe(0);
+      yield* p.command("DROP VIEW sees");
+      yield* p.command("DROP TABLE seen");
+      expect(yield* p.count(old)).toBe(32);
       expect(
         yield* p.rows(
           "SELECT sorting_key AS k FROM system.tables WHERE database=currentDatabase() AND name='events'",
@@ -228,6 +238,40 @@ serverTests("Rebuild create", (it) => {
     }),
   );
 
+  // Files of an older index can be left under the same name. The copy and its
+  // check would both miss the rows that such an index hides.
+  it.effect("copies rows that a wrong index hides", () =>
+    Effect.gen(function* () {
+      const layout = (key: string) =>
+        `CREATE TABLE events (id UInt64, b UInt64, INDEX x id TYPE minmax GRANULARITY 1) ENGINE=MergeTree ORDER BY ${key}`;
+      const p = yield* project(layout("id"), { events: layout("(id, b)") }, "");
+      const alter = (rest: string) => p.command("ALTER TABLE events " + rest);
+      yield* alter("DROP INDEX x SETTINGS mutations_sync=1");
+      yield* alter("ADD INDEX x b TYPE minmax GRANULARITY 1");
+      // A merge would write the files again.
+      yield* p.command("SYSTEM STOP MERGES events");
+      // Enough rows for two ranges of the sorting key.
+      yield* p.command(
+        "INSERT INTO events SELECT number, 0 FROM numbers(10000001)",
+      );
+      yield* alter("DROP INDEX x SETTINGS alter_sync=0");
+      yield* p.command(
+        "KILL MUTATION WHERE database=currentDatabase() AND table='events'",
+      );
+      yield* alter("ADD INDEX x id TYPE minmax GRANULARITY 1");
+      const hidden =
+        "SELECT toUInt32(countIf(b = 0)) AS n FROM events WHERE id > 9000000";
+      expect(yield* p.rows(hidden)).toEqual([{ n: 0 }]);
+      yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      expect(
+        yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
+      ).toMatchObject({ state: "verified", total: 2 });
+      yield* p.apply;
+      expect(yield* p.rows(hidden)).toEqual([{ n: 1000000 }]);
+    }),
+  );
+
   it.effect("names no table that a later statement moved or dropped", () =>
     Effect.gen(function* () {
       const p = yield* project(EVENTS, { events: WANTED }, "");
@@ -239,10 +283,10 @@ serverTests("Rebuild create", (it) => {
       expect(last).toBe(`Rebuild ${path.split("/").at(-2)} is done.`);
       const status = (failure: RegExp) =>
         p.cmd(["rebuild", "status", "events"], failure);
-      yield* status(/only in the old table\."/);
+      yield* status(/This rebuild is done\. A later .* renamed .* archive\."/);
       yield* p.addMigration("again", EVENTS);
       yield* p.apply;
-      yield* status(/only in the old table\."/);
+      yield* status(/renamed the table to archive\."/);
     }),
   );
   it.effect("names the old table where a later statement put it", () =>
@@ -254,7 +298,15 @@ serverTests("Rebuild create", (it) => {
       expect(done.trim().split("\n").at(-1)).toBe(
         "events has its new layout. Writes to it are safe again. The rebuild kept the old rows in archive.",
       );
-      yield* p.cmd(["rebuild", "status", "events"], /kept it as archive\./);
+      yield* p.cmd(["rebuild", "status", "events"], /old rows in archive\./);
+      // Without its end, nobody knows whether the rename ran.
+      yield* p.command(
+        `ALTER TABLE ${p.journal} DELETE WHERE path LIKE '%_move/%' AND phase='succeeded' SETTINGS mutations_sync=1`,
+      );
+      yield* p.cmd(
+        ["rebuild", "status", "events"],
+        /a later statement .* has an unknown outcome/,
+      );
     }),
   );
   // One apply can hold two rebuilds of a table.
@@ -309,6 +361,69 @@ serverTests("Rebuild create", (it) => {
         yield* refused(/does not manage that object/);
         yield* p.command("DROP " + object);
       }
+      yield* p.command("SYSTEM STOP MERGES events");
+      const files = yield* p.fs.readDirectory(p.migrations);
+      yield* p.cmd(["rebuild", "create", "events"]);
+      const written = (yield* p.fs.readDirectory(p.migrations)).find(
+        (f) => !files.includes(f),
+      )!;
+      yield* p.command(
+        "ALTER TABLE events UPDATE name = 'x' WHERE id = 1 SETTINGS mutations_sync=0",
+      );
+      const id = yield* projectId(p.migrations);
+      yield* p.command(journalDdl(p.backfills, "project"));
+      yield* p.command(
+        `INSERT INTO ${p.backfills} (project, path, digest, attempt, phase) VALUES ('${id}', 'one/v2/insert/0', 'd', 'a', 'started')`,
+      );
+      yield* p.fs.makeDirectory(join(p.dir, "backfills/one"), {
+        recursive: true,
+      });
+      yield* p.file("backfills/one/backfill.json", "{}");
+      // The same before anybody pauses writes for the copy.
+      yield* p.cmd(
+        ["migrate", "apply", "--json"],
+        /Do not pause writes yet\. A mutation of events .* Backfill one has started .* After that, pause writes/,
+      );
+      yield* p.fs.remove(join(p.migrations, written), { recursive: true });
+      yield* p.fs.remove(join(p.dir, "backfills"), { recursive: true });
+      yield* p.command("DROP TABLE events_new");
+      yield* p.command(
+        `ALTER TABLE ${p.journal} DELETE WHERE path LIKE '${written}%' SETTINGS mutations_sync=1`,
+      );
+      yield* refused(/A mutation of events is still running/);
+      yield* p.command("SYSTEM START MERGES events");
+      yield* p.command(
+        "ALTER TABLE events UPDATE name = 'x' WHERE id = 1 SETTINGS mutations_sync=1",
+      );
+      // A name that only the server knows.
+      yield* p.command("CREATE TABLE events_new (id UInt8) ENGINE=Memory");
+      yield* refused(/events_new/);
+      yield* p.command("DROP TABLE events_new");
+      expect(
+        yield* p.cmd(["rebuild", "create", "events", "--preview"]),
+      ).toMatchObject({
+        target: expect.stringMatching(/not in this checkout: one\./),
+      });
+      yield* p.fs.makeDirectory(join(p.dir, "backfills/one"), {
+        recursive: true,
+      });
+      yield* p.file("backfills/one/backfill.json", "{}");
+      yield* refused(/Backfill one has started and is not verified/);
+      yield* p.command("TRUNCATE TABLE " + p.backfills);
+      const all = [
+        `ALL ON ${p.database}.*`,
+        "SELECT ON system.*",
+        "SELECT ON clickbox.*",
+      ];
+      const reader = yield* role(p.url, all);
+      yield* refused(/records the copy in .*_backfills\. Grant/, reader.url);
+      yield* p.command(
+        `GRANT INSERT, CREATE TABLE ON clickbox.* TO ${reader.name}`,
+      );
+      yield* p.command(
+        `ALTER USER ${reader.name} SETTINGS use_skip_indexes = 1 CONST`,
+      );
+      yield* refused(/does not let this account use the settings/, reader.url);
       const user = yield* role(p.url, [
         `SELECT ON ${p.database}.*`,
         `SHOW ON ${p.database}.*`,
@@ -324,6 +439,33 @@ serverTests("Rebuild create", (it) => {
       expect(create).toMatchObject({
         path: null,
         target: expect.stringMatching(/holds 30 rows .* are free/),
+      });
+      const initial = (yield* p.fs.readDirectory(p.migrations)).find((f) =>
+        f.endsWith("_initial"),
+      );
+      const applied = `migrations/${initial}/migration.sql`;
+      yield* p.file(applied, EVENTS + " COMMENT 'edited';\n");
+      yield* p.file("schema/events.sql", WANTED + " COMMENT 'edited';\n");
+      yield* refused(/History differs/);
+      yield* p.file(applied, EVENTS + ";\n");
+      yield* p.file("schema/events.sql", WANTED + ";\n");
+      yield* p.command(
+        `ALTER TABLE ${p.journal} DELETE WHERE phase='succeeded' SETTINGS mutations_sync=1`,
+      );
+      yield* refused(/Unknown outcome for attempt/);
+    }),
+  );
+  it.effect("checks a database that has no table yet", () =>
+    Effect.gen(function* () {
+      const p = yield* emptyProject;
+      yield* p.addMigration("initial", EVENTS);
+      yield* p.file("schema/events.sql", WANTED + ";\n");
+      const create = ["rebuild", "create", "events"];
+      yield* p.command("CREATE TABLE events_new (id UInt8) ENGINE=Memory");
+      yield* p.exec(create, /events_new/);
+      yield* p.command("DROP TABLE events_new");
+      expect(yield* p.exec(create)).toMatchObject({
+        target: expect.stringContaining("no table events yet"),
       });
     }),
   );

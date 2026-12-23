@@ -154,6 +154,43 @@ live("treats a kept table that somebody renamed like any other", () =>
   }),
 );
 
+live("writes nothing if the sources changed since they were compared", () =>
+  Effect.gen(function* () {
+    const p = yield* project(EVENTS, { events: change(byTenant) });
+    const stale = (edit: Effect.Effect<unknown, unknown, any>) =>
+      Effect.gen(function* () {
+        const { write } = yield* createRebuild(p.root, "events");
+        yield* edit;
+        const before = yield* p.fs.readDirectory(p.root);
+        expect(String(yield* Effect.flip(write))).toMatch(/changed while/);
+        expect(yield* p.fs.readDirectory(p.root)).toEqual(before);
+      });
+    const external = join(p.root, "..", "external");
+    yield* p.fs.makeDirectory(external);
+    yield* stale(
+      p.fs.writeFileString(
+        join(external, "other.sql"),
+        "CREATE TABLE other (id UInt8) ENGINE=Memory;\n",
+      ),
+    );
+    yield* stale(
+      p.save({
+        events: change(byTenant, [
+          "PARTITION BY toYYYYMM(day)",
+          "PARTITION BY day",
+        ]),
+      }),
+    );
+    yield* stale(
+      createMigration(
+        p.root,
+        "comment",
+        "ALTER TABLE events COMMENT COLUMN day 'The day';\n",
+      ),
+    );
+  }),
+);
+
 live("names the views that write and the other changes", () =>
   Effect.gen(function* () {
     const others = {
@@ -248,6 +285,28 @@ const refusals: Record<string, [string, string, RegExp]> = {
     table("id UInt32, a UInt8, j JSON", "ORDER BY (a, id)"),
     /Column j has type JSON/,
   ],
+  "bytes that ClickHouse does not show": [
+    table("id UInt32, a String DEFAULT '\\xFF'", "ORDER BY id"),
+    table("id UInt32, a String DEFAULT '\\xFF'", "ORDER BY (id, a)"),
+    /bytes that are not UTF-8/,
+  ],
+  // The elements of the arrays must not count as declarations.
+  "a codec before arrays with equal elements": [
+    table(
+      "id UInt32, a Array(UInt8) DEFAULT [1, 2] CODEC(ZSTD(3)), b Array(UInt8) DEFAULT [1, 2]",
+      "ORDER BY id",
+    ),
+    table(
+      "id UInt32, a Array(UInt8) DEFAULT [1, 2], b Array(UInt8) DEFAULT [1, 2]",
+      "ORDER BY (id, b)",
+    ),
+    /also changes column a\./,
+  ],
+  "another number of equal elements": [
+    table("id UInt32, a Array(UInt8) DEFAULT [1, 2, 2]", "ORDER BY id"),
+    table("id UInt32, a Array(UInt8) DEFAULT [1, 2]", "ORDER BY (id, a)"),
+    /also changes column a\./,
+  ],
   "another engine": [
     table("id UInt32, a UInt8", "ORDER BY id"),
     table("id UInt32, a UInt8", "ORDER BY id", "ReplacingMergeTree"),
@@ -289,6 +348,7 @@ live("refuses a new type under a view, and objects that are no table", () =>
       Effect.map(Effect.flip(p.create(table)), (e) => (e as Error).message);
     expect(yield* refused("events")).toMatch(/^events: View ids uses .*Drop/);
     expect(yield* refused("ids")).toMatch(/This is a view/);
+    expect(yield* refused("settings")).toMatch(/This name is a keyword/);
     expect(yield* refused("nothing")).toMatch(/No migration creates/);
   }),
 );

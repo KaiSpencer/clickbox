@@ -227,6 +227,11 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
 ) {
   if (!identifier.test(table))
     return yield* fault(table, "Unsupported identifier.");
+  if (plainName(table) !== table)
+    return yield* fault(
+      table,
+      "This name is a keyword of ClickHouse, and a rebuild cannot swap such a table. Rename it in a migration first.",
+    );
   const history = yield* load(root);
   const reviewed = yield* sources(root);
   const id = yield* projectId(root);

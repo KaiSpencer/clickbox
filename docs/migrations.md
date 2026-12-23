@@ -188,7 +188,7 @@ ClickHouse cannot change the sorting key, primary key or partition key of an exi
 npx clickbox rebuild create events
 ```
 
-It creates a table with the new keys, copies the rows and swaps the names. `migrate apply` never copies stored rows by itself: it stops and tells you to pause writes and start the copy. See [rebuild a table](rebuilds.md) for the steps, the time and disk space that it needs, and what it cannot do.
+The migration creates a table with the new keys and swaps the names. `migrate apply` never copies stored rows by itself: it stops before the swap and tells you to pause writes and copy the rows with `rebuild run`. See [rebuild a table](rebuilds.md) for the steps, the time and disk space that it needs, and what it cannot do.
 
 A rebuild works for plain `MergeTree` tables. For another engine, or a change that a rebuild does not support:
 
