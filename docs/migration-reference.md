@@ -110,7 +110,7 @@ For a table with rows, the check reads system tables. Without these grants, Clic
 | `ADD COLUMN` with a name that was used before, and `migrate resolve` for a drop or a rename | `system.mutations` and `system.parts_columns` |
 | `ADD INDEX` with a name that was used before, and `migrate resolve` for a drop | `system.mutations`, `system.parts` and `system.data_skipping_indices` |
 
-`schema push` and `schema restore` do not know which names were used before, so they need these grants for every column and index that they add to a table with rows.
+The account must also see all rows of these tables, without a row policy. `schema push` and `schema restore` do not know which names were used before, so they need these grants for every column and index that they add to a table with rows.
 
 ### Swapping two tables
 

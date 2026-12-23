@@ -114,6 +114,7 @@ const columnFiles = `SELECT
   (SELECT toUInt32(count()) FROM system.parts_columns WHERE ${here} AND active
     AND (column={name:String} OR startsWith(column,concat({name:String},'.')))
     AND column NOT IN (SELECT name FROM system.columns WHERE ${here})) AS files,
+  (SELECT toUInt32(count()) FROM system.parts_columns WHERE ${here} AND active) AS visible,
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})) AS running`;
 // ClickHouse does not say which index the files of a part belong to. The parts
 // count all of them, and the other table only those of the defined indexes.
@@ -122,7 +123,7 @@ const columnFiles = `SELECT
 // ClickHouse writes a name into a command as SQL, with escapes of its own, so
 // wait for every unfinished drop of an index and not only for this name.
 const indexSizes = {
-  all: `SELECT toString(sum(secondary_indices_compressed_bytes)) AS bytes, concat(toString(count()),':',toString(sum(cityHash64(name)))) AS parts FROM system.parts WHERE ${here} AND active`,
+  all: `SELECT toString(sum(secondary_indices_compressed_bytes)) AS bytes, toUInt32(count()) AS visible, concat(toString(count()),':',toString(sum(cityHash64(name)))) AS parts FROM system.parts WHERE ${here} AND active`,
   defined: `SELECT toString(sum(data_compressed_bytes)) AS bytes FROM system.data_skipping_indices WHERE ${here}`,
   running: `SELECT toUInt32(count()) AS running FROM system.mutations WHERE ${here} AND NOT is_done AND position(command,'DROP INDEX ')>0`,
 };
@@ -131,12 +132,18 @@ const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (table: string) {
   const db = yield* Database;
   const parts = Effect.flatMap(
     db.rows(indexSizes.all, { table }),
-    one(Schema.Struct({ ...bytes.fields, parts: Schema.String })),
+    one(
+      Schema.Struct({
+        ...bytes.fields,
+        visible: count,
+        parts: Schema.String,
+      }),
+    ),
   );
   const [{ running }] = yield* one(Schema.Struct({ running: count }))(
     yield* db.rows(indexSizes.running, { table }),
   );
-  if (running) return { files: 0, running };
+  if (running) return { files: 0, visible: 0, running };
   // An insert or a merge between the two reads changes one size only. So the
   // comparison counts only if the table had the same parts before and after.
   for (let i = 0; i < 40; i++) {
@@ -149,6 +156,7 @@ const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (table: string) {
     if (before.parts === after.parts && before.bytes === after.bytes)
       return {
         files: BigInt(before.bytes) > BigInt(defined.bytes) ? 1 : 0,
+        visible: before.visible,
         running,
       };
   }
@@ -227,7 +235,11 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     kind === "index"
       ? indexFiles(table)
       : db.rows(columnFiles, { table, name, pattern }).pipe(
-          Effect.flatMap(one(Schema.Struct({ files: count, running: count }))),
+          Effect.flatMap(
+            one(
+              Schema.Struct({ files: count, visible: count, running: count }),
+            ),
+          ),
           Effect.map(([row]) => row),
         ),
   );
@@ -248,9 +260,14 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
   }
   if (!state.success)
     return `Cannot check whether ${table} has files of an earlier index, because its parts changed during every check. Try again while there are fewer inserts.`;
-  const { files, running } = state.success;
+  const { files, visible, running } = state.success;
   if (running)
     return `ClickHouse is still deleting the files of ${kind === "index" ? `a dropped index of ${table}` : object}. Until it has finished, ${kind === "index" ? "a new index can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
+  // A row policy hides rows of a system table without an error.
+  if (!visible && !found.empty)
+    return yield* unchecked(
+      `This account sees no parts of ${table}, although the table has rows. Check for a row policy on ${kind === "index" ? "system.parts" : "system.parts_columns"}.`,
+    );
   if (!files) return undefined;
   return (
     (kind === "index"

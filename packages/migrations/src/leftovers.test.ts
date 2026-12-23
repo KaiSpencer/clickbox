@@ -100,7 +100,7 @@ const inserting = (inserts: number, known = true) => {
         const size = 1000 + 200 * (parts - 1);
         if (sql.includes("system.parts "))
           return [
-            { bytes: String(size + 100), parts: String(parts) },
+            { bytes: String(size + 100), visible: parts, parts: String(parts) },
             inserts-- > 0 && parts++,
           ].slice(0, 1);
         return [{ bytes: String(size) }];
@@ -124,5 +124,34 @@ it.effect("finds index files while inserts change the sizes", () =>
       expect(yield* check(Infinity, known)).toMatch(
         /changed during every check/,
       );
+  }),
+);
+
+it.effect.each<readonly ["column" | "index", string]>([
+  ["column", "system.parts_columns"],
+  ["index", "system.parts"],
+])("does not take hidden parts for a finished cleanup: %s", ([kind, table]) =>
+  Effect.gen(function* () {
+    const check = (empty: 0 | 1) =>
+      notReady("t", [{ kind, name: "x", known: true }]).pipe(
+        Effect.provideService(Database, {
+          rows: (sql: string) =>
+            Effect.succeed([
+              sql.includes("FROM system.tables")
+                ? { engine: "MergeTree", empty }
+                : {
+                    files: 0,
+                    visible: 0,
+                    running: 0,
+                    bytes: "0",
+                    parts: "0:0",
+                  },
+            ]),
+          command: () => Effect.die("Unexpected write"),
+          append: () => Effect.die("Unexpected write"),
+        }),
+      );
+    expect(yield* check(0)).toContain(`row policy on ${table}.`);
+    expect(yield* check(1)).toBeUndefined();
   }),
 );
