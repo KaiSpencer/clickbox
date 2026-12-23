@@ -822,6 +822,8 @@ const safeSettings: Record<string, string> = {
   ignore_cold_parts_seconds: "0",
   parallel_replicas_count: "0",
   optimize_using_constraints: "0",
+  // A count of no rows would give no row instead of 0.
+  empty_result_for_aggregation_by_empty_set: "0",
   additional_table_filters: "{}",
   additional_result_filter: "",
   apply_deleted_mask: "1",

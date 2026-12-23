@@ -218,8 +218,6 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
         `SELECT (SELECT countIf(${where}) FROM ${source} WHERE ${where}) = (SELECT countIf(${where}) FROM ${source}) AS ok${consistent}, enable_shared_storage_snapshot_in_query = 1` +
           // A profile can refuse every query that uses no index.
           ", force_primary_key = 0, force_index_by_date = 0" +
-          // Without a row, a count would give nothing instead of 0.
-          ", empty_result_for_aggregation_by_empty_set = 0" +
           settings,
         bounds,
       )

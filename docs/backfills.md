@@ -452,7 +452,8 @@ SETTINGS
   join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
   distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
   final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
-  optimize_using_constraints = 0
+  optimize_using_constraints = 0,
+  empty_result_for_aggregation_by_empty_set = 0
 ```
 
 The settings make sure that a limit of your profile causes an error instead of a wrong answer.
@@ -487,7 +488,8 @@ If the rows of the source were stored under another time zone, a backfill can re
      join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
      distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
      final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
-     optimize_using_constraints = 0
+     optimize_using_constraints = 0,
+     empty_result_for_aggregation_by_empty_set = 0
    ```
 
 4. Check the copy. Go on only if this returns `ok = 1`:
@@ -509,7 +511,8 @@ If the rows of the source were stored under another time zone, a backfill can re
      join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
      distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
      final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
-     optimize_using_constraints = 0
+     optimize_using_constraints = 0,
+     empty_result_for_aggregation_by_empty_set = 0
    ```
 
 5. Copy the folder of the stopped job, such as `backfills/events_mv/`, to a new name. In its three files, replace the source with `events_copy`, and remove `checked` from `backfill.json`. If the stopped job has already copied rows, also use a [new destination](#fill-a-new-destination). Then run the new job.

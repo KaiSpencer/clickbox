@@ -52,6 +52,7 @@ ClickHouse stores values that it computed when a row was written or a part was m
 | `ignore_cold_parts_seconds` | Leaves out new parts in ClickHouse Cloud. |
 | `parallel_replicas_count` | An internal setting. With parallel replicas on, a query then returns only one share of the rows. |
 | `optimize_using_constraints` | ClickHouse doesn't check old rows when a constraint is added, and then leaves out those that break it. |
+| `empty_result_for_aggregation_by_empty_set` | A count of no rows gives no row instead of 0, so a job can't read its pause requests or compare an empty range. |
 | `use_query_condition_cache` | The cache remembers which rows of a part match a filter, also after their values changed. |
 | `optimize_use_projections` | A projection can answer a query with days that it stored. |
 | `optimize_use_implicit_projections` | The same for the values of the partition key. The first setting turns these off too, so this one is a precaution. |

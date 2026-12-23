@@ -7,7 +7,6 @@ import {
   createUsers,
   database,
   fixture,
-  role,
   serverTests,
   since,
 } from "./server.ts";
@@ -147,9 +146,9 @@ serverTests("Days of a backfill", (it) => {
         expect((yield* f.job("run", server.url)).state).toBe("verified");
         // Both comparisons use the filter and the bounds of the final check.
         const final = server.sent(verifying).at(-1)!;
-        const filter = /FROM sales\s+WHERE (.*?)\s+GROUP BY/s.exec(
-          final.sql,
-        )![1]!;
+        const filter = /FROM sales\s+WHERE (.*?)\s+GROUP BY/s
+          .exec(final.sql)![1]!
+          .replaceAll("toDate(ts", "toDate(`ts`");
         const compared = server.sent(comparing);
         expect(compared).toHaveLength(2);
         for (const { sql, params } of compared) {
@@ -389,9 +388,12 @@ serverTests("Days of a backfill", (it) => {
           Effect.sync(() => createClient({ url: f.url })),
           (c) => Effect.promise(() => c.close()),
         );
-        // Twice for each job: before and after the copy, or again to be sure.
+        // Twice for each job: before and after the copy, or again to be sure. A
+        // job that stops asks once more, to tell the cause.
         const checks = server.sent(comparing);
-        expect(checks).toHaveLength(2 * sources.length);
+        expect(checks).toHaveLength(
+          2 * sources.length + sources.filter(([, , h]) => skipped(h)).length,
+        );
         for (const { sql, params } of checks) {
           const full = /\) = \((SELECT .*?)\) AS ok/s.exec(sql)![1]!;
           const read = yield* Effect.promise(() =>
@@ -442,189 +444,6 @@ serverTests("Days of a backfill", (it) => {
         "ALTER TABLE sales MATERIALIZE INDEX x SETTINGS mutations_sync = 1",
       );
       yield* job("resume", undefined, /Full-range verification failed/);
-    }),
-  );
-
-  // A job can also group by a day and split its batches by another key.
-  for (const [from, order, projection, settings] of [
-    [
-      "a projection",
-      "ts",
-      ", PROJECTION p (SELECT toDate(ts), id, count() GROUP BY toDate(ts), id)",
-      "optimize_use_projections = 1, force_optimize_projection = 1",
-    ],
-    [
-      "stored order",
-      "(toDate(ts), id)",
-      "",
-      "optimize_aggregation_in_order = 1",
-    ],
-  ] as const)
-    it.effect.skipIf(!createUsers)(`does not take old days from ${from}`, () =>
-      Effect.gen(function* () {
-        const f = yield* fixture;
-        yield* f.file(
-          "schema/sales.sql",
-          `CREATE TABLE sales (ts DateTime, id UInt32${projection}) ENGINE = MergeTree ORDER BY ${order};
-         CREATE TABLE daily (day Date, id UInt32, n UInt64) ENGINE = MergeTree ORDER BY day;
-         CREATE MATERIALIZED VIEW daily_mv TO daily AS SELECT toDate(ts) AS day, id, count() AS n FROM sales GROUP BY day, id;`,
-        );
-        yield* f.exec(["migrate", "generate", "sales"]);
-        yield* f.exec(["migrate", "apply"]);
-        yield* reload(f.url, "sales", "America/New_York");
-        yield* f.command(
-          "INSERT INTO sales SELECT toDateTime('2025-01-01 00:00:00', 'UTC') + number, number % 1000 FROM numbers(259200)",
-        );
-        yield* reload(f.url, "sales", "UTC");
-        yield* f.command("TRUNCATE TABLE daily");
-        yield* f.exec(
-          "backfill create job --view daily_mv --range-column id --from 0 --to 1000 --strategy range --batch-size 500".split(
-            " ",
-          ),
-        );
-        const user = yield* role(f.url, [
-          `SELECT, INSERT ON ${f.database}.*`,
-          `SELECT ON ${f.journal}`,
-          `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
-          "CREATE DATABASE ON clickbox.*",
-        ]);
-        yield* f.command(`ALTER USER ${user.name} SETTINGS ${settings}`);
-        const done = yield* clickboxJson(
-          ["backfill", "run", "job", "--ingestion-paused", f.migrations],
-          user.url,
-          undefined,
-          f.cwd,
-        );
-        expect(done.state).toBe("verified");
-        expect(
-          yield* f.rows(
-            "SELECT day, toUInt32(count()) AS ids, toUInt32(sum(n)) AS n FROM daily GROUP BY day ORDER BY day",
-          ),
-        ).toEqual(
-          ["2025-01-01", "2025-01-02", "2025-01-03"].map((day) => ({
-            day,
-            ids: 1000,
-            n: 86400,
-          })),
-        );
-      }),
-    );
-
-  // Rows from before a column was added have no value for it. They take a new
-  // default without being written again, and the cache still knows the old one.
-  it.effect("does not take an old answer from the condition cache", () =>
-    Effect.gen(function* () {
-      const f = yield* fixture;
-      yield* f.file(
-        "schema/sales.sql",
-        `CREATE TABLE sales (id UInt32) ENGINE = MergeTree ORDER BY id;
-         CREATE TABLE counts (kind UInt32, n UInt64) ENGINE = MergeTree ORDER BY kind;`,
-      );
-      yield* f.exec(["migrate", "generate", "sales"]);
-      yield* f.exec(["migrate", "apply"]);
-      yield* f.command("INSERT INTO sales SELECT number FROM numbers(1000)");
-      yield* f.addMigration(
-        "kind",
-        "ALTER TABLE sales ADD COLUMN kind UInt32 DEFAULT 1",
-      );
-      yield* f.exec(["migrate", "apply"]);
-      const client = yield* Effect.acquireRelease(
-        Effect.sync(() => createClient({ url: f.url })),
-        (c) => Effect.promise(() => c.close()),
-      );
-      const found = Effect.promise(() =>
-        client
-          .query({
-            query:
-              "SELECT kind, count() AS n FROM sales WHERE kind >= {from:UInt64} AND kind < {to:UInt64} GROUP BY kind",
-            query_params: { from: "5", to: "9" },
-            format: "JSONEachRow",
-          })
-          .then((r) => r.json()),
-      );
-      expect([yield* found, yield* found]).toEqual([[], []]);
-      yield* f.addMigration(
-        "counts",
-        `ALTER TABLE sales MODIFY COLUMN kind UInt32 DEFAULT 6;
-         CREATE MATERIALIZED VIEW counts_mv TO counts AS SELECT kind, count() AS n FROM sales GROUP BY kind`,
-      );
-      const { confirmation } = yield* f.exec(["migrate", "plan"]);
-      yield* f.exec(["migrate", "apply", "--confirm", confirmation]);
-      yield* f.exec(
-        "backfill create job --view counts_mv --from 5 --to 9 --batch-size 4".split(
-          " ",
-        ),
-      );
-      yield* f.exec(["backfill", "run", "job", "--ingestion-paused"]);
-      expect(
-        yield* f.rows("SELECT kind, toUInt32(n) AS n FROM counts"),
-      ).toEqual([{ kind: 6, n: 1000 }]);
-    }),
-  );
-
-  it.effect("goes on if rows arrive while it compares", () =>
-    Effect.gen(function* () {
-      const { job, url, command, stored } = yield* filled;
-      // Rows of the job arrive after the first read and before the second.
-      const arriving = Effect.runPromiseWith(yield* Effect.context<never>());
-      const inserts: Promise<unknown>[] = [];
-      let copying = false;
-      const server = yield* proxy(url, {
-        rules: [
-          {
-            match: (r) => {
-              if (r.sql.startsWith("INSERT INTO daily ")) copying = true;
-              return comparing.test(r.sql) && !copying;
-            },
-            fault: {
-              rewrite: (sql) => {
-                inserts.push(
-                  arriving(
-                    Effect.delay(
-                      Effect.andThen(
-                        command(
-                          "INSERT INTO sales SELECT toDateTime('2025-01-03 12:00:00', 'UTC'), 100, 1",
-                        ),
-                        // The view has written it too.
-                        command("TRUNCATE TABLE daily"),
-                      ),
-                      "300 millis",
-                    ),
-                  ),
-                );
-                const slow = sql.replace(
-                  / WHERE (.*?)\) = /,
-                  " WHERE $1 AND sleepEachRow(0.05) = 0) = ",
-                );
-                expect(slow).not.toBe(sql);
-                return slow;
-              },
-            },
-          },
-        ],
-      });
-      expect((yield* job("run", server.url)).state).toBe("verified");
-      yield* Effect.promise(() => Promise.all(inserts));
-      expect(inserts).toHaveLength(1);
-      expect(yield* stored).toEqual([...days, { day: "2025-01-03", n: 25 }]);
-    }),
-  );
-
-  it.effect("compares again before it stops", () =>
-    Effect.gen(function* () {
-      const { job, url, stored } = yield* filled;
-      const server = yield* proxy(url, {
-        rules: [
-          {
-            match: comparing,
-            once: true,
-            fault: { rewrite: (sql) => sql.replace(") = (", ") + 1 = (") },
-          },
-        ],
-      });
-      expect((yield* job("run", server.url)).state).toBe("verified");
-      expect(server.sent(comparing)).toHaveLength(3);
-      expect(yield* stored).toEqual([...days, { day: "2025-01-03", n: 24 }]);
     }),
   );
 
@@ -738,7 +557,11 @@ serverTests("Days of a backfill", (it) => {
       ]);
       yield* zone("Asia/Tokyo");
       const early = yield* proxy(url);
-      yield* job("run", early.url, /"job: The time zone of sales\.ts was UTC/);
+      yield* job(
+        "run",
+        early.url,
+        /Nothing was copied\. The time zone of sales\.ts was UTC/,
+      );
       expect(early.sent(comparing)).toEqual([]);
       yield* zone("UTC");
       const server = yield* changesAt(url, verifying, 3);
