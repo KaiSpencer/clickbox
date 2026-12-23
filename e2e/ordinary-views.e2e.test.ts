@@ -137,6 +137,19 @@ serverTests("ordinary views", (it) => {
       yield* drifted("missing");
       yield* p.command(query);
       yield* p.clean;
+      // The advice for a view would delete this table.
+      yield* p.command("DROP VIEW v");
+      yield* p.command(
+        "CREATE TABLE v (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      for (const action of ["accept", "restore"])
+        yield* p.exec(
+          ["schema", action],
+          /v: Your migrations define a view with this name, but the target has a MergeTree.* Do not run CREATE OR REPLACE VIEW/,
+        );
+      yield* p.command("DROP TABLE v");
+      yield* p.command(query);
+      yield* p.clean;
       // Other drift can still be restored.
       yield* p.command("ALTER TABLE names ADD COLUMN extra UInt8");
       expect((yield* p.exec(["schema", "restore"])).sql).toEqual([
@@ -230,6 +243,34 @@ serverTests("ordinary views", (it) => {
       expect(yield* p.phases(path)).toEqual(["started", "unknown", "verified"]);
       expect(yield* p.ids("v")).toEqual(expected);
       yield* p.clean;
+    }),
+  );
+
+  it.effect("needs a new UUID, not only the intended definition", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", create);
+      yield* p.apply();
+      const same = create.replace("CREATE", "CREATE OR REPLACE");
+      const path = (yield* p.addMigration("replace", same)) + "/migration.sql";
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: REPLACE, fault: "close" }],
+      });
+      yield* p.apply(faulty.url, /Unknown outcome/);
+      const attempt = faulty.requests.find((r) =>
+        REPLACE.test(r.sql),
+      )!.queryId!;
+      // As if the view was detached while Clickbox read its UUID.
+      const uuid = /^SELECT toString\(uuid\) AS uuid FROM system\.tables/;
+      const blind = yield* proxy(p.url, {
+        rules: [{ match: uuid, fault: { status: 200, body: "" }, once: true }],
+      });
+      yield* p.at(blind.url)(
+        ["migrate", "resolve", attempt],
+        /Cannot prove the intended change/,
+      );
+      expect(blind.requests.some((r) => uuid.test(r.sql))).toBe(true);
+      expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
     }),
   );
 
@@ -367,7 +408,7 @@ serverTests("ordinary views", (it) => {
         );
         const target = new URL(p.url);
         target.pathname = "/" + name;
-        yield* p.addMigration(
+        const mixed = yield* p.addMigration(
           "views",
           "CREATE VIEW v AS SELECT 1 AS x;\nCREATE OR REPLACE VIEW v AS SELECT 2 AS x",
         );
@@ -384,6 +425,19 @@ serverTests("ordinary views", (it) => {
             `SELECT name FROM system.tables WHERE database = '${name}'`,
           ),
         ).toEqual([]);
+        // What the message recommends works, also for an existing view.
+        yield* p.fs.remove(`${p.migrations}/${mixed}`, { recursive: true });
+        const run = (args: string[]) =>
+          clickboxJson([...args, p.migrations], target.href, undefined, p.cwd);
+        yield* p.addMigration("view", "CREATE VIEW v AS SELECT 1 AS x");
+        yield* run(["migrate", "apply"]);
+        yield* p.addMigration(
+          "again",
+          "DROP VIEW v;\nCREATE VIEW v AS SELECT 2 AS x",
+        );
+        const { confirmation } = yield* run(["migrate", "plan"]);
+        yield* run(["migrate", "apply", "--confirm", confirmation]);
+        expect(yield* p.rows(`SELECT x FROM ${name}.v`)).toEqual([{ x: 2 }]);
       }),
     );
 

@@ -1239,7 +1239,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   for (const target of new Set(
     pending
       // Replacing a view changes its UUID, and that proves the outcome.
-      .filter((s) => altersInPlace(s.kind) || s.kind === "ordinaryView")
+      .filter(
+        (s) =>
+          altersInPlace(s.kind) || (s.kind === "ordinaryView" && s.replace),
+      )
       .flatMap((s) =>
         s.kind === "exchangeTables" ? [s.target, s.to] : [s.target],
       ),
@@ -1537,7 +1540,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       pinned: pinned(events, step.digest),
     };
   }
-  if (old && (yield* tableUuid(step.target)) === old)
+  const present = old ? yield* tableUuid(step.target) : undefined;
+  if (old && present === old)
     return yield* fault(
       path,
       `${step.target} is still the view from before this statement, but ClickHouse has no record that it refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
@@ -1555,7 +1559,12 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     differences(
       after,
       yield* inspectAgainst(after, steps.slice(0, index + 1), names),
-    ).length
+    ).length ||
+    // The definition must belong to a view with another UUID.
+    (old &&
+      (!present ||
+        /^0[-0]+$/.test(present) ||
+        (yield* tableUuid(step.target)) !== present))
   )
     return yield* fault(
       path,

@@ -295,7 +295,7 @@ Write the statement in a migration by hand, and add the same `CREATE VIEW` to `s
 
 A view can read tables and other ordinary views of the same database, with joins, subqueries, `WITH`, `UNION`, `FINAL`, `SETTINGS` and a `COMMENT`. You can declare its columns with `CREATE VIEW v (id UInt64) AS …`. Use the names and types that the query returns.
 
-**Changing a view.** Use `CREATE OR REPLACE VIEW` with the whole new query. It needs `--confirm`, because everything that reads the view gets the new result. `DROP VIEW` also needs it. ClickHouse has no other way to change an ordinary view.
+**Changing a view.** Use `CREATE OR REPLACE VIEW` with the whole new query. Replacing an existing view needs `--confirm`, because everything that reads the view gets the new result. `DROP VIEW` also needs it. ClickHouse has no other way to change an ordinary view.
 
 **Columns stay as they were created.** ClickHouse saves the columns and types of a view when it creates the view, and does not update them:
 
@@ -324,7 +324,7 @@ If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery
 - reading a materialized view by its name. Read its `TO` table
 - a materialized view that uses an ordinary view. ClickHouse does not run it when rows arrive in the tables behind the view
 
-`adopt` cannot take over an existing ordinary view yet, and `schema accept` and `schema restore` cannot fix one that was changed outside your migrations. `schema diff` shows the change. Run the statement from your migrations yourself to undo it.
+`adopt` cannot take over an existing ordinary view yet, and `schema accept` and `schema restore` cannot fix one that was changed outside your migrations. `schema diff` shows the change. To undo it, run `DROP VIEW` yourself and create the view again with `CREATE VIEW` and its last definition in your migrations. Do not use `CREATE OR REPLACE VIEW` for this, because it would delete a table that has taken the name.
 
 ### Older servers
 

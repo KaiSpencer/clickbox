@@ -245,16 +245,24 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     actual = yield* alignLive(db, desired, source, actual);
   }
   if (!push)
-    for (const { name } of differences(expected, actual))
-      if (
-        [...expected, ...actual].some(
-          (t) => t.name === name && t.engine === "View",
-        )
-      )
+    for (const { name } of differences(expected, actual)) {
+      const wanted = expected.find((t) => t.name === name)?.engine;
+      const live = actual.find((t) => t.name === name)?.engine;
+      if (wanted !== "View" && live !== "View") continue;
+      if (wanted === "View" && (!live || live === "View"))
         return yield* fault(
           name,
-          "Clickbox cannot accept or restore ordinary views yet. Run the last CREATE VIEW or CREATE OR REPLACE VIEW statement for it from your migrations against this database yourself, then write any change you want to keep in a new migration.",
+          "Clickbox cannot accept or restore ordinary views yet. " +
+            (live
+              ? "Run DROP VIEW yourself, then create the view again"
+              : "Create the view yourself") +
+            " with CREATE VIEW and its last definition in your migrations. Then write any change you want to keep in a new migration.",
         );
+      return yield* fault(
+        name,
+        `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`,
+      );
+    }
   // Refuse to create a view that cannot write. Leave existing ones alone.
   if (!accept)
     yield* replay.checked(
