@@ -394,6 +394,29 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
+  // An account that cannot see v in system.tables.
+  const blind = Effect.fnUntraced(function* (
+    p: Effect.Success<typeof project>,
+  ) {
+    const user = yield* role(p.url, [
+      `SELECT, INSERT, CREATE, DROP, SHOW ON ${p.database}.*`,
+      "SELECT, INSERT, CREATE TABLE ON " + p.journal,
+      "CREATE DATABASE ON clickbox.*",
+      "SELECT ON system.*",
+    ]);
+    const policy = "cb_hide_" + user.name.slice(5);
+    yield* Effect.acquireRelease(
+      p.command(
+        `CREATE ROW POLICY ${policy} ON system.tables FOR SELECT USING NOT (database = '${p.database}' AND name = 'v') TO ${user.name}`,
+      ),
+      () =>
+        p
+          .command(`DROP ROW POLICY IF EXISTS ${policy} ON system.tables`)
+          .pipe(Effect.ignore),
+    );
+    return user.url;
+  });
+
   it.effect.skipIf(!createUsers)("finds a table that a row policy hides", () =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -402,23 +425,7 @@ serverTests("ordinary views", (it) => {
       );
       yield* p.command("INSERT INTO v VALUES (42)");
       yield* p.addMigration("view", replace);
-      const user = yield* role(p.url, [
-        `SELECT, INSERT, CREATE, DROP, SHOW ON ${p.database}.*`,
-        "SELECT, INSERT, CREATE TABLE ON " + p.journal,
-        "CREATE DATABASE ON clickbox.*",
-        "SELECT ON system.*",
-      ]);
-      const policy = "cb_hide_" + user.name.slice(5);
-      yield* Effect.acquireRelease(
-        p.command(
-          `CREATE ROW POLICY ${policy} ON system.tables FOR SELECT USING NOT (database = '${p.database}' AND name = 'v') TO ${user.name}`,
-        ),
-        () =>
-          p
-            .command(`DROP ROW POLICY IF EXISTS ${policy} ON system.tables`)
-            .pipe(Effect.ignore),
-      );
-      const seen = yield* proxy(user.url);
+      const seen = yield* proxy(yield* blind(p));
       yield* p.at(seen.url)(
         ["migrate", "apply"],
         /CREATE OR REPLACE VIEW would delete it.* This statement was not sent/,
@@ -426,6 +433,32 @@ serverTests("ordinary views", (it) => {
       expect(seen.sent(REPLACE)).toHaveLength(0);
       expect(yield* p.ids("v")).toEqual([42]);
     }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "does not take a view that a row policy hides for dropped",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.addMigration("view", create);
+        yield* p.apply();
+        const path =
+          (yield* p.addMigration("drop", "DROP VIEW v")) + "/migration.sql";
+        const drop = /^DROP VIEW/;
+        const faulty = yield* proxy(p.url, {
+          rules: [{ match: drop, fault: "close" }],
+        });
+        yield* p.apply(faulty.url, /Unknown outcome/);
+        const attempt = faulty.requests.find((r) => drop.test(r.sql))!.queryId!;
+        yield* p.at(yield* blind(p))(
+          ["migrate", "resolve", attempt],
+          /v still exists, although system.tables does not list it/,
+        );
+        expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
+        yield* p.command("DROP VIEW v");
+        yield* p.exec(["migrate", "resolve", attempt]);
+        yield* p.clean;
+      }),
   );
 
   // An external target may not allow databases without table UUIDs.

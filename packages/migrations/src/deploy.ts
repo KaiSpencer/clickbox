@@ -110,6 +110,17 @@ export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
         " exists, but no migration created it. This statement did not run. Review ownership before applying.",
     );
 });
+// Also for a view. A row policy can hide either from system.tables, but not from
+// this. ClickHouse refuses it without SHOW TABLES.
+const tableExists = Effect.fn("Migration.tableExists")(function* (
+  name: string,
+) {
+  const db = yield* Database;
+  const [{ result }] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
+  )(yield* db.rows("EXISTS TABLE " + name));
+  return result === 1;
+});
 // CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
 // rows. Call this right before the statement, with the UUID of the view that it
 // may replace, or none if nothing may have the name.
@@ -133,13 +144,9 @@ export const replaceable = Effect.fn("Migration.replaceable")(function* (
       { target },
     ),
   );
-  // A row policy can hide a table from system.tables, but not from this.
-  const [{ result }] = yield* Schema.decodeUnknownEffect(
-    Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
-  )(yield* db.rows("EXISTS TABLE " + target));
   if (
     expected === undefined
-      ? found.length || result
+      ? found.length || (yield* tableExists(target))
       : found[0]?.engine !== "View" || found[0].uuid !== expected
   )
     return yield* fault(
@@ -1764,6 +1771,15 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
             " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."
           : "") +
         " No history was recorded.",
+    );
+  if (
+    step.kind === "dropView" &&
+    before.some((t) => t.name === step.target && t.engine === "View") &&
+    (yield* tableExists(step.target))
+  )
+    return yield* fault(
+      path,
+      `${step.target} still exists, although system.tables does not list it for this account. No history was recorded.`,
     );
   // The view disappears before the server has stopped its refresh, which can
   // still swap in another table. The statement ends after that.
