@@ -386,6 +386,75 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
     }),
   );
 
+  it.effect("drop two names that look the same, in either order", () =>
+    Effect.gen(function* () {
+      const p = yield* emptyProject;
+      const names = ["`x\\xFF`", "`x�`"];
+      const body = {
+        INDEX: "id TYPE minmax",
+        PROJECTION: "(SELECT id ORDER BY id)",
+      };
+      const kinds = ["INDEX", "PROJECTION"] as const;
+      const parts = kinds.flatMap((kind) =>
+        names.map((name) => `, ${kind} ${name} ${body[kind]}`),
+      );
+      const save = (columns: string) =>
+        p.file(
+          "schema/events.sql",
+          `CREATE TABLE events (id UInt8${columns}) ENGINE = MergeTree ORDER BY id`,
+        );
+      const apply = Effect.gen(function* () {
+        const { confirmation } = yield* p.exec(["migrate", "plan"]);
+        yield* p.exec([
+          "migrate",
+          "apply",
+          ...(confirmation ? ["--confirm", confirmation] : []),
+        ]);
+        expect(yield* p.exec(["schema", "diff"])).toEqual({ changes: [] });
+      });
+      const left = p.rows(
+        `SELECT hex(name) AS name FROM system.data_skipping_indices WHERE database = currentDatabase() AND table = 'events'
+         UNION ALL SELECT hex(name) FROM system.projections WHERE database = currentDatabase() AND table = 'events'`,
+      );
+      yield* save("");
+      yield* p.exec(["migrate", "generate", "initial"]);
+      yield* save(parts.join(""));
+      yield* p.exec(["migrate", "generate", "both"]);
+      yield* apply;
+      expect(yield* left).toHaveLength(4);
+      yield* save("");
+      yield* p.exec(["migrate", "generate", "neither"]);
+      yield* apply;
+      expect(yield* left).toEqual([]);
+      for (const order of [names, names.toReversed()]) {
+        const all = (
+          action: string,
+          end: (kind: "INDEX" | "PROJECTION") => string,
+        ) =>
+          kinds
+            .flatMap((kind) =>
+              order.map(
+                (name) =>
+                  `ALTER TABLE events ${action.replace("IF", kind + " IF")} ${name}${end(kind)}`,
+              ),
+            )
+            .join(";\n");
+        yield* p.addMigration(
+          "add",
+          all("ADD IF NOT EXISTS", (kind) => " " + body[kind]),
+        );
+        yield* apply;
+        expect(yield* left).toHaveLength(4);
+        yield* p.addMigration(
+          "drop",
+          all("DROP IF EXISTS", () => ""),
+        );
+        yield* apply;
+        expect(yield* left).toEqual([]);
+      }
+    }),
+  );
+
   it.effect("are shown as \\xFF in messages", () =>
     Effect.gen(function* () {
       const { exec, file, addMigration, command, migrations, url, cwd } =

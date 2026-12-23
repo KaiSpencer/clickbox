@@ -17,6 +17,7 @@ import {
   integer,
   literal,
   batchKey,
+  changesParts,
   idleKey,
   quotedName,
   widening,
@@ -74,8 +75,6 @@ const alike = (sql: string) =>
   /\\x[89a-f][0-9a-f]|\uFFFD/i.test(sql)
     ? ", or one whose name differs only in bytes that are not UTF-8. Clickbox cannot tell these names apart."
     : ".";
-const onlyAlike =
-  ", only one whose name differs in bytes that are not UTF-8. Clickbox cannot tell these names apart.";
 
 export const engines = [
   "MergeTree",
@@ -142,6 +141,13 @@ const alterProjection = Schema.is(
   Schema.Struct({
     type: Schema.Literal("AlterQuery"),
     table: Schema.String,
+    settings_ast: Schema.optional(
+      Schema.Struct({
+        changes: Schema.Array(
+          Schema.Struct({ value: Schema.Struct({ value: Schema.Unknown }) }),
+        ),
+      }),
+    ),
     command_list: Schema.Struct({
       children: Schema.Tuple([
         Schema.Union([
@@ -153,10 +159,14 @@ const alterProjection = Schema.is(
             projection: Schema.optional(Schema.Struct({ name: Schema.String })),
           }),
           Schema.Struct({
-            command_type: Schema.Literal("DROP_PROJECTION"),
+            command_type: Schema.Literals([
+              "DROP_PROJECTION",
+              "MATERIALIZE_PROJECTION",
+            ]),
             clear_projection: Schema.Literal(false),
             if_exists: Schema.Boolean,
             projection: Schema.Struct({ name: Schema.String }),
+            partition: Schema.optional(Schema.Unknown),
           }),
         ]),
       ]),
@@ -217,6 +227,25 @@ const alterColumn = Schema.is(
     }),
   }),
 );
+// Names are compared with every byte, but columns are text everywhere.
+const usesOf = (text: unknown, exact: unknown): readonly ColumnUse[] => {
+  const named = columnUses(exact);
+  return columnUses(text).map((use, i) => ({
+    ...use,
+    clause: named[i]!.clause,
+  }));
+};
+// What an action adds, as part of a table.
+const declared = (command: object) => ({
+  columns_list: {
+    ...("index_decl" in command && {
+      indices: { children: [command.index_decl] },
+    }),
+    ...("projection_decl" in command && {
+      projections: { children: [command.projection_decl] },
+    }),
+  },
+});
 const projectionsOf = (uses: readonly ColumnUse[]) =>
   uses
     .filter((use) => use.projection)
@@ -617,6 +646,9 @@ const refusedTogether = Effect.fn("Migration.refusedTogether")(function* (
         (action.kind === "modifyQuery" ? "MODIFY QUERY" : "MODIFY REFRESH") +
         " must be in a statement of its own."
       );
+    // If its mutation fails, the other actions have already run.
+    if (changesParts(action.kind))
+      return "MATERIALIZE PROJECTION must be in a statement of its own.";
     for (const name of yield* changedNames(action)) {
       if (seen.some((other) => names(other, name) || names(name, other)))
         return (
@@ -703,10 +735,10 @@ const validate = Effect.fn("Migration.validate")(function* (
       partition: ReadonlySet<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
-      // The names of its indexes and projections, with every byte.
-      clauses: Set<string>;
       // The settings that decide what happens to projections.
       modes: Map<string, string>;
+      // What the statements that added projections say about older rows, by name.
+      uncovered?: Map<string, { path: string; text: string }>;
       // The migration that certainly created it, so any rows are from there.
       created?: string;
       // Whether anything in the migrations has written to it.
@@ -887,7 +919,7 @@ const validate = Effect.fn("Migration.validate")(function* (
             ast.if_not_exists ||
             "Table " + step.target + " already exists at this point."
           );
-        const uses = columnUses(ast);
+        const uses = usesOf(ast, yield* parseExact(step.sql));
         const modes = assignedSettings(ast);
         if (modes.get(mergeMode) === "ignore" && projectionsOf(uses).length)
           note(step.path, wrongProjections);
@@ -897,9 +929,6 @@ const validate = Effect.fn("Migration.validate")(function* (
           partition: keyColumns(partitionOnly(ast.storage)),
           columns,
           uses,
-          clauses: new Set(
-            columnUses(yield* parseExact(step.sql)).map((use) => use.clause),
-          ),
           modes,
           ...(!ast.if_not_exists && { created: migration(step.path) }),
         });
@@ -958,80 +987,95 @@ const validate = Effect.fn("Migration.validate")(function* (
         const refused = refusedAlter(ast);
         if (refused || !alterIndex(ast) || ast.table !== step.target)
           return refused;
-        const [command] = ast.command_list.children;
-        const adds = command.command_type === "ADD_INDEX";
-        const { name } = adds ? command.index_decl : command.index;
-        const clause = indexClause(name);
         if (!table) return true;
         const written = yield* parseExact(step.sql);
         if (!alterIndex(written)) return refused;
-        const [same] = written.command_list.children;
-        const exact = (
-          same.command_type === "ADD_INDEX" ? same.index_decl : same.index
-        ).name;
-        const present = table.uses.some((use) => use.clause === clause);
-        // Another name that only looks the same.
-        const unclear = present && !table.clauses.has(indexClause(exact));
-        if (present === adds || unclear) {
-          if (unclear || !(adds ? command.if_not_exists : command.if_exists))
+        const [command] = written.command_list.children;
+        const adds = command.command_type === "ADD_INDEX";
+        const { name } = adds ? command.index_decl : command.index;
+        const clause = indexClause(name);
+        if (table.uses.some((use) => use.clause === clause) === adds) {
+          if (!(adds ? command.if_not_exists : command.if_exists))
             return adds
-              ? `Index ${step.target}.${exact} already exists at this point${alike(name)}`
-              : `No index ${step.target}.${exact} exists at this point${unclear ? onlyAlike : "."}`;
+              ? `Index ${step.target}.${name} already exists at this point.`
+              : `No index ${step.target}.${name} exists at this point.`;
           noop.add(step);
           return true;
         }
-        if (adds) table.clauses.add(indexClause(exact));
-        else table.clauses.delete(indexClause(exact));
         table.uses = adds
           ? [
               ...table.uses,
-              ...columnUses({
-                columns_list: { indices: { children: [command.index_decl] } },
-              }),
+              ...usesOf(
+                declared(ast.command_list.children[0]),
+                declared(command),
+              ),
             ]
           : table.uses.filter((use) => use.clause !== clause);
         return true;
       }
-      if (step.kind === "addProjection" || step.kind === "dropProjection") {
+      if (
+        step.kind === "addProjection" ||
+        step.kind === "dropProjection" ||
+        step.kind === "materializeProjection"
+      ) {
         const refused = refusedAlter(ast);
         if (refused || !alterProjection(ast) || ast.table !== step.target)
           return refused;
         const { target } = step;
         // What ClickHouse accepts depends on the engine and the settings.
         if (!table) return "No table " + target + " exists at this point.";
-        const [command] = ast.command_list.children;
-        const adds = command.command_type === "ADD_PROJECTION";
-        const { name } = adds ? command.projection_decl : command.projection;
         const written = yield* parseExact(step.sql);
         if (!alterProjection(written)) return refused;
-        const [same] = written.command_list.children;
-        const exact = (
-          same.command_type === "ADD_PROJECTION"
-            ? same.projection_decl
-            : same.projection
-        ).name;
+        const [command] = written.command_list.children;
+        const adds = command.command_type === "ADD_PROJECTION";
+        const { name } = adds ? command.projection_decl : command.projection;
         const present = projectionsOf(table.uses);
+        const parts = changesParts(step.kind);
+        if (parts && !adds && command.partition)
+          return "Not supported: IN PARTITION.";
+        // Clickbox follows the mutation on one server, so it could not tell
+        // whether the others are done.
+        if (
+          parts &&
+          ast.settings_ast?.changes.some(
+            (set) => String(set.value.value) === "2",
+          )
+        )
+          return "This statement cannot wait for all replicas. Use SETTINGS mutations_sync = 1, or leave SETTINGS out. To see when the other replicas are done, look at system.mutations on each of them.";
         if (!bare.has(step.path)) bare.set(step.path, !present.length);
-        const missing = (projection: string, end = ".") =>
-          `No projection ${target}.${projection} exists at this point${end}`;
+        const missing = (projection: string) =>
+          `No projection ${target}.${projection} exists at this point.`;
         if (table.engine === "Memory")
           return (
             "A projection needs a MergeTree table. " + target + " uses Memory."
           );
-        const found = present.includes(name);
-        // Another name that only looks the same.
-        const unclear = found && !table.clauses.has(projectionClause(exact));
-        if (found === adds || unclear) {
-          if (unclear || !(adds ? command.if_not_exists : command.if_exists))
+        if (present.includes(name) === adds) {
+          if (!(adds ? command.if_not_exists : command.if_exists))
             return adds
-              ? `Projection ${target}.${exact} already exists at this point${alike(name)}`
-              : missing(exact, unclear ? onlyAlike : undefined);
+              ? `Projection ${target}.${name} already exists at this point.`
+              : missing(name);
           idle.add(idleKey(step.path, name));
           noop.add(step);
           return true;
         }
-        if (adds) table.clauses.add(projectionClause(exact));
-        else table.clauses.delete(projectionClause(exact));
+        const covers = `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards, also in a migration. It reads the whole table.`;
+        const mode = table.modes.get(mergeMode) ?? "throw";
+        const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
+        if (step.kind === "materializeProjection") {
+          if (mode === "ignore") return `${wrongProjections} ${choose}`;
+          // The statement that added it need not say what to do next.
+          const added = table.uncovered?.get(name);
+          if (added && migration(added.path) === migration(step.path))
+            notes.set(
+              added.path,
+              notes.get(added.path)!.filter((text) => text !== added.text),
+            );
+          note(
+            step.path,
+            "ClickHouse builds the projection for the rows that are already stored, and can read the whole table for it. No rows change. On a large table this can take hours. It needs free disk space for the projection, and for up to twice its size while it builds it.",
+          );
+          return true;
+        }
         if (!adds) {
           note(step.path, "Queries may be slower without the projection.");
           table.uses = table.uses.filter(
@@ -1043,25 +1087,18 @@ const validate = Effect.fn("Migration.validate")(function* (
         const anchor = command.projection?.name;
         if (anchor !== undefined && !present.includes(anchor))
           return missing(anchor);
-        const mode = table.modes.get(mergeMode) ?? "throw";
-        const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
         if (mode === "ignore") return `${wrongProjections} ${choose}`;
         if (table.engine !== "MergeTree" && mode === "throw")
           return `ClickHouse refuses projections on a ${table.engine} table while ${mergeMode} is 'throw', which is the default. ${choose}`;
-        note(
-          step.path,
-          `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(exact)} afterwards. It reads the whole table.`,
-        );
+        note(step.path, covers);
+        table.uncovered ??= new Map();
+        table.uncovered.set(name, { path: step.path, text: covers });
         adding.add(step.path);
         if (bare.get(step.path) && refusesDelete(table.modes))
           undeletable.set(step.path, table.created !== migration(step.path));
         table.uses = [
           ...table.uses,
-          ...columnUses({
-            columns_list: {
-              projections: { children: [command.projection_decl] },
-            },
-          }),
+          ...usesOf(declared(ast.command_list.children[0]), declared(command)),
         ];
         return true;
       }

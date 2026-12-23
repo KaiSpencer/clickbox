@@ -413,6 +413,21 @@ it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
     ],
     "View v has t as",
   ],
+  ...["a\uFFFD", "a\\xFF"].map(
+    (name) =>
+      [
+        `a LowCardinality that an aggregate state wraps, in ${name}`,
+        [
+          [
+            `CREATE TABLE n (id UInt8, \`${name}\` SimpleAggregateFunction(anyLast, LowCardinality(String))) ENGINE=AggregatingMergeTree ORDER BY id`,
+            `CREATE VIEW v AS SELECT id, \`${name}\` FROM n`,
+            `CREATE VIEW w (\`${name}\` SimpleAggregateFunction(anyLast, LowCardinality(String))) AS SELECT \`${name}\` FROM n`,
+          ],
+          ["ALTER TABLE n ADD COLUMN z UInt8"],
+        ],
+        true,
+      ] as const,
+  ),
   ["the view alone", [[v]], true],
   [
     "a wider column",

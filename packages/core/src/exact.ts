@@ -133,6 +133,9 @@ export const bytesOf = (name: string) =>
 /** Text from such a tree, already escaped for quotes, as SQL. */
 export const unmarked = (text: string) =>
   text.replace(marks, (found) => [...bytesOf(found)].map(escaped).join(""));
+/** For JSON.stringify: shows such bytes in every string as SQL does. */
+export const readable = (_: string, value: unknown) =>
+  typeof value === "string" ? unmarked(value) : value;
 /** The other way: a name that is written in SQL, without its quotes. */
 export const markedName = (sql: string) =>
   sql.replace(escapes, (escape, byte?: string) =>
@@ -155,9 +158,15 @@ const typeRow = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ type: DefinitionText })]),
 );
 const quotes = /'(?:[^'\\]|\\[^])*'|`(?:[^`\\]|\\[^])*`/g;
-// Everything but the quoted text and the LowCardinality that arrays remove.
+// Everything but the quoted text and what arrays remove: every LowCardinality,
+// and a SimpleAggregateFunction around one.
 const outline = (type: string) =>
-  type.replace(quotes, "''").replace(/LowCardinality\(|\)|\s/g, "");
+  type
+    .replace(quotes, "''")
+    .replace(
+      /LowCardinality\(|SimpleAggregateFunction\(\w+(\([^)]*\))?,|\)|\s/g,
+      "",
+    );
 /**
  * The exact type of a column of a query, from the one that DESCRIBE shows.
  * DESCRIBE cannot be part of a query, so it shows bytes that are not UTF-8 as

@@ -9,7 +9,7 @@ import {
   Database,
   DatabaseError,
 } from "@clickbox/core";
-import { unmarked } from "@clickbox/core/exact";
+import { readable, unmarked } from "@clickbox/core/exact";
 import { platform, question } from "@clickbox/core/platform";
 import {
   correction,
@@ -732,15 +732,17 @@ const execute = Effect.fn("CLI.execute")(function* (
     );
     return {
       data,
-      text: data.rejected
-        ? "ClickHouse rejected " +
-          data.path +
-          " and " +
-          (data.swap ? "changed" : "created") +
-          " nothing. " +
-          correction(data.pinned) +
-          ", then run clickbox migrate apply."
-        : "Verified " + data.path,
+      text: data.stopped
+        ? `ClickHouse did not finish ${data.path}, because it failed or somebody stopped it. No rows changed. Correct the cause if there is one, then run clickbox migrate apply to send it again.`
+        : data.rejected
+          ? "ClickHouse rejected " +
+            data.path +
+            " and " +
+            (data.swap ? "changed" : "created") +
+            " nothing. " +
+            correction(data.pinned) +
+            ", then run clickbox migrate apply."
+          : "Verified " + data.path,
     };
   }
   if (action === "adopt") {
@@ -818,9 +820,6 @@ function diagnostic(error: unknown) {
   return "Cannot read or write migrations. Check the directory, journal and permissions.";
 }
 
-// A name in a definition can have bytes that no text can hold.
-const readable = (_: string, value: unknown) =>
-  typeof value === "string" ? unmarked(value) : value;
 // Succeeds with the exit code. The caller decides what to do with it.
 export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
   const { cwd } = yield* Caller;

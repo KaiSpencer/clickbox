@@ -93,9 +93,7 @@ const addedBy = Effect.fn("Leftovers.addedBy")(function* (step: SingleStep) {
 
 // A column or an index can have the name of such a projection.
 const changesNothing = (idle: Reviewed["idle"], path: string, part: Part) =>
-  part.kind === "projection" &&
-  // Validation knows only the text of a name.
-  idle.has(idleKey(path, bytesOf(part.name).toString()));
+  part.kind === "projection" && idle.has(idleKey(path, part.name));
 
 const overlap = (a: Part, b: Part) =>
   a.kind === b.kind &&

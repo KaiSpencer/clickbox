@@ -13,6 +13,7 @@ import {
   reconstructChecked,
 } from "../src/schema.ts";
 import { createMigration, load } from "../src/source.ts";
+import { validateDeployment } from "../src/validate.ts";
 
 const fixture = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -287,16 +288,6 @@ it.live("adds and drops projections whose names have such bytes", () =>
     expect((yield* generate(root, "added", {})).sql).toEqual([
       "ALTER TABLE p ADD PROJECTION `q\\xFE` (SELECT id + 1 ORDER BY id);",
     ]);
-    // It must not look like one that exists already, and be left out.
-    const path = yield* createMigration(
-      root,
-      "alike",
-      "ALTER TABLE p ADD PROJECTION IF NOT EXISTS `p\\xFE` (SELECT id ORDER BY id);",
-    );
-    expect(
-      String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
-    ).toContain("Clickbox cannot tell these names apart.");
-    yield* fs.remove(dirname(path), { recursive: true });
     // This one does exist, also after its table has another name.
     const same = yield* createMigration(
       root,
@@ -308,72 +299,72 @@ it.live("adds and drops projections whose names have such bytes", () =>
     );
     yield* Effect.flatMap(load(root), reconstruct);
     yield* fs.remove(dirname(same), { recursive: true });
-    // Only the last of these names is there at the end.
-    const add = (name: string) =>
-      `ALTER TABLE p ADD PROJECTION IF NOT EXISTS \`${name}\` (SELECT id ORDER BY id);`;
-    const drop = (name: string) => `ALTER TABLE p DROP PROJECTION \`${name}\`;`;
-    for (const [last, message] of [
-      [add("r\\xFE"), undefined],
-      [add("r\\xFF"), "Projection p.r\\xFF already exists"],
-      [drop("s\\xFF"), "p.s\\xFF"],
-      [
-        drop("r\\xFF").replace("`r", "IF EXISTS `r"),
-        "No projection p.r\\xFF exists at this point, only one",
-      ],
-    ] as const) {
-      const path = yield* createMigration(
-        root,
-        "sequence",
-        [add("r\\xFF"), drop("r\\xFF"), add("r\\xFE"), last].join("\n"),
-      );
-      const result = yield* Effect.match(
-        Effect.flatMap(load(root), reconstruct),
-        { onFailure: String, onSuccess: () => undefined },
-      );
-      if (message) expect(result).toContain(message);
-      else expect(result).toBeUndefined();
-      yield* fs.remove(dirname(path), { recursive: true });
-    }
     yield* save(", PROJECTION `p\\xFF` (SELECT id ORDER BY id)");
     expect((yield* generate(root, "dropped", {})).sql).toEqual([
       "ALTER TABLE p DROP PROJECTION `q\\xFE`;",
     ]);
   }).pipe(Effect.provide(platform)),
 );
-it.live("adds and drops indexes whose names have such bytes", () =>
-  Effect.gen(function* () {
-    const { root, fs } = yield* fixture;
-    const add = (name: string) =>
-      `ALTER TABLE i ADD INDEX IF NOT EXISTS \`${name}\` id TYPE minmax;`;
-    const drop = (name: string) =>
-      `ALTER TABLE i DROP INDEX IF EXISTS \`${name}\`;`;
-    const first =
-      "CREATE TABLE i (id UInt8, INDEX `x\\xFF` id TYPE minmax) ENGINE = MergeTree ORDER BY id;";
-    for (const [sql, message] of [
-      [[add("x\\xFF")], undefined],
-      [[drop("x\\xFF"), add("x\\xFE"), add("x\\xFE")], undefined],
-      // Such a statement would change something, so it must not be left out.
-      [[add("x\\xFE")], "Index i.x\\xFE already exists"],
-      [[drop("x\\xFE")], "No index i.x\\xFE exists at this point, only one"],
-      [
-        [drop("x\\xFF"), add("x\\xFE"), add("x\\xFF")],
-        "Index i.x\\xFF already exists",
-      ],
-    ] as const) {
+it.live.each(["INDEX", "PROJECTION"])(
+  "tells names of an %s that look the same apart",
+  (kind) =>
+    Effect.gen(function* () {
+      const { root, fs } = yield* fixture;
+      const body =
+        kind === "INDEX" ? "id TYPE minmax" : "(SELECT id ORDER BY id)";
+      const change = (action: string) => (name: string) =>
+        `ALTER TABLE i ${action.replace("IF", kind + " IF")} \`${name}\``;
+      const add = (name: string) =>
+        change("ADD IF NOT EXISTS")(name) + " " + body;
+      const drop = change("DROP IF EXISTS");
+      const table = `CREATE TABLE i (id UInt8, ${kind} \`x\\xFF\` ${body}, ${kind} \`x\uFFFD\` ${body}) ENGINE = MergeTree ORDER BY id`;
+      // Each statement, and whether it changes nothing and so is never sent.
+      const cases: (readonly (readonly [string, boolean])[])[] = [
+        [
+          [drop("x\\xFF"), false],
+          [drop("x\\xFF"), true],
+          [drop("x\uFFFD"), false],
+        ],
+        [
+          [drop("x\uFFFD"), false],
+          [add("x\\xFF"), true],
+          [drop("x\\xFF"), false],
+          [drop("x\\xFE"), true],
+        ],
+        [
+          [add("x\\xFE"), false],
+          [add("x\\xFE"), true],
+          [add("x\\xFF"), true],
+          [drop("x\\xFE"), false],
+          [add("x\\xFE"), false],
+        ],
+      ];
+      for (const statements of cases) {
+        const path = yield* createMigration(
+          root,
+          "names",
+          [table, ...statements.map(([sql]) => sql)].join(";\n") + ";",
+        );
+        const steps = yield* load(root);
+        yield* reconstruct(steps);
+        const { absent } = yield* validateDeployment(steps);
+        expect(
+          steps
+            .slice(1)
+            .map((s) => [s.sql.trim().replace(/;$/, ""), absent.has(s.path)]),
+        ).toEqual(statements);
+        yield* fs.remove(dirname(path), { recursive: true });
+      }
       const path = yield* createMigration(
         root,
-        "indexes",
-        [first, ...sql].join("\n"),
+        "missing",
+        table + ";\n" + drop("x\\xFE").replace("IF EXISTS ", "") + ";",
       );
-      const result = yield* Effect.match(
-        Effect.flatMap(load(root), reconstruct),
-        { onFailure: String, onSuccess: () => undefined },
-      );
-      if (message) expect(result).toContain(message);
-      else expect(result).toBeUndefined();
+      expect(
+        String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
+      ).toContain("i.x\\xFE exists at this point.");
       yield* fs.remove(dirname(path), { recursive: true });
-    }
-  }).pipe(Effect.provide(platform)),
+    }).pipe(Effect.provide(platform)),
 );
 it.live("refuses duplicate definitions even in a different file", () =>
   Effect.gen(function* () {

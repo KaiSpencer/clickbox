@@ -382,7 +382,7 @@ const oneLine = (type: string) =>
 const unreadable = (name: string) =>
   fault(
     name,
-    `Cannot read the type of ${name}, which contains the character \uFFFD or bytes that are not UTF-8. Declare the columns of the view in its definition.`,
+    `Cannot read the type of ${name}, because its name or its type contains the character \uFFFD or bytes that are not UTF-8.`,
   );
 // The columns that a view with this query gets on the target. It runs nothing.
 // The WITH items stand in for objects. CREATE VIEW lets nested queries see the
@@ -409,10 +409,14 @@ export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
       returned.push([name, type]);
       continue;
     }
-    const alike = names.filter((known) => looksLike(known, name));
+    const similar = names.filter((known) => looksLike(known, name));
+    // Text shows a name without such bytes as it is.
+    const alike = similar.some((known) => unmarked(known) !== known)
+      ? similar
+      : similar.filter((known) => known === name);
     // The view does not have this column, so its name and type do not matter.
     if (!alike.length) returned.push([name, type]);
-    let other = false;
+    const others: string[] = [];
     let read = false;
     for (const known of alike) {
       if (returned.some(([other]) => other === known)) continue;
@@ -427,14 +431,18 @@ export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
       if (found === null) continue;
       // Another returned column can have a name that looks the same.
       if (found === undefined) {
-        other = true;
+        others.push(known);
         continue;
       }
       returned.push([known, found]);
       read = true;
       break;
     }
-    if (other && !read) return yield* unreadable(name);
+    if (read || !others.length) continue;
+    // Without such a character, DESCRIBE shows the exact type.
+    if (others.length > 1 || type.includes("\uFFFD"))
+      return yield* unreadable(name);
+    returned.push([others[0]!, type]);
   }
   return returned;
 });

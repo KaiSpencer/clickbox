@@ -24,7 +24,7 @@ import {
 import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
-import { classify, singleSteps } from "./model.ts";
+import { changesParts, classify, singleSteps } from "./model.ts";
 import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
 import {
   changes,
@@ -221,8 +221,17 @@ export const generate = Effect.fn("Schema.generate")(function* (
       name,
       "Cannot revert EXCHANGE TABLES automatically, because rows written since the swap would be left in the other table. Compare both tables, then write a new migration that swaps them back.",
     );
+  if (
+    revert &&
+    history.every((s) => !s.path.startsWith(name + "/") || changesParts(s.kind))
+  )
+    return yield* fault(
+      name,
+      "This migration changes no definition, so there is nothing to revert. To delete what MATERIALIZE PROJECTION built, run ALTER TABLE … CLEAR PROJECTION yourself.",
+    );
   const desired = revert
-    ? previous
+    ? // It changes no definition, and can name a projection that goes away.
+      previous.filter((s) => !changesParts(s.kind))
     : yield* definitions(yield* desiredDirectory(root));
   if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
   const after = yield* reconstructChecked(desired, root).pipe(

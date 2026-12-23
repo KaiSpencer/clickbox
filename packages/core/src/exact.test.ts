@@ -109,6 +109,11 @@ it.effect.each<readonly [string, string, string | undefined]>([
     "Enum8('\\xFF' = 1)",
     "LowCardinality(Enum8('\\xFF' = 1))",
   ],
+  [
+    "SimpleAggregateFunction(anyLast, Tuple(`\uFFFD` LowCardinality(String)))",
+    "Tuple(`\\xFF` String)",
+    "SimpleAggregateFunction(anyLast, Tuple(`\\xFF` LowCardinality(String)))",
+  ],
   ["Enum8('\uFFFD' = 1)", "Enum8('\\xFF' = 2)", undefined],
   ["Enum8('\uFFFD' = 1)", "Enum8('a' = 1)", undefined],
   ["Enum8('\uFFFD' = 1)", "Enum16('\\xFF' = 1)", undefined],
