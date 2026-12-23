@@ -714,22 +714,27 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
       ...(untaggedBy && { untagged: untagged(rows) }),
     } satisfies Log;
   });
-  // Lists only the columns that the account can read.
-  const readable =
-    "SELECT arrayStringConcat(groupArray(name), ' ') AS names FROM system.columns WHERE database = 'system' AND table = 'query_log'";
+  // Asks for each column, without reading anything. An account can see a column
+  // in system.columns that it cannot read.
   const missingColumns = Effect.gen(function* () {
     const needed = [...columns, ...untaggedColumns];
-    const rows = (yield* read(
-      cluster === undefined
-        ? readable
-        : `SELECT arrayStringConcat(groupArray(names), '\\n') AS names
-  FROM (SELECT names FROM clusterAllReplicas(${quote(cluster)}, view(${readable})))`,
-      {},
-    )) as [{ names: string }];
-    const servers = rows[0].names.split("\n").map((names) => names.split(" "));
-    const missing = needed.filter((name) =>
-      servers.some((names) => !names.includes(name)),
-    );
+    const missing: string[] = [];
+    for (const name of needed) {
+      const none = `SELECT ${name} FROM system.query_log WHERE 0`;
+      const denied = yield* read(
+        cluster === undefined
+          ? none
+          : `SELECT ${name} FROM clusterAllReplicas(${quote(cluster)}, view(${none}))`,
+        {},
+      ).pipe(
+        Effect.as(false),
+        Effect.catchIf(
+          (error) => code(error.cause) === "497",
+          () => Effect.succeed(true),
+        ),
+      );
+      if (denied) missing.push(name);
+    }
     return missing.length ? missing : needed;
   }).pipe(Effect.catch(() => Effect.succeed([...columns, ...untaggedColumns])));
   const explained = Effect.catch((error: LogError | { cause: unknown }) =>

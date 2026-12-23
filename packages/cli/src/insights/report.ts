@@ -87,6 +87,7 @@ export type Insights = {
   queries: Query[];
   /** Queries that --limit left out. */
   omitted: number;
+  /** Null when there were none. */
   untagged:
     | (Cost & {
         p95Ms: number;
@@ -652,7 +653,14 @@ export function text(
     tagged,
     now,
     only,
-  }: { tagged: number; now: number; only?: string[] | undefined },
+    listUntagged,
+  }: {
+    tagged: number;
+    now: number;
+    only?: string[] | undefined;
+    /** Show the untagged queries, not the files. */
+    listUntagged?: boolean | undefined;
+  },
 ): string {
   const { host, database, since, by, queries, omitted, untagged, unused } =
     insights;
@@ -696,6 +704,8 @@ export function text(
       "",
       `Untagged: ${plural(untagged.runs, "query", "queries")}, ${percent(untagged.totalMs, tagged + untagged.totalMs)} of the query time in this database.`,
     );
+  } else if (listUntagged) {
+    lines.push("No untagged queries logged for this database.");
   } else if (only !== undefined) {
     if (!queries.length) lines.push(`No runs logged for ${only.join(" or ")}.`);
     for (const q of queries) {

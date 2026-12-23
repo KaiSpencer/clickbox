@@ -1006,6 +1006,10 @@ test("lists untagged queries", () => {
     { runs: 40, previous: null, change: null },
   ]);
   expect(part.notes.join()).toContain("and they are not compared");
+  const none = summarize(log([usage("a")]), files, options);
+  const empty = text(none, { tagged: 1000, now, listUntagged: true });
+  expect(empty).toContain("No untagged queries logged for this database.");
+  expect(empty).not.toContain("a.sql");
   // Nothing extra without the option.
   expect(
     summarize(log([usage("")]), files, options).untagged,

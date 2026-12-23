@@ -225,6 +225,8 @@ serverTests("clickbox insights", (it) => {
           `GRANT SELECT(${untaggedColumns.join(", ")}) ON system.query_log TO <account>`,
         );
         yield* grant("SELECT(query_kind, tables) ON system.query_log");
+        // It can see this one, but not read it.
+        yield* grant("SHOW COLUMNS ON system.query_log");
         expect(p.start(["--untagged"], url).stderr).toContain(
           "\n  GRANT SELECT(normalized_query_hash) ON system.query_log TO <account>\n",
         );

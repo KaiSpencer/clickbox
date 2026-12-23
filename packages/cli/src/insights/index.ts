@@ -132,6 +132,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
     tagged,
     now: Math.max(...log.servers.map((s) => s.now)),
     only,
+    listUntagged: values.untagged,
   });
 });
 
