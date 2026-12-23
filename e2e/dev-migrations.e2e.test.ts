@@ -195,6 +195,8 @@ CREATE OR REPLACE VIEW names AS SELECT id, name FROM events;
 CREATE VIEW gone AS SELECT 1 AS x;
 DROP VIEW gone;
 ALTER TABLE events ADD PROJECTION by_name (SELECT id, name ORDER BY name);
+CREATE TABLE extra (id UInt64) ENGINE = MergeTree ORDER BY id;
+ALTER TABLE extra ADD COLUMN note String;
 `,
   );
   const objects = `SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name`;
@@ -202,7 +204,7 @@ ALTER TABLE events ADD PROJECTION by_name (SELECT id, name ORDER BY name);
     "SELECT name FROM system.projections WHERE database = currentDatabase()";
   const all = "1\tearly\n2\tseeded\n3\tmine\n";
   await run(
-    all + "events\nnames\n" + "by_name\n",
+    all + "events\nextra\nnames\n" + "by_name\n",
     ...sql("SELECT id, name FROM names ORDER BY id", objects, projections),
   );
   await migration(3, "ALTER TABLE events DROP PROJECTION by_name;\n");
