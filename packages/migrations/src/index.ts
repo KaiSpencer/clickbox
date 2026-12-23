@@ -55,7 +55,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
-import { ExactJournals, MigrationJournal } from "./journal.ts";
+import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
   "ExecutionUncertain",
@@ -84,6 +84,14 @@ type Live = {
   ) => Effect.Effect<
     void,
     Effect.Error<ReturnType<typeof checkUnfinished | typeof checkCopied>>,
+    Database
+  >;
+  // Whether the journal that now exists can record what the step needs.
+  before: (
+    step: MigrationSteps[number],
+  ) => Effect.Effect<
+    void,
+    Effect.Error<ReturnType<typeof recordsTables>>,
     Database
   >;
   // A later statement can fail, and no other run would look again.
@@ -155,6 +163,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     : [table])
     if (live?.identities.has(name))
       yield* unchanged(name, yield* tableUuid(name));
+  if (live) yield* live.before(step);
   const nothing = live?.absent.has(step.path);
   if (nothing) yield* provenAbsent(step);
   // `clickbox rebuild run` copies the rows. The check right before the swap
@@ -558,6 +567,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         Effect.andThen(checkCopied(id, steps, step)),
         Effect.provideService(FileSystem.FileSystem, fs),
       ),
+    before: (step: MigrationSteps[number]) =>
+      rebuildsIn(steps).some((r) => r.create === step)
+        ? recordsTables(step.path)
+        : Effect.void,
     after: (step: MigrationSteps[number]) => checkLateWrites(id, steps, step),
   };
   if (waiting && !now.length) return yield* new InvalidMigration(waiting);

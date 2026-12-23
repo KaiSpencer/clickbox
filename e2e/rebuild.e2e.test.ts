@@ -1375,12 +1375,15 @@ serverTests("Rebuild", (it) => {
       yield* p.finish();
     }),
   );
-  it.effect("does not take a journal that it cannot see for a new one", () =>
+  it.effect.each([
+    ["does not take a journal that it cannot see for a new one", "TRUNCATE"],
+    ["does not create a table for a new journal that it cannot see", "DROP"],
+  ])("%s", ([, clear]) =>
     Effect.gen(function* () {
       const p = yield* project();
       // Another project made the journal, and this one deploys for the first time.
       yield* p.command("DROP TABLE events SYNC");
-      yield* p.command(`TRUNCATE TABLE ${p.journal}`);
+      yield* p.command(`${clear} TABLE ${p.journal}`);
       const net = yield* faulty(p.url, {
         match: ({ sql, params }) =>
           sql.includes("FROM system.columns") &&
@@ -1415,6 +1418,46 @@ serverTests("Rebuild", (it) => {
         expect(slow.sent(COPY)).toHaveLength(1);
         yield* p.command(`DROP ROW POLICY hide ON ${p.backfills}`);
         yield* p.finish();
+      }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "finds a row policy that came during the copy",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const url = yield* userWith(p, "max_threads = 2");
+        const policy = `hide ON ${p.database}.events`;
+        const slow = yield* hold(url, (sql) => COPY.test(sql));
+        const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+        yield* slow.waiting;
+        yield* p.command(
+          `CREATE ROW POLICY ${policy} USING id < 2 TO ${new URL(url).username}`,
+        );
+        slow.release();
+        expect(yield* Effect.promise(() => run)).toContain(
+          "cannot read all rows",
+        );
+        yield* p.command(`DROP ROW POLICY ${policy}`);
+        yield* p.rebuild("run", paused, /do not have the same rows/);
+        yield* p.restart();
+        yield* p.finish();
+      }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "finds a row policy that came after the copy",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const url = yield* userWith(p, "max_threads = 2");
+        yield* p.rebuild("run", paused);
+        yield* p.command(
+          `CREATE ROW POLICY hide ON ${p.database}.events_new USING id < 2 TO ${new URL(url).username}`,
+        );
+        yield* p.apply(url, /cannot read all rows/);
+        expect(yield* p.uuid("events_old_1")).toBeUndefined();
+        yield* p.command(`DROP ROW POLICY hide ON ${p.database}.events_new`);
+        yield* p.apply();
+        expect(yield* p.count("events")).toBe(4);
       }),
   );
   it.effect("does not leave out a column that it cannot see", () =>

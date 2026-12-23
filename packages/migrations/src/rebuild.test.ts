@@ -191,11 +191,11 @@ it.layer(NodeServices.layer)("rebuild migrations", (it) => {
 
 it.live("does not take new rows of a journal for a hidden one", () =>
   Effect.gen(function* () {
-    // One of ten rows is hidden, and one arrives after the first look.
+    // One row is hidden, and one arrives after every look.
     let looks = 0;
     const rows = (_: string, params: Record<string, unknown> = {}) =>
       Effect.sync(() => {
-        const total = 10 + Math.min(looks++, 1);
+        const total = 10 + looks++;
         const visible = total - 1;
         const result =
           params.earlier === undefined

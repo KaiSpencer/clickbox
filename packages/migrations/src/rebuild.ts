@@ -438,6 +438,31 @@ const freeSpace = Effect.fn("Rebuild.freeSpace")(function* (policy: string) {
   return disks!.n === "0" ? undefined : BigInt(disks!.free);
 });
 
+// A row policy hides rows from the copy and from its check alike, and it can come
+// at any time. The server counts all rows of a table without it, but also those
+// that are only marked as deleted, so count these too.
+const checkAllRows = Effect.fn("Rebuild.checkAllRows")(function* (
+  r: Rebuild,
+  path: string,
+) {
+  const db = yield* Database;
+  const all = (table: string) =>
+    `(SELECT count() FROM ${table}) = (SELECT total_rows FROM system.tables WHERE database=currentDatabase() AND name='${table}')`;
+  // A merge between the two numbers can remove deleted rows.
+  for (let tries = 1; ; tries++) {
+    const rows = yield* db.rows(
+      `SELECT ${all(r.table)} AND ${all(r.fresh)} AS ok SETTINGS apply_deleted_mask = 0`,
+    );
+    if (verified(rows)) return;
+    if (tries === 10)
+      return yield* fault(
+        path,
+        `This user cannot read all rows of ${r.table} or ${r.fresh}, or something is writing to them. Drop the row policies on both tables and make sure that writes are paused. If the copy started under a policy, its check fails after that, and clickbox rebuild restart ${r.table} begins again.`,
+      );
+    yield* Effect.sleep("100 millis");
+  }
+});
+
 // Everything about the source that would make the copy wrong, or that would stop
 // it only after a long time.
 const checkSource = Effect.fn("Rebuild.checkSource")(function* (
@@ -663,6 +688,7 @@ export const checkCopied = Effect.fn("Rebuild.checkCopied")(function* (
       step.path,
       `${r.fresh} was written to after the copy was verified. ${again(r)}`,
     );
+  yield* checkAllRows(r, step.path);
   // Also finds a part that somebody dropped from either table.
   if (
     !verified(
@@ -1018,6 +1044,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
       r.fresh,
       `Something else is changing this table. Wait until its mutations are done and its lightweight updates are merged, then run the copy again. ${keepPaused(r)}`,
     );
+  yield* checkAllRows(r, table);
   if (!verified(yield* db.rows(copy.verify)))
     return yield* fault(
       table,

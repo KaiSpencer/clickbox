@@ -106,7 +106,7 @@ export const checkVisible = Effect.fn("Journal.checkVisible")(function* (
       yield* Effect.sleep("50 millis");
       continue;
     }
-    if (earlier !== undefined || !check?.total)
+    if (exact || earlier !== undefined || !check?.total)
       return yield* fault(
         journal,
         "Cannot verify complete journal visibility. Check SELECT grants, row policies and system.tables.total_rows before retrying.",
