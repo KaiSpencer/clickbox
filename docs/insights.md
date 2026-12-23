@@ -180,11 +180,13 @@ SELECT count() FROM users WHERE email = 'u123@example.com';
 
 **Read the answer.** `skip_ratio` is the share of granules that the index would skip, at best. It counts only next to `source: empirical`, which means that ClickHouse measured it. With any other source it can say `100.0%` without a measurement, for example because `max_rows_to_read` is too low. The answer says nothing about time, inserts, storage or other queries.
 
-**Stop it.** If the client disconnects, ClickHouse can go on until the time limit. To stop it earlier, run this with the same account in another session. It needs `SELECT` on `system.processes`:
+**Stop it.** If the client disconnects, ClickHouse can go on until the time limit. To stop it earlier, run this in another session of the same account, with the query id that `clickhouse-client` printed when the run started. It needs `SELECT` on `system.processes`, which also lists the ids of running queries:
 
 ```sql
-KILL QUERY WHERE user = currentUser() AND query LIKE 'EXPLAIN WHATIF%' SYNC;
+KILL QUERY WHERE query_id = '<query id>' SYNC;
 ```
+
+If the run has already ended, ClickHouse returns nothing or `NOTHING_TO_KILL`.
 
 ## Read every server of a cluster
 

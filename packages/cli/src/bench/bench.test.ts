@@ -11,12 +11,13 @@ afterEach(() => {
 const sample = { ms: 10, rows: 20000, bytes: 200000, marks: 3, memory: 1000 };
 const base = Array.from({ length: 10 }, () => sample);
 it("counts the rows of a batch that its table received", () => {
-  expect(inserted(1000, 1000)).toBe(1000);
+  expect(inserted(1000, "1000")).toBe(1000);
   // A query that filters, a view that writes as many again, and both.
-  expect(inserted(1000, 250)).toBe(250);
-  expect(inserted(1000, 2000)).toBe(1000);
-  expect(inserted(1000, 500)).toBe(500);
-  expect(inserted(1000, 0)).toBe(1000);
+  expect(inserted(1000, "250")).toBe(250);
+  expect(inserted(1000, "2000")).toBe(1000);
+  expect(inserted(1000, "500")).toBe(500);
+  expect(inserted(1000, "0")).toBe(0);
+  expect(inserted(1000, undefined)).toBe(1000);
 });
 it("compares raw values and types without losing duplicate or integer precision", () => {
   const value = (rows: string) => canonical('["id"]\n["UInt64"]\n' + rows);
