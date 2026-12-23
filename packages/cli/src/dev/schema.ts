@@ -232,13 +232,16 @@ const sourceOf = (statements: Statements): Source | undefined => {
 };
 
 const Column = Schema.Struct({
+  part: Schema.optional(Schema.Literals(["index", "projection"])),
   table: Schema.String,
   name: Schema.String,
   type: Schema.String,
 });
 type Planned = {
   readonly table: string;
+  /** Or the name of an index or a projection, if `part` says so. */
   readonly column?: string;
+  readonly part?: "index" | "projection";
 };
 /**
  * What the user changed in the database so that this plan could do something
@@ -250,23 +253,42 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
   modifies: readonly (Planned & { readonly type: string })[],
 ) {
   if (!adds.length && !modifies.length) return [];
-  const found = yield* (yield* Database)
-    .rows(
-      `SELECT table, name, type FROM system.columns WHERE database = '${database}'`,
-    )
-    .pipe(Effect.flatMap(decode(Column)));
-  const has = ({ table, column }: Planned) =>
+  const found: (typeof Column.Type)[] = [];
+  found.push(
+    ...(yield* (yield* Database)
+      .rows(
+        `SELECT table, name, type FROM system.columns WHERE database = '${database}'`,
+      )
+      .pipe(Effect.flatMap(decode(Column)))),
+  );
+  if (adds.some((add) => add.part))
+    for (const [part, source] of [
+      ["index", "data_skipping_indices"],
+      ["projection", "projections"],
+    ] as const)
+      found.push(
+        ...(yield* (yield* Database)
+          .rows(
+            `SELECT '${part}' AS part, table, name, '' AS type FROM system.${source} WHERE database = '${database}'`,
+          )
+          .pipe(Effect.flatMap(decode(Column)))),
+      );
+  const has = ({ table, column, part }: Planned) =>
     found.find(
-      ({ table: other, name }) =>
+      ({ table: other, name, part: kind }) =>
         other === table &&
+        kind === part &&
         // A column x.a also takes the name x.
-        (!column || name === column || name.startsWith(column + ".")),
+        (!column ||
+          name === column ||
+          (!part && name.startsWith(column + "."))),
     );
   return [
     ...adds.flatMap((add) =>
       has(add)
         ? [
-            (add.column ? add.table + "." + add.column : add.table) +
+            (add.part ? add.part + " " : "") +
+              (add.column ? add.table + "." + add.column : add.table) +
               ": this already exists here, but these definitions did not create it. To keep all other rows, remove or rename it yourself and restart clickbox dev.",
           ]
         : [],

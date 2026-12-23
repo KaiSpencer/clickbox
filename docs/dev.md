@@ -33,7 +33,7 @@ After each valid schema change, your queries are checked against the new schema,
 
 A new materialized view only processes rows that arrive after it, unless it has a `REFRESH` schedule. To fill it from the seed data, reset the database.
 
-If you made a table or column in the local database yourself and then add it to a definition, Clickbox names it and changes nothing. To continue without a reset, remove or rename it and restart `clickbox dev`. If you changed the type of a column yourself, the same happens when a definition gives that column another default. To continue without a reset, change the type back, which can change values that do not fit it.
+If you made a table, column, index or projection in the local database yourself and then add it to a definition, Clickbox names it and changes nothing. To continue without a reset, remove or rename it and restart `clickbox dev`. If you changed the type of a column yourself, the same happens when a definition gives that column another default. To continue without a reset, change the type back, which can change values that do not fit it.
 
 `clickbox dev` writes no migrations. When the definitions are ready, run [`npx clickbox migrate generate <name>`](migrations.md#generate-a-migration).
 
@@ -46,9 +46,11 @@ A reset loses the rows that your application wrote. Put rows that should survive
 | Your change | What happens |
 | --- | --- |
 | New statements at the end that only add something, such as a column, a table, a materialized view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. The same goes for a new query in a materialized view, and for dropping an index or a projection. |
-| A new statement at the end that creates, replaces or drops an ordinary view, drops a table, column or materialized view, renames, swaps or rewrites something, or changes a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
+| A new statement at the end that creates, replaces or drops an ordinary view, drops a table, column or materialized view, renames, swaps or rewrites something, or changes the type or default of a column or a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
 | A statement that already ran is edited, removed or moved, or a new one comes before it | Nothing changes. Clickbox names the file and the statement and offers a reset. To keep your rows, undo the edit and add the change as a new statement at the end. |
 | Only comments, spaces or line breaks change | Nothing happens. |
+
+A new default needs a reset because ClickHouse does not store the default of a new column in rows that it already has. They would return the new value until a merge stores one.
 
 If you undo the edit, the offer goes away and your rows stay. A [table rebuild](migrations.md#when-a-table-needs-rebuilding) swaps two tables, so a new one at the end needs a reset. In a new database it runs as written, with its copy, before the seed files load.
 

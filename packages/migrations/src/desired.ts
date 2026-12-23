@@ -4,9 +4,21 @@ import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
 import { declaredViews, replacedIn, splice } from "./definition.ts";
 import { isView } from "./catalog.ts";
-import { declaredColumns, names, storedColumns } from "./facts.ts";
+import {
+  declaredColumns,
+  declaredParts,
+  indexes,
+  names,
+  projections,
+  storedColumns,
+} from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
-import { activeTables, classify, type SingleStep } from "./model.ts";
+import {
+  activeTables,
+  classify,
+  rebuildsIn,
+  type SingleStep,
+} from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
@@ -90,8 +102,8 @@ const single = (statements: Planned) =>
   statements.flatMap((statement) => statement.actions ?? [statement]);
 
 /**
- * Tables, views and columns that the planned statements create. A column has the
- * name that its statement declares. For a Nested one, no column is stored under
+ * Tables, views, columns, indexes and projections that the planned statements
+ * create. A column has the name that its statement declares. For a Nested one, no column is stored under
  * that name, but ClickHouse looks for it.
  */
 const additions = Effect.fn("Schema.additions")(function* (
@@ -99,7 +111,11 @@ const additions = Effect.fn("Schema.additions")(function* (
   from: Snapshot,
   to: Snapshot,
 ) {
-  const added: { table: string; column?: string }[] = to
+  const added: {
+    table: string;
+    column?: string;
+    part?: "index" | "projection";
+  }[] = to
     .filter(({ name }) => !from.some((table) => table.name === name))
     .map(({ name }) => ({ table: name }));
   const known = new Map(
@@ -107,7 +123,16 @@ const additions = Effect.fn("Schema.additions")(function* (
   );
   for (const { kind, target, sql } of single(statements)) {
     const columns = known.get(target);
-    if (kind !== "addColumn" || !columns) continue;
+    if (!columns) continue;
+    if (kind === "addIndex" || kind === "addProjection") {
+      const part = kind === "addIndex" ? "index" : "projection";
+      const table = yield* parseSql(from.find((t) => t.name === target)!.sql);
+      // The definitions themselves can have it, or drop it right before.
+      const own = (part === "index" ? indexes : projections)(table);
+      for (const column of declaredParts(yield* parseSql(sql)))
+        if (!own.has(column)) added.push({ table: target, column, part });
+    }
+    if (kind !== "addColumn") continue;
     const ast = yield* parseSql(sql);
     // The definitions themselves skip it if they have it by then.
     const fresh = declaredColumns(ast).filter(
@@ -238,8 +263,9 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
 
 type Kind = SingleStep["kind"];
 /**
- * Whether a new statement leaves every row in place, as long as its impact on
- * the data is none. Decide this for every new kind: one that is not here does
+ * Whether every row stays in place and keeps returning the same values, now and
+ * after a merge, as long as the impact on the data is none. The design notes for
+ * `clickbox dev` have the answer for each kind. Decide this for every new kind: one that is not here does
  * not compile, and would need a reset. A setting needs one, because it can
  * change what an engine does with rows. An INSERT only adds rows. What the
  * engine does with them later is the rule of that table.
@@ -255,7 +281,10 @@ const keepsRows: Readonly<Record<Kind, boolean>> = {
   clearProjection: true,
   dropIndex: true,
   dropProjection: true,
-  modifyColumn: true,
+  // A row from before the column has no value for it, only the default that
+  // applies when it is read, until a merge stores that. So another default
+  // changes some rows, and only merges decide which.
+  modifyColumn: false,
   modifyCodec: true,
   commentColumn: true,
   modifyComment: true,
@@ -299,7 +328,9 @@ const why = (path: string, kind: string, sql: string) =>
         ? "runs only in a new database"
         : kind.endsWith("Setting")
           ? "can change which rows the table keeps"
-          : "can delete, move or rewrite local rows"
+          : kind === "modifyColumn"
+            ? "can change the values in local rows"
+            : "can delete, move or rewrite local rows"
   }: ${firstLine(sql)}`;
 
 /** Equal for two statements that differ only in comments, space or a `;`. */
@@ -395,6 +426,17 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       };
     const ran = before.length;
     const steps = yield* parsed(after);
+    // Its first statement ran alone, so Clickbox no longer sees a whole rebuild.
+    const partly = rebuildsIn(steps).find(
+      (r) => steps.indexOf(r.create) < ran && steps.indexOf(r.copy) >= ran,
+    );
+    if (partly)
+      return {
+        safe: false as const,
+        reasons: [
+          `${file(partly.copy.path)}: this rebuild already created ${partly.fresh} here, and the rest runs only in a new database: ${firstLine(partly.copy.sql)}`,
+        ],
+      };
     const places = yield* placed(steps, ran);
     const reviewed = yield* review(steps, places);
     const fresh = steps
@@ -419,7 +461,12 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       if (step.kind === "view" && !step.refresh) return [onlyNew(step.target)];
       if (reviewed.replacing.get(step.at)?.does !== "change")
         return (reviewed.notes.get(step.at) ?? []).map(
-          (note) => `${file(step.path)}: ${note}`,
+          (note) =>
+            `${file(step.path)}: ${note.replace(
+              /\b(?:before|new)\/(\d+)\b/g,
+              (place, i) =>
+                places[i]?.path === place ? file(steps[i]!.path) : place,
+            )}`,
         );
       const view = steps.findLast(
         (s) => s.kind === "view" && s.target === step.target,
@@ -432,7 +479,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     return {
       safe: true as const,
       adds: yield* additions(planned, from, yield* replay.at(steps)),
-      modifies: yield* modified(planned, from),
+      modifies: [],
       statements: sent.map((step) => step.sql),
       views: [],
       notes: [...new Set(notes)],

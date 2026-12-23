@@ -22,6 +22,7 @@ export const devServer = Effect.fn(function* (
   const writes: string[] = [];
   const loads: string[] = [];
   const columns: { table: string; name: string; type: string }[] = [];
+  const parts: ({ part: string } & (typeof columns)[number])[] = [];
   let failing: string | undefined;
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
@@ -40,10 +41,18 @@ export const devServer = Effect.fn(function* (
     if (sql.startsWith("CHECK GRANT")) return row({ result: 1 });
     // A column can be added, because nothing is left of an earlier one.
     if (sql.startsWith("SELECT engine"))
-      return row({ engine: "MergeTree", empty: 0 });
+      return row({ engine: "MergeTree", empty: 1 });
     if (sql.includes("system.parts_columns"))
       return row({ files: 0, visible: 1, total: 1, running: 0 });
     if (sql.includes("getSetting('alter_sync')")) return row({ value: "1" });
+    const part = /^SELECT '(index|projection)' AS part/.exec(sql)?.[1];
+    if (part)
+      return response.end(
+        parts
+          .filter((p) => p.part === part)
+          .map((p) => JSON.stringify(p) + "\n")
+          .join(""),
+      );
     if (sql.includes("system.columns"))
       return response.end(
         columns.map((c) => JSON.stringify(c) + "\n").join(""),
@@ -85,6 +94,8 @@ export const devServer = Effect.fn(function* (
     loads,
     /** What the database has, for a check of new names. */
     columns,
+    /** The same for indexes and projections. */
+    parts,
     /** From now on an INSERT into this table fails. */
     fail: (table: string) => void (failing = table),
     /** `on` runs before the answer to each SELECT, with its number. */

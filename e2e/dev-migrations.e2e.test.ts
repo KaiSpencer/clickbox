@@ -143,30 +143,32 @@ INSERT INTO events VALUES (3, 'later');
     stdout: all + "1\n3\n",
   });
 
-  // A new default must not change a type that the user gave the column.
-  const type = "SELECT toTypeName(name) FROM events LIMIT 1";
-  const modify = (to: string) => "ALTER TABLE events MODIFY COLUMN name " + to;
-  await dev(project, ...sql(modify("LowCardinality(String)")));
-  const fifth = "migrations/20260105000000_default/migration.sql";
-  const standard = modify("String DEFAULT 'none'") + ";\n";
-  await write(fifth, standard);
-  const typed = await dev(project, ...sql(type));
-  expect(typed).toMatchObject({ code: 1, stdout: "" });
-  expect(typed.stderr).toContain(
-    "events.name: this has the type LowCardinality(String) here",
-  );
-  // Once the type is back, the default is applied.
+  // Rows from before a column read its default, until a merge stores that. So
+  // another default would change some of them.
+  const x = "SELECT x FROM events ORDER BY id";
+  const added = "migrations/20260105000000_x/migration.sql";
+  await write(added, "ALTER TABLE events ADD COLUMN x UInt8 DEFAULT 1;\n");
+  await write("seed/events.csv", '1,"seeded",1\n');
+  const read = await dev(project, ...sql(x));
+  expect(read, read.stderr).toMatchObject({ code: 0, stdout: "1\n1\n1\n" });
+  const fifth = "migrations/20260106000000_default/migration.sql";
+  for (const to of ["x UInt8 DEFAULT 2", "x REMOVE DEFAULT"]) {
+    await write(fifth, `ALTER TABLE events MODIFY COLUMN ${to};\n`);
+    const changed = await dev(project, ...sql(x));
+    expect(changed).toMatchObject({ code: 1, stdout: "" });
+    expect(changed.stderr).toContain("can change the values in local rows");
+  }
   await rm(join(project.root, dirname(fifth)), { recursive: true });
-  await dev(project, ...sql(modify("String")));
-  await write(fifth, standard);
-  const applied = await dev(
-    project,
-    ...sql(type, "SELECT count() FROM events"),
-  );
-  expect(applied, applied.stderr).toMatchObject({
-    code: 0,
-    stdout: "String\n3\n",
-  });
+  const same = await dev(project, ...sql(x));
+  expect(same, same.stderr).toMatchObject({ code: 0, stdout: "1\n1\n1\n" });
+
+  // An index that the user made is not taken for a new one.
+  const index = "ALTER TABLE events ADD INDEX i id TYPE minmax";
+  await dev(project, ...sql(index));
+  await write(fifth, index.replace(" i ", " IF NOT EXISTS i ") + ";\n");
+  const own = await dev(project, ...sql(x));
+  expect(own).toMatchObject({ code: 1, stdout: "" });
+  expect(own.stderr).toContain("index events.i: this already exists here");
   expect(requests).toBe(0);
 }, 180_000);
 

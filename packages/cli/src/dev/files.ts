@@ -103,7 +103,7 @@ export function take(migrations: string, source: Source = "schema"): Files {
           history
         : "There is a schema/ now, and this session uses " +
           history +
-          " Restart clickbox dev to use schema/, or remove it";
+          ". Restart clickbox dev to use schema/, or remove it";
   const key = JSON.stringify([
     switched ?? "",
     [...directories.keys()],
@@ -146,6 +146,17 @@ export const using =
   <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       if (files.switched) return yield* Effect.fail(Error(files.switched));
+      if (
+        files.source === "migrations" &&
+        !files.directories.has(files.migrations) &&
+        !files.contents.has(files.migrations)
+      )
+        return yield* Effect.fail(
+          Error(
+            basename(files.migrations) +
+              "/ is gone, and this session uses it. Restore it.",
+          ),
+        );
       for (const [path, text] of files.contents)
         if (text === undefined)
           return yield* fault(path, "Clickbox cannot read this.");

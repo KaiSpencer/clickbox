@@ -39,7 +39,6 @@ it.live(
         [[events], [insert]],
         [[events], [totals, view, insert]],
         [[events, insert], [insert]],
-        [[events], ["ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'"]],
       ] as const)
         expect(
           yield* changes([...before], [...before, ...fresh]),
@@ -124,6 +123,19 @@ it.live(
         ],
         ["TTL", [events], ["ALTER TABLE events MODIFY TTL toDate(id) + 1"]],
         ["view", [events, totals, view], ["DROP VIEW v"]],
+        // Rows from before the column read its default until a merge stores it.
+        ...["UInt32 DEFAULT 2", "REMOVE DEFAULT"].map(
+          (to) =>
+            [
+              "default of an added column: " + to,
+              [
+                events,
+                ...Array.from({ length: 12 }, () => insert),
+                "ALTER TABLE events ADD COLUMN x UInt32 DEFAULT 1",
+              ],
+              ["ALTER TABLE events MODIFY COLUMN x " + to],
+            ] as const,
+        ),
         ["type", [events], ["ALTER TABLE events MODIFY COLUMN id UInt128"]],
         [
           "view that replaces the rows of a table from before",
@@ -227,7 +239,10 @@ const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: boolean]> = {
   clearProjection: ["ALTER TABLE events CLEAR PROJECTION p", true],
   dropIndex: ["ALTER TABLE events DROP INDEX i", true],
   dropProjection: ["ALTER TABLE events DROP PROJECTION p", true],
-  modifyColumn: ["ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'", true],
+  modifyColumn: [
+    "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'",
+    false,
+  ],
   modifyCodec: ["ALTER TABLE events MODIFY COLUMN a CODEC(ZSTD)", true],
   commentColumn: ["ALTER TABLE events COMMENT COLUMN a 'x'", true],
   modifyComment: ["ALTER TABLE events MODIFY COMMENT 'x'", true],
@@ -476,7 +491,9 @@ it.live(
         using(later),
         Effect.flip,
       );
-      expect(String(failure)).toContain("Restart clickbox dev to use schema/");
+      expect(String(failure)).toContain(
+        "uses migrations/. Restart clickbox dev to use schema/",
+      );
       expect(
         String(
           yield* desired(migrations).pipe(using(take(migrations)), Effect.flip),
@@ -497,10 +514,14 @@ it.live(
       yield* fs.remove(join(root, "schema"), { recursive: true });
       yield* fs.rename(join(root, "moved"), migrations);
       // They are back on the disk, but not in this copy.
-      yield* desired(migrations, "migrations").pipe(
-        using(without),
-        Effect.flip,
-      );
+      expect(
+        String(
+          yield* desired(migrations, "migrations").pipe(
+            using(without),
+            Effect.flip,
+          ),
+        ),
+      ).toContain("migrations/ is gone, and this session uses it.");
       // Migrations in a directory of that name have nothing beside them.
       yield* fs.rename(migrations, join(root, "schema"));
       expect(sourceOf(join(root, "schema"))).toBe("migrations");
@@ -689,8 +710,7 @@ it.live(
           () => true,
         ).pipe(connected(server));
       const column = "ALTER TABLE events ADD COLUMN IF NOT EXISTS x UInt8";
-      const narrow = "ALTER TABLE events MODIFY COLUMN x UInt8 DEFAULT 2";
-      expect(yield* start(events, column, narrow, mine)).toMatchObject({
+      expect(yield* start(events, column, mine)).toMatchObject({
         is: "risky",
         reasons: [
           expect.stringMatching(/^mine: this already exists here/),
@@ -711,7 +731,7 @@ it.live(
       });
       expect(writes).toEqual([]);
       columns.splice(1);
-      expect(yield* start(events, column, narrow, mine)).toMatchObject({
+      expect(yield* start(events, column, mine)).toMatchObject({
         is: "altered",
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -804,58 +824,112 @@ it.live(
   () =>
     Effect.gen(function* () {
       const table = events.replace("a String", "a UInt8");
-      const standard = "ALTER TABLE events MODIFY COLUMN a UInt8 DEFAULT 2";
-      const { server, writes, columns } = yield* devServer(
-        "/project",
-        steps(table),
-        (_, answer) => answer(),
-      );
-      const start = (...after: string[]) =>
-        apply(
-          server,
-          {
-            statements: steps(...after),
-            notes: [],
-            tables: [],
-            source: "migrations",
-          },
-          "keep",
-          () => true,
-        ).pipe(connected(server));
       const edited = table.replace("a UInt8", "a UInt8 DEFAULT 2");
-      const a = { table: "events", name: "a", type: "UInt16" };
-      columns.push({ table: "events", name: "id", type: "UInt64" }, a);
-      for (const outcome of [
-        yield* start(table, standard),
-        yield* fromSchema(table, edited, columns),
-      ])
-        expect(outcome).toMatchObject({
-          is: "risky",
-          reasons: [
-            expect.stringMatching(
-              /^events\.a: this has the type UInt16 here, .* made it UInt8/,
-            ),
-          ],
-        });
-      expect(writes).toEqual([]);
-      // Another change does not touch that column.
-      expect(yield* start(table, add)).toMatchObject({
-        is: "altered",
-      });
-      // Nor does a statement that does not repeat the type.
-      const without = yield* migrationChanges(
-        steps(table, standard),
-        steps(
-          table,
-          standard,
-          "ALTER TABLE events MODIFY COLUMN a REMOVE DEFAULT",
-        ),
-      );
-      expect(without).toMatchObject({ safe: true, modifies: [] });
-      a.type = "UInt8";
-      expect(yield* start(table, add, standard)).toMatchObject({
-        is: "altered",
+      expect(
+        yield* fromSchema(table, edited, [
+          { table: "events", name: "a", type: "UInt16" },
+        ]),
+      ).toMatchObject({
+        is: "risky",
+        reasons: [
+          expect.stringMatching(
+            /^events\.a: this has the type UInt16 here, .* made it UInt8/,
+          ),
+        ],
       });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
+);
+
+it.live(
+  "an index or a projection that the user made is not taken for a new one",
+  () =>
+    Effect.gen(function* () {
+      const index = "INDEX i id TYPE minmax";
+      const projection = "PROJECTION i (SELECT id ORDER BY a)";
+      for (const [part, definition] of [
+        ["index", index],
+        ["projection", projection],
+      ] as const) {
+        const add = `ALTER TABLE events ADD ${definition}`;
+        const saved = events.replace("a String", "a String, " + definition);
+        const again = add.replace(" i ", " IF NOT EXISTS i ");
+        for (const [before, fresh, there, is] of [
+          [events, add, part, "risky"],
+          [events, again, part, "risky"],
+          [events, add, "neither", "altered"],
+          // An index and a projection can share a name.
+          [events, add, part === "index" ? "projection" : "index", "altered"],
+          // The definitions made this one.
+          [saved, again, part, "altered"],
+          [saved, `ALTER TABLE events DROP ${part} i; ${add}`, part, "altered"],
+        ] as const) {
+          const { server, parts } = yield* devServer(
+            "/project",
+            steps(before),
+            (_, answer) => answer(),
+          );
+          parts.push({ part: there, table: "events", name: "i", type: "" });
+          const outcome = yield* apply(
+            server,
+            {
+              statements: steps(before, ...fresh.split("; ")),
+              notes: [],
+              tables: [],
+              source: "migrations",
+            },
+            "keep",
+            () => true,
+          ).pipe(connected(server));
+          expect(outcome, `${there}: ${fresh}`).toMatchObject({
+            is,
+            ...(is === "risky" && {
+              reasons: [
+                expect.stringContaining(
+                  `${part} events.i: this already exists`,
+                ),
+              ],
+            }),
+          });
+        }
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live("messages name the file, also for a rebuild written in steps", () =>
+  Effect.gen(function* () {
+    const p = "ALTER TABLE events ADD PROJECTION p (SELECT id ORDER BY a)";
+    const build = "ALTER TABLE events MATERIALIZE PROJECTION p";
+    const clear = "ALTER TABLE events CLEAR PROJECTION p";
+    const cleared = yield* changes(
+      [events, p, build],
+      [events, p, build, clear],
+    );
+    expect(cleared).toMatchObject({
+      safe: true,
+      notes: [
+        expect.stringContaining(
+          "MATERIALIZE PROJECTION in 2026_m2/migration.sql built",
+        ),
+      ],
+    });
+    const rebuild = [
+      events.replace("events", "events_new").replace("BY id", "BY (a, id)"),
+      "INSERT INTO events_new (id, a) SELECT id, a FROM events",
+      "EXCHANGE TABLES events AND events_new",
+      "RENAME TABLE events_new TO events_old",
+    ].map((sql, i) => ({ path: `2027_r/migration.sql#0000000${i + 1}`, sql }));
+    const [before] = steps(events);
+    expect(
+      yield* migrationChanges([before!, rebuild[0]!], [before!, ...rebuild]),
+    ).toEqual({
+      safe: false,
+      reasons: [
+        expect.stringMatching(
+          /^2027_r\/migration\.sql: this rebuild already created events_new here/,
+        ),
+      ],
+    });
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
