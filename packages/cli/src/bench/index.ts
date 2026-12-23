@@ -2,15 +2,16 @@ import * as Effect from "effect/Effect";
 import * as Cause from "effect/Cause";
 import { loadModule } from "@clickbox/core/platform";
 import { parseArgs } from "node:util";
-import { resolve, dirname } from "node:path";
-import { writeFileSync, existsSync } from "node:fs";
+import { resolve } from "node:path";
+import { writeFileSync } from "node:fs";
 import { config } from "../config.ts";
 import { project, discover } from "../discovery.ts";
 import { pullRequestBase, revision } from "../git.ts";
-import { snapshot, workload } from "./workload.ts";
+import { schemaDirectory, snapshot, workload } from "./workload.ts";
 import { run } from "./engine.ts";
 import { summary, markdown } from "./report.ts";
-import { notify, pullRequest, jobSummary } from "./github.ts";
+import { pullRequest } from "../github.ts";
+import { notify, jobSummary } from "./github.ts";
 import { init } from "./init.ts";
 
 export const benchmark = (args: string[]) =>
@@ -64,12 +65,9 @@ export const benchmark = (args: string[]) =>
       if (cfg.migrations) target.migrations = cfg.migrations;
       const options = cfg.benchmarks ?? {};
       const dir = resolve(target.root, options.directory ?? "benchmarks");
-      const desired = resolve(dirname(target.migrations), "schema");
       const directory = v.schema
         ? resolve(v.schema)
-        : existsSync(desired)
-          ? desired
-          : target.migrations;
+        : schemaDirectory(target.migrations);
       if (creating)
         return yield* init(
           target.root,

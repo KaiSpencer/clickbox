@@ -136,7 +136,9 @@ With `--json`, stdout contains exactly one versioned report, including on failur
 
 ```text Usage
 clickbox ci [--base <revision>] [-p, --project <directory|tsconfig>]
-            [--fail-on <kinds>] [--json]
+            [--fail-on <kinds>] [--skip bench] [--html <file>]
+            [--no-comment] [--json]
+clickbox ci init [-p, --project <directory|tsconfig>]
 ```
 
 Needs `clickbox-cli` 0.9.0 or later.
@@ -145,16 +147,19 @@ Needs `clickbox-cli` 0.9.0 or later.
 | --- | --- |
 | `--base <revision>` | The branch this work will merge into, such as `main`. Read from the event in a GitHub `pull_request` workflow. |
 | `-p`, `--project` | Use a specific `tsconfig.json` or the one in a directory |
-| `--fail-on <kinds>` | Exit 1 for these findings too: `data-loss`, `rewrite`, `backfill`, `contract`, `view`, `deploy`. Separate them with commas. |
+| `--fail-on <kinds>` | Exit 1 for these findings too: `data-loss`, `rewrite`, `backfill`, `contract`, `view`, `deploy`, `regression`, `results`. Separate them with commas. |
+| `--skip bench` | Leave out the benchmarks, which need Docker |
+| `--html <file>` | Write the benchmark comparison with SQL and query plans |
+| `--no-comment` | Do not comment on the pull request |
 | `--json` | Print one JSON report to stdout |
 
 | Exit code | Meaning |
 | --- | --- |
 | 0 | No problems |
-| 1 | An invalid, edited or out-of-order migration, an invalid query, or a finding named in `--fail-on` |
+| 1 | An invalid, edited or out-of-order migration, an invalid query, a benchmark that your settings do not allow, or a finding named in `--fail-on` |
 | 2 | Part of the report could not be produced |
 
-Never connects to a database. See the [pull request report](ci.md).
+`init` writes a GitHub workflow. Never connects to your database. See the [pull request report](ci.md).
 
 ## dev
 
