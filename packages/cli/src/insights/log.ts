@@ -117,6 +117,7 @@ const wanted = {
   read_overflow_mode: "throw",
   read_overflow_mode_leaf: "throw",
   group_by_overflow_mode: "throw",
+  sort_overflow_mode: "throw",
   use_query_cache: 0,
 } as const;
 type Settings = { [name: string]: string | number };
@@ -187,8 +188,8 @@ export function explainFailure(
   cause: unknown,
   limited: boolean,
   cluster?: string,
-  /** What --untagged needs and the account cannot read. */
-  missing?: string[],
+  /** What the account can be missing. */
+  missing = { columns, remote: cluster !== undefined },
 ) {
   if (cluster !== undefined)
     switch (code(cause)) {
@@ -210,21 +211,21 @@ export function explainFailure(
     }
   switch (code(cause)) {
     case "497":
-      return (
-        (missing?.every((name) => untaggedColumns.includes(name))
-          ? "This account cannot read what --untagged needs."
-          : "This account cannot read the query log.") +
-        " Ask an administrator to run" +
-        (cluster === undefined ? "" : " on every server") +
-        "\n  GRANT SELECT(" +
-        (missing ?? columns).join(", ") +
-        ") ON system.query_log TO <account>" +
-        // Only an account that has this one gets to know what is missing.
-        (cluster === undefined ||
-        (missing && missing.length < columns.length + untaggedColumns.length)
-          ? ""
-          : "\n  GRANT READ ON REMOTE TO <account>")
-      );
+      return [
+        (!missing.columns.length
+          ? "This account cannot read other servers."
+          : missing.columns.every((name) => untaggedColumns.includes(name))
+            ? "This account cannot read what --untagged needs."
+            : "This account cannot read the query log.") +
+          " Ask an administrator to run" +
+          (cluster === undefined ? "" : " on every server"),
+        ...(missing.columns.length
+          ? [
+              `GRANT SELECT(${missing.columns.join(", ")}) ON system.query_log TO <account>`,
+            ]
+          : []),
+        ...(missing.remote ? ["GRANT READ ON REMOTE TO <account>"] : []),
+      ].join("\n  ");
     case "60":
       return "This server has no system.query_log. Query logging may be off, or nothing has been logged yet.";
     case "81":
@@ -452,7 +453,14 @@ const statement = (
       AND ${setting("read_overflow_mode")} != 'throw')
     OR ((${isSet("max_rows_to_read_leaf")} OR ${isSet("max_bytes_to_read_leaf")})
       AND ${setting("read_overflow_mode_leaf")} != 'throw')
-    OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')
+    OR (${isSet("max_rows_to_group_by")} AND ${setting("group_by_overflow_mode")} != 'throw')${
+      // Nothing else is sorted.
+      untaggedBy
+        ? `
+    OR ((${isSet("max_rows_to_sort")} OR ${isSet("max_bytes_to_sort")})
+      AND ${setting("sort_overflow_mode")} != 'throw')`
+        : ""
+    }
     ? '1' : '0' AS mayStopEarly,
   ${isWithin("max_execution_time", seconds)} ? '1' : '0' AS timeLimit,
   ${isWithin("max_memory_usage", memory)} ? '1' : '0' AS memoryLimit,
@@ -714,35 +722,45 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
       ...(untaggedBy && { untagged: untagged(rows) }),
     } satisfies Log;
   });
+  const needed = {
+    columns: [...columns, ...untaggedColumns],
+    remote: cluster !== undefined,
+  };
   // Asks for each column, without reading anything. An account can see a column
   // in system.columns that it cannot read.
-  const missingColumns = Effect.gen(function* () {
-    const needed = [...columns, ...untaggedColumns];
-    const missing: string[] = [];
-    for (const name of needed) {
-      const none = `SELECT ${name} FROM system.query_log WHERE 0`;
-      const denied = yield* read(
-        cluster === undefined
-          ? none
-          : `SELECT ${name} FROM clusterAllReplicas(${quote(cluster)}, view(${none}))`,
-        {},
-      ).pipe(
+  const findMissing = Effect.gen(function* () {
+    const denied = (sql: string) =>
+      read(sql, {}).pipe(
         Effect.as(false),
         Effect.catchIf(
           (error) => code(error.cause) === "497",
           () => Effect.succeed(true),
         ),
       );
-      if (denied) missing.push(name);
+    const everywhere = (name: string, view: string) =>
+      `SELECT ${name} FROM clusterAllReplicas(${quote(cluster!)}, view(${view}))`;
+    const remote =
+      cluster !== undefined &&
+      (yield* denied(everywhere("one", "SELECT 1 AS one")));
+    const missing: string[] = [];
+    for (const name of needed.columns) {
+      const none = `SELECT ${name} FROM system.query_log WHERE 0`;
+      // Without access to the others, only this server can tell.
+      if (
+        yield* denied(
+          cluster === undefined || remote ? none : everywhere(name, none),
+        )
+      )
+        missing.push(name);
     }
-    return missing.length ? missing : needed;
-  }).pipe(Effect.catch(() => Effect.succeed([...columns, ...untaggedColumns])));
+    return missing.length || remote ? { columns: missing, remote } : needed;
+  }).pipe(Effect.catch(() => Effect.succeed(needed)));
   const explained = Effect.catch((error: LogError | { cause: unknown }) =>
     Effect.gen(function* () {
       if (error instanceof LogError) return yield* Effect.fail(error);
       const missing =
         untaggedBy && code(error.cause) === "497"
-          ? yield* missingColumns
+          ? yield* findMissing
           : undefined;
       return yield* Effect.fail(
         new LogError(

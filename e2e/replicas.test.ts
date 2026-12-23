@@ -449,6 +449,13 @@ it.effect("reads the query logs of a cluster", () =>
       1,
       `GRANT SELECT(${untaggedColumns.join(", ")}) ON system.query_log TO insights`,
     );
+    // All columns, but not the other server.
+    yield* send(0, "REVOKE READ ON REMOTE FROM insights");
+    const alone = yield* read("pair", "--untagged");
+    expect(alone.stderr).toContain(
+      "cannot read other servers. Ask an administrator to run on every server\n  GRANT READ ON REMOTE TO <account>\n",
+    );
+    yield* send(0, "GRANT READ ON REMOTE TO insights");
     const listed = yield* read("pair", "--untagged", "--json");
     expect(listed.exitCode, listed.stdout).toBe(0);
     expect(JSON.parse(listed.stdout).untagged.queries).toContainEqual(

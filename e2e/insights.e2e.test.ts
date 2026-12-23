@@ -233,6 +233,26 @@ serverTests("clickbox insights", (it) => {
         yield* grant("SELECT(normalized_query_hash) ON system.query_log");
         yield* grant("READ ON REMOTE");
 
+        // A limit on sorting must not cut the list short without a word.
+        const limit = Effect.fnUntraced(function* (settings: string) {
+          yield* Effect.promise(() =>
+            p.admin.command({
+              query: `ALTER USER ${name} SETTINGS ${settings}`,
+            }),
+          );
+        });
+        const sorting =
+          "max_rows_to_sort = 1, sort_overflow_mode = 'break', max_block_size = 1";
+        yield* limit(sorting);
+        expect(p.start(["--untagged"], url).stderr).toContain("than allowed");
+        expect(p.start([], url).status).toBe(0);
+        yield* limit(sorting + ", readonly = 1");
+        expect(p.start(["--untagged"], url).stdout).toContain(
+          "let ClickHouse stop early",
+        );
+        expect(p.start([], url).stdout).not.toContain("stop early");
+        yield* limit("NONE");
+
         for (const cluster of [[], ["--cluster", "default"]]) {
           const args = ["--untagged", "--limit", "100", ...cluster];
           const json = p.start(["--json", ...args], url);
