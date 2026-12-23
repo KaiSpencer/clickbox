@@ -245,3 +245,27 @@ jobs:
         with:
           name: clickbox-bench
           path: bench.html
+
+  # The only check that the "Require CI on main" ruleset names. A skipped
+  # required check counts as passed, so this job always runs.
+  ci:
+    name: CI
+    if: always()
+    needs:
+      - changes
+      - metadata
+      - checks
+      - tests
+      - e2e
+      - packages
+      - upgrade
+      - replicas
+      - extension
+      - site
+      - benchmarks
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 2
+    steps:
+      - name: Fail unless every job passed or was not needed
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1
