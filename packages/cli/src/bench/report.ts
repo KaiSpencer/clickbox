@@ -125,7 +125,7 @@ export function summary(r: Report, options: Options) {
 }
 export type Summary = ReturnType<typeof summary>;
 const safe = (s: string) =>
-  s.replace(/[^\p{L}\p{N} .·_/-]/gu, " ").slice(0, 90);
+  s.replace(/[^\p{L}\p{N} .,:;'"()%+=*·_/-]/gu, " ").slice(0, 90);
 // GitHub turns addresses, commits and references such as ABC-12 into links even
 // without markup, but not in code.
 const code = (s: string) => "`" + safe(s) + "`";
@@ -173,12 +173,11 @@ export function markdown(r: Report, items: Summary) {
       "",
       "| Metric | Base | Current | Change |",
       "|:--|--:|--:|--:|",
-      ...c.metrics
-        .slice(0, 25)
-        .map(
-          ([k, ...v]) =>
-            "| " + [c === load ? code(k) : safe(k), ...v].join(" | ") + " |",
-        ),
+      ...c.metrics.slice(0, 25).map(
+        ([k, ...v]) =>
+          // Only the load has names in this column.
+          "| " + [c === load ? code(k) : k, ...v].join(" | ") + " |",
+      ),
       "",
       "</details>",
     );

@@ -151,9 +151,9 @@ const knownType =
   /^(U?Int(8|16|32|64|128|256)|BFloat16|Float(32|64)|Decimal|Bool|String|UUID|IPv[46]|Date(32)?|DateTime(64)?|Interval(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour|Day|Week|Month|Quarter|Year)|Nothing|Nullable|LowCardinality|Array|Map|Tuple)$/;
 const describeType = ({ sql, ts }: { sql: string; ts: string }) => {
   const text = sql
-    .replace(/\bDecimal\(\d+, ?\d+\)/g, "Decimal")
+    .replace(/\bDecimal\(\s*\d+\s*,\s*\d+\s*\)/g, "Decimal")
     .replace(
-      /\b(DateTime(?:64)?)\((\d|'[\w/+-]+'|\d, ?'[\w/+-]+')\)/g,
+      /\b(DateTime(?:64)?)\(\s*(\d|'[\w/+-]+'|\d\s*,\s*'[\w/+-]+')\s*\)/g,
       (_, name: string) => name,
     );
   const words = text.split(/[(),\s]+/).filter(Boolean);
@@ -185,10 +185,15 @@ const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
 type Names = { columns: Set<string>; tables: Set<string> };
 function addNames(tree: unknown, names: Names) {
   if (!tree || typeof tree !== "object") return;
-  const { type, name, alias } = tree as Record<string, unknown>;
+  const { type, name, alias, name_parts } = tree as Record<string, unknown>;
   if (typeof alias === "string") names.columns.add(alias);
-  if (type === "Identifier" && typeof name === "string")
+  if (type === "Identifier" && typeof name === "string") {
     names.columns.add(name);
+    // ClickHouse leaves out the table of n.number.
+    if (Array.isArray(name_parts))
+      for (let i = 1; i < name_parts.length; i++)
+        names.columns.add(name_parts.slice(i).join("."));
+  }
   for (const child of Object.values(tree)) {
     if (type === "TableExpression" && child && typeof child === "object")
       for (const table of [child.alias, child.name])

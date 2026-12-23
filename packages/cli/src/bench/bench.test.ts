@@ -72,7 +72,7 @@ it("reports result changes without exposing query text or plans", () => {
         plans: pair,
         added: false,
         results: "report",
-        name: "Monthly | @team",
+        name: "Monthly (30 days) | @team",
         changed: true,
       },
     ],
@@ -80,6 +80,8 @@ it("reports result changes without exposing query text or plans", () => {
   const md = markdown(r, summary(r, {}));
   expect(md).toContain("Results changed");
   expect(md).not.toMatch(/@team|private/);
+  expect(md).toContain("`Monthly (30 days)");
+  expect(md).toContain("| Duration (ms) |");
   // Outside code, GitHub can turn a name into a link.
   expect(md.match(/Monthly/g)).toHaveLength(2);
   expect(md.replace(/`[^`]*`|<code>.*?<\/code>/g, "")).not.toContain("Monthly");
