@@ -83,7 +83,7 @@ serverTests("ordinary views", (it) => {
           "INSERT INTO names VALUES (2, 'b', 7)",
           "CREATE VIEW IF NOT EXISTS joined COMMENT 'names' AS SELECT e.id, n.name, n.n + 1 AS next FROM events AS e LEFT JOIN names AS n ON e.id = n.id WHERE e.id IN (SELECT id FROM names) SETTINGS join_use_nulls = 1",
           query,
-          "CREATE OR REPLACE VIEW w AS SELECT x.id AS a, n.* EXCEPT (i) REPLACE (n + 1 AS n) FROM (SELECT id FROM v) AS x INNER JOIN (SELECT id AS i, n FROM names) AS n ON x.id = n.i",
+          "CREATE OR REPLACE VIEW w AS SELECT x.id AS a, y.* EXCEPT (i) REPLACE (n + 1 AS n) FROM (SELECT id FROM v) AS x INNER JOIN (SELECT id AS i, n FROM names) AS y ON x.id = y.i",
           "CREATE VIEW declared (id UInt32) AS SELECT id FROM v WHERE (id > 0)",
         ].join(";\n"),
       );
