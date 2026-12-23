@@ -909,7 +909,8 @@ serverTests("Rebuild", (it) => {
       const { confirmation } = yield* p.rebuild("restart");
       let closed = false;
       const slow = yield* hold(p.url, (sql) => {
-        const hit = closed && /_backfills/.test(sql) && /^SELECT/.test(sql);
+        const hit =
+          closed && /_backfills/.test(sql) && sql.startsWith("SELECT");
         closed ||= CLOSED.test(sql);
         return hit;
       });
