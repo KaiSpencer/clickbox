@@ -156,7 +156,7 @@ const alterProjection = Schema.is(
               "DROP_PROJECTION",
               "MATERIALIZE_PROJECTION",
             ]),
-            clear_projection: Schema.Literal(false),
+            clear_projection: Schema.Boolean,
             if_exists: Schema.Boolean,
             projection: Schema.Struct({ name: Schema.String }),
             partition: Schema.optional(Schema.Unknown),
@@ -622,7 +622,10 @@ const refusedTogether = Effect.fn("Migration.refusedTogether")(function* (
       );
     // If its mutation fails, the other actions have already run.
     if (changesParts(action.kind))
-      return "MATERIALIZE PROJECTION must be in a statement of its own.";
+      return (
+        (action.kind === "clearProjection" ? "CLEAR" : "MATERIALIZE") +
+        " PROJECTION must be in a statement of its own."
+      );
     for (const name of yield* changedNames(action)) {
       if (seen.some((other) => names(other, name) || names(name, other)))
         return (
@@ -711,6 +714,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       uses: readonly ColumnUse[];
       // The settings that decide what happens to projections.
       modes: Map<string, string>;
+      // The statements that built projections, by name.
+      built?: Map<string, string>;
       // What the statements that added projections say about older rows, by name.
       uncovered?: Map<string, { path: string; text: string }>;
       // The migration that certainly created it, so any rows are from there.
@@ -986,7 +991,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       if (
         step.kind === "addProjection" ||
         step.kind === "dropProjection" ||
-        step.kind === "materializeProjection"
+        step.kind === "materializeProjection" ||
+        step.kind === "clearProjection"
       ) {
         const refused = refusedAlter(ast);
         if (refused || !alterProjection(ast) || ast.table !== step.target)
@@ -1009,7 +1015,7 @@ const validate = Effect.fn("Migration.validate")(function* (
             (set) => String(set.value.value) === "2",
           )
         )
-          return "This statement cannot wait for all replicas. Use SETTINGS mutations_sync = 1, or leave SETTINGS out. To see when the other replicas are done, look at system.mutations on each of them.";
+          return "This statement cannot wait for all replicas. Leave SETTINGS out, or use 1. To see when the other replicas are done, look at system.mutations on each of them.";
         if (!bare.has(step.path)) bare.set(step.path, !present.length);
         const missing = (projection: string) =>
           `No projection ${target}.${projection} exists at this point.`;
@@ -1029,6 +1035,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         const covers = `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards, also in a migration. It reads the whole table.`;
         const mode = table.modes.get(mergeMode) ?? "throw";
         const choose = `Set it to 'rebuild' first: ALTER TABLE ${target} MODIFY SETTING ${mergeMode} = 'rebuild'. With 'drop', merges remove the projection from the parts that they write.`;
+        table.built ??= new Map();
+        const built = table.built.get(name);
         if (step.kind === "materializeProjection") {
           if (mode === "ignore") return `${wrongProjections} ${choose}`;
           // The statement that added it need not say what to do next.
@@ -1038,9 +1046,21 @@ const validate = Effect.fn("Migration.validate")(function* (
               added.path,
               notes.get(added.path)!.filter((text) => text !== added.text),
             );
+          table.built.set(name, step.path);
           note(
             step.path,
             "ClickHouse builds the projection for the rows that are already stored, and can read the whole table for it. No rows change. On a large table this can take hours. It needs free disk space for the projection, and for up to twice its size while it builds it.",
+          );
+          return true;
+        }
+        table.built.delete(name);
+        if (step.kind === "clearProjection") {
+          note(
+            step.path,
+            "This deletes the stored data of the projection, but no rows. Queries may be slower until it is built again." +
+              (built
+                ? ` It throws away what MATERIALIZE PROJECTION in ${built} built, so the projection does not cover the rows that are stored now. ${migration(built) === migration(step.path) ? "Write CLEAR PROJECTION before it" : "Run MATERIALIZE PROJECTION again after this"}.`
+                : ""),
           );
           return true;
         }

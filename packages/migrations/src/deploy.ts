@@ -1886,7 +1886,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     if (state.is === "unknown")
       return yield* fault(
         path,
-        "The server has no record of this statement. If it can no longer arrive, run it yourself once, with SETTINGS mutations_sync = 1, and resolve again. It is safe to run twice. No history was recorded.",
+        "The server has no record of this statement. If it can no longer arrive, run it yourself once, with SETTINGS alter_sync = 1, mutations_sync = 1, and resolve again. It is safe to run twice. No history was recorded.",
       );
     if (state.is === "done") {
       yield* journal.append(resolved);
