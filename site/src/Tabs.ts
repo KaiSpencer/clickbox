@@ -54,6 +54,10 @@ export function tabs(name: string, items: typeof clientTabs) {
   });
 }
 export const Client = tabs("Client", clientTabs);
+// Goes on the element around prerendered tabs. It keeps the clicks and key
+// presses from before the script loads, and hydrateTabs replays them.
+export const keepEarlyInput =
+  'onclick="(this.early ??= []).push(event)" onkeydown="(this.early ??= []).push(event)"';
 export const hydrateTabs = (
   component: typeof Client,
   id: string,
@@ -62,10 +66,13 @@ export const hydrateTabs = (
   page: ParentNode = document,
 ) =>
   Effect.gen(function* () {
+    const host = page.querySelector<
+      HTMLElement & { early?: (MouseEvent | KeyboardEvent)[] }
+    >("#" + id)!;
     const root = yield* HtmlHydrate.hydrateEffect(
       component,
       {},
-      page.querySelector<HTMLElement>("#" + id)!,
+      host,
       JSON.parse(page.querySelector("#" + id + "-state")!.textContent!),
       {
         onEmit: ({ index, focus }) => {
@@ -76,6 +83,20 @@ export const hydrateTabs = (
       },
     );
     yield* root.adopted;
+    host.onclick = host.onkeydown = null;
+    for (const event of host.early ?? []) {
+      // Starting the page moves its content, which drops the focus. Give it
+      // back, unless the reader has moved on.
+      if (document.activeElement === document.body)
+        (event.target as HTMLElement).focus({ preventScroll: true });
+      if (event.type === "click" || host.contains(document.activeElement))
+        event.target!.dispatchEvent(
+          event instanceof KeyboardEvent
+            ? new KeyboardEvent(event.type, event)
+            : new MouseEvent(event.type, event),
+        );
+    }
+    delete host.early;
     return (index: number) =>
       root.send(Message.Selected({ index, focus: false }));
   });

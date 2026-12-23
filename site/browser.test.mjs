@@ -854,6 +854,44 @@ test(
   },
 );
 
+test(
+  "client tabs used before the script loads change after it",
+  { skip },
+  async () => {
+    const script = readdirSync(site + "dist/hosted/assets").find((file) =>
+      /^home-.*\.js$/.test(file),
+    );
+    for (const use of [
+      (page) => page.click("#effect-tab"),
+      async (page) => {
+        await page.click("#promise-tab");
+        await page.keyboard.press("ArrowLeft");
+      },
+    ]) {
+      const context = await newContext({
+        viewport: { width: 1280, height: 720 },
+      });
+      try {
+        const release = hold(context, "/assets/" + script);
+        const page = await context.newPage();
+        await page.goto(base);
+        await use(page);
+        assert.equal(
+          await page.getAttribute("#effect-tab", "aria-selected"),
+          "false",
+        );
+        release();
+        await page.waitForSelector('#effect-tab[aria-selected="true"]:focus', {
+          timeout: 5000,
+        });
+        assert.match(await page.innerText("#client"), /Effect/);
+      } finally {
+        await context.close();
+      }
+    }
+  },
+);
+
 test("homepage client tabs hydrate and support keyboard selection", async () => {
   const page = await desktop.newPage();
   await page.goto(base);
