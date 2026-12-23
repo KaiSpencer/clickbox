@@ -48,7 +48,7 @@ import {
 } from "./facts.ts";
 import { approval } from "./generate.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
-import { checkKeptViews } from "./target-views.ts";
+import { awaitsRepair, checkKeptViews } from "./target-views.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
 import {
   pinned,
@@ -1475,13 +1475,17 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // statements. It closes before any of them reaches the target.
   const replay = yield* openReplay(root);
   const current = yield* expectedFrom(replay, applied);
-  const { changes, expected } = yield* drift(
+  const { changes: found, expected } = yield* drift(
     applied,
     root,
     [],
     events,
     current,
   );
+  const repairs = found.length
+    ? yield* awaitsRepair(applied, expected)
+    : new Map<string, string>();
+  const changes = found.filter((c) => !repairs.has(c.name));
   if (changes.length) {
     const cause = (yield* explained(changes)).find((c) => c.view);
     return yield* fault(

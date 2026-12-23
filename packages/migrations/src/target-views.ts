@@ -25,24 +25,26 @@ type Later = {
 };
 type Names = ReadonlyMap<string, Later | undefined>;
 
-// The views that keep their columns although a view that they read is replaced,
-// each with the path of the last statement that does that. A run can stop after
+// The views that keep their columns although something that they read gets new
+// ones, each with the path of the last statement that does that. A run can stop after
 // that statement, so this looks at the whole history.
 const keptReaders = Effect.fn("Schema.keptReaders")(function* (
   steps: MigrationSteps,
 ) {
-  const views = new Map<string, View>();
+  const views = new Map<string, ReadonlySet<string>>();
   const kept = new Map<string, string>();
   for (const step of steps) {
     if (step.kind === "dropView") {
       views.delete(step.target);
       kept.delete(step.target);
     }
-    if (step.kind !== "ordinaryView") continue;
-    for (const view of views.values())
-      if ((yield* readsOf(view)).tables.has(step.target))
-        kept.set(view.name, step.path);
-    views.set(step.target, { name: step.target, sql: step.sql });
+    const view = step.kind === "ordinaryView";
+    if (!view && !(step.kind === "modifyColumn" && step.dataType)) continue;
+    for (const [name, tables] of views)
+      if (tables.has(step.target)) kept.set(name, step.path);
+    if (!view) continue;
+    const { tables } = yield* readsOf({ name: step.target, sql: step.sql });
+    views.set(step.target, tables);
     kept.delete(step.target);
   }
   return kept;
@@ -59,7 +61,8 @@ const returns = Effect.fn("Schema.returns")(function* (
   const parts = yield* ordinaryParts(view.sql);
   if (!parts) return undefined;
   const found: (readonly [string, Later])[] = [];
-  for (const name of (yield* readsOf(view)).tables) {
+  const reads = yield* readsOf(view);
+  for (const name of reads.tables) {
     if (!later.has(name)) continue;
     const source = later.get(name);
     if (!source) return undefined;
@@ -79,14 +82,15 @@ const returns = Effect.fn("Schema.returns")(function* (
     return returnedColumns(
       db,
       standIns.length
-        ? `WITH ${standIns.join(", ")} SELECT * FROM (${parts.select}\n)`
+        ? // Without this setting, a nested query would read the old objects.
+          `WITH ${standIns.join(", ")} SELECT * FROM (${parts.select}\n) SETTINGS enable_global_with_statement = 1`
         : parts.select,
     );
   };
-  // Only a query that names a hidden column needs it.
+  // Only a query that names a hidden column needs it. A wildcard would return it.
   return yield* ask(false).pipe(
     Effect.catch((error) =>
-      found.some(([, source]) => source.hidden.size)
+      !reads.star && found.some(([, source]) => source.hidden.size)
         ? ask(true)
         : Effect.fail(error),
     ),
@@ -206,7 +210,7 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
     if (outdated && paths.has(path))
       return yield* fault(
         path,
-        `View ${name} reads what this statement replaces. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.`,
+        `View ${name} reads what this statement changes. ${outdated} Replace ${name} after this statement with CREATE OR REPLACE VIEW, without a column list.`,
       );
     // An earlier run did this. Let the rest of its migration run.
     if (outdated)
@@ -223,29 +227,48 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   return { kept, warnings };
 });
 
+// The views that return outdated types now, each with the reason.
+const outdatedNow = Effect.fn("Schema.outdatedNow")(function* (
+  kept: ReadonlyMap<string, string>,
+  proposed: Snapshot,
+) {
+  const found = new Map<string, string>();
+  if (!kept.size) return found;
+  const db = yield* Database;
+  for (const { name, sql, columns } of yield* inspectSchema(
+    new Set(kept.keys()),
+  )) {
+    const view = proposed.find((t) => t.name === name);
+    const wanted = view && (yield* ordinaryParts(view.sql));
+    const live = yield* ordinaryParts(sql);
+    // Only describe SQL that was replayed. Another query is drift.
+    if (!wanted || !live || !(yield* sameViewQuery(wanted, live, exact)))
+      continue;
+    const now = yield* returnedColumns(db, wanted.select).pipe(
+      Effect.orElseSucceed(() => []),
+    );
+    const outdated = yield* problem(columns, now);
+    if (outdated) found.set(name, outdated);
+  }
+  return found;
+});
+
+// An earlier run can leave a view with outdated types. That looks like drift if
+// local replay sees the new types, but only another migration can repair it.
+export const awaitsRepair = Effect.fn("Schema.awaitsRepair")(function* (
+  applied: MigrationSteps,
+  current: Snapshot,
+) {
+  return yield* outdatedNow(yield* keptReaders(applied), current);
+});
+
 // The same question after the last statement, when every object exists.
 export const checkAppliedViews = Effect.fn("Schema.checkAppliedViews")(
   function* (kept: ReadonlyMap<string, string>, proposed: Snapshot) {
-    if (!kept.size) return;
-    const db = yield* Database;
-    for (const { name, sql, columns } of yield* inspectSchema(
-      new Set(kept.keys()),
-    )) {
-      const view = proposed.find((t) => t.name === name);
-      const wanted = view && (yield* ordinaryParts(view.sql));
-      const live = yield* ordinaryParts(sql);
-      // Only describe SQL that was replayed. Another query is drift.
-      if (!wanted || !live || !(yield* sameViewQuery(wanted, live, exact)))
-        continue;
-      const now = yield* returnedColumns(db, wanted.select).pipe(
-        Effect.orElseSucceed(() => []),
+    for (const [name, outdated] of yield* outdatedNow(kept, proposed))
+      return yield* fault(
+        name,
+        `The migrations ran, but this view needs another one. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
       );
-      const outdated = yield* problem(columns, now);
-      if (outdated)
-        return yield* fault(
-          name,
-          `The migrations ran, but this view needs another one. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
-        );
-    }
   },
 );

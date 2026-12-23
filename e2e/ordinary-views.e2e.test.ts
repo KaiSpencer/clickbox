@@ -1189,7 +1189,7 @@ serverTests("ordinary views", (it) => {
     change: "CREATE OR REPLACE VIEW v AS SELECT ts FROM t",
   };
   const outdated =
-    /change\/migration.sql.*: View (a|b) reads what this statement replaces. It has x as Date, but on the target its query returns Date32.* Replace \1 after this statement with CREATE OR REPLACE VIEW/;
+    /change\/migration.sql.*: View (a|b) reads what this statement changes. It has x as Date, but on the target its query returns Date32.* Replace \1 after this statement with CREATE OR REPLACE VIEW/;
 
   it.effect.skipIf(!createUsers)(
     "refuses to leave a view with types that only the target can see",
@@ -1243,9 +1243,15 @@ serverTests("ordinary views", (it) => {
           [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
         );
         yield* p.addMigration("change", dates.change);
-        const at = p.at(yield* extended(p));
+        const url = yield* extended(p);
+        const at = p.at(url);
         yield* at(["migrate", "plan"], outdated);
         yield* at(["migrate", "apply"], outdated);
+        // This setting hides the outer WITH from nested queries.
+        yield* p.command(
+          `ALTER USER ${new URL(url).username} SETTINGS enable_extended_results_for_datetime_functions = 1, enable_global_with_statement = 0`,
+        );
+        yield* at(["migrate", "plan"], outdated);
         expect(yield* p.rows("EXISTS TABLE t")).toEqual([{ result: 0 }]);
         // With the default settings, the same migrations are right.
         const plan = yield* p.exec(["migrate", "plan"]);
@@ -1329,8 +1335,51 @@ serverTests("ordinary views", (it) => {
             failure,
           );
           expect((yield* p.at(url)(["migrate", "status"])).pending).toBe(0);
+          if (!failure) return;
+          // It stays blocked with the same advice, and following it helps.
+          yield* p.at(url)(["migrate", "apply"], failure);
+          yield* p.addMigration("fix", "CREATE OR REPLACE " + dates.a);
+          const fix = yield* p.at(url)(["migrate", "plan"]);
+          yield* p.at(url)(["migrate", "apply", "--confirm", fix.confirmation]);
+          expect(yield* p.at(url)(["schema", "diff"])).toEqual({ changes: [] });
         }),
     );
+
+  it.effect("warns if hidden columns and a wildcard meet", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "hidden",
+        [
+          "CREATE TABLE t (x UInt8, n UInt64 ALIAS x, k UInt8) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE TABLE u (x UInt8, k UInt8, n UInt64 ALIAS x) ENGINE=MergeTree ORDER BY tuple()",
+          "CREATE VIEW v AS SELECT * FROM t WHERE n > 0 UNION ALL SELECT * FROM u WHERE n > 0",
+          "CREATE VIEW a AS SELECT k FROM v",
+          "CREATE OR REPLACE VIEW v AS SELECT x, k FROM t",
+        ].join(";\n"),
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toMatch(undecided);
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "sees a changed column type that only matters on the target",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        yield* p.addMigration(
+          "base",
+          "CREATE TABLE t (x UInt8) ENGINE=MergeTree ORDER BY tuple();\nCREATE VIEW a AS SELECT toStartOfMonth(CAST(x, if(toTypeName(x) = 'UInt8', 'Date', 'DateTime64(3)'))) AS x FROM t",
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration("change", "ALTER TABLE t MODIFY COLUMN x UInt32");
+        yield* at(["migrate", "plan"], outdated);
+      }),
+  );
 
   it.effect.skipIf(!createUsers)(
     "still looks at the views after a run that stopped halfway",
