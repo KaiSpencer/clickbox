@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { Parser } from "@clickbox/core/wasm";
+import { syntaxMessage } from "@clickbox/core/dictionary";
 import { inspectQuery, joinProfile } from "@clickbox/analyzer/query";
 import { sourceHash } from "./source-hash.ts";
 
@@ -10,7 +11,10 @@ export function sqlModule(path: string | URL) {
   const result = Parser.parse(sql);
   if (!result.ast)
     throw new SyntaxError(
-      result.error?.message ?? result.ast_error ?? "Missing SQL tree",
+      syntaxMessage(
+        sql,
+        result.error?.message ?? result.ast_error ?? "Missing SQL tree",
+      ),
     );
   const statement = inspectQuery(sql, result.ast);
   const hash = { sourceHash: sourceHash(sql) };

@@ -21,6 +21,7 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
+import { withoutDictionaries } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
@@ -182,7 +183,8 @@ export const generate = Effect.fn("Schema.generate")(function* (
   const history = (yield* fs.exists(root)) ? yield* load(root) : [];
   if (history.length === 0 && revert)
     return yield* fault(root, "Nothing to revert.");
-  const before = yield* reconstruct(history, root);
+  const complete = yield* reconstruct(history, root);
+  const before = withoutDictionaries(complete);
   const previous = history.filter((s) => !s.path.startsWith(name + "/"));
   if (
     revert &&
@@ -210,6 +212,18 @@ export const generate = Effect.fn("Schema.generate")(function* (
       name,
       "Cannot recover dropped values. Restore data explicitly and create a forward migration.",
     );
+  if (
+    revert &&
+    history.some(
+      (s) =>
+        s.path.startsWith(name + "/") &&
+        (s.kind === "dictionary" || s.kind === "dropDictionary"),
+    )
+  )
+    return yield* fault(
+      name,
+      "Clickbox cannot revert a migration with a dictionary yet. Write a new migration with DROP DICTIONARY or CREATE DICTIONARY.",
+    );
   // Both tables can have new rows since, and equal definitions show no change.
   if (
     revert &&
@@ -234,8 +248,8 @@ export const generate = Effect.fn("Schema.generate")(function* (
       previous.filter((s) => !changesParts(s.kind))
     : yield* definitions(yield* desiredDirectory(root));
   if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
-  const after = yield* reconstructChecked(desired, root).pipe(
-    namesView(desired),
+  const after = withoutDictionaries(
+    yield* reconstructChecked(desired, root).pipe(namesView(desired)),
   );
   // Published migrations may still have this, so nothing else refuses it.
   if (!revert)
@@ -265,8 +279,17 @@ export const generate = Effect.fn("Schema.generate")(function* (
         ? new Set(after.map((t) => t.name))
         : yield* declaredViews(desired),
     },
-    (steps, unapplied) => reconstruct(steps, root, root, unapplied),
+    (steps, unapplied) =>
+      Effect.map(
+        reconstruct(steps, root, root, unapplied),
+        withoutDictionaries,
+      ),
   );
+  const kept = complete.filter((t) => t.engine === "Dictionary");
+  if (kept.length)
+    result.risks.push(
+      `Clickbox does not generate changes to dictionaries yet, and leaves these from your migrations as they are: ${kept.map((t) => t.name).join(", ")}.`,
+    );
   if (!result.sql.length || options.preview) return { ...result, path: null };
   if (!history.length) yield* initialize(root);
   const path = yield* createMigration(
@@ -291,7 +314,7 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
   const desired = yield* definitions(dir);
   const delta = differences(
-    yield* reconstructChecked(history, root, useCache),
+    withoutDictionaries(yield* reconstructChecked(history, root, useCache)),
     yield* reconstruct(desired, useCache ? root : undefined, root),
   );
   if (delta.length)

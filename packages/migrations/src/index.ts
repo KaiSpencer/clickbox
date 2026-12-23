@@ -190,6 +190,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
     : [table])
     if (live?.identities.has(name))
       yield* unchanged(name, yield* tableUuid(name));
+  // Before the attempt is recorded. So if its outcome is lost, nothing had this
+  // name when it started, and a dictionary with the same definition is its own.
+  if (live && step.kind === "dictionary") yield* asPlanned(step, undefined);
+  if (live && step.kind === "dropDictionary" && !live.absent.has(step.path))
+    yield* asPlanned(step, approved, "Dictionary");
   const identified = !!live?.fresh.has(step.path);
   if (identified) yield* recordsTables(step.path);
   const nothing = live?.absent.has(step.path);
@@ -446,7 +451,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     if (
       refused ||
       (live &&
-        /^(create|view|ordinaryView)$/.test(step.kind) &&
+        /^(create|view|ordinaryView|dictionary)$/.test(step.kind) &&
         serverException(error) &&
         (yield* createAbsent(attempt, step.target, old)) &&
         (yield* nothingCreated(step, old))) ||
@@ -562,6 +567,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (
     step.kind === "renameTable" ||
     step.kind === "dropTable" ||
+    step.kind === "dropDictionary" ||
     step.kind === "dropView"
   ) {
     live?.identities.delete(step.target);
@@ -759,7 +765,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   }
   // IF NOT EXISTS keeps a view that somebody created after the last check, and
   // nothing else would report it.
-  const views = pending.some((step) => step.kind === "ordinaryView");
+  const views = pending.some((step) =>
+    /^(ordinaryView|dictionary|dropDictionary)$/.test(step.kind),
+  );
   // An earlier run can have stopped right before this check.
   if (
     approved.views?.kept.size ||

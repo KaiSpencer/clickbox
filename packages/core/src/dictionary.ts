@@ -1,0 +1,339 @@
+// Reads CREATE DICTIONARY token by token. A source can hold a password, a URL or
+// headers, and a parser repeats those in its errors. So this runs before any
+// parser or server sees the statement, and accepts only what it knows. Whatever
+// it refuses, it names from the lists below and never quotes.
+type Token = {
+  readonly text: string;
+  readonly word: boolean;
+  readonly number: boolean;
+};
+export type Dictionary = {
+  readonly name: string;
+  // The table of this database that it reads, if the source is ClickHouse.
+  readonly table?: string;
+  // The columns that it reads there.
+  readonly columns: readonly string[];
+  // The tokens from SOURCE to its closing parenthesis.
+  readonly source: readonly [from: number, to: number];
+};
+
+const remote = ["NAME", "TABLE", "DB", "SCHEMA", "WHERE", "UPDATE_LAG"];
+const sources: Readonly<Record<string, readonly string[]>> = {
+  CLICKHOUSE: ["NAME", "USER", "TABLE", "UPDATE_FIELD", "UPDATE_LAG"],
+  POSTGRESQL: [...remote, "UPDATE_FIELD"],
+  MYSQL: [...remote, "UPDATE_FIELD"],
+  HTTP: ["NAME", "FORMAT"],
+};
+const otherSources = new Set(
+  "CASSANDRA EXECUTABLE EXECUTABLE_POOL FILE JDBC MONGODB NULL ODBC REDIS YAMLREGEXPTREE YTSAURUS".split(
+    " ",
+  ),
+);
+// Only so that a refusal can name them.
+const otherKeys = new Set(
+  "PASSWORD USER URL HEADERS CREDENTIALS HOST PORT DB SCHEMA TABLE QUERY WHERE INVALIDATE_QUERY REPLICA SECURE FORMAT UPDATE_FIELD UPDATE_LAG CLOSE_CONNECTION SHARE_CONNECTION FAIL_ON_CONNECTION_LOSS SSL_CA SSL_CERT SSL_KEY URI OPTIONS CONNECTION_STRING".split(
+    " ",
+  ),
+);
+const anySource = new RegExp(
+  `\\bsource\\b[^]*\\b(${[...Object.keys(sources), ...otherSources].join("|")})\\b\\W*\\(`,
+  "i",
+);
+const layouts =
+  /^(FLAT|(COMPLEX_KEY_)?((SPARSE_)?HASHED|HASHED_ARRAY|RANGE_HASHED)|IP_TRIE)$/;
+const otherLayouts =
+  /^((COMPLEX_KEY_)?(SSD_)?CACHE|(COMPLEX_KEY_)?DIRECT|REGEXP_TREE|POLYGON\w*)$/;
+
+const statement = "CREATE DICTIONARY";
+const plainName = /^[a-z_]\w*$/i;
+
+class Refused {
+  readonly reason: string;
+  constructor(reason: string) {
+    this.reason = reason;
+  }
+}
+
+/**
+ * What a dictionary is and reads, or why it is refused. The reason holds no part
+ * of the statement except names from the lists above. A server also writes the
+ * database before the name, so allow that for a live definition.
+ */
+export function readDictionary(
+  tokens: readonly Token[],
+  live = false,
+): Dictionary | { readonly refused: string } {
+  let i = 0;
+  let clause = "the start";
+  const word = (at = i) =>
+    tokens[at]?.word ? tokens[at].text.toUpperCase() : "";
+  const refuse = (reason: string): never => {
+    throw new Refused(reason);
+  };
+  const unreadable = () =>
+    refuse(
+      `Cannot read ${clause} of this ${statement}. Clickbox does not show the statement, because it can hold a password.`,
+    );
+  const expect = (text: string) => {
+    if ((tokens[i]?.word ? word() : tokens[i]?.text) !== text) unreadable();
+    i++;
+  };
+  const at = (text: string) => tokens[i]?.text === text;
+  const string = () => {
+    if (!/^'[^]*'$/.test(tokens[i]?.text ?? "")) unreadable();
+    return tokens[i++]!.text.slice(1, -1);
+  };
+  const number = () => {
+    if (!tokens[i]?.number) unreadable();
+    i++;
+  };
+  const name = () => {
+    const { text = "", word } = tokens[i] ?? {};
+    const quoted = /^([`"])([^`"\\]+)\1$/.exec(text)?.[2];
+    if (!word && quoted === undefined) unreadable();
+    i++;
+    return quoted ?? text;
+  };
+  const type = () => {
+    if (!word()) unreadable();
+    i++;
+    if (!at("(")) return;
+    let depth = 0;
+    do {
+      const token = tokens[i];
+      if (!token) return unreadable();
+      if (token.text === "(") depth++;
+      else if (token.text === ")") depth--;
+      else if (
+        !token.word &&
+        !token.number &&
+        !/^([,=-]|'[^]*'|`[^]*`)$/.test(token.text)
+      )
+        unreadable();
+      i++;
+    } while (depth);
+  };
+  const literal = () => {
+    if (at("[")) {
+      i++;
+      expect("]");
+    } else if (word() === "NULL") i++;
+    else if (at("-")) {
+      i++;
+      number();
+    } else if (tokens[i]?.number) i++;
+    else string();
+  };
+
+  const readSource = () => {
+    const from = i++;
+    expect("(");
+    const kind = word();
+    const allowed = Object.hasOwn(sources, kind) ? sources[kind]! : undefined;
+    if (!allowed)
+      return refuse(
+        `${otherSources.has(kind) ? `SOURCE(${kind}(…))` : "This SOURCE"} is not supported. Use CLICKHOUSE, POSTGRESQL, MYSQL or HTTP.`,
+      );
+    i++;
+    expect("(");
+    const values = new Map<string, string>();
+    while (!at(")")) {
+      const key = word();
+      if (!allowed.includes(key))
+        return refuse(
+          `SOURCE(${kind}(…)) cannot have ${otherKeys.has(key) ? key : "one of these options"}. ` +
+            (kind === "CLICKHOUSE"
+              ? "Clickbox supports a table of this database here, such as SOURCE(CLICKHOUSE(TABLE 'users')), with NAME or USER for the account. If the account needs a password, put it in a named collection on the server."
+              : `Put the address and the credentials in a named collection on the server, and write SOURCE(${kind}(NAME my_collection …)).`),
+        );
+      if (values.has(key))
+        return refuse(`SOURCE(${kind}(…)) has ${key} more than once.`);
+      i++;
+      // An identifier for a collection, and otherwise a plain value.
+      if (key === "NAME" && !tokens[i]?.text.startsWith("'"))
+        values.set(key, name());
+      else if (key === "UPDATE_LAG") {
+        number();
+        values.set(key, "");
+      } else values.set(key, string());
+    }
+    i++;
+    expect(")");
+    if (kind !== "CLICKHOUSE") {
+      if (!values.has("NAME"))
+        return refuse(
+          `SOURCE(${kind}(…)) needs NAME with a named collection, which holds the address and the credentials on the server.`,
+        );
+      return { from, to: i, columns: [] };
+    }
+    const table = values.get("TABLE");
+    const field = values.get("UPDATE_FIELD");
+    if (table === undefined || !plainName.test(table))
+      return refuse(
+        "SOURCE(CLICKHOUSE(…)) needs TABLE with the plain name of a table in this database.",
+      );
+    if (field !== undefined && !plainName.test(field))
+      return refuse("UPDATE_FIELD must be the plain name of a column.");
+    return { from, to: i, table, columns: field === undefined ? [] : [field] };
+  };
+  const readLayout = () => {
+    i++;
+    expect("(");
+    const kind = word();
+    if (!layouts.test(kind))
+      refuse(
+        `${otherLayouts.test(kind) ? `LAYOUT(${kind}(…))` : "This LAYOUT"} is not supported. Use FLAT, HASHED, SPARSE_HASHED, HASHED_ARRAY, RANGE_HASHED or IP_TRIE, or the COMPLEX_KEY_ form of one.`,
+      );
+    i++;
+    if (at("(")) {
+      i++;
+      while (!at(")")) {
+        if (!word()) unreadable();
+        i++;
+        if (tokens[i]?.number) i++;
+        else if (!/^\w+$/.test(string())) unreadable();
+      }
+      i++;
+    }
+    expect(")");
+  };
+  const readLifetime = () => {
+    i++;
+    expect("(");
+    if (tokens[i]?.number) i++;
+    else
+      while (word() === "MIN" || word() === "MAX") {
+        i++;
+        number();
+      }
+    expect(")");
+  };
+  const readKey = () => {
+    i++;
+    expect("KEY");
+    const open = at("(");
+    if (open) i++;
+    do name();
+    while (at(",") && i++);
+    if (open) expect(")");
+  };
+
+  try {
+    expect("CREATE");
+    if (word() === "OR")
+      refuse(
+        "CREATE OR REPLACE DICTIONARY is not supported yet. Use DROP DICTIONARY and then CREATE DICTIONARY.",
+      );
+    expect("DICTIONARY");
+    if (word() === "IF" && word(i + 1) === "NOT")
+      refuse(
+        "CREATE DICTIONARY IF NOT EXISTS is not supported, because ClickHouse then ignores the statement if anything has this name. Leave out IF NOT EXISTS.",
+      );
+    let target = name();
+    if (at(".")) {
+      if (!live)
+        refuse("Database qualifiers are not supported on CREATE DICTIONARY.");
+      i++;
+      target = name();
+    } else if (!live && !tokens[i - 1]!.word)
+      refuse("Write the name of the dictionary without quotes.");
+    clause = "the columns";
+    expect("(");
+    const attributes: string[] = [];
+    do {
+      attributes.push(name());
+      type();
+      for (;;) {
+        const option = word();
+        if (option === "DEFAULT") {
+          i++;
+          literal();
+        } else if (/^(HIERARCHICAL|INJECTIVE|IS_OBJECT_ID)$/.test(option)) i++;
+        else if (option === "EXPRESSION")
+          refuse("EXPRESSION is not supported in a dictionary.");
+        else break;
+      }
+    } while (at(",") && i++);
+    expect(")");
+    let source: ReturnType<typeof readSource> | undefined;
+    const seen = new Set<string>();
+    while (i < tokens.length && !at(";")) {
+      const next = word();
+      clause = "the clauses";
+      if (seen.has(next)) unreadable();
+      seen.add(next);
+      if (next === "SETTINGS")
+        refuse("SETTINGS is not supported in a dictionary.");
+      if (!/^(PRIMARY|SOURCE|LAYOUT|LIFETIME|RANGE|COMMENT)$/.test(next))
+        unreadable();
+      clause = next === "PRIMARY" ? "PRIMARY KEY" : next;
+      if (next === "PRIMARY") readKey();
+      if (next === "SOURCE") source = readSource();
+      if (next === "LAYOUT") readLayout();
+      if (next === "LIFETIME") readLifetime();
+      if (next === "RANGE") {
+        i++;
+        expect("(");
+        while (word() === "MIN" || word() === "MAX") {
+          i++;
+          name();
+        }
+        expect(")");
+      }
+      if (next === "COMMENT") {
+        i++;
+        string();
+      }
+    }
+    clause = "the end";
+    if (at(";")) i++;
+    if (i !== tokens.length) unreadable();
+    const missing = ["PRIMARY", "SOURCE", "LAYOUT", "LIFETIME"].find(
+      (word) => !seen.has(word),
+    );
+    if (missing || !source)
+      return refuse(
+        `A dictionary needs ${missing === "PRIMARY" ? "PRIMARY KEY" : missing}.`,
+      );
+    return {
+      name: target,
+      ...(source.table !== undefined && { table: source.table }),
+      columns:
+        source.table === undefined ? [] : [...attributes, ...source.columns],
+      source: [source.from, source.to],
+    };
+  } catch (error) {
+    if (error instanceof Refused) return { refused: error.reason };
+    throw error;
+  }
+}
+
+/**
+ * Whether a statement that is not CREATE DICTIONARY has the source of one, for
+ * example after a missing semicolon. A parser would then repeat it in its error.
+ */
+export const hidesSource = (tokens: readonly Token[]) =>
+  tokens.some((_, i) => {
+    const word = (at: number) =>
+      tokens[at]?.word ? tokens[at].text.toUpperCase() : "";
+    const kind = word(i + 2);
+    return (
+      (/^(CREATE|REPLACE|ATTACH)$/.test(word(i)) &&
+        word(i + 1) === "DICTIONARY") ||
+      (word(i) === "SOURCE" &&
+        tokens[i + 1]?.text === "(" &&
+        (Object.hasOwn(sources, kind) || otherSources.has(kind)) &&
+        tokens[i + 3]?.text === "(")
+    );
+  });
+
+/**
+ * A parser repeats the statement in its error. This leaves it out if it may hold
+ * the source of a dictionary. The SQL may not even have valid tokens, so this
+ * can match other statements too.
+ */
+export const syntaxMessage = (sql: string, message: string) =>
+  /\b(create|replace|attach)\b[^]*\bdictionary\b/i.test(sql) ||
+  anySource.test(sql)
+    ? "Syntax error. Clickbox does not show the statement, because the definition of a dictionary can hold a password."
+    : message;

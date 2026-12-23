@@ -1,0 +1,256 @@
+import { expect, it } from "@effect/vitest";
+import { Effect } from "effect";
+import { readDictionary } from "./dictionary.ts";
+import {
+  classifyMigration,
+  editorTokens,
+  migrationStatements,
+} from "./lexer.ts";
+import { parseSql, type SqlSyntaxError } from "./parser.ts";
+
+const source = (value: string, rest = "LAYOUT(FLAT()) LIFETIME(300)") =>
+  `CREATE DICTIONARY d (id UInt64, name String) PRIMARY KEY id SOURCE(${value}) ${rest}`;
+const local = source("CLICKHOUSE(TABLE 'src')");
+
+const classify = (file: string) =>
+  Effect.flatMap(migrationStatements(file), (statements) =>
+    Effect.forEach(statements, classifyMigration),
+  );
+
+it.effect.each<readonly [string, string, string | undefined]>([
+  ["a local table", local, "src"],
+  [
+    "any case, order and spacing, and comments between the clauses",
+    "create /* a */ dictionary d (`id` UInt64, \"v\" Array(Nullable(Enum8('a' = -1))) default [] injective, n Int8 DEFAULT -1) -- b\n lifetime(min 0 max 5) comment 'c' layout(complex_key_hashed(shards 10)) source(ClickHouse(name lc user 'u' table 'src' update_field 'v' update_lag 5)) primary key (id, v);",
+    "src",
+  ],
+  [
+    "PostgreSQL",
+    source("POSTGRESQL(NAME `pg` SCHEMA 's' TABLE 'users' WHERE 'id > 1')"),
+    undefined,
+  ],
+  ["MySQL", source("MYSQL(NAME 'my' DB 'x' TABLE 'users')"), undefined],
+  ["HTTP", source("HTTP(NAME ht FORMAT 'TSV')"), undefined],
+  [
+    "a range",
+    source(
+      "MYSQL(NAME my TABLE 't')",
+      "LAYOUT(RANGE_HASHED(range_lookup_strategy 'max')) RANGE(MIN id MAX name) LIFETIME(0)",
+    ),
+    undefined,
+  ],
+])("reads %s", ([, sql, table]) =>
+  Effect.gen(function* () {
+    const [step] = yield* classify(sql);
+    expect(step).toMatchObject({ kind: "dictionary", target: "d" });
+    expect((step as { source?: string }).source).toBe(table);
+  }),
+);
+
+const secret = "TOPSECRET";
+const password = `PASSWORD '${secret}'`;
+const inline = source(`MYSQL(NAME my ${password} TABLE 't')`);
+it.effect.each<readonly [string, string, RegExp]>([
+  ["a password", inline, /^SOURCE\(MYSQL\(…\)\) cannot have PASSWORD\. /],
+  [
+    "a password in lower case",
+    source(`ClickHouse(user 'u' password '${secret}' table 'src')`),
+    /cannot have PASSWORD/,
+  ],
+  [
+    "a password in a heredoc",
+    source(`CLICKHOUSE(TABLE 'src' PASSWORD $$${secret}$$)`),
+    /cannot have PASSWORD/,
+  ],
+  [
+    "a heredoc as an allowed value",
+    source(`CLICKHOUSE(TABLE $a$${secret}$a$)`),
+    /Cannot read SOURCE/,
+  ],
+  [
+    "comments around a password",
+    source(`CLICKHOUSE(TABLE 'src' /* x */ PASSWORD -- y\n '${secret}')`),
+    /cannot have PASSWORD/,
+  ],
+  [
+    "a password in a comment of the source",
+    source(`CLICKHOUSE(TABLE 'src' /* ${password} */)`),
+    /Move the comment out of SOURCE/,
+  ],
+  [
+    "a quoted key",
+    source(`CLICKHOUSE(TABLE 'src' "PASSWORD" '${secret}')`),
+    /cannot have one of these options/,
+  ],
+  [
+    "a value as a key",
+    source(`CLICKHOUSE(TABLE 'src' ${secret} 'x')`),
+    /cannot have one of these options/,
+  ],
+  [
+    "a URL",
+    source(`HTTP(URL 'http://u:${secret}@h/' FORMAT 'TSV')`),
+    /cannot have URL/,
+  ],
+  [
+    "nested headers",
+    source(
+      `HTTP(NAME ht HEADERS(HEADER(NAME 'a' VALUE '${secret}')) FORMAT 'TSV')`,
+    ),
+    /cannot have HEADERS/,
+  ],
+  [
+    "nested parentheses as a value",
+    source(`MYSQL(NAME my TABLE ((('${secret}'))))`),
+    /Cannot read SOURCE/,
+  ],
+  [
+    "two values",
+    source(`MYSQL(NAME my TABLE 't' '${secret}')`),
+    /one of these options/,
+  ],
+  [
+    "a key twice",
+    source(`MYSQL(NAME my TABLE 't' TABLE '${secret}')`),
+    /has TABLE more than once/,
+  ],
+  [
+    "another source",
+    source(`MONGODB(URI 'mongodb://u:${secret}@h/')`),
+    /SOURCE\(MONGODB\(…\)\) is not supported/,
+  ],
+  [
+    "an unknown source",
+    source(`${secret}(TABLE 't')`),
+    /^This SOURCE is not supported/,
+  ],
+  [
+    "two sources",
+    source("MYSQL(NAME my)", `SOURCE(MYSQL(${password})) LAYOUT(FLAT())`),
+    /Cannot read the clauses/,
+  ],
+  [
+    "a query",
+    source(`CLICKHOUSE(QUERY 'SELECT ''${secret}''')`),
+    /cannot have QUERY/,
+  ],
+  [
+    "a table in another database",
+    source(`CLICKHOUSE(TABLE '${secret}.t')`),
+    /plain name of a table/,
+  ],
+  [
+    "no collection",
+    source(`POSTGRESQL(TABLE '${secret}')`),
+    /needs NAME with a named collection/,
+  ],
+  [
+    "SETTINGS",
+    `${local} SETTINGS(format_x = '${secret}')`,
+    /SETTINGS is not supported/,
+  ],
+  [
+    "another layout",
+    source("MYSQL(NAME my)", `LAYOUT(CACHE(SIZE_IN_CELLS '${secret}'))`),
+    /LAYOUT\(CACHE\(…\)\) is not supported/,
+  ],
+  [
+    "OR REPLACE",
+    inline.replace("CREATE", "CREATE OR REPLACE"),
+    /^CREATE OR REPLACE DICTIONARY is not supported yet/,
+  ],
+  [
+    "IF NOT EXISTS",
+    inline.replace("DICTIONARY", "DICTIONARY IF NOT EXISTS"),
+    /IF NOT EXISTS is not supported/,
+  ],
+  [
+    "another database",
+    inline.replace("d (", `${secret}.d (`),
+    /Database qualifiers/,
+  ],
+  [
+    "a missing parenthesis",
+    source(`MYSQL(NAME my TABLE '${secret}'`),
+    /Cannot read|cannot have/,
+  ],
+  [
+    "a missing comma",
+    inline.replace("UInt64,", "UInt64"),
+    /Cannot read the columns/,
+  ],
+  [
+    "something after the end",
+    `${local} ${password}`,
+    /Cannot read the clauses/,
+  ],
+  ["an unclosed string", inline.replace("'t'", "'t"), /^Invalid SQL token$/],
+  [
+    "a missing semicolon before it",
+    `CREATE TABLE t (id UInt8) ENGINE=Memory\n${inline}`,
+    /contains the definition of a dictionary/,
+  ],
+  [
+    "the wrong keyword",
+    inline.replace("DICTIONARY", "TABLE"),
+    /contains the definition of a dictionary/,
+  ],
+  ["ATTACH", inline.replace("CREATE", "ATTACH"), /contains the definition/],
+  [
+    "quoted keywords",
+    inline.replace("CREATE DICTIONARY", 'CREATE "DICTIONARY"'),
+    /contains the definition/,
+  ],
+  [
+    "one among several statements",
+    `CREATE TABLE t (id UInt8) ENGINE=Memory;\n${inline};\nDROP TABLE t;`,
+    /cannot have PASSWORD/,
+  ],
+  [
+    "a reload",
+    `SYSTEM RELOAD DICTIONARY "${secret}"`,
+    /run this yourself: SYSTEM RELOAD DICTIONARY <name>$/,
+  ],
+])("refuses %s without quoting it", ([, sql, reason]) =>
+  Effect.gen(function* () {
+    expect(sql).toContain(secret);
+    const error = String(yield* Effect.flip(classify(sql)));
+    expect(error).toMatch(reason);
+    expect(error).not.toContain(secret);
+  }),
+);
+
+it.effect.each<readonly [string, string]>([
+  ["quoted keywords", inline.replace("DICTIONARY", '"DICTIONARY"')],
+  ["the wrong keyword", inline.replace("DICTIONARY", "DICTIONRY")],
+  ["an unclosed string", inline.replace("'t'", "'t")],
+  ["a query before it", `SELECT 1\n${inline}`],
+])("keeps %s out of a syntax error", ([, sql]) =>
+  Effect.gen(function* () {
+    const { message } = (yield* Effect.flip(parseSql(sql))) as SqlSyntaxError;
+    expect(message).toMatch(/^Syntax error\. Clickbox does not show/);
+    const other = yield* Effect.flip(
+      parseSql("SELECT source FROM (dictionary"),
+    );
+    expect(String(other)).toContain("dictionary");
+  }),
+);
+
+it.effect("reads what a server returns, and nothing with a hidden value", () =>
+  Effect.gen(function* () {
+    const read = (sql: string) =>
+      Effect.map(editorTokens(sql), (tokens) => readDictionary(tokens, true));
+    const live = (source: string) =>
+      `CREATE DICTIONARY app.d (\`id\` UInt64, \`name\` String DEFAULT 'x') PRIMARY KEY id SOURCE(${source}) LIFETIME(MIN 0 MAX 300) LAYOUT(FLAT()) COMMENT 'c'`;
+    expect(yield* read(live("CLICKHOUSE(NAME lc TABLE 'src')"))).toMatchObject({
+      name: "d",
+      table: "src",
+      columns: ["id", "name"],
+    });
+    for (const source of [
+      "CLICKHOUSE(USER 'u' PASSWORD '[HIDDEN]' TABLE 'src')",
+      "HTTP(URL 'http://[HIDDEN]@h/x' FORMAT 'TSV')",
+    ])
+      expect(yield* read(live(source))).toHaveProperty("refused");
+  }),
+);

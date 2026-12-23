@@ -692,6 +692,44 @@ const validate = Effect.fn("Migration.validate")(function* (
   const activeViews = new Map<string, ViewFacts & Wildcard>();
   // The ordinary views that exist, with what their queries read.
   const ordinaryViews = new Map<string, Reads>();
+  // The dictionaries that exist, with the table and the columns that they read.
+  const dictionaries = new Map<
+    string,
+    { source: string | undefined; columns: readonly string[] }
+  >();
+  const readsDictionary = (names: Iterable<string>) => {
+    const found = [...names].find((name) => dictionaries.has(name));
+    return found && `A view cannot use the dictionary ${found} yet.`;
+  };
+  // ClickHouse refuses some of these, and only once the statement arrives. After
+  // the others, the dictionary fails to load or reads something else.
+  const breaksDictionary = (step: SingleStep) => {
+    for (const [name, { source, columns }] of dictionaries) {
+      if (source === undefined) continue;
+      const again = `Drop the dictionary before this statement and create it again after it.`;
+      if (
+        step.kind === "dropTable" ||
+        step.kind === "renameTable" ||
+        step.kind === "exchangeTables"
+          ? step.target === source ||
+            (step.kind === "exchangeTables" && step.to === source)
+          : false
+      )
+        return `Dictionary ${name} reads ${source}. ${again}`;
+      if (step.target !== source) continue;
+      const column =
+        step.kind === "dropColumn" ||
+        step.kind === "renameColumn" ||
+        (step.kind === "modifyColumn" &&
+          step.dataType &&
+          step.dataType !== tables.get(source)?.columns.get(step.column)?.type)
+          ? columns.find((c) => names(c, step.column))
+          : undefined;
+      if (column)
+        return `Dictionary ${name} reads ${source}.${column}. ${again}`;
+    }
+    return undefined;
+  };
   // Views with SELECT * keep the columns that they were created with.
   const missColumns = (path: string, source: string) => {
     const names = [...ordinaryViews]
@@ -775,14 +813,55 @@ const validate = Effect.fn("Migration.validate")(function* (
         // The name of a column.
         (step.kind !== "renameColumn" || view === step.target)
       )
-        return step.kind === "view" || step.kind === "create"
+        return step.kind === "view" ||
+          step.kind === "create" ||
+          step.kind === "dictionary"
           ? view + " already exists at this point."
           : step.kind === "insert"
             ? view + " is a view. Insert into the table that it reads."
-            : step.kind === "dropTable"
+            : step.kind === "dropTable" || step.kind === "dropDictionary"
               ? view + " is a view. Use DROP VIEW."
               : view +
                 " is a view. Use CREATE OR REPLACE VIEW, or DROP VIEW and CREATE VIEW.";
+      const dictionary = named.find((name) => !!name && dictionaries.has(name));
+      if (
+        dictionary &&
+        step.kind !== "dropDictionary" &&
+        (step.kind !== "renameColumn" || dictionary === step.target)
+      )
+        return /^(create|view|ordinaryView|dictionary)$/.test(step.kind)
+          ? dictionary + " already exists at this point, as a dictionary."
+          : dictionary +
+              " is a dictionary. Clickbox supports only CREATE DICTIONARY and DROP DICTIONARY for it.";
+      const breaking = breaksDictionary(step);
+      if (breaking) return breaking;
+      if (step.kind === "dropDictionary") {
+        if (dictionaries.delete(step.target)) return true;
+        if (tables.has(step.target))
+          return step.target + " is a table. Use DROP TABLE.";
+        if (activeViews.has(step.target))
+          return step.target + " is a materialized view. Use DROP VIEW.";
+        if (!step.ifExists)
+          return "No dictionary " + step.target + " exists at this point.";
+        absent.add(step.path);
+        return true;
+      }
+      if (step.kind === "dictionary") {
+        const { target, source, columns } = step;
+        if (tables.has(target) || activeViews.has(target))
+          return target + " already exists at this point.";
+        const table = source === undefined ? undefined : tables.get(source);
+        if (source !== undefined && !table)
+          return `A dictionary can only read a table that an earlier migration creates, and ${source} is not one.`;
+        const missing = columns.find((column) => {
+          const kind = table?.columns.get(column)?.kind;
+          return !table?.columns.has(column) || kind === "EPHEMERAL";
+        });
+        if (table && missing)
+          return `The dictionary reads ${source}.${missing}, which is not a column that ClickHouse can read.`;
+        dictionaries.set(target, { source, columns });
+        return true;
+      }
       // A refresh copies the definition when it starts, and swaps in a table with
       // only its own rows when it ends.
       if (
@@ -1240,6 +1319,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (replaces && !step.replace)
           return target + " already exists at this point.";
         const reads = queryReads(ast.select);
+        const used = readsDictionary([...reads.tables, ...reads.members]);
+        if (used) return used;
         const [member] = reads.memberTables;
         if (member !== undefined && !external)
           return (
@@ -1451,6 +1532,12 @@ const validate = Effect.fn("Migration.validate")(function* (
       );
       if (nested)
         return "Name a table instead of the materialized view " + nested + ".";
+      const used = readsDictionary([
+        ...reads.tables,
+        ...reads.members,
+        destination,
+      ]);
+      if (used) return used;
       const plain = [...reads.tables, ...reads.members, destination].find((t) =>
         ordinaryViews.has(t),
       );
