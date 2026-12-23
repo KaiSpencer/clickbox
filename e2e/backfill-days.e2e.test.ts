@@ -654,9 +654,22 @@ serverTests("Days of a backfill", (it) => {
   );
 
   // The comparison would give a wrong reason in another time zone.
-  it.effect("compares the time zone before the comparison at the end", () =>
+  it.effect("compares the time zone before each comparison of the rows", () =>
     Effect.gen(function* () {
-      const { job, url } = yield* filled;
+      const { job, url, zone, journaled } = yield* filled;
+      // The job stops after it recorded the time zone and before a batch.
+      const denied = yield* proxy(url, {
+        rules: [{ match: /_backfills[^]*v2\/insert\//, fault: "close" }],
+      });
+      expect((yield* Effect.exit(job("run", denied.url)))._tag).toBe("Failure");
+      expect(yield* journaled).toEqual([
+        { path: "job/v2/zone/UTC", phase: "accepted" },
+      ]);
+      yield* zone("Asia/Tokyo");
+      const early = yield* proxy(url);
+      yield* job("run", early.url, /"job: The time zone of sales\.ts was UTC/);
+      expect(early.sent(comparing)).toEqual([]);
+      yield* zone("UTC");
       const server = yield* changesAt(url, verifying, 3);
       yield* job("run", server.url, changed);
       expect(server.sent(comparing)).toHaveLength(1);

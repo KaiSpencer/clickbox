@@ -312,11 +312,10 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
         `${nothingCopied() ? "" : alreadyCopied(spec.destination) + " "}The time zone of ${source}.${range.column} was ${zone} when this job started and is now ${now}, so days would begin at another time. If the server's time zone changed, set it back and ${action === "reverify" ? "reverify" : "resume"}. Otherwise empty ${spec.destination} and create a new job under another name.`,
       );
   });
-  // A check in another time zone would fail without naming the reason.
-  yield* sameZone;
   if (unwritten) {
-    yield* checkVisible(job, false);
+    // The comparison would give a wrong reason in another time zone.
     yield* sameZone;
+    yield* checkVisible(job, false);
     // If this fails, no batch has started. The next run reads the journal.
     if (zone !== undefined && recorded === undefined)
       yield* save(zonePath(zone), "accepted");

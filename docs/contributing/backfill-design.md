@@ -45,7 +45,7 @@ ClickHouse stores values that it computed when a row was written or a part was m
 | Setting | Why |
 | --- | --- |
 | `optimize_use_projections` | A projection can answer a query with days that it stored. |
-| `optimize_use_implicit_projections` | The same for the values of the partition key. |
+| `optimize_use_implicit_projections` | The same for the values of the partition key. The first setting turns these off too, so this one is a precaution. |
 | `optimize_aggregation_in_order` | Grouping in the order of `(toDate(ts), id)` puts rows on a wrong day if the order comes from old days. |
 | `allow_aggregate_partitions_independently` | It assumes that one day lies in one partition. No wrong result is known. |
 
