@@ -43,30 +43,6 @@ export const parseStatement = Effect.fn("SQL.parse")(function* (sql: string) {
 export const parseSql = (sql: string) =>
   parseStatement(sql).pipe(Effect.map((result) => result.tree));
 
-/**
- * The same SQL with every keyword in capitals. Names and values stay. `rows` is
- * where the rows after VALUES start, in bytes. Only literals can follow there.
- */
-export const upperKeywords = Effect.fn("SQL.upperKeywords")(function* (
-  sql: string,
-) {
-  yield* Effect.tryPromise(() => Parser.init());
-  const { ast_error, highlights = [] } = yield* Effect.try(() =>
-    Parser.parse(sql),
-  );
-  const bytes = Buffer.from(sql);
-  for (const { type, begin, end } of highlights)
-    if (type === "keyword")
-      for (let i = begin; i < end; i++)
-        if (bytes[i]! >= 97 && bytes[i]! <= 122) bytes[i]! -= 32;
-  const last = highlights.at(-1);
-  const rows =
-    ast_error?.startsWith("INSERT with inline data") && last?.type === "keyword"
-      ? last.end
-      : Infinity;
-  return { sql: bytes.toString(), rows };
-});
-
 const insertInto = Schema.is(
   Schema.Struct({
     database: Schema.optional(Schema.Struct({ name: Schema.NonEmptyString })),

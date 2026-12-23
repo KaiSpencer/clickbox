@@ -19,7 +19,7 @@ The command after `--` runs with `CLICKBOX_URL` set to the local database. Click
 
 ## Change the schema
 
-If your project has a `schema/` directory, `clickbox dev` uses that and ignores your migrations. [`migrate check`](migrations.md#generate-a-migration) tells you when the two disagree. Without it, `clickbox dev` [runs your migrations](#use-only-migrations). The choice is made at the start, so restart after you add or remove `schema/`.
+If your project has a `schema/` directory, `clickbox dev` uses that and ignores your migrations. [`migrate check`](migrations.md#generate-a-migration) tells you when the two disagree. Without it, `clickbox dev` [runs your migrations](#use-only-migrations). The choice is made at the start, so restart after you add or remove `schema/`. That can need a [reset](#reset-the-database).
 
 Save a file in `schema/` or `external/`, and Clickbox compares it with what the local database has.
 
@@ -43,9 +43,11 @@ Without a `schema/` directory, a new local database gets `external/`, then all y
 
 | Your change | What happens |
 | --- | --- |
-| New statements at the end that only add something, such as a column, a table, a view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. If one already ran before the project used `schema/` for a while, a new one offers a [reset](#reset-the-database) if it could add the same rows again. A `DROP … IF EXISTS` of a table, view or column that your migrations never created does not run, because it could be your own. |
+| New statements at the end that only add something, such as a column, a table, a view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. A `DROP … IF EXISTS` of a table, view or column that your migrations never created does not run, because it could be your own. |
 | A new statement that drops, renames or rewrites something, except `DROP INDEX`, or that changes a table setting | Nothing changes, and Clickbox offers a [reset](#reset-the-database). This holds even if the tables would look the same afterwards. |
-| Earlier statements are edited, removed or squashed | Clickbox compares the resulting tables, and applies the difference if it neither deletes nor rewrites rows nor changes a table setting. If an `INSERT` or a statement from the row above is added, changed or gone, it offers a reset. The same goes for any change to the tables and views before such a statement, because that can change what it does. An existing view that adds rows as soon as it is created (`REFRESH … APPEND` without `EMPTY`) follows the same rules, but a new one runs at once. |
+| Earlier statements are edited, removed or squashed | The change is applied in place if everything from the first edited statement on only creates tables or ordinary materialized views, or adds or changes columns without rewriting rows. If there is an `INSERT`, a view with `REFRESH` or a statement from the row above from there on, before or after your edit, Clickbox offers a [reset](#reset-the-database) and names it. |
+
+The same rule applies to all statements when a project starts or stops using `schema/`. Comments and spaces do not count as an edit.
 
 `clickbox dev` never deletes or rewrites local rows by itself, except in a reset. Rows from an `INSERT` in a migration follow the engine of the table, also when they arrive through a materialized view. A `ReplacingMergeTree` can therefore replace an existing local row, as it does for rows from your application.
 
@@ -91,7 +93,7 @@ A reset deletes **all** local rows, creates the database again from your definit
 
 - In a terminal, without a command after `--`, type `r` and press Enter when Clickbox offers it.
 - With a command, stop it and run `npx clickbox dev --reset`.
-- `--reset-on-change` resets without asking for every valid schema change that Clickbox cannot apply in place. That deletes all rows even for a small change, such as a removed view. A changed seed file alone never causes a reset.
+- `--reset-on-change` resets without asking for every valid schema change that Clickbox cannot apply in place. That deletes all rows even for a small change, such as a removed view. With migrations, more edits need a reset than you may expect. For example, a formatter that changes the case of keywords in an old migration deletes all local rows if an `INSERT` follows. So does adding a `schema/` directory if your migrations have an `INSERT`. A changed seed file alone never causes a reset.
 
 If a change fails, nobody may know which part of it ran. Clickbox then applies nothing more until you reset, even with `--reset-on-change`.
 

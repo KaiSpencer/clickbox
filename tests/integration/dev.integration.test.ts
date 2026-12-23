@@ -26,7 +26,7 @@ const session = Effect.fn(function* (
   const save = (text: string) =>
     fs.writeFileString(join(root, "schema/events.sql"), text);
   yield* save(table("id UInt64"));
-  const applied = [{ path: "events.sql", sql: table("id UInt64") }];
+  const applied = [{ path: "../schema/events.sql", sql: table("id UInt64") }];
   const { server, writes, replace, reads, loads } = yield* devServer(
     root,
     applied,
@@ -277,7 +277,7 @@ it.live(
   () =>
     Effect.gen(function* () {
       const [one, two] = [table("id UInt64"), table("id UInt64, a String")].map(
-        (sql) => [{ path: "events.sql", sql }],
+        (sql) => [{ path: "../schema/events.sql", sql }],
       );
       for (const { mode, from, to, change, phase } of [
         { mode: "reset", from: two, to: one, change: "DROP DATABASE" },
@@ -334,7 +334,9 @@ it.live(
   "a database that matches old files is not ready",
   () =>
     Effect.gen(function* () {
-      const statements = [{ path: "events.sql", sql: table("id UInt64") }];
+      const statements = [
+        { path: "../schema/events.sql", sql: table("id UInt64") },
+      ];
       const { server, writes } = yield* devServer(
         "/project",
         statements,
@@ -433,7 +435,7 @@ it.live(
   () =>
     Effect.gen(function* () {
       const [one, two] = [table("id UInt64"), table("id UInt64, a String")].map(
-        (sql) => [{ path: "events.sql", sql }],
+        (sql) => [{ path: "../schema/events.sql", sql }],
       );
       const said: string[] = [];
       const { error } = console;
@@ -588,7 +590,9 @@ it.live(
   "a reset writes nothing at all to another server",
   () =>
     Effect.gen(function* () {
-      const statements = [{ path: "events.sql", sql: table("id UInt64") }];
+      const statements = [
+        { path: "../schema/events.sql", sql: table("id UInt64") },
+      ];
       const { server, writes, replace } = yield* devServer(
         "/project",
         statements,
@@ -624,7 +628,7 @@ it.live(
   "a mistake in seed/ is found before a reset deletes anything",
   () =>
     Effect.gen(function* () {
-      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const old = [{ path: "../schema/events.sql", sql: table("id UInt64") }];
       const wanted = { statements: old, notes: [], tables: ["events"] };
       for (const [name, reason, source = "SELECT 1"] of [
         ["event.sql", "There is no table event in the saved definitions."],
@@ -668,7 +672,7 @@ it.live(
   "loads seed/ in the order of its names, and only for a new database",
   () =>
     Effect.gen(function* () {
-      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const old = [{ path: "../schema/events.sql", sql: table("id UInt64") }];
       const wanted = { statements: old, notes: [], tables: ["events"] };
       const { root, seeds } = yield* seeded({
         "02_events.csv": "2\n",
@@ -853,7 +857,7 @@ it.live(
         }),
         () => Effect.sync(() => void (console.error = error)),
       );
-      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const old = [{ path: "../schema/events.sql", sql: table("id UInt64") }];
       const { seeds } = yield* seeded({ "events.sql": "SELECT 1" });
       const { server, reads, history } = yield* devServer(
         "/project",
@@ -885,7 +889,7 @@ it.live(
   "a data file that becomes a pipe or disappears stops the reset, not the exit",
   () =>
     Effect.gen(function* () {
-      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const old = [{ path: "../schema/events.sql", sql: table("id UInt64") }];
       for (const pipe of [true, false]) {
         const { root, seeds } = yield* seeded({ "events.csv": "1\n" });
         const { server, reads, writes, loads } = yield* devServer(
@@ -918,7 +922,7 @@ it.live(
   "no seed goes to another server that takes the port",
   () =>
     Effect.gen(function* () {
-      const old = [{ path: "events.sql", sql: table("id UInt64") }];
+      const old = [{ path: "../schema/events.sql", sql: table("id UInt64") }];
       const { seeds } = yield* seeded({
         "events.sql":
           "SELECT number FROM numbers({offset:UInt64}, {size:UInt64})",

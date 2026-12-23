@@ -107,18 +107,15 @@ it.live("refuses a changed definition with bytes that are not UTF-8", () =>
     // ClickHouse returns both as the same character.
     const byte = (hex: string) =>
       events(`id UInt64, name String DEFAULT '\\x${hex}'`);
-    const rename = "RENAME TABLE events TO renamed;";
-    for (const [before, after, name] of [
-      [[byte("FF")], [byte("FE")], "events"],
+    for (const [before, after] of [
+      [byte("FF"), byte("FE")],
       // The planned statement would have another byte.
-      [[events()], [byte("FF")], "events"],
-      [[byte("FF"), rename], [byte("FE"), rename], "renamed"],
+      [events(), byte("FF")],
     ] as const)
-      expect(yield* plan([...before], [...after])).toEqual({
+      expect(yield* plan([before], [after])).toEqual({
         safe: false,
         reasons: [
-          name +
-            ": Clickbox cannot compare its definition, because it has bytes that are not UTF-8.",
+          "events: Clickbox cannot compare its definition, because it has bytes that are not UTF-8.",
         ],
       });
     // Other tables can still change.

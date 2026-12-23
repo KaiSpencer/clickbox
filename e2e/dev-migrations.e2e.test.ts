@@ -73,7 +73,7 @@ INSERT INTO events VALUES (3, 'later');
     third,
     "ALTER TABLE events DROP COLUMN name;\nALTER TABLE events ADD COLUMN name String;\n",
   );
-  await said("this can delete, move or rewrite local rows");
+  await said("this DROP COLUMN can delete, move or rewrite local rows");
   await said("clickbox migrate plan");
   session.child.kill("SIGTERM");
   await session.code;
@@ -101,7 +101,7 @@ INSERT INTO events VALUES (3, 'later');
   expect(taken.stderr).toContain("mine: this already exists here");
   await rm(join(project.root, dirname(fourth)), { recursive: true });
 
-  // Saved definitions that say the same take over without a reset.
+  // An INSERT decided which rows there are, so schema/ cannot take over.
   await write("schema/events.sql", events + ";\n");
   await write(
     "schema/totals.sql",
@@ -112,12 +112,13 @@ INSERT INTO events VALUES (3, 'later');
     "CREATE MATERIALIZED VIEW copies TO totals AS SELECT id FROM events;\n",
   );
   const saved = await dev(project, ...sql(rows));
-  expect(saved, saved.stderr).toMatchObject({ code: 0, stdout: all });
+  expect(saved).toMatchObject({ code: 1, stdout: "" });
   expect(saved.stderr).toContain("Using the definitions in schema/");
-
-  // Migrations with an INSERT say something else than the database holds.
+  expect(saved.stderr).toContain("but Clickbox now uses schema/");
   await rm(join(project.root, "schema"), { recursive: true });
-  expect(await dev(project, ...sql(rows))).toMatchObject({ code: 1 });
+  const back = await dev(project, ...sql(rows));
+  expect(back, back.stderr).toMatchObject({ code: 0, stdout: all });
+
   const reset = await dev(
     project,
     "--reset",

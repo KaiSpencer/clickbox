@@ -1,14 +1,8 @@
 import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
-import { parseSql, upperKeywords } from "@clickbox/core/parser";
+import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import {
-  eagerView,
-  losesBytes,
-  replacedIn,
-  splice,
-  viewParts,
-} from "./definition.ts";
+import { losesBytes, replacedIn, splice } from "./definition.ts";
 import { declaredColumns, names, storedColumns } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
 import { activeTables, classify } from "./model.ts";
@@ -91,7 +85,7 @@ const notText = (name: string) =>
 /**
  * Tables and views whose statements changed and whose definition has bytes that
  * ClickHouse does not return as they are. A plan could miss a change to them or
- * write other bytes. After a rename, a table has statements under another name.
+ * write other bytes.
  */
 const unreadable = Effect.fn("Schema.unreadable")(function* (
   before: MigrationSteps,
@@ -99,12 +93,11 @@ const unreadable = Effect.fn("Schema.unreadable")(function* (
   tables: Snapshot,
 ) {
   const found = new Set<string>();
-  const renamed = [...before, ...after].some(renames);
   for (const { name, sql } of tables) {
     if (!losesBytes(sql)) continue;
     const written = (steps: MigrationSteps) =>
       Effect.forEach(
-        steps.filter((step) => renamed || step.target === name),
+        steps.filter((step) => step.target === name),
         (step) => signature(step.sql),
       ).pipe(Effect.map((list) => list.join()));
     if ((yield* written(before)) !== (yield* written(after))) found.add(name);
@@ -211,22 +204,12 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       };
     const replaced = yield* replacedIn(to);
     const created = result.changes.filter((change) => change.kind === "view");
-    // A migration makes a new view wait for its schedule. Here it runs at once,
-    // as it does when the whole database is created.
-    const statements = yield* Effect.forEach(
-      result.changes,
-      Effect.fn(function* ({ kind, target, sql }) {
-        if (kind !== "view") return sql;
-        const last = wanted.findLast((step) => step.target === target);
-        if (last?.kind === "view") return last.sql;
-        // A later statement changed it, so only the result has all of it.
-        const view = wanted.findLast(
-          (step) => step.target === target && step.kind === "view",
-        );
-        const waits = view && (yield* viewParts(view.sql))?.empty;
-        return waits ? sql : yield* eagerView(sql);
-      }),
-    );
+    const statements = result.changes.map(({ kind, target, sql }) => {
+      const last = wanted.findLast((step) => step.target === target);
+      // A migration makes a new view wait for its schedule. Here it runs at
+      // once, as it does when the whole database is created.
+      return kind === "view" && last?.kind === "view" ? last.sql : sql;
+    });
     return {
       safe: true as const,
       adds: yield* additions(result.changes, from, to),
@@ -285,40 +268,38 @@ const harmless = new Set<string>([
   "modifyRefresh",
 ]);
 type Reviewed = Effect.Success<ReturnType<typeof validateReplay>>;
-const keepsRows = (step: MigrationSteps[number], reviewed: Reviewed) => {
+/** The kind of the first action that is not known to leave every row. */
+const riskyKind = (step: MigrationSteps[number], reviewed: Reviewed) => {
   const { actions, ...whole } = classify(step, reviewed);
-  if (!actions && reviewed.absent.has(step.path)) return true;
-  return (actions ?? [whole]).every(
-    ({ kind, dataImpact }) => harmless.has(kind) && dataImpact === "none",
-  );
+  if (!actions && reviewed.absent.has(step.path)) return undefined;
+  return (actions ?? [whole]).find(
+    ({ kind, dataImpact }) => !harmless.has(kind) || dataImpact !== "none",
+  )?.kind;
 };
 /** A file with several statements numbers them after a #. */
 const file = (path: string) => path.split("#")[0]!;
 const firstLine = (sql: string) => sql.trim().split("\n")[0]!;
+const why = (where: string, risk: string, sql: string) =>
+  `${where}: this ${risk} ${
+    risk === "DROP VIEW"
+      ? "removes a view"
+      : risk.endsWith("SETTING")
+        ? "can change which rows the table keeps"
+        : "can delete, move or rewrite local rows"
+  }: ${firstLine(sql)}`;
 
-/**
- * Equal for two statements that differ only in comments, space, a `;` or the
- * case of a keyword.
- */
+/** Equal for two statements that differ only in comments, space or a `;`. */
 const signature = (sql: string) =>
-  Effect.gen(function* () {
-    const { sql: upper, rows } = yield* upperKeywords(sql);
-    // The parser marks no keywords in rows. Elsewhere these can be names.
-    const texts = (yield* editorTokens(upper)).map(({ text, begin }) =>
-      begin >= rows && /^(null|true|false)$/i.test(text)
-        ? text.toUpperCase()
-        : text,
-    );
-    if (texts.at(-1) === ";") texts.pop();
-    return JSON.stringify(texts);
-  }).pipe(
+  editorTokens(sql).pipe(
+    Effect.map((tokens) => {
+      const texts = tokens.map(({ text }) => text);
+      if (texts.at(-1) === ";") texts.pop();
+      return JSON.stringify(texts);
+    }),
     Effect.mapError(
       () => new InvalidMigration({ path: firstLine(sql), reason: "Not SQL." }),
     ),
   );
-
-const renames = (step: MigrationSteps[number]) =>
-  /^(renameTable|exchange)/.test(step.kind);
 
 /**
  * A table counts as empty in the migration that creates it. The first statements
@@ -356,178 +337,103 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
     }),
   );
 
-/**
- * The statements whose effect on rows a comparison of schemas does not show.
- * That effect depends on all definitions at that point: a default fills a column
- * that an INSERT leaves out, and a view passes its rows on. To follow the rows
- * would need every rule of ClickHouse, so this takes the whole schema.
- *
- * A view with REFRESH also adds rows when it is created, unless it is EMPTY. If
- * it replaces its table, no row depends on it for longer than until the next
- * refresh. So `first` only says whether it ran, by name and occurrence. A view
- * that the other list creates less often is new and can still run.
- */
-const movesRows = Effect.fn("Schema.movesRows")(function* (
-  steps: MigrationSteps,
-  other: MigrationSteps,
-) {
-  const places = yield* placed(steps, 0);
-  const reviewed = yield* review(steps, places);
-  const replay = yield* openReplay();
-  const found: { path: string; sql: string; key: string; on: string }[] = [];
-  const first = new Map<string, { path: string; sql: string; runs: boolean }>();
-  for (const [i, step] of steps.entries()) {
-    const { path, sql } = step;
-    const creates = (s: MigrationSteps[number]) =>
-      s.kind === "view" && s.target === step.target;
-    const time = steps.slice(0, i).filter(creates).length;
-    const parts =
-      creates(step) && other.filter(creates).length > time
-        ? yield* viewParts(sql)
-        : undefined;
-    const runs = !!parts?.refresh && !parts.empty;
-    if (parts?.replaces) {
-      first.set(step.target + " " + time, { path, sql, runs });
-      continue;
-    }
-    if (step.kind !== "insert" && !runs && keepsRows(places[i]!, reviewed))
-      continue;
-    found.push({
-      path,
-      sql,
-      key: yield* signature(sql),
-      on: JSON.stringify(yield* replay.at(steps.slice(0, i))),
-    });
-  }
-  return { found, first };
-  // Only one replay can be open at a time.
-}, Effect.scoped);
+/** A kind as in SQL: `modifyColumnTTL` is MODIFY COLUMN TTL. */
+const label = (kind: string) =>
+  kind.replace(/([a-z])([A-Z])/g, "$1 $2").toUpperCase();
 
 /**
- * How a disposable database that was built from one list of migration statements
- * gets to another, like `inPlaceChanges`. Statements can move rows without a
- * trace in the schema, so what they do counts too, and not only the result.
+ * The statements after the first `ran`, and which of them can do more to rows
+ * than add new ones.
+ */
+const following = Effect.fn("Schema.following")(function* (
+  steps: MigrationSteps,
+  ran: number,
+) {
+  const places = yield* placed(steps, ran);
+  const reviewed = yield* review(steps, places);
+  const fresh = steps
+    .map((step, i) => ({ ...step, at: places[i]!.path }))
+    .slice(ran);
+  const risky = fresh.flatMap((step) => {
+    if (step.kind === "insert") return [];
+    const kind = riskyKind({ ...step, path: step.at }, reviewed);
+    return kind ? [{ ...step, risk: label(kind) }] : [];
+  });
+  return { reviewed, fresh, risky };
+});
+
+/**
+ * The first statement after the first `ran` that decides which rows there are.
+ * The resulting tables do not show what it did.
+ */
+const decidesRows = Effect.fn("Schema.decidesRows")(function* (
+  steps: MigrationSteps,
+  ran: number,
+) {
+  const { fresh, risky } = yield* following(steps, ran);
+  for (const step of fresh) {
+    const risk =
+      step.kind === "insert"
+        ? "INSERT"
+        : step.kind === "view" && step.refresh
+          ? "view with REFRESH"
+          : risky.find(({ at }) => at === step.at)?.risk;
+    if (risk) return { file: file(step.path), line: firstLine(step.sql), risk };
+  }
+  return undefined;
+});
+
+/**
+ * How a disposable database that was built from one list of statements gets to
+ * another, like `inPlaceChanges`. New statements at the end run as they are. An
+ * edited list is compared by its result, and only if no statement from the first
+ * difference on decides which rows there are.
  */
 export const migrationChanges = Effect.fn("Schema.migrationChanges")(
   function* (
     before: readonly Definition[],
     after: readonly Definition[],
-    /**
-     * Each INSERT that ran here before schema/ took over for a while, and each
-     * rename and view, which decide where its rows are now.
-     */
-    ran: readonly Definition[] = [],
+    /** What the definitions come from now, if that has changed. */
+    switched?: "schema" | "migrations",
   ) {
     const done = yield* Effect.forEach(before, (s) => signature(s.sql));
     const all = yield* Effect.forEach(after, (s) => signature(s.sql));
     const steps = yield* parsed(after);
-    if (!done.every((key, i) => key === all[i])) {
-      const base = yield* parsed(before);
-      const { found: old, first } = yield* movesRows(base, steps);
-      const { found: next, first: then } = yield* movesRows(steps, base);
-      const refreshed = [...then].filter(
-        ([key, { runs }]) => runs !== (first.get(key)?.runs ?? runs),
-      );
-      if (refreshed.length)
+    // The two sources have no statements in common, even if some are equal.
+    const edited = switched ? 0 : done.findIndex((key, i) => key !== all[i]);
+    if (edited >= 0) {
+      const cause =
+        (yield* decidesRows(yield* parsed(before), edited)) ??
+        (yield* decidesRows(steps, edited));
+      if (cause) {
+        const { file, line, risk } = cause;
         return {
           safe: false as const,
-          reasons: refreshed.map(
-            ([, { path, sql, runs }]) =>
-              `${file(path)}: this view ${runs ? "waited for its schedule here, but now it runs" : "ran here"} as soon as it is created${runs ? "" : ", but now it waits for its schedule"}: ${firstLine(sql)}`,
-          ),
+          reasons: [
+            switched
+              ? `The database was created from ${switched === "schema" ? "your migrations, but Clickbox now uses schema/" : "schema/, but Clickbox now uses your migrations"}. The local rows could be wrong because of this ${risk} in ${file.replace("../", "")}: ${line}`
+              : `${file}: this ${risk} is at or after the first statement that changed, so the local rows could be wrong: ${line}`,
+          ],
         };
-      const keys = (list: typeof old) => list.map((step) => step.key);
-      const effects = (list: typeof old) =>
-        JSON.stringify(list.map(({ key, on }) => [key, on]));
-      if (effects(old) === effects(next)) {
-        // The bytes can also be gone from the result, but still be in rows.
-        const unclear = next.filter(({ on }) => losesBytes(on));
-        if (unclear.length)
-          return {
-            safe: false as const,
-            reasons: unclear.map(
-              ({ path, sql }) =>
-                `${file(path)}: Clickbox cannot compare the tables before this, because a definition has bytes that are not UTF-8: ${firstLine(sql)}`,
-            ),
-          };
-        const plan = yield* inPlaceChanges(before, after);
-        if (!plan.safe) return plan;
-        // The same kinds need a reset here as in a new migration.
-        const risky: string[] = [];
-        for (const sql of plan.statements) {
-          const [step] = yield* parsed([{ path: "", sql }]);
-          if (
-            !(step!.kind === "alter" ? step!.actions : [step!]).every(
-              ({ kind }) => harmless.has(kind),
-            )
-          )
-            risky.push(
-              "This can change what happens to local rows: " + firstLine(sql),
-            );
-        }
-        return risky.length ? { safe: false as const, reasons: risky } : plan;
       }
-      const only = (list: typeof old, other: typeof old, what: string) => {
-        const left = keys(other);
-        return list
-          .filter((step) => {
-            // The same statement can be there twice.
-            const at = left.indexOf(step.key);
-            if (at >= 0) left.splice(at, 1);
-            return at < 0;
-          })
-          .map((step) => `${file(step.path)}: ${what}: ${firstLine(step.sql)}`);
-      };
-      const causes = [
-        ...only(old, next, "this ran here and has changed or is gone"),
-        ...only(next, old, "this did not run here in its place"),
-      ];
-      return {
-        safe: false as const,
-        reasons: causes.length
-          ? causes
-          : [
-              "Statements that add, move or remove rows are in another order, or the tables and views before one of them have changed.",
-            ],
-      };
+      const plan = yield* inPlaceChanges(before, after);
+      if (!plan.safe || switched === "schema") return plan;
+      // The same kinds need a reset here as in a new migration.
+      const planned = yield* parsed(
+        plan.statements.map((sql) => ({ path: firstLine(sql), sql })),
+      );
+      const reasons = planned.flatMap((step) =>
+        (step.kind === "alter" ? step.actions : [step])
+          .filter(({ kind }) => !harmless.has(kind))
+          .map(({ kind }) => why(step.target, label(kind), step.sql)),
+      );
+      return reasons.length ? { safe: false as const, reasons } : plan;
     }
-    const places = yield* placed(steps, done.length);
-    const reviewed = yield* review(steps, places);
-    const fresh = steps
-      .map((step, i) => ({ ...step, at: places[i]!.path }))
-      .slice(done.length);
-    const risky = fresh.filter(
-      (step) =>
-        step.kind !== "insert" &&
-        !keepsRows({ ...step, path: step.at }, reviewed),
-    );
+    const { reviewed, fresh, risky } = yield* following(steps, done.length);
     if (risky.length)
       return {
         safe: false as const,
-        reasons: risky.map(
-          ({ path, sql }) =>
-            `${file(path)}: this can delete, move or rewrite local rows, or removes a view: ${firstLine(sql)}`,
-        ),
-      };
-    // The same rows may be in this table already. With a rename or a view, they
-    // can be in any table.
-    const earlier = yield* parsed(ran);
-    const anywhere =
-      earlier.some((step) => step.kind !== "insert") ||
-      steps.some((step) => step.kind === "view" || renames(step));
-    const again = fresh.filter(
-      (step) =>
-        step.kind === "insert" &&
-        earlier.length > 0 &&
-        (anywhere || earlier.some((other) => other.target === step.target)),
-    );
-    if (again.length)
-      return {
-        safe: false as const,
-        reasons: again.map(
-          ({ path, sql }) =>
-            `${file(path)}: an INSERT ran here before schema/ was used, so this can add the same rows again: ${firstLine(sql)}`,
-        ),
+        reasons: risky.map(({ path, risk, sql }) => why(file(path), risk, sql)),
       };
     const replay = yield* openReplay();
     const from = yield* replay.at(steps.slice(0, done.length));

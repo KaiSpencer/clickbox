@@ -210,407 +210,183 @@ it.live(
 );
 
 it.live(
-  "edited migrations count by their result and by what they do to rows",
+  "an edit applies in place only if nothing from there on decides the rows",
   () =>
     Effect.gen(function* () {
       const both = events.replace("a String", "a String, b String");
       const other = events.replace("events", "other");
-      const swap = [
-        "RENAME TABLE events TO tmp",
-        "RENAME TABLE other TO events",
-        "RENAME TABLE tmp TO other",
-      ];
+      const wide = totals.replace("id UInt64", "id UInt64, n UInt8");
       const rename = "ALTER TABLE events RENAME COLUMN a TO c";
-      const away = "ALTER TABLE v MODIFY QUERY SELECT id FROM other";
-      const more = totals.replace("totals", "more");
-      const append = (empty: string) =>
-        `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`;
-      const cases = events.replace("a String", "true UInt8, TRUE UInt8");
-      const deduplicated = " SETTINGS non_replicated_deduplication_window = 10";
-      const maybe = totals.replace("TABLE", "TABLE IF NOT EXISTS");
-      const refreshing = (name: string, table: string, empty = "") =>
-        `CREATE MATERIALIZED VIEW ${name} REFRESH EVERY 1 HOUR TO ${table} ${empty}AS SELECT id FROM events`;
-      const later =
-        "ALTER TABLE r MODIFY QUERY SELECT id + 1 AS id FROM events";
-      const direct = "INSERT INTO v (id) VALUES (7)";
-      const standard = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
-      // One of two equal statements is gone.
-      expect(
-        yield* changes([events, insert, insert], [events, insert]),
-      ).toMatchObject({
-        reasons: [expect.stringContaining("has changed or is gone")],
-      });
+      const query =
+        "ALTER TABLE v MODIFY QUERY SELECT id + 1 AS id FROM events";
+      const refresh = (how: string) =>
+        `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR ${how}AS SELECT id FROM events`;
+      const append = refresh("APPEND TO totals ");
       for (const [name, before, after, statements] of [
-        ["squashed", [events, add], [both], 0],
-        ["squashed beside an insert", [events, add, insert], [both, insert], 0],
-        ["column added", [events, totals], [both, totals], 1],
+        ["squashed", [events, add], [both], []],
+        ["column added", [events, totals], [both, totals], [/ADD COLUMN b/]],
         [
-          "view after the inserts",
-          [events, other, insert],
-          [events, other, insert, totals, view],
-          2,
+          "comments, spaces and a semicolon",
+          [events, insert],
+          ["-- events\n" + events.replace(" (", "\n  ("), insert + " ;"],
+          [],
         ],
         [
-          "keywords in small letters",
-          [events, totals, view, append("EMPTY "), insert],
+          "after an insert, a rename and a view with REFRESH",
+          [events, insert, rename, totals, append, other],
           [
             events,
+            insert,
+            rename,
             totals,
-            view.replace(
-              "CREATE MATERIALIZED VIEW",
-              "create materialized view",
-            ),
-            append("empty ").replace("REFRESH EVERY", "refresh every"),
-            insert.replace("INSERT INTO", "insert into"),
+            append,
+            other.replace("a String", "a String, b String"),
           ],
-          0,
+          [/ALTER TABLE other ADD COLUMN b/],
         ],
         [
-          "literals in capitals",
-          [events, "INSERT INTO events VALUES (1, null), (true, 'a')"],
-          [events, "INSERT INTO events VALUES (1, NULL), (TRUE, 'a')"],
-          0,
-        ],
-        [
-          "query squashed into a view that waits",
-          [events, totals, append("EMPTY "), later],
-          [
-            events,
-            totals,
-            append("EMPTY ").replace("SELECT id", "SELECT id + 1 AS id"),
-          ],
-          0,
-        ],
-        [
-          "query of a waiting view whose table may be older",
-          [events, maybe, refreshing("r", "totals", "EMPTY ")],
-          [
-            events,
-            maybe,
-            refreshing("r", "totals", "EMPTY ").replace(
-              "SELECT id",
-              "SELECT id + 1 AS id",
-            ),
-          ],
-          1,
-        ],
-        [
-          "new view with the name of one that is gone",
-          [events, totals, view.replace("VIEW v", "VIEW r"), "DROP VIEW r"],
-          [
-            totals,
-            events,
-            view.replace("VIEW v", "VIEW r"),
-            "DROP VIEW r",
-            append(""),
-          ],
-          1,
-        ],
-        [
-          "other order of views that replace their tables",
-          [
-            events,
-            totals,
-            more,
-            refreshing("r", "totals"),
-            refreshing("s", "more"),
-          ],
-          [
-            events,
-            totals,
-            more,
-            refreshing("s", "more"),
-            refreshing("r", "totals"),
-          ],
-          0,
-        ],
-        [
-          "query of a view that replaces its table",
-          [events, totals, append("").replace("APPEND ", "")],
-          [
-            events,
-            totals,
-            append("")
-              .replace("APPEND ", "")
-              .replace("SELECT id", "SELECT id + 1 AS id"),
-          ],
-          1,
-        ],
-        [
-          "statement after a rename",
-          [events, rename, totals],
-          [events, rename, totals.replace("id UInt64", "id UInt64, n UInt8")],
-          1,
+          "new view with a later query",
+          [events, totals],
+          [both, totals, view, query],
+          [/ADD COLUMN b/, /MATERIALIZED VIEW v .*id \+ 1/],
         ],
       ] as const) {
         const result = yield* changes([...before], [...after]);
-        expect(result, name).toMatchObject({ safe: true });
-        if (result.safe)
-          expect(result.statements, name).toHaveLength(statements);
+        expect(result, name).toMatchObject({
+          safe: true,
+          statements: statements.map((text) => expect.stringMatching(text)),
+        });
       }
-      for (const [name, before, after] of [
-        ["insert edited", [events, insert], [events, insert + ", (2, 'y')"]],
-        ["insert removed", [events, insert], [events]],
-        ["insert added", [events, totals], [events, insert, totals]],
+      const first = "is at or after the first statement that changed";
+      const small = events.replace("a String", "a UInt16");
+      const setting = " SETTINGS non_replicated_deduplication_window = 10";
+      for (const [name, before, after, file, risk] of [
+        ["edited", [events, insert], [events, insert + ", (2, 'y')"], 1],
+        ["removed", [events, insert], [events], 1],
+        ["added", [events, totals], [events, insert, totals], 1],
+        ["after another edit", [events, insert], [both, insert], 1],
         [
-          "inserts reordered",
-          [events, insert, insert.replace("1", "2")],
-          [events, insert.replace("1", "2"), insert],
+          "keywords in small letters",
+          [events, insert],
+          [events.replace("CREATE TABLE", "create table"), insert],
+          1,
         ],
         [
-          "view before an insert",
-          [events, totals, insert, view],
-          [events, totals, view, insert],
+          "view with REFRESH that now waits",
+          [events, totals, append],
+          [events, totals, append.replace(" AS", " EMPTY AS")],
+          2,
+          "view with REFRESH",
         ],
         [
-          "insert before the view reads another table",
-          [events, totals, other, view, away, insert],
-          [events, totals, other, view, insert, away],
-        ],
-        [
-          "view before an insert into another table",
-          [events, other, insert.replace("events", "other")],
-          [events, other, totals, view, insert.replace("events", "other")],
-        ],
-        [
-          "an insert into a view that writes to another table",
-          [events, totals, more, view, direct, "DROP VIEW v"],
+          "view that replaces its table",
+          [events, totals],
           [
             events,
-            totals,
-            more,
-            view.replace("TO totals", "TO more"),
-            direct,
-            "DROP VIEW v",
+            wide,
+            refresh("TO totals EMPTY ").replace(" id", " id, 1 AS n"),
           ],
+          2,
+          "view with REFRESH",
         ],
+        ["rename", [events, rename], [events], 1, "RENAME COLUMN"],
         [
-          "default changed before an insert",
-          [events, "INSERT INTO events (id) VALUES (1)", standard],
-          [events, standard, "INSERT INTO events (id) VALUES (1)"],
-        ],
-        [
-          "column added before an insert",
-          [events, "INSERT INTO events (id) VALUES (1)"],
-          [both, "INSERT INTO events (id) VALUES (1)"],
-        ],
-        [
-          "view behind a view before an insert",
-          [events, totals, other, view, insert],
+          "swapped tables",
+          [events, other, totals],
           [
             events,
-            totals,
             other,
-            view,
-            "CREATE MATERIALIZED VIEW w TO other AS SELECT id, 'x' AS a FROM totals",
-            insert,
+            "RENAME TABLE events TO tmp",
+            "RENAME TABLE other TO events",
+            "RENAME TABLE tmp TO other",
+            totals,
           ],
+          2,
+          "RENAME TABLE",
         ],
         [
           "drop and create",
           [events, totals],
-          [
-            "CREATE TABLE events (id UInt64) ENGINE = MergeTree ORDER BY id",
-            "DROP TABLE events",
-            events,
-            totals,
-          ],
+          [events, "DROP TABLE events", events, totals],
+          1,
+          "DROP TABLE",
         ],
         [
           "column dropped and added",
           [events, totals],
           [
             events,
-            "ALTER TABLE events DROP COLUMN a",
-            "ALTER TABLE events ADD COLUMN a String",
+            "ALTER TABLE events ADD COLUMN c String, DROP COLUMN a",
+            "ALTER TABLE events DROP COLUMN c, ADD COLUMN a String",
             totals,
           ],
-        ],
-        ["swapped", [events, other, totals], [events, other, ...swap, totals]],
-        ["swap removed", [events, other, ...swap], [events, other]],
-        [
-          "exchange",
-          [events, other, totals],
-          [events, other, "EXCHANGE TABLES events AND other", totals],
+          1,
+          "DROP COLUMN",
         ],
         [
-          "view that now runs at once",
-          [events, totals, insert, append("EMPTY ")],
-          [events, totals, insert, append("")],
+          "type of a table from before",
+          [small, totals],
+          [small, "ALTER TABLE events MODIFY COLUMN a UInt32", totals],
+          1,
+          "MODIFY COLUMN",
         ],
         [
-          "query squashed into a view that ran at once",
-          [events, totals, append(""), later],
+          "setting",
+          [events, totals],
           [
             events,
+            "ALTER TABLE events MODIFY SETTING max_parts_in_total = 9",
             totals,
-            append("").replace("SELECT id", "SELECT id + 1 AS id"),
           ],
+          1,
+          "MODIFY SETTING",
         ],
-        [
-          "column before a view that ran at once",
-          [events, totals, append("")],
-          [both, totals, append("")],
-        ],
-        [
-          "view that replaces its table and now waits",
-          [events, totals, append("").replace("APPEND ", "")],
-          [events, totals, append("EMPTY ").replace("APPEND ", "")],
-        ],
-        [
-          "first of two views that replace a table now waits",
-          [
-            events,
-            totals,
-            refreshing("r", "totals"),
-            "DROP VIEW r",
-            refreshing("r", "totals"),
-          ],
-          [
-            events,
-            totals,
-            refreshing("r", "totals", "EMPTY "),
-            "DROP VIEW r",
-            refreshing("r", "totals"),
-          ],
-        ],
-        [
-          "view that ran at once and was created again",
-          [events, totals, append(""), "DROP VIEW r", append("EMPTY ")],
-          [events, totals, append("EMPTY "), "DROP VIEW r", append("EMPTY ")],
-        ],
-        [
-          "insert into a column whose name differs in case",
-          [cases, "INSERT INTO events (id, true) VALUES (1, 2)"],
-          [cases, "INSERT INTO events (id, TRUE) VALUES (1, 2)"],
-        ],
-        ["setting added to a table", [events], [events + deduplicated]],
-        ["setting removed from a table", [events + deduplicated], [events]],
-        [
-          "view that now waits",
-          [events, totals, append("")],
-          [events, totals, append("EMPTY ")],
-        ],
-        [
-          "schedule before an insert",
-          [events, totals, append("EMPTY "), insert],
-          [
-            events,
-            totals,
-            append("EMPTY ").replace("1 HOUR", "2 HOUR"),
-            insert,
-          ],
-        ],
-        ["type", [events], [events.replace("a String", "a UInt8")]],
-        ["table removed", [events, totals], [events]],
       ] as const) {
-        const result = yield* changes([...before], [...after]);
-        expect(result.safe, name).toBe(false);
-        expect("reasons" in result && result.reasons, name).not.toEqual([]);
-      }
-      // A squash puts the same statement in the file that creates the table.
-      const table = (columns: string, engine: string) =>
-        `CREATE TABLE m (${columns}) ENGINE = ${engine}`;
-      const ten = "ALTER TABLE m MODIFY SETTING max_rows_to_keep = 10";
-      const replacing =
-        "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO m EMPTY AS SELECT id, 'x' AS n FROM events";
-      for (const [last, engine] of [
-        [ten, "Memory"],
-        [replacing, "MergeTree ORDER BY id"],
-      ] as const)
-        expect(
-          yield* migrationChanges(
-            steps(
-              events,
-              table("id UInt64", engine),
-              "ALTER TABLE m ADD COLUMN n String",
-              last,
+        expect(yield* changes([...before], [...after]), name).toMatchObject({
+          safe: false,
+          reasons: [
+            expect.stringContaining(
+              `2026_m${file}/migration.sql: this ${risk ?? "INSERT"} ${first}`,
             ),
-            [
-              ...steps(events),
-              {
-                path: "2026_n/migration.sql#1",
-                sql: table("id UInt64, n String", engine),
-              },
-              { path: "2026_n/migration.sql#2", sql: last },
-            ],
-          ),
-          last,
-        ).toMatchObject({ safe: true, statements: [] });
-      // A limit for a moment deletes rows that the same migration inserted.
-      const limit = (rows: number) =>
-        `ALTER TABLE m MODIFY SETTING max_rows_to_keep = ${rows}`;
-      const migration = (...statements: string[]) =>
-        [
-          "CREATE TABLE m (id UInt64) ENGINE = Memory SETTINGS max_rows_to_keep = 0",
-          "INSERT INTO m VALUES (1)",
-          "INSERT INTO m VALUES (2)",
-          ...statements,
-        ].map((sql, i) => ({ path: "2026_m/migration.sql#" + i, sql }));
+          ],
+        });
+      }
+      // The tables differ, and the difference is of a kind that is not safe.
+      for (const [before, after, reason] of [
+        [events, events + setting, /^events: this MODIFY SETTING can change/],
+        [events + setting, events, /^events: this RESET SETTING can change/],
+        [events, events.replace("a String", "a UInt8"), /^events/],
+        [events, totals, /^events: .* lost/],
+      ] as const)
+        expect(yield* changes([before], [after]), after).toMatchObject({
+          safe: false,
+          reasons: [expect.stringMatching(reason)],
+        });
       expect(
-        yield* migrationChanges(migration(limit(0)), [
-          ...migration(limit(1), limit(0)),
-        ]),
-      ).toMatchObject({
-        safe: false,
-        reasons: [
-          expect.stringMatching(/^2026_m\/migration.sql: .*to_keep = 1$/),
-        ],
-      });
+        yield* changes(
+          [events],
+          [events, other, "EXCHANGE TABLES events AND other"],
+        ),
+      ).toMatchObject({ safe: false });
     }).pipe(Effect.provide(NodeServices.layer)),
-  30_000,
+  20_000,
 );
 
-it.live("a byte that is not UTF-8 can be in rows but not in the result", () =>
+it.live("only a new statement can have bytes that are not UTF-8", () =>
   Effect.gen(function* () {
     const byte = (hex: string) =>
       events.replace("a String", `a String DEFAULT '\\x${hex}'`);
-    const row = "INSERT INTO events (id) VALUES (1)";
-    const text = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
-    expect(
-      yield* changes([byte("FF"), row, text], [byte("FE"), row, text]),
-    ).toMatchObject({
+    expect(yield* changes([byte("FF")], [byte("FE")])).toMatchObject({
       safe: false,
-      reasons: [expect.stringContaining("bytes that are not UTF-8: " + row)],
+      reasons: [expect.stringContaining("bytes that are not UTF-8")],
     });
-    // A new statement runs as written, so nothing is compared.
-    const add = "ALTER TABLE events ADD COLUMN b String DEFAULT '\\xFF'";
-    expect(yield* changes([events], [events, add])).toMatchObject({
+    // It runs as written, so nothing is compared.
+    const column = "ALTER TABLE events ADD COLUMN b String DEFAULT '\\xFF'";
+    expect(yield* changes([events], [events, column])).toMatchObject({
       safe: true,
-      statements: [add],
+      statements: [column],
     });
   }).pipe(Effect.provide(NodeServices.layer)),
-);
-
-it.live(
-  "a new view that a later migration changed still runs at once",
-  () =>
-    Effect.gen(function* () {
-      const both = events.replace("a String", "a String, b String");
-      const query =
-        "ALTER TABLE r MODIFY QUERY SELECT id + 1 AS id FROM events";
-      for (const [empty, waits] of [
-        ["", false],
-        ["EMPTY ", true],
-      ] as const) {
-        const result = yield* changes(
-          [events, totals],
-          [
-            both,
-            totals,
-            `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`,
-            query,
-          ],
-        );
-        expect(result).toMatchObject({ safe: true });
-        const created =
-          "statements" in result &&
-          result.statements.find((s) => s.includes("MATERIALIZED VIEW"));
-        expect(created).toContain("id + 1");
-        expect(String(created).includes("EMPTY")).toBe(waits);
-      }
-    }).pipe(Effect.provide(NodeServices.layer)),
-  20_000,
 );
 
 const project = Effect.fn(function* (files: Record<string, string>) {
@@ -735,158 +511,122 @@ it.live(
 );
 
 it.live(
-  "a start compares the other source with what the database holds",
+  "schema/ and migrations take over from each other only without such rows",
   () =>
     Effect.gen(function* () {
-      const start = Effect.fn(function* (
-        before: string[],
-        after: string[],
-        source: "schema" | "migrations",
-      ) {
-        const { server, writes } = yield* devServer(
-          "/project",
-          steps(...before),
-          (_, answer) => answer(),
-        );
-        const outcome = yield* apply(
-          server,
-          { statements: steps(...after), notes: [], tables: [], source },
-          "keep",
-          () => true,
-        ).pipe(connected(server));
-        return { is: outcome.is, writes };
-      });
+      const at = (source: "schema" | "migrations", list: readonly string[]) =>
+        source === "migrations"
+          ? steps(...list)
+          : list.map((sql, i) => ({ path: `../schema/${i}.sql`, sql }));
       const both = events.replace("a String", "a String, b String");
-      const same = { is: "altered", writes: ["INSERT INTO"] };
-      // The rows of an INSERT stay when schema/ takes over.
-      expect(yield* start([events, add, insert], [both], "schema")).toEqual(
-        same,
-      );
-      expect(yield* start([both], [events, add], "migrations")).toEqual(same);
-      const risky = { is: "risky", writes: [] };
-      expect(yield* start([both], [events, add, insert], "migrations")).toEqual(
-        { is: "risky", writes: [] },
-      );
-      expect(yield* start([events, add], [events], "schema")).toEqual(risky);
-      expect(yield* start([events], [events, insert], "migrations")).toEqual({
-        is: "altered",
-        writes: ["INSERT INTO", "INSERT INTO", "INSERT INTO"],
-      });
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  20_000,
-);
-
-it.live(
-  "an INSERT never runs twice after a time with schema/",
-  () =>
-    Effect.gen(function* () {
-      const { server, loads, history } = yield* devServer(
-        "/project",
-        steps(events, insert),
-        (_, answer) => answer(),
-      );
-      const start = (source: "schema" | "migrations", ...after: string[]) =>
-        apply(
-          server,
-          { statements: steps(...after), notes: [], tables: [], source },
-          "keep",
-          () => true,
-        ).pipe(connected(server));
-      expect(yield* start("schema", events)).toMatchObject({ is: "altered" });
-      expect(yield* start("migrations", events, insert)).toMatchObject({
-        is: "risky",
-        reasons: [expect.stringContaining("add the same rows again")],
-      });
-      // Nor after other changes in between.
-      expect(yield* start("schema", events, totals)).toMatchObject({
-        is: "altered",
-      });
-      expect(yield* start("migrations", events, totals, add)).toMatchObject({
-        is: "altered",
-      });
-      expect(
-        yield* start("migrations", events, totals, add, insert),
-      ).toMatchObject({ is: "risky" });
-      expect(loads).toEqual([]);
-      // Another table never got those rows.
-      const more = insert.replace("events", "other");
-      const other = events.replace("events", "other");
-      expect(
-        yield* start("migrations", events, totals, add, other, more),
-      ).toMatchObject({ is: "altered" });
-      expect(loads.splice(0)).toHaveLength(1);
-      // A reset deletes those rows, so it also forgets them.
-      yield* apply(
-        server,
-        {
-          statements: steps(events),
-          notes: [],
-          tables: [],
-          source: "migrations",
-        },
-        "reset",
-        () => true,
-      ).pipe(connected(server));
-      expect(history.at(-1)!.statements).not.toContain("INSERT");
-      expect(yield* start("migrations", events, insert)).toMatchObject({
-        is: "altered",
-      });
-      expect(loads).toHaveLength(1);
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  20_000,
-);
-
-it.live(
-  "rows of an earlier INSERT are also found after a rename or behind a view",
-  () =>
-    Effect.gen(function* () {
-      const other = events.replace("events", "other");
-      const direct = "INSERT INTO totals VALUES (1)";
-      for (const [before, schema, after] of [
+      const setting = " SETTINGS non_replicated_deduplication_window = 10";
+      const refresh =
+        "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals AS SELECT id FROM events";
+      const from = {
+        schema: "created from your migrations, but Clickbox now uses schema/",
+        migrations:
+          "created from schema/, but Clickbox now uses your migrations",
+      };
+      for (const [source, before, after, risk] of [
+        ["schema", [events, add], [both]],
+        ["migrations", [both], [events, add]],
+        ["schema", [events], [events + setting]],
+        ["schema", [events, insert], [events], "INSERT in 2026_m1/"],
+        // The INSERT may have run here before.
+        ["migrations", [events], [events, insert], "INSERT in 2026_m1/"],
         [
-          [events, insert, "RENAME TABLE events TO other"],
-          [other],
-          [other, insert.replace("events", "other")],
+          "schema",
+          [events, "RENAME TABLE events TO other"],
+          [events.replace("events", "other")],
+          "RENAME TABLE in 2026_m1/",
         ],
         [
-          [events, totals, view, insert],
-          [events, totals, view],
-          [events, totals, view, direct],
+          "schema",
+          [events, totals, refresh],
+          [events, totals, refresh],
+          "view with REFRESH in 2026_m2/",
         ],
-        // A new view could bring the same rows back.
         [
-          [events, totals, "INSERT INTO totals VALUES (1)"],
+          "migrations",
+          [events, totals, refresh],
           [events, totals],
-          [events, totals, view, insert],
+          "view with REFRESH in schema/2.sql",
         ],
       ] as const) {
-        const { server, loads } = yield* devServer(
+        const other = source === "schema" ? "migrations" : "schema";
+        const { server, writes, loads, history } = yield* devServer(
           "/project",
-          steps(...before),
+          at(other, before),
           (_, answer) => answer(),
         );
         const start = (
-          source: "schema" | "migrations",
-          statements: readonly string[],
+          list: readonly string[],
+          mode: "keep" | "resetRisky" = "keep",
         ) =>
           apply(
             server,
-            {
-              statements: steps(...statements),
-              notes: [],
-              tables: [],
-              source,
-            },
-            "keep",
+            { statements: at(source, list), notes: [], tables: [], source },
+            mode,
             () => true,
           ).pipe(connected(server));
-        expect(yield* start("schema", schema)).toMatchObject({ is: "altered" });
-        expect(yield* start("migrations", after)).toMatchObject({
-          is: "risky",
-          reasons: [expect.stringContaining("add the same rows again")],
-        });
-        expect(loads).toEqual([]);
+        const outcome = yield* start(after);
+        if (risk) {
+          expect(outcome).toMatchObject({
+            is: "risky",
+            reasons: [
+              expect.stringMatching(
+                new RegExp(`${from[source]}.*because of this ${risk}`),
+              ),
+            ],
+          });
+          expect(writes).toEqual([]);
+          expect(yield* start(after, "resetRisky")).toMatchObject({
+            is: "reset",
+          });
+          expect(writes).toContain("DROP DATABASE");
+        } else expect(outcome, risk).toMatchObject({ is: "altered" });
+        // From now on this source has built the database.
+        expect(history.at(-1)!.statements).toBe(
+          JSON.stringify(at(source, after)),
+        );
+        expect(yield* start(after)).toMatchObject({ is: "unchanged" });
+        loads.length = 0;
+        if (source === "migrations") {
+          yield* start([...after, insert]);
+          expect(loads).toHaveLength(1);
+        }
       }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "equal statements of the other source still take over",
+  () =>
+    Effect.gen(function* () {
+      const { server, loads } = yield* devServer(
+        "/project",
+        [{ path: "../schema/events.sql", sql: events }],
+        (_, answer) => answer(),
+      );
+      const start = (...list: string[]) =>
+        apply(
+          server,
+          {
+            statements: steps(...list),
+            notes: [],
+            tables: [],
+            source: "migrations",
+          },
+          "keep",
+          () => true,
+        ).pipe(connected(server));
+      expect(yield* start(events)).toMatchObject({
+        is: "altered",
+        statements: [],
+      });
+      expect(yield* start(events, insert)).toMatchObject({ is: "altered" });
+      expect(loads).toEqual([insert]);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
 );

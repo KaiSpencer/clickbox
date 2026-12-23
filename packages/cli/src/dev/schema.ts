@@ -1,6 +1,6 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { withFile } from "@clickbox/core/data-file";
-import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
+import { editorTokens } from "@clickbox/core/lexer";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
@@ -224,24 +224,11 @@ export const same = (
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
 
-// The path of a statement from migrations that says where the rows of an INSERT
-// are, although schema/ has taken over. The definitions no longer show them.
-const earlier = "earlier/";
-const isEarlier = ({ path }: Statements[number]) => path.startsWith(earlier);
-
-/** What to remember of these statements once schema/ takes over. */
-const rowsFrom = Effect.fn("Dev.rowsFrom")(function* (statements: Statements) {
-  const kinds = yield* Effect.forEach(statements, (s) =>
-    // Everything in the history was classified before it ran.
-    classifyMigration(s.sql).pipe(Effect.orDie),
-  );
-  if (!kinds.some(({ kind }) => kind === "insert")) return [];
-  return statements
-    .filter((_, i) =>
-      /^(insert|view|renameTable|exchange.*)$/.test(kinds[i]!.kind),
-    )
-    .map((s) => ({ ...s, path: earlier + s.path }));
-});
+/** What these statements come from. `external/` belongs to both sources. */
+const sourceOf = (statements: Statements): Source | undefined => {
+  const own = statements.find(({ path }) => !path.startsWith("../external/"));
+  return own && (own.path.startsWith("../schema/") ? "schema" : "migrations");
+};
 
 const Column = Schema.Struct({
   table: Schema.String,
@@ -533,18 +520,17 @@ const alter = Effect.fn("Dev.alter")(function* (
   whole: Statements,
 ) {
   const db = yield* Database;
-  const kept = whole.filter(isEarlier);
-  if (wanted.source !== "migrations")
-    kept.push(...(yield* rowsFrom(whole.filter((s) => !isEarlier(s)))));
-  const next = [...wanted.statements, ...kept];
-  const applied = entry(db, next, position + 2, "applied");
+  const applied = entry(db, wanted.statements, position + 2, "applied");
   yield* verify(server, false);
   if (!current()) return false;
   if (!statements.length) {
     yield* run("history", applied);
     return true;
   }
-  yield* begin(progress, entry(db, next, position + 1, "creating"));
+  yield* begin(
+    progress,
+    entry(db, wanted.statements, position + 1, "creating"),
+  );
   const done = yield* Effect.gen(function* () {
     const target = yield* Database;
     for (const [i, sql] of statements.entries()) {
@@ -605,12 +591,17 @@ export const apply = Effect.fn("Dev.apply")(function* (
     state?.phase === "applied" && present ? state.statements : undefined;
   if (!reset) {
     if (whole) {
-      const base = whole.filter((s) => !isEarlier(s));
-      if (same(base, wanted.statements))
+      const { source = "schema" } = wanted;
+      const switched = (sourceOf(whole) ?? source) !== source;
+      if (!switched && same(whole, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
-      const planned = yield* wanted.source === "migrations"
-        ? migrationChanges(base, wanted.statements, whole.filter(isEarlier))
-        : inPlaceChanges(base, wanted.statements);
+      const planned = yield* switched || source === "migrations"
+        ? migrationChanges(
+            whole,
+            wanted.statements,
+            switched ? source : undefined,
+          )
+        : inPlaceChanges(whole, wanted.statements);
       const changed = planned.safe
         ? yield* conflicts(planned.adds, planned.modifies)
         : [];
