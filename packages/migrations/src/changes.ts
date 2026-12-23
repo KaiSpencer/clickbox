@@ -89,6 +89,12 @@ const clauseName =
 const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
 
+const handWritten = (name: string) =>
+  fault(
+    name,
+    "Clickbox cannot write changes to ordinary views yet. Write CREATE VIEW, CREATE OR REPLACE VIEW or DROP VIEW in a migration by hand, and keep the definition in schema/ equal to it.",
+  );
+
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,
   after: Snapshot,
@@ -146,6 +152,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const name = previous.name;
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
+    if (previous.engine === "View" || next?.engine === "View")
+      return yield* handWritten(name);
     if (previous.engine === "MaterializedView") {
       const from = yield* viewParts(previous.sql);
       const to = next && (yield* viewParts(next.sql));
@@ -720,6 +728,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
   }
   for (const t of yield* creationOrder(after, ordered)) {
     const previous = before.find((o) => o.name === t.name);
+    if (t.engine === "View" && !previous) return yield* handWritten(t.name);
     if (
       t.engine === "MaterializedView" &&
       (previous?.sql !== t.sql || recreated.has(t.name))

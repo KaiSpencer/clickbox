@@ -1128,7 +1128,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     const managed = new Set<string>();
     for (const step of steps) {
       if (pending.includes(step)) continue;
-      if (step.kind === "create" || step.kind === "view")
+      if (/^(create|view|ordinaryView)$/.test(step.kind))
         managed.add(step.target);
       if (
         step.kind === "dropTable" ||
@@ -1162,6 +1162,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       const name =
         step.kind === "create" ||
         step.kind === "view" ||
+        step.kind === "ordinaryView" ||
         step.kind === "dropTable" ||
         step.kind === "dropView"
           ? step.target

@@ -23,6 +23,10 @@ const isView = (table: Snapshot[number]) => table.engine === "MaterializedView";
 const plain = (reason: string) =>
   reason
     .replace("rebuild_required: ", "")
+    .replace(
+      /^Clickbox cannot write changes to ordinary views yet\..*$/,
+      "an ordinary view cannot be added, changed or removed in place yet.",
+    )
     .replace(/ Create a replacement and verify a backfill\.$/, "");
 
 /**

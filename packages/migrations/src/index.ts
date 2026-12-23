@@ -18,9 +18,12 @@ import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
+  viewIdentity,
   awaitRewrite,
   preflight,
   provenAbsent,
+  asPlanned,
+  nothingCreated,
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
@@ -69,6 +72,8 @@ type Live = {
   replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
+  // Statements on ordinary views.
+  ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
   attempts: Set<string>;
   // A backfill can start between two statements.
@@ -162,7 +167,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // ones even if a table was replaced since the check above.
   if (identity) yield* unchanged(step.target, identity);
   if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
-  const attempt = [crypto.randomUUID(), identity, other]
+  // The view that CREATE OR REPLACE VIEW may replace. Its UUID shows later
+  // whether the statement ran.
+  const old =
+    step.kind === "ordinaryView" && step.replace
+      ? live?.identities.get(step.target)
+      : undefined;
+  const attempt = [crypto.randomUUID(), identity, other, old]
     .filter(Boolean)
     .join(":");
   const start = performance.now();
@@ -231,6 +242,30 @@ const execute = Effect.fn("Migrator.execute")(function* (
       ),
     );
   }
+  const drops =
+    step.kind === "dropView" && !nothing && live?.ordinary.has(step.path);
+  if (
+    live &&
+    (step.kind === "ordinaryView" || (step.kind === "dropView" && drops))
+  )
+    yield* asPlanned(step, drops ? approved : old).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const recorded = yield* Effect.isSuccess(record("failed"));
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason:
+              ("reason" in error && error._tag === "InvalidMigration"
+                ? error.reason
+                : "Cannot check what already has this name. " + error.message) +
+              " This statement was not sent." +
+              (recorded
+                ? ""
+                : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+          });
+        }),
+      ),
+    );
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
     nothing
@@ -281,9 +316,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
     if (
       refused ||
       (live &&
-        (step.kind === "create" || step.kind === "view") &&
+        /^(create|view|ordinaryView)$/.test(step.kind) &&
         serverException(error) &&
-        (yield* createAbsent(attempt, step.target))) ||
+        (yield* createAbsent(attempt, step.target, old)) &&
+        (yield* nothingCreated(step, old))) ||
       swapRefused
     ) {
       yield* record("failed");
@@ -294,7 +330,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse rejected this statement (" +
           (error.reason ?? "invalid setting") +
           ") and " +
-          (refused || swapRefused ? "changed" : "created") +
+          (refused || swapRefused || old ? "changed" : "created") +
           " nothing. " +
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
@@ -358,6 +394,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
   );
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
+  if (step.kind === "ordinaryView" && live)
+    live.identities.set(
+      step.target,
+      yield* viewIdentity(step.path, step.target),
+    );
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
     live?.identities.delete(step.destination);
@@ -456,6 +497,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
+    ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
       checkUnfinished(root, id, [step], missingJobs).pipe(
@@ -492,7 +534,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       });
   }
   completed.push(...(yield* executePending(pending.slice(start), live)));
-  if (pending.length && (id || sensitive)) {
+  // IF NOT EXISTS keeps a view that somebody created after the last check, and
+  // nothing else would report it.
+  const views = pending.some((step) => step.kind === "ordinaryView");
+  if (pending.length && (id || sensitive || views)) {
     // Compare the target as it is now with the schema validated before the
     // first statement. The inputs of that schema were read once.
     const result = yield* drift(

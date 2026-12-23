@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import { readSchema, replayReason } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { columnShape, readsStorage, storageShape } from "./facts.ts";
+import { clashes, columnShape, readsStorage, storageShape } from "./facts.ts";
 import {
   appendingView,
   definedViews,
@@ -12,6 +12,7 @@ import {
   losesBytes,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
+import { batchKey, type Reviewed } from "./model.ts";
 import type { ViewEdges } from "./validate.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: Schema.String }));
@@ -120,6 +121,146 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   if (unwritable) return yield* unwritable;
 });
 
+// Where to check the ordinary views: after the last statement of each migration
+// that is not an insert. Any change can leave a view out of date, and a later
+// statement in the same migration can still replace the view.
+export function viewChecks(steps: MigrationSteps, unapplied: MigrationSteps) {
+  const last = new Map<string, string>();
+  if (steps.some((s) => s.kind === "ordinaryView")) {
+    const paths = new Set(unapplied.map((s) => s.path));
+    for (const { kind, path } of steps)
+      if (paths.has(path) && kind !== "insert") last.set(batchKey(path), path);
+  }
+  return new Set(last.values());
+}
+// The columns that the views read by each view had when that view was created.
+export type SourceColumns = Map<string, Map<string, readonly string[]>>;
+type Ordinary = Pick<Reviewed, "ordinary">;
+const listed = Schema.Array(
+  Schema.Struct({
+    name: Schema.String,
+    columns: Schema.Array(Schema.String),
+  }),
+);
+const viewColumns = Effect.gen(function* () {
+  const db = yield* Database;
+  const rows = yield* db
+    .rows(
+      `SELECT t.name AS name, arrayMap(c -> c.2, arraySort(groupArray((c.position, c.name)))) AS columns
+      FROM system.tables AS t INNER JOIN system.columns AS c ON c.database = t.database AND c.table = t.name
+      WHERE t.database = currentDatabase() AND t.engine = 'View' GROUP BY t.name`,
+    )
+    .pipe(Effect.flatMap(Schema.decodeUnknownEffect(listed)));
+  return new Map(rows.map((row) => [row.name, row.columns]));
+});
+
+// Call this after each statement that creates an ordinary view.
+export const recordSources = Effect.fn("Schema.recordSources")(function* (
+  step: MigrationSteps[number],
+  { ordinary }: Ordinary,
+  known: SourceColumns,
+) {
+  const reads = ordinary.get(step.path)?.reads;
+  if (step.kind !== "ordinaryView" || !reads) return;
+  const now = yield* viewColumns;
+  known.set(
+    step.target,
+    new Map([...now].filter(([name]) => reads.tables.has(name))),
+  );
+});
+
+// A view that is replaced can return its columns in another order, or have new
+// ones. The query of a view that reads it can then mean something else, while
+// its names and types stay the same.
+const checkSources = Effect.fn("Schema.checkSources")(function* (
+  steps: MigrationSteps,
+  path: string,
+  { ordinary }: Ordinary,
+  known: SourceColumns,
+) {
+  const now = yield* viewColumns;
+  const last = new Map<string, string>();
+  for (const step of steps) {
+    if (step.kind === "ordinaryView") last.set(step.target, step.path);
+    if (step.path === path) break;
+  }
+  for (const [name, sources] of known) {
+    const reads = ordinary.get(last.get(name) ?? "")?.reads;
+    if (!now.has(name) || !reads) continue;
+    for (const [source, before] of sources) {
+      const after = now.get(source) ?? [];
+      const changed =
+        (reads.width.has(source) &&
+          (before.length !== after.length ||
+            before.some((column, i) => column !== after[i]))) ||
+        after.some((c) => !before.includes(c) && clashes(reads, c)) ||
+        before.some((c) => !after.includes(c) && reads.columns.has(c));
+      if (changed)
+        return yield* fault(
+          path,
+          `View ${name} reads ${source}, which now has other columns or another order of columns. The query of ${name} can then return something else without an error. Drop ${name} in this migration and create it again, or replace it with CREATE OR REPLACE VIEW after ${source}.`,
+        );
+    }
+  }
+});
+
+const frozenViews = Schema.Array(
+  Schema.Struct({
+    name: Schema.String,
+    query: Schema.String,
+    columns: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+  }),
+);
+// ClickHouse gives a view its columns and types once, when it creates the view.
+// Later it converts what the query returns to them without an error, so 100000
+// can be read as 160. Run this only in a disposable chDB session.
+export const checkOrdinaryViews = Effect.fn("Schema.checkOrdinaryViews")(
+  function* (
+    steps: MigrationSteps,
+    path: string,
+    reviewed: Ordinary,
+    known: SourceColumns,
+  ) {
+    const db = yield* Database;
+    const views = yield* db
+      .rows(
+        `SELECT t.name AS name, any(t.as_select) AS query, arrayMap(c -> (c.2, c.3), arraySort(groupArray((c.position, c.name, c.type)))) AS columns
+        FROM system.tables AS t INNER JOIN system.columns AS c ON c.database = t.database AND c.table = t.name
+        WHERE t.database = currentDatabase() AND t.engine = 'View' GROUP BY t.name ORDER BY t.name`,
+      )
+      .pipe(Effect.flatMap(Schema.decodeUnknownEffect(frozenViews)));
+    for (const { name, query, columns: kept } of views) {
+      const now = new Map(
+        (yield* db.rows("DESCRIBE TABLE (" + query + ")").pipe(
+          Effect.flatMap(Schema.decodeUnknownEffect(columns)),
+          Effect.mapError((error) =>
+            error instanceof DatabaseError
+              ? fault(
+                  path,
+                  `View ${name} cannot be read after this migration: ${replayReason(error)}. Drop the view in this migration, or replace it with CREATE OR REPLACE VIEW.`,
+                )
+              : error,
+          ),
+        )).map((c) => [c.name, c.type]),
+      );
+      for (const [column, type] of kept) {
+        const returned = now.get(column);
+        if (returned === undefined)
+          return yield* fault(
+            path,
+            `View ${name} has a column ${column} that its query does not return after this migration. Drop the view in this migration, or replace it with CREATE OR REPLACE VIEW.`,
+          );
+        if (returned !== type)
+          return yield* fault(
+            path,
+            `View ${name} has ${column} as ${type}, but its query returns ${returned} after this migration. ClickHouse converts the values without an error, so they can be wrong. Replace the view with CREATE OR REPLACE VIEW in this migration, after this change and after every view that it reads. If the view declares its columns, declare the types that its query returns.`,
+          );
+      }
+    }
+    yield* checkSources(steps, path, reviewed, known);
+  },
+);
+
 // The MODIFY QUERY and EXCHANGE TABLES statements to check when nothing tells
 // which are applied. An external table can have changed since a query was
 // replaced, so then check only the query that each view has now.
@@ -199,21 +340,21 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
 >(
   step: Extract<MigrationSteps[number], { kind: "exchangeTables" }>,
   before: MigrationSteps,
-  edges: ReadonlyMap<string, ViewEdges>,
+  edges: ReadonlyMap<string, ViewEdges> & Pick<Reviewed, "ordinary">,
   change: Effect.Effect<A, E, R>,
 ) {
   const swapped = [step.target, step.to];
   const views = new Map<string, MigrationSteps[number]>();
   for (const s of before) {
-    if (s.kind === "view") views.set(s.target, s);
+    if (s.kind === "view" || s.kind === "ordinaryView") views.set(s.target, s);
     if (s.kind === "dropView") views.delete(s.target);
   }
   const using = [...views.values()].filter((view) => {
     const edge = edges.get(view.path);
-    return (
-      edge &&
-      swapped.some((name) => [edge.destination, ...edge.sources].includes(name))
-    );
+    const uses = edge
+      ? [edge.destination, ...edge.sources]
+      : [...(edges.ordinary.get(view.path)?.reads?.tables ?? [])];
+    return swapped.some((name) => uses.includes(name));
   });
   if (using.length) {
     const live = yield* readSchema(yield* Database, new Set(swapped));
