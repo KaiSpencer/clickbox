@@ -817,7 +817,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             approved?.views?.warnings ?? new Map<string, string>();
           const applied = steps.length - pending.length;
           const older = preview
-            ? yield* olderServer(pending)
+            ? yield* olderServer(
+                pending.filter((s) => !views.absent.has(s.path)),
+              )
             : new Map<string, string>();
           const waiting = new Set(pending.map((s) => s.path));
           const old = preview
