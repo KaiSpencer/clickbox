@@ -870,7 +870,7 @@ test.each([
   const result = summarize(read, files, options, past);
   expect(result).toMatchObject({
     compared: false,
-    complete: !read.incomplete,
+    complete: !read.incomplete && !read.servers.some((s) => s.mayStopEarly),
     queries: [
       { runs: 60, previous: null, change: null, newVersionSince: null },
     ],

@@ -378,13 +378,15 @@ const fields = [
 // all of its columns, also the ones with SQL text. Each server adds up its own.
 // All servers end up in one row, because an account can be limited to that. It
 // also keeps ClickHouse from sending the first servers before another one
-// fails, which would cut the response off without an error code.
+// fails, which would cut the response off without an error code. The subquery
+// keeps settings from making each server put its own row together.
 const onCluster = (cluster: string, view: string) =>
-  `SELECT arrayStringConcat(groupArray(toJSONString(map(
-    ${fields.map((name) => `'${name}', ifNull(toString(${name}), '')`).join(",\n    ")}
-  ))), '\\n') AS servers,
+  `SELECT arrayStringConcat(groupArray(server), '\\n') AS servers,
   toString(getSetting('skip_unavailable_shards')) IN ('1', 'true') ? '1' : '0' AS skips
-FROM clusterAllReplicas(${quote(cluster)}, view(${view}))`;
+FROM (SELECT toJSONString(map(
+    ${fields.map((name) => `'${name}', ifNull(toString(${name}), '')`).join(",\n    ")}
+  )) AS server
+  FROM clusterAllReplicas(${quote(cluster)}, view(${view})))`;
 
 // A setting can make lines null instead of empty when nothing is logged.
 type Row = Record<

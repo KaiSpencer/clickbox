@@ -440,7 +440,8 @@ export function summarize(
     database: log.database,
     cluster: cluster ?? null,
     servers: log.servers.map(({ name, version }) => ({ name, version })),
-    complete: !incomplete,
+    // A result that stops early can leave out a whole server.
+    complete: oneServer || (!incomplete && !server.mayStopEarly),
     since,
     by,
     limits,

@@ -425,6 +425,8 @@ it.effect("reads the query logs of a cluster", () =>
     // Accounts that get one row, or part of a result, still get every server.
     for (const settings of [
       "limit = 1",
+      "limit = 1, distributed_group_by_no_merge = 1",
+      "distributed_group_by_no_merge = 2",
       "max_result_rows = 1, result_overflow_mode = 'break', max_block_size = 1",
       "aggregate_functions_null_for_empty = 1, readonly = 1",
     ]) {
