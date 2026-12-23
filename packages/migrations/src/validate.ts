@@ -703,6 +703,9 @@ const validate = Effect.fn("Migration.validate")(function* (
     }
   >();
 
+  // The tables that were there before the migration of the current statement.
+  let batch: { key: string; names: ReadonlySet<string> } | undefined;
+
   // SELECT * leaves out computed columns. Assume that an unknown table has any.
   const has = (name: string, column: string) =>
     tables.get(name)?.columns.has(column) ?? true;
@@ -719,6 +722,8 @@ const validate = Effect.fn("Migration.validate")(function* (
   for (const [i, original] of steps.entries()) {
     // These give a view that exists another definition.
     const step = defined[i]!;
+    if (batch?.key !== migration(step.path))
+      batch = { key: migration(step.path), names: new Set(tables.keys()) };
     const alters =
       original.kind === "modifyQuery" || original.kind === "modifyRefresh";
     if (!localName(step.target))
@@ -943,21 +948,14 @@ const validate = Effect.fn("Migration.validate")(function* (
         const { name } = adds ? command.index_decl : command.index;
         const clause = indexClause(name);
         if (!table) return true;
-        if (table.uses.some((use) => use.clause === clause) === adds)
-          return (
-            (adds ? command.if_not_exists : command.if_exists) ||
-            (adds
-              ? "Index " +
-                step.target +
-                "." +
-                name +
-                " already exists at this point."
-              : "No index " +
-                step.target +
-                "." +
-                name +
-                " exists at this point.")
-          );
+        if (table.uses.some((use) => use.clause === clause) === adds) {
+          if (!(adds ? command.if_not_exists : command.if_exists))
+            return adds
+              ? `Index ${step.target}.${name} already exists at this point.`
+              : `No index ${step.target}.${name} exists at this point.`;
+          noop.add(step);
+          return true;
+        }
         table.uses = adds
           ? [
               ...table.uses,
@@ -1139,6 +1137,21 @@ const validate = Effect.fn("Migration.validate")(function* (
               " uses Memory."
             );
         }
+        const refuses = (name: string) => {
+          const { uses, modes } = tables.get(name)!;
+          return projectionsOf(uses).length > 0 && refusesDelete(modes);
+        };
+        for (const [name, other] of [
+          [step.target, step.to],
+          [step.to, step.target],
+        ] as const)
+          if (
+            !refuses(name) &&
+            refuses(other) &&
+            // Nothing can depend on a name that this migration made up.
+            batch?.names.has(name)
+          )
+            note(step.path, noDelete(name));
         exchange(tables, step.target, step.to);
         return true;
       }
