@@ -261,6 +261,9 @@ serverTests("Projections of stored rows", (suite) => {
           const { name } = row as { name: string };
           const user = yield* role(p.url, [
             `ALL ON ${name}.*`,
+            `ALL ON ${p.journal}`,
+            `ALL ON ${p.backfills}`,
+            "CREATE DATABASE ON clickbox.*",
             "SELECT ON system.*",
           ]);
           yield* p.command(
