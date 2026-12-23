@@ -1572,7 +1572,7 @@ serverTests("ordinary views", (it) => {
           `GRANT SELECT, INSERT, CREATE TABLE ON clickbox.* TO ${new URL(url).username}`,
         );
         yield* p.command(
-          `GRANT SHOW ROW POLICIES ON *.* TO ${new URL(url).username}`,
+          `GRANT SHOW ROW POLICIES ON ${p.database}.* TO ${new URL(url).username}`,
         );
         const at = p.at(url);
         const first = rows === "rebuild" ? "first" : "copies";
