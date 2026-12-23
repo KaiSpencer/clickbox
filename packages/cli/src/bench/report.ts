@@ -17,10 +17,6 @@ function delta(a: number, b: number) {
     ? "<0.1%"
     : (value > 0 ? "+" : "") + fmt(value) + "%";
 }
-/** The least difference in milliseconds that a report calls a change. */
-export const leastMs = 5;
-export const share = (limit: string | undefined) =>
-  parseFloat(limit ?? "25%") / 100;
 export function verdict(
   base: Sample[],
   head: Sample[],
@@ -34,12 +30,12 @@ export function verdict(
   const signals = new Set<string>();
   let noisy = false;
   for (const [key, min, limit] of [
-    ["ms", leastMs, thresholds.duration],
+    ["ms", 5, thresholds.duration],
     ["rows", 8192, thresholds.rowsRead],
     ["bytes", 65536, undefined],
     ["memory", 1048576, thresholds.memory],
   ] as const) {
-    const ratio = share(limit);
+    const ratio = parseFloat(limit ?? "25%") / 100;
     const signs = base.map((b, i) => {
       const diff = head[i]![key] - b[key];
       return Math.abs(diff) >= Math.max(min, b[key] * ratio)

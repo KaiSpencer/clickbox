@@ -329,16 +329,15 @@ test("tells a slower query from times that vary", () => {
   // As fast in every run, and slower in most runs with a lower median.
   expect(helps(base)).toBe(true);
   expect(helps([4, 5, 4, 4, 4, 6, 4, 4, 7, 4.4])).toBe(true);
-  // Twice as slow in six runs, and as fast in the others.
+  // Slower in six runs, and as fast in the others.
   const often = (ms: number, more: number) =>
     helps(
       base.map((_, i) => (i < 6 ? more : ms)),
       base.map(() => ms),
     );
   expect(often(100, 200)).toBe(false);
-  expect(often(100, 125)).toBe(false);
-  expect(often(100, 124)).toBe(true);
-  // At least 5 ms, as in `clickbox bench`.
+  expect(often(1000, 1005)).toBe(false);
+  expect(often(1000, 1004)).toBe(true);
   expect(often(4, 8)).toBe(true);
   expect(often(4, 9)).toBe(false);
   // By 10%, far below the threshold of `clickbox bench`.
