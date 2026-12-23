@@ -53,7 +53,9 @@ The second rule is strict on purpose. What an `INSERT` did depends on defaults, 
 
 For `schema/` as well, nothing runs if the database already has a table, view or column that the plan would create. Only the user can have made it, and `IF NOT EXISTS` would take it for the planned one. ClickHouse also skips a new column `x` if any column `x.a` exists, because that belongs to a `Nested` column `x`. A later change of its type could then rewrite values. For the same reason, a column that the plan modifies must still have the type that the applied definitions gave it. `MODIFY COLUMN` repeats the type. If the user has widened it, a new default would narrow it again and rewrite the values.
 
-Right before each statement that creates, replaces or drops an ordinary view, the kind and UUID of what has its name are checked, as in `migrate apply`. If the first statement fails such a check, nothing has changed and a reset is offered. If a later one does, the change is unfinished.
+In a project that uses only migrations, a statement that creates, replaces or drops an ordinary view needs a reset for now. `CREATE OR REPLACE VIEW` also deletes a table that has the name by then, so running it in place needs a check of the kind and UUID right before each one.
+
+If the first statement cannot run after all, such as while files of an old index are left, nothing has changed and a reset is offered. If a later one cannot, the change is unfinished.
 
 If `schema/` takes over from migrations, or the other way around, the database needs a reset. The paths in the history tell which source built it.
 

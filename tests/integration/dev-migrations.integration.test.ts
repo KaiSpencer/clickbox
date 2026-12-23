@@ -215,7 +215,7 @@ it.live(
 const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: boolean]> = {
   create: ["CREATE TABLE n (id UInt64) ENGINE = Memory", true],
   view: [view.replace(" v ", " n "), true],
-  ordinaryView: ["CREATE OR REPLACE VIEW o AS SELECT 2 AS x", true],
+  ordinaryView: ["CREATE OR REPLACE VIEW o AS SELECT 2 AS x", false],
   insert: [insert, true],
   addColumn: [add, true],
   addIndex: ["ALTER TABLE events ADD INDEX j id TYPE minmax", true],
@@ -284,12 +284,10 @@ it.live(
             ? { safe, statements: [sql] }
             : { safe, reasons: [expect.stringContaining(": this ")] },
         );
-      const gone = "DROP VIEW o";
-      expect(yield* changes(before, [...before, gone])).toMatchObject({
-        safe: true,
-        statements: [gone],
-        views: ["o"],
-      });
+      for (const sql of ["CREATE VIEW n AS SELECT 1 AS x", "DROP VIEW o"])
+        expect(yield* changes(before, [...before, sql]), sql).toMatchObject({
+          safe: false,
+        });
       // These change nothing, so an older file must not stop them either.
       const again = [
         "ALTER TABLE events ADD PROJECTION IF NOT EXISTS p (SELECT id ORDER BY a)",
@@ -555,89 +553,6 @@ it.live(
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
-);
-
-it.live(
-  "an ordinary view is only replaced or dropped if it is still the same",
-  () =>
-    Effect.gen(function* () {
-      const old = "CREATE VIEW o AS SELECT id FROM events";
-      const replace = "CREATE OR REPLACE VIEW o AS SELECT a FROM events";
-      const drop = "DROP VIEW o";
-      const mine = { name: "o", engine: "MergeTree", uuid: "mine" };
-      const others = { name: "o", engine: "View", uuid: "others" };
-      const begin = Effect.fnUntraced(function* (...fresh: string[]) {
-        const found = yield* devServer(
-          "/project",
-          steps(events, old),
-          (_, answer) => answer(),
-        );
-        found.objects.push({ name: "o", engine: "View", uuid: "ours" });
-        const run = apply(
-          found.server,
-          {
-            statements: steps(events, old, ...fresh),
-            notes: [],
-            tables: [],
-            source: "migrations",
-          },
-          "keep",
-          () => true,
-        ).pipe(connected(found.server));
-        return { ...found, run };
-      });
-      for (const [fresh, after] of [
-        [[replace], ["o"]],
-        [[drop], []],
-        // Each statement expects what the one before it left.
-        [[replace, replace.replace("a FROM", "1 FROM"), drop], []],
-        [[drop, old], ["o"]],
-      ] as const) {
-        const { run, objects } = yield* begin(...fresh);
-        expect(yield* run, fresh.join()).toMatchObject({ is: "altered" });
-        expect(objects.map((o) => o.name)).toEqual(after);
-      }
-      // The user's own table has the name, so nothing runs at all.
-      for (const sql of [replace, drop]) {
-        const { run, objects, writes } = yield* begin(sql);
-        objects.splice(0, 1, mine);
-        expect(yield* run).toMatchObject({
-          is: "risky",
-          reasons: [expect.stringMatching(/^o: .*not an ordinary view/)],
-        });
-        expect(writes).toEqual([]);
-        expect(objects).toEqual([mine]);
-      }
-      // It takes the name after the plan was made.
-      for (const sql of [replace, drop])
-        for (const late of [mine, others]) {
-          const { run, objects, history, reads } = yield* begin(sql);
-          reads.on = () => {
-            if (history.length > 1) objects.splice(0, 1, late);
-          };
-          expect(yield* run).toMatchObject({
-            is: "risky",
-            reasons: [expect.stringContaining("not the view that was planned")],
-          });
-          expect(objects).toEqual([late]);
-          // The database is as it was, and complete.
-          expect(history.at(-1)).toMatchObject({
-            phase: "applied",
-            statements: JSON.stringify(steps(events, old)),
-          });
-        }
-      // Something else has run by then.
-      const { run, objects, history, reads } = yield* begin(add, replace);
-      reads.on = () => {
-        if (history.length > 1) objects.splice(0, 1, mine);
-      };
-      expect(String(yield* Effect.flip(run))).toContain(
-        "not the view that was planned",
-      );
-      expect(objects).toEqual([mine]);
-      expect(history.at(-1)!.phase).toBe("creating");
-    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
-  30_000,
 );
 
 it.live(

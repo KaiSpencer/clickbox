@@ -5,7 +5,6 @@ import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault, InvalidMigration } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
-import { asPlanned, viewIdentity } from "@clickbox/migrations/deploy";
 import { blockedBy, separately, waiting } from "@clickbox/migrations/leftovers";
 import {
   checkOwnership,
@@ -523,8 +522,6 @@ const alter = Effect.fn("Dev.alter")(function* (
   wanted: Desired,
   position: number,
   statements: readonly string[],
-  /** The ordinary views that these statements create, replace or drop. */
-  views: { names: readonly string[]; found: ReadonlyMap<string, Found> },
   current: () => boolean,
   /** What the database holds. */
   whole: Statements,
@@ -538,9 +535,6 @@ const alter = Effect.fn("Dev.alter")(function* (
     return "done";
   }
   const steps = yield* separately(statements);
-  const uuids = new Map(
-    [...views.found].map(([name, { uuid }]) => [name, uuid]),
-  );
   yield* begin(
     progress,
     entry(db, wanted.statements, position + 1, "creating"),
@@ -551,15 +545,9 @@ const alter = Effect.fn("Dev.alter")(function* (
       yield* identified(server, path);
       // To undo an edit that was applied can cost all rows, so look once more.
       if (i === 0 && !current()) return "superseded";
-      const step = steps[i]!;
-      const ordinary =
-        (step.kind === "ordinaryView" || step.kind === "dropView") &&
-        views.names.includes(step.target);
       const checked = yield* Effect.result(
         Effect.gen(function* () {
-          // The same check as in a deployment, for what somebody did since then.
-          if (ordinary) yield* asPlanned(step, uuids.get(step.target));
-          const sender = yield* waiting(step);
+          const sender = yield* waiting(steps[i]!);
           if (sender.refused !== undefined)
             return yield* fault(path, sender.refused);
           return sender.db;
@@ -571,17 +559,6 @@ const alter = Effect.fn("Dev.alter")(function* (
         return yield* new Unfinished({ path, reason });
       }
       yield* run(path, checked.success.command(sql));
-      if (!ordinary) continue;
-      if (step.kind === "dropView") uuids.delete(step.target);
-      else
-        uuids.set(
-          step.target,
-          yield* viewIdentity(path, step.target).pipe(
-            Effect.mapError(
-              (error) => new Unfinished({ path, reason: because(error) }),
-            ),
-          ),
-        );
     }
     return "done";
   }).pipe(connected(server, database));
@@ -593,43 +570,22 @@ const alter = Effect.fn("Dev.alter")(function* (
   return done;
 }, finishing);
 
-type Found = { readonly engine: string; readonly uuid: string };
-/** What has the names of these ordinary views now. */
-const existing = Effect.fn("Dev.existing")(function* (
-  views: readonly string[],
-) {
-  if (!views.length) return new Map<string, Found>();
-  const rows = yield* (yield* Database)
-    .rows(
-      `SELECT name, engine, toString(uuid) AS uuid FROM system.tables WHERE database = '${database}' AND name IN (${views.map(text).join(", ")}) ORDER BY name`,
-    )
-    .pipe(
-      Effect.flatMap(
-        decode(
-          Schema.Struct({
-            name: Schema.String,
-            engine: Schema.String,
-            uuid: Schema.String,
-          }),
-        ),
-      ),
-    );
-  return new Map<string, Found>(
-    rows.map(({ name, ...found }) => [name, found]),
-  );
-});
 /**
  * Someone can drop a view by hand and create a table with its name.
  * CREATE OR REPLACE VIEW would delete that table without an error.
  */
-const taken = (views: ReadonlyMap<string, Found>, adds: readonly Planned[]) =>
-  [...views].flatMap(([name, { engine }]) =>
-    engine === "View" || adds.some(({ table }) => table === name)
-      ? []
-      : [
-          `${name}: something in the database has this name and is not an ordinary view. The change could delete it with all its rows.`,
-        ],
+const taken = Effect.fn("Dev.taken")(function* (views: readonly string[]) {
+  if (!views.length) return [];
+  const rows = yield* (yield* Database)
+    .rows(
+      `SELECT name FROM system.tables WHERE database = '${database}' AND engine != 'View' AND name IN (${views.map(text).join(", ")}) ORDER BY name`,
+    )
+    .pipe(Effect.flatMap(decode(Schema.Struct({ name: Schema.String }))));
+  return rows.map(
+    ({ name }) =>
+      `${name}: something in the database has this name and is not an ordinary view. The change could delete it with all its rows.`,
   );
+});
 
 /** `reset` deletes all rows. `resetRisky` does so only for a risky change. */
 export type Mode = "keep" | "reset" | "resetRisky";
@@ -698,13 +654,12 @@ export const apply = Effect.fn("Dev.apply")(function* (
             whole,
             wanted.statements,
           );
-      const views = plan.safe
-        ? yield* existing(plan.views)
-        : new Map<string, Found>();
       const reasons = plan.safe
         ? [
             ...(yield* conflicts(plan.adds, plan.modifies)),
-            ...taken(views, plan.adds),
+            ...(yield* taken(
+              plan.views.filter((v) => !plan.adds.some((a) => a.table === v)),
+            )),
             ...(yield* blockedBy(plan.statements, plan.adds).pipe(
               connected(server, database),
             )),
@@ -724,7 +679,6 @@ export const apply = Effect.fn("Dev.apply")(function* (
           wanted,
           position,
           plan.statements,
-          { names: plan.views, found: views },
           current,
           whole,
         );

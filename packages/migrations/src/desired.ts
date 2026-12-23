@@ -247,7 +247,6 @@ type Kind = SingleStep["kind"];
 const keepsRows: Readonly<Record<Kind, boolean>> = {
   create: true,
   view: true,
-  ordinaryView: true,
   insert: true,
   addColumn: true,
   addIndex: true,
@@ -273,18 +272,15 @@ const keepsRows: Readonly<Record<Kind, boolean>> = {
   exchangeTables: false,
   dropTable: false,
   dropColumn: false,
-  // Except for an ordinary view, which holds nothing.
   dropView: false,
+  // It holds no rows, but its name can belong to a table of the user by now.
+  ordinaryView: false,
 };
 type Reviewed = Effect.Success<ReturnType<typeof validateReplay>>;
 /** The kind of the first action that is not known to leave every row. */
 const riskyKind = (step: MigrationSteps[number], reviewed: Reviewed) => {
   const { actions, ...whole } = classify(step, reviewed);
-  if (
-    !actions &&
-    (reviewed.absent.has(step.path) || reviewed.ordinary.has(step.path))
-  )
-    return undefined;
+  if (!actions && reviewed.absent.has(step.path)) return undefined;
   return (actions ?? [whole]).find(
     ({ kind, dataImpact }) => !keepsRows[kind as Kind] || dataImpact !== "none",
   )?.kind;
@@ -299,9 +295,11 @@ const why = (path: string, kind: string, sql: string) =>
   `${file(path)}: this ${label(kind)} ${
     kind === "dropView"
       ? "removes a view"
-      : kind.endsWith("Setting")
-        ? "can change which rows the table keeps"
-        : "can delete, move or rewrite local rows"
+      : kind === "ordinaryView"
+        ? "runs only in a new database"
+        : kind.endsWith("Setting")
+          ? "can change which rows the table keeps"
+          : "can delete, move or rewrite local rows"
   }: ${firstLine(sql)}`;
 
 /** Equal for two statements that differ only in comments, space or a `;`. */
@@ -436,9 +434,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       adds: yield* additions(planned, from, yield* replay.at(steps)),
       modifies: yield* modified(planned, from),
       statements: sent.map((step) => step.sql),
-      views: sent
-        .filter((step) => reviewed.ordinary.has(step.at))
-        .map((step) => step.target),
+      views: [],
       notes: [...new Set(notes)],
     };
   },

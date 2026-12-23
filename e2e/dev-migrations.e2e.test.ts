@@ -190,11 +190,7 @@ test("views and projections at the end, and a rebuild only from the start", asyn
 
   await migration(
     2,
-    `CREATE VIEW names AS SELECT name FROM events;
-CREATE OR REPLACE VIEW names AS SELECT id, name FROM events;
-CREATE VIEW gone AS SELECT 1 AS x;
-DROP VIEW gone;
-ALTER TABLE events ADD PROJECTION by_name (SELECT id, name ORDER BY name);
+    `ALTER TABLE events ADD PROJECTION by_name (SELECT id, name ORDER BY name);
 CREATE TABLE extra (id UInt64) ENGINE = MergeTree ORDER BY id;
 ALTER TABLE extra ADD COLUMN note String;
 `,
@@ -204,35 +200,17 @@ ALTER TABLE extra ADD COLUMN note String;
     "SELECT name FROM system.projections WHERE database = currentDatabase()";
   const all = "1\tearly\n2\tseeded\n3\tmine\n";
   await run(
-    all + "events\nextra\nnames\n" + "by_name\n",
-    ...sql("SELECT id, name FROM names ORDER BY id", objects, projections),
+    all + "events\nextra\n" + "by_name\n",
+    ...sql(rows, objects, projections),
   );
   await migration(3, "ALTER TABLE events DROP PROJECTION by_name;\n");
   await run(all, ...sql(rows, projections));
 
-  // The user's table must survive a view of the same name.
-  await run(
-    "",
-    ...sql(
-      "DROP VIEW names",
-      "CREATE TABLE names (id UInt64) ENGINE = MergeTree ORDER BY id",
-      "INSERT INTO names VALUES (7)",
-    ),
-  );
-  await migration(
-    4,
-    "CREATE OR REPLACE VIEW names AS SELECT id FROM events;\n",
-  );
-  const taken = await dev(project, ...sql(rows));
-  expect(taken).toMatchObject({ code: 1, stdout: "" });
-  expect(taken.stderr).toContain("names: something in the database has this");
-  await rm(join(project.root, "migrations/20260104000000_m4"), {
-    recursive: true,
-  });
-  await run("7\n", ...sql("SELECT id FROM names"));
-  await migration(4, "DROP VIEW names;\n");
-  expect(await dev(project, ...sql(rows))).toMatchObject({ code: 1 });
-
+  // An ordinary view needs a reset for now.
+  await migration(4, "CREATE VIEW names AS SELECT id FROM events;\n");
+  const view = await dev(project, ...sql(rows));
+  expect(view).toMatchObject({ code: 1, stdout: "" });
+  expect(view.stderr).toContain("runs only in a new database: CREATE VIEW");
   await migration(
     5,
     `CREATE TABLE events_new (id UInt64, name String) ENGINE = MergeTree ORDER BY (name, id);
