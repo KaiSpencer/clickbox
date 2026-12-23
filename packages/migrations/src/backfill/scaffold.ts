@@ -22,7 +22,7 @@ import {
   timeZone,
   type Spec,
 } from "./ranges.ts";
-import { parseFilter, readFilter, whereOf } from "./filter.ts";
+import { readFilter, whereOf } from "./filter.ts";
 import { definitionsOf } from "./checked.ts";
 
 const identifier = Schema.Struct({
@@ -1172,6 +1172,7 @@ export const checkFilter = Effect.fn("Backfill.checkFilter")(function* (
   );
   if (filter === undefined || !("range" in spec) || query === undefined)
     return yield* differs;
+  // `loadDefinition` has compared the filter of backfill.json with backfill.sql.
   const files = yield* Effect.gen(function* () {
     const source = yield* parseExact(checked.source);
     const target = yield* parseExact(checked.destination);
@@ -1209,7 +1210,6 @@ export const checkFilter = Effect.fn("Backfill.checkFilter")(function* (
     );
     return (
       only !== undefined &&
-      isDeepStrictEqual(yield* parseFilter(filter), shape.filter?.where) &&
       isDeepStrictEqual(
         yield* parseExact(sql),
         yield* parseExact(written.sql),

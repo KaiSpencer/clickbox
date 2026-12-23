@@ -124,6 +124,22 @@ it.layer(platform)((it) => {
     60_000,
   );
 
+  it.effect("refuses a filter by a column whose value can change", () =>
+    Effect.gen(function* () {
+      const filtered = (column: string) =>
+        project(
+          events +
+            totals +
+            `ALTER TABLE events ADD COLUMN extra ${column};` +
+            view.replace("GROUP BY", "WHERE extra = 1 GROUP BY"),
+        );
+      yield* filtered("UInt8 DEFAULT 1");
+      expect(
+        yield* Effect.flip(filtered("UInt8 DEFAULT rand() % 2")),
+      ).toMatchObject({ reason: expect.stringMatching(/extra/) });
+    }),
+  );
+
   // Each edit gets the text of a file and returns the new one.
   const where = "label != '\\xFF' AND amount > 5";
   const wider = (text: string) => text.replaceAll("> 5", "> 4");
