@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { generate } from "../src/generate.ts";
 import { validateBounds } from "../src/backfill.ts";
 import { reconstruct, reconstructChecked, definitions } from "../src/schema.ts";
-import { load } from "../src/source.ts";
+import { createMigration, load } from "../src/source.ts";
 
 const fixture = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -149,12 +149,38 @@ it.live("tells column names with such bytes apart", () =>
     expect((yield* generate(root, "next", {})).sql).toEqual([
       "ALTER TABLE d MODIFY COMMENT 'two';",
     ]);
+    const before = yield* fs.readFileString(file);
+    yield* fs.writeFileString(
+      file,
+      "CREATE TABLE i (`i\\xFF` UInt8, b UInt8, INDEX `x\\xFF` b TYPE minmax) ENGINE = MergeTree ORDER BY tuple();" +
+        before,
+    );
+    yield* generate(root, "index", {});
+    yield* fs.writeFileString(
+      file,
+      "CREATE TABLE i (`i\\xFF` UInt8, n UInt8, b UInt8) ENGINE = MergeTree ORDER BY tuple();" +
+        before,
+    );
+    expect((yield* generate(root, "named", {})).sql).toEqual([
+      "ALTER TABLE i DROP INDEX `x\\xFF`;",
+      "ALTER TABLE i ADD COLUMN n UInt8 AFTER `i\\xFF`;",
+    ]);
+    // The parser's tree shows both of these as one name.
+    const name = yield* createMigration(
+      root,
+      "alike",
+      "ALTER TABLE i ADD COLUMN `i\\xFE` UInt8;",
+    );
+    expect(
+      String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
+    ).toContain("Clickbox cannot tell these names apart.");
+    yield* fs.remove(dirname(name), { recursive: true });
     // Only text shows the columns of a query, so these two look the same.
     yield* fs.writeFileString(
       file,
       (yield* fs.readFileString(file)) +
-        "CREATE TABLE d2 (`b\\xFF` UInt8, `b\\xFE` UInt8) ENGINE = MergeTree ORDER BY tuple();" +
-        "CREATE MATERIALIZED VIEW v2 TO d2 AS SELECT `a\\xFF` AS `b\\xFF`, 1 AS `b\\xFE` FROM s;",
+        "CREATE TABLE d2 (`b\\xFF` UInt8, `b�` UInt8) ENGINE = MergeTree ORDER BY tuple();" +
+        "CREATE MATERIALIZED VIEW v2 TO d2 AS SELECT `a\\xFF` AS `b\\xFF` FROM s;",
     );
     expect(String(yield* Effect.flip(generate(root, "both", {})))).toContain(
       "differ only in bytes that are not UTF-8",

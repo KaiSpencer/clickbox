@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { parseExact } from "@clickbox/core/exact";
+import { parseExact, unmarked } from "@clickbox/core/exact";
 import {
   clausesOf,
   written as quoteNames,
@@ -86,7 +86,9 @@ const identifier = /^[a-z_]\w*$/i;
 const clauseName =
   /^(AFTER|ALIAS|ASYNC|CODEC|COLLATE|COMMENT|CONSTRAINT|DEFAULT|EPHEMERAL|FIRST|IF|INDEX|MATERIALIZED|NOT|NULL|PRIMARY|PROJECTION|SETTINGS|STATISTICS|TTL)$/i;
 const quoted = (name: string) =>
-  identifier.test(name) && !clauseName.test(name) ? name : "`" + name + "`";
+  identifier.test(name) && !clauseName.test(name)
+    ? name
+    : "`" + unmarked(name) + "`";
 
 export const changes = Effect.fn("Schema.changes")(function* (
   before: Snapshot,

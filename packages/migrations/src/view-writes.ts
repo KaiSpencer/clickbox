@@ -79,15 +79,20 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
         .filter((c) => !/^(MATERIALIZED|ALIAS)$/.test(c.default_type))
         .map((c) => [c.name, { name: c.name, type: c.type }]),
     );
-    // DESCRIBE does not show bytes that are not UTF-8.
+    // DESCRIBE does not show bytes that are not UTF-8, so names can look equal.
+    const seen = new Set<string>();
+    const alike = new Set<string>();
     if ([...stored.values()].some((c) => (c.name + c.type).includes("\uFFFD")))
       for (const { text, ...column } of yield* exactColumns(
         yield* db.rows(
           `SELECT c.name AS text, ${definitionText("c.name")} AS name, ${definitionText("c.type")} AS type FROM system.columns AS c WHERE database = currentDatabase() AND table = {name:String}`,
           { name: step.destination },
         ),
-      ))
+      )) {
+        if (seen.has(text)) alike.add(text);
+        seen.add(text);
         if (stored.has(text)) stored.set(text, column);
+      }
     // SELECT * can return more columns than the destination has, once the source
     // gets a new one. ClickHouse ignores the others.
     const outputs = (yield* describe(source).pipe(
@@ -101,6 +106,14 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       ),
     )).filter((c) => stored.has(c.name));
     if (!outputs.length) continue;
+    const lossy = outputs.flatMap((c) =>
+      c.name.includes("\uFFFD") ? [c.name] : [],
+    );
+    if (new Set(lossy).size < lossy.length || lossy.some((c) => alike.has(c)))
+      return yield* fault(
+        step.path,
+        `Cannot check what view ${name} writes, because the names of several columns differ only in bytes that are not UTF-8. Rename them.`,
+      );
     const writes = (list: typeof outputs, from = source) => {
       const names = list
         .map((c) => quoteIdentifier(stored.get(c.name)!.name))
@@ -112,14 +125,6 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
         .pipe(Effect.isSuccess);
     };
     if (yield* writes(outputs)) continue;
-    const lossy = outputs
-      .map((c) => c.name)
-      .filter((c) => c.includes("\uFFFD"));
-    if (new Set(lossy).size < lossy.length)
-      return yield* fault(
-        step.path,
-        `Cannot check what view ${name} writes, because the names of several columns differ only in bytes that are not UTF-8. Rename them.`,
-      );
     // An insert into the destination also runs the views that read from it. If
     // the table cannot take rows of its own types, one of those views is at fault.
     // null() gives no rows of these types. The destination cannot be read

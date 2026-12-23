@@ -56,6 +56,12 @@ const declaration = Schema.Struct({
 });
 // This is an admission policy for trusted projects, not a SQL sandbox.
 // Inspect the upstream AST but always send the original statement to chDB.
+// The parser's tree is text, which shows all these bytes as one character.
+const alike = (sql: string) =>
+  /\\x[89a-f][0-9a-f]/i.test(sql)
+    ? ", or one whose name differs only in bytes that are not UTF-8. Clickbox cannot tell these names apart."
+    : ".";
+
 export const engines = [
   "MergeTree",
   "Memory",
@@ -692,7 +698,8 @@ const validate = Effect.fn("Migration.validate")(function* (
                 step.target +
                 "." +
                 name +
-                " already exists at this point."
+                " already exists at this point" +
+                alike(step.sql)
             );
         // Some queries stop working once the table has another column.
         for (const [name, view] of activeViews)
@@ -734,7 +741,8 @@ const validate = Effect.fn("Migration.validate")(function* (
                 step.target +
                 "." +
                 name +
-                " already exists at this point."
+                " already exists at this point" +
+                alike(step.sql)
               : "No index " +
                 step.target +
                 "." +
