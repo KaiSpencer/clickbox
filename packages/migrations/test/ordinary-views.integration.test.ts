@@ -254,6 +254,21 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
   ["a dropped table", [v, "DROP TABLE t"], "View v reads this"],
   ["a renamed table", [v, "RENAME TABLE t TO w"], "View v reads this"],
   [
+    "a renamed table after a drop",
+    [
+      v,
+      "DROP VIEW v",
+      "RENAME TABLE t TO w",
+      "CREATE VIEW v AS SELECT id, a FROM w",
+    ],
+    true,
+  ],
+  [
+    "a dropped table after a replacement",
+    [v, "CREATE OR REPLACE VIEW v AS SELECT id FROM u", "DROP TABLE t"],
+    true,
+  ],
+  [
     "a table in a subquery",
     [
       "CREATE VIEW v AS SELECT id FROM t WHERE id IN (SELECT id FROM u)",

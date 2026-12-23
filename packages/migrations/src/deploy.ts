@@ -1139,11 +1139,13 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     pending.some(
       (s) =>
         s.target === target &&
-        (s.kind === "renameTable" || s.kind === "dropTable"),
+        (s.kind === "renameTable" ||
+          s.kind === "dropTable" ||
+          // The steps that drop or replace an ordinary view.
+          ordinary.has(target)),
     ),
   );
   if (!removed.length) return;
-  const own = new Set(managed.map((t) => t.name));
   const others = yield* Effect.flatMap(
     db.rows(
       definitions +

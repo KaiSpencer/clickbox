@@ -341,7 +341,7 @@ Before a statement renames or drops a table, changes, renames or drops one of it
 - materialized views that read from it or write into it, including through a join, subquery, `WITH` or `IN`
 - ordinary views, and `Buffer`, `Merge` and `Distributed` tables, that read it from any database your account can see except `system`, including through `merge()`, `cluster()` or `remote()`
 
-Before a statement renames or drops a table, it also looks for these objects that use the table:
+Before a statement renames or drops a table, or drops or replaces an ordinary view, it also looks for these objects that use it:
 
 - `Alias` tables, and tables made from a table function, such as `CREATE TABLE copy AS remote(…)`
 - dictionaries that read it, including through `merge()` or in a `WHERE`

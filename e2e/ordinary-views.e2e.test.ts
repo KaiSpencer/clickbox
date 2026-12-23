@@ -441,6 +441,41 @@ serverTests("ordinary views", (it) => {
       }),
     );
 
+  it.effect("renames and drops a table that managed views read", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "views",
+        "CREATE TABLE other (id UInt32) ENGINE=MergeTree ORDER BY id;\n" +
+          create +
+          ";\nCREATE VIEW w AS SELECT id FROM events",
+      );
+      yield* p.apply();
+      for (const sql of ["RENAME TABLE events TO moved", "DROP TABLE events"]) {
+        const dir = yield* p.addMigration("alone", sql);
+        yield* p.exec(
+          ["migrate", "plan"],
+          /View \w reads this, and would fail/,
+        );
+        yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+      }
+      yield* p.addMigration(
+        "rename",
+        [
+          "DROP VIEW v",
+          "CREATE OR REPLACE VIEW w AS SELECT id FROM other",
+          "RENAME TABLE events TO moved",
+          "CREATE VIEW v AS SELECT id FROM moved",
+        ].join(";\n"),
+      );
+      yield* p.apply();
+      expect(yield* p.ids("v")).toEqual([1, 2, 3]);
+      yield* p.addMigration("drop", "DROP VIEW v;\nDROP TABLE moved");
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+
   it.effect("finds unmanaged objects that read a view", () =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -467,6 +502,14 @@ serverTests("ordinary views", (it) => {
       yield* p.apply();
       yield* p.command("DROP VIEW reader");
       yield* p.addMigration("change", replace);
+      yield* p.command(
+        "CREATE TABLE checked (id UInt32, CONSTRAINT c CHECK id IN (SELECT id FROM v)) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.exec(
+        ["migrate", "plan"],
+        /Live dependency from \w+\.checked uses v/,
+      );
+      yield* p.command("DROP TABLE checked");
       yield* p.apply();
       yield* p.clean;
     }),
