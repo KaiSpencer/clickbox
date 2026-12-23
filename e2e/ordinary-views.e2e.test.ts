@@ -1421,6 +1421,44 @@ serverTests("ordinary views", (it) => {
         }),
     );
 
+  for (const [name, v, columns] of [
+    ["wider", dates.v, "ts"],
+    // Drift also finds these.
+    ["narrower", "VIEW v AS SELECT ts FROM t", "toDate(ts) AS ts"],
+  ] as const)
+    it.effect.skipIf(!createUsers)(
+      `names every view that a run leaves with a ${name} type`,
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          const at = p.at(yield* extended(p));
+          const other = dates.a.replace("VIEW a", "VIEW c");
+          yield* p.addMigration(
+            "base",
+            [
+              dates.table,
+              "CREATE " + v,
+              "CREATE " + dates.a,
+              "CREATE " + other,
+            ].join(";\n"),
+          );
+          yield* at(["migrate", "apply"]);
+          yield* p.addMigration("change", final(columns));
+          const { confirmation } = yield* at(["migrate", "plan"]);
+          const both =
+            /"a, c: The migrations ran, but these views need another one. a: It has x as .* c: It has x as .* Replace each one/;
+          yield* at(["migrate", "apply", "--confirm", confirmation], both);
+          yield* at(["migrate", "apply"], both);
+          yield* p.addMigration(
+            "fix",
+            `CREATE OR REPLACE ${dates.a};\nCREATE OR REPLACE ${other}`,
+          );
+          const fix = yield* at(["migrate", "plan"]);
+          yield* at(["migrate", "apply", "--confirm", fix.confirmation]);
+          expect((yield* at(["migrate", "status"])).pending).toBe(0);
+        }),
+    );
+
   it.effect("warns if hidden columns and a wildcard meet", () =>
     Effect.gen(function* () {
       const t =

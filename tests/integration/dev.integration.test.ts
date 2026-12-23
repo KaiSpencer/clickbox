@@ -447,7 +447,9 @@ it.live(
         [one, two],
         [two, one],
       ]) {
-        // The fifth request is the first look at the marker. Planning is done.
+        // This request is the first look at the marker. Planning is done, which
+        // takes two more to look for files of an earlier column.
+        const first = from === one ? 7 : 5;
         for (const written of [false, true]) {
           said.length = 0;
           const { server, writes, reads, replace } = yield* devServer(
@@ -459,7 +461,7 @@ it.live(
           const entries = from === one ? 1 : 2;
           let stop = () => {};
           reads.on = (count) => {
-            if (written ? writes.length < entries : count < 5) return;
+            if (written ? writes.length < entries : count < first) return;
             reads.on = undefined;
             // Before the answer, so the change can go no further than this.
             replace();
