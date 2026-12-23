@@ -329,8 +329,11 @@ serverTests("clickbox insights", (it) => {
           Effect.promise(() => p.admin.command({ query }));
         const users = (index = "") =>
           `CREATE TABLE users (id UInt64, created DateTime, userEmail String, state Enum8('open' = 1, 'closed' = 2)${index}) ENGINE = MergeTree ORDER BY id`;
-        const byEmail =
-          "SELECT count() FROM users WHERE userEmail = {email:String}\n";
+        // Each row that a trial reads takes a moment, so an index that skips
+        // nearly all of them is faster on a busy machine too.
+        const slowly = (seconds: string) =>
+          `PREWHERE sleepEachRow(${seconds}) = 0`;
+        const byEmail = `SELECT count() FROM users ${slowly("0.0000002")} WHERE userEmail = {email:String}\n`;
         yield* p.file("queries/user.sql", byEmail);
         yield* p.file("schema/users.sql", users() + ";\n");
         yield* p.command(users());
@@ -433,7 +436,7 @@ export default [
           "INDEX userEmail_bloom userEmail TYPE bloom_filter GRANULARITY 1";
         const before = yield* files;
         const found = suggest();
-        expect(found).toMatchObject({
+        expect(found, found.message).toMatchObject({
           result: "index",
           table: "users",
           index: definition,
@@ -565,10 +568,9 @@ export default [{ name: "State", query, params: { state: "closed" } }];
 
         // A table without a key, a silenced warning, a value that is read more
         // than once, and an index whose trial fails.
-        const byAmount =
-          "-- clickbox-ignore sorting-key\nSELECT count() FROM orders WHERE id >= 0 AND amount > {least:Decimal(18, 2)}\n";
+        const byAmount = `-- clickbox-ignore sorting-key\nSELECT count() FROM orders ${slowly("0.000001")} WHERE id >= 0 AND amount > {least:Decimal(18, 2)}\n`;
         const orders =
-          "CREATE TABLE orders (id UInt64, amount Decimal(18, 2), day Date, INDEX id_mm id TYPE minmax GRANULARITY 1) ENGINE = MergeTree PARTITION BY id % 2 ORDER BY tuple()";
+          "CREATE TABLE orders (id UInt64, amount Decimal(18, 2), day Date, INDEX id_mm id TYPE minmax GRANULARITY 1) ENGINE = MergeTree PARTITION BY id % 2 ORDER BY tuple() SETTINGS index_granularity = 1024";
         yield* p.file("queries/orders.sql", byAmount);
         yield* p.file("schema/orders.sql", orders + ";\n");
         yield* p.command(orders);
@@ -599,7 +601,7 @@ export default [
         // The SQL of the trial that failed is not part of the output.
         expect(unkeyed.stdout + unkeyed.stderr).not.toContain("throwIf");
         const { suggestion } = JSON.parse(unkeyed.stdout);
-        expect(suggestion).toMatchObject({
+        expect(suggestion, suggestion.message).toMatchObject({
           result: "index",
           index: "INDEX amount_minmax amount TYPE minmax GRANULARITY 1",
         });
