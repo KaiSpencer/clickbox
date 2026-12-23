@@ -383,6 +383,19 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
       expect(
         yield* rows("SELECT toUInt32(`n\\xFE`) AS sum, m AS max FROM dst"),
       ).toEqual([{ sum: 11, max: 2000 }]);
+      // A range is checked by the name of its column.
+      yield* addMigration(
+        "ranged",
+        `CREATE TABLE dst2 (\`v\\xFF\` UInt32, n UInt64) ENGINE = MergeTree ORDER BY \`v\\xFF\`;
+         CREATE MATERIALIZED VIEW mv2 TO dst2 AS SELECT \`v\\xFF\`, count() AS n FROM src GROUP BY \`v\\xFF\``,
+      );
+      yield* exec(["migrate", "apply"]);
+      yield* exec(
+        "backfill create job2 --view mv2 --from 0 --to 10 --batch-size 10".split(
+          " ",
+        ),
+        /Cannot split batches by v\\\\xFF, because SQL needs quotes/,
+      );
     }),
   );
 

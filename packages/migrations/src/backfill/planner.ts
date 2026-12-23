@@ -12,6 +12,7 @@ import {
   type Partition,
   type Spec,
 } from "./ranges.ts";
+import { unclear } from "./visible.ts";
 
 const ident = Schema.Struct({
   type: Schema.Literal("Identifier"),
@@ -123,15 +124,9 @@ export const loadDefinition = Effect.fn("Backfill.definition")(function* (
   }
   const ast = yield* parse(sql, name);
   const { source, destination, range } = spec;
-  const base =
-    "INSERT INTO " +
-    destination +
-    " SELECT " +
-    range.column +
-    " FROM " +
-    source +
-    " WHERE " +
-    predicate(range);
+  // Without quotes, a column named null would be the value.
+  const where = predicate({ ...range, column: "`" + range.column + "`" });
+  const base = `INSERT INTO ${destination} SELECT 1 FROM ${source} WHERE ${where}`;
   const expected = yield* parse(base, name);
   if (
     !Schema.is(insert)(ast) ||
@@ -153,7 +148,8 @@ export const loadDefinition = Effect.fn("Backfill.definition")(function* (
         " SELECT ... FROM " +
         source +
         " WHERE " +
-        predicate(range),
+        where +
+        ". FROM can't have FINAL, a join or ARRAY JOIN.",
     );
   const check = yield* parse(verify, name);
   const bindings = parameters(check);
@@ -278,7 +274,17 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
     partition,
     layout.batches,
   ]);
-  return { name, spec, sql, verify, revision, partition, ...layout };
+  const reason = unclear(job.ast, spec.range.column);
+  return {
+    name,
+    spec,
+    sql,
+    verify,
+    revision,
+    partition,
+    unclear: reason,
+    ...layout,
+  };
 });
 export type Planned = Effect.Success<ReturnType<typeof planDefinition>>;
 

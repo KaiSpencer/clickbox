@@ -428,6 +428,32 @@ it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
         true,
       ] as const,
   ),
+  // Only LowCardinality differs, and text shows one name for both.
+  ...["a\\xFE", "a\uFFFD"].flatMap((other) =>
+    ["LowCardinality(String)", "String"].map(
+      (type) =>
+        [
+          `two such names, ${other} and one declared as ${type}`,
+          [
+            [
+              `CREATE TABLE n (id UInt8, \`a\\xFF\` LowCardinality(String), \`${other}\` String) ENGINE=MergeTree ORDER BY id`,
+              `CREATE VIEW v (\`a\\xFF\` ${type}, \`${other}\` ${type === "String" ? "LowCardinality(String)" : "String"}) AS SELECT \`${other}\`, \`a\\xFF\` FROM n`,
+            ],
+          ],
+          "Cannot read the type of a",
+        ] as const,
+    ),
+  ),
+  [
+    "two such names with one type",
+    [
+      [
+        "CREATE TABLE n (id UInt8, `a\\xFF` String, `a\\xFE` String) ENGINE=MergeTree ORDER BY id",
+        "CREATE VIEW v (`a\\xFF` String, `a\\xFE` String) AS SELECT `a\\xFF`, `a\\xFE` FROM n",
+      ],
+    ],
+    true,
+  ],
   ["the view alone", [[v]], true],
   [
     "a wider column",

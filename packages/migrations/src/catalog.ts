@@ -416,8 +416,8 @@ export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
       : similar.filter((known) => known === name);
     // The view does not have this column, so its name and type do not matter.
     if (!alike.length) returned.push([name, type]);
+    const fitting: (readonly [string, string])[] = [];
     const others: string[] = [];
-    let read = false;
     for (const known of alike) {
       if (returned.some(([other]) => other === known)) continue;
       const quoted = "`" + unmarked(known.replace(/[\\`]/g, "\\$&")) + "`";
@@ -434,11 +434,20 @@ export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
         others.push(known);
         continue;
       }
-      returned.push([known, found]);
-      read = true;
-      break;
+      fitting.push([known, found]);
     }
-    if (read || !others.length) continue;
+    const [first] = fitting;
+    if (first) {
+      // The text of the names cannot tell which of these types is whose.
+      if (
+        fitting.length > 1 &&
+        rows.some((r) => looksLike(r.name, name) && oneLine(r.type) !== type)
+      )
+        return yield* unreadable(name);
+      returned.push(first);
+      continue;
+    }
+    if (!others.length) continue;
     // Without such a character, DESCRIBE shows the exact type.
     if (others.length > 1 || type.includes("\uFFFD"))
       return yield* unreadable(name);
