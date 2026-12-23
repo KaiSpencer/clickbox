@@ -4,8 +4,7 @@ import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault } from "@clickbox/migrations/changes";
 import { inPlaceChanges } from "@clickbox/migrations/desired";
 import { viewParts, withSecurity } from "@clickbox/migrations/definition";
-import { blockedBy, waiting } from "@clickbox/migrations/leftovers";
-import { parseChanges } from "@clickbox/migrations/generate";
+import { blockedBy, separately, waiting } from "@clickbox/migrations/leftovers";
 import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
 import { externalSteps } from "@clickbox/migrations/source";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -422,7 +421,7 @@ const alter = Effect.fn("Dev.alter")(function* (
     yield* run("history", applied);
     return true;
   }
-  const steps = yield* Effect.scoped(parseChanges([...statements]));
+  const steps = yield* separately(statements);
   yield* begin(
     progress,
     entry(db, wanted.statements, position + 1, "creating"),

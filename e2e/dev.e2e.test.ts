@@ -457,4 +457,15 @@ test("does not add a column over the values of a dropped one", async () => {
     code: 0,
     stdout: "7\n",
   });
+
+  // Files with one statement need no semicolon.
+  for (const name of ["one", "two"])
+    await writeFile(
+      join(project.root, `schema/${name}.sql`),
+      `CREATE MATERIALIZED VIEW ${name} TO t AS SELECT id FROM events`,
+    );
+  const views =
+    "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name IN ('one', 'two')";
+  const added = await dev(project, ...sql(views));
+  expect(added, added.stderr).toMatchObject({ code: 0, stdout: "2\n" });
 }, 180_000);

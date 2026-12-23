@@ -333,12 +333,21 @@ export const unrecorded = (parts: readonly Part[] = []) =>
     known: true,
   }));
 
+/** One step for each statement. They need no semicolon, unlike in a file. */
+export const separately = (statements: readonly string[]) =>
+  Effect.forEach(statements, (sql, i) =>
+    Effect.map(Effect.scoped(parseChanges([sql])), ([step]) => ({
+      ...step!,
+      path: "statement#" + (i + 1),
+    })),
+  );
+
 /** Why these statements cannot run on what the database holds now. */
 export const blockedBy = Effect.fn("Leftovers.blockedBy")(function* (
   statements: readonly string[],
 ) {
   if (!statements.length) return [];
-  const steps = yield* parseChanges([...statements]);
+  const steps = yield* separately(statements);
   const added = yield* additions(steps);
   const reasons: string[] = [];
   for (const { path, target } of steps) {
@@ -348,4 +357,4 @@ export const blockedBy = Effect.fn("Leftovers.blockedBy")(function* (
     if (reason) reasons.push(`${target}: ${reason}`);
   }
   return reasons;
-}, Effect.scoped);
+});
