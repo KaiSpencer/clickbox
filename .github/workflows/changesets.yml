@@ -62,12 +62,15 @@ jobs:
     timeout-minutes: 3
     permissions:
       contents: read
-      checks: write
+      statuses: write
     steps:
+      # The script that decides comes from main, not from the branch.
+      - *checkout
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           ref: changeset-release/main
+          path: version
           # The version commit and the commit of main that it was made from.
           fetch-depth: 2
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
@@ -75,15 +78,16 @@ jobs:
           node-version: "24"
           package-manager-cache: false
       - id: diff
-        run: node scripts/release-diff.mjs "$GITHUB_SHA"
+        working-directory: version
+        run: node ../scripts/release-diff.mjs "$GITHUB_SHA"
+      # A commit status, because GitHub can file a check run made with this token
+      # under an older workflow run and then ignore it.
       - if: steps.diff.outputs.kind == 'version'
+        working-directory: version
         run: |
-          gh api "repos/$GITHUB_REPOSITORY/check-runs" --silent \
-            -f name=CI \
-            -f head_sha="$(git rev-parse HEAD)" \
-            -f status=completed \
-            -f conclusion=success \
-            -f "output[title]=Only versions, changelogs and notes changed" \
-            -f "output[summary]=The staging workflow tests the packages after the merge."
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$(git rev-parse HEAD)" --silent \
+            -f context=CI \
+            -f state=success \
+            -f description="Only versions, changelogs and notes changed"
         env:
           GH_TOKEN: ${{ github.token }}
