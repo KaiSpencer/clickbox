@@ -30,6 +30,7 @@ import {
   withoutColumns,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
+import { additions, notReady, unrecorded, waiting } from "./leftovers.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
 import { changedViews, readsOf, affectedReaders } from "./changes.ts";
 import { declarations } from "./facts.ts";
@@ -150,6 +151,9 @@ const send = Effect.fn("Schema.send")(function* (
   listed: ReadonlySet<string>,
 ) {
   const db = yield* Database;
+  const added = yield* additions(
+    statements.filter((s): s is MigrationSteps[number] => s.kind !== undefined),
+  );
   for (const [i, step] of statements.entries()) {
     const { target, kind } = step;
     const sql = step.sql.trim();
@@ -165,10 +169,10 @@ const send = Effect.fn("Schema.send")(function* (
       );
     const uuid = approved.get(target);
     const engine = actual.find((t) => t.name === target)?.engine;
-    yield* Effect.gen(function* () {
+    const sender = yield* Effect.gen(function* () {
       if (step.kind === "ordinaryView") {
         yield* asPlanned(step, undefined);
-        if (!listed.has(target)) return;
+        if (!listed.has(target)) return db;
         const outdated = yield* outdatedColumns(db, step.sql).pipe(
           Effect.mapError((error) =>
             fault(
@@ -179,16 +183,20 @@ const send = Effect.fn("Schema.send")(function* (
           ),
         );
         if (outdated) return yield* fault(target, outdated);
-        return;
+        return db;
       }
-      if (step.kind === "dropView")
-        return yield* asPlanned(
+      if (step.kind === "dropView") {
+        yield* asPlanned(
           step,
           uuid,
           engine === "View" ? "View" : "MaterializedView",
         );
-      if (step.kind === "create" || step.kind === "view")
-        return yield* asPlanned(step, undefined);
+        return db;
+      }
+      if (step.kind === "create" || step.kind === "view") {
+        yield* asPlanned(step, undefined);
+        return db;
+      }
       // Without UUIDs, only the engine can tell two tables apart.
       const [found] = yield* Schema.decodeUnknownEffect(engines)(
         yield* db.rows(
@@ -201,6 +209,13 @@ const send = Effect.fn("Schema.send")(function* (
         (engine !== undefined && found?.engine !== engine)
       )
         return yield* fault(target, "It was replaced after the preview.");
+      if (step.kind === undefined) return db;
+      const reason = yield* notReady(target, unrecorded(added.get(step.path)));
+      if (reason) return yield* fault(target, reason);
+      const waits = yield* waiting(step);
+      if (waits.refused !== undefined)
+        return yield* fault(target, waits.refused);
+      return waits.db;
     }).pipe(
       Effect.mapError((error) =>
         stopped(
@@ -212,7 +227,7 @@ const send = Effect.fn("Schema.send")(function* (
       ),
     );
     const id = crypto.randomUUID();
-    yield* db
+    yield* sender
       .command(sql, id)
       .pipe(
         Effect.mapError((error) =>

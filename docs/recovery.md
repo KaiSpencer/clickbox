@@ -12,6 +12,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | A migration is rejected before any statement succeeds | Nothing has run yet | Edit the migration and apply again. After the first statement succeeds, the migration can no longer be edited. |
 | A DDL statement's response is lost | The attempt is uncertain and blocks further runs | Run `npx clickbox migrate resolve <attempt-id>` with the ID exactly as the error prints it. It records the statement only when the live schema proves the expected transition. |
 | The connection drops during a column type rewrite | `apply` [waits for the server to finish](#long-running-statements), then continues | Nothing, unless the rewrite fails or you stop the CLI. Then use `migrate resolve` as above. |
+| The response to `DROP COLUMN`, `RENAME COLUMN` or `DROP INDEX` is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>`. It records the statement when the definition has changed and ClickHouse has [deleted the old files](#a-stopped-cleanup). Until then, it says what is left. |
 | An `INSERT`'s response is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` after the query log flushes. A single matching `QueryFinish` on the executing replica proves the seed completed. Missing, inaccessible or conflicting records leave it blocked. |
 | The server rejects a `CREATE` that passed the offline check, for example on an older version | The attempt is recorded as failed when the server returned an exception, the object is absent and the query has ended | Correct the migration or the target and run `migrate apply` again. If an earlier statement in the same migration already ran, its files can no longer change, so correct the target instead. |
 | The server rejects `MODIFY SETTING` because it does not know a setting, or cannot change it | The attempt is recorded as failed, because ClickHouse checks settings before it changes the table | As above. |
@@ -65,6 +66,52 @@ If the view is new in this migration and does not exist, the attempt also stays 
 In the blocked cases, do not run the statement yourself until you have ruled out that the first request can still arrive. A request that arrives later puts this version of the view back, or deletes a table that has taken its name by then. Follow the first four steps for [a lost table swap](#recover-from-a-lost-table-swap). After that, run `EXISTS TABLE` and `SHOW CREATE TABLE` for the name. If it has the old view, or nothing if the view is new, run the statement from the migration once and resolve the attempt again. If it has anything else, do not run the statement.
 
 If you cannot rule it out, leave the attempt blocked, and do not create a table with the name of the view.
+
+## A stopped cleanup
+
+`DROP COLUMN`, `RENAME COLUMN` and `DROP INDEX` change the definition of a table at once. ClickHouse then changes the files of each part in a mutation. `system.mutations` lists it until it is done:
+
+```sql
+SELECT command, is_done, latest_fail_reason FROM system.mutations
+WHERE database = currentDatabase() AND table = 't' AND NOT is_done;
+```
+
+If Clickbox says that ClickHouse is still deleting files, wait until this returns nothing, then run the same command again. Do not use `KILL MUTATION`. It leaves the old files in the table, and nothing deletes them until the parts are rewritten.
+
+If the mutation was stopped, the repair depends on the statement.
+
+**A dropped column or index.** Run `OPTIMIZE TABLE t FINAL`. It rewrites the whole table without the old files, so it can take a while and needs free disk space. On engines such as `ReplacingMergeTree` it also merges rows. Then run the Clickbox command again.
+
+**A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once, pause writes, and copy the rows. In this example, `a` was renamed to `d`:
+
+```sql
+SYSTEM STOP MERGES t;
+CREATE TABLE t_new AS t;
+ALTER TABLE t ADD COLUMN a UInt64; -- its type before the rename
+INSERT INTO t_new (id, d)
+SELECT id, if(_part IN (
+  SELECT name FROM system.parts_columns
+  WHERE database = currentDatabase() AND table = 't' AND active AND column = 'a'
+), a, d) FROM t;
+```
+
+List every column of the table in the `INSERT`. Compare the number of rows and the values of `d` in `t_new` with what you expect, because a merge can already have deleted some. Only then put the rows back. This does not run materialized views again:
+
+```sql
+TRUNCATE TABLE t;
+SYSTEM START MERGES t;
+ALTER TABLE t DROP COLUMN a;
+ALTER TABLE t ATTACH PARTITION ALL FROM t_new;
+```
+
+Drop `t_new` when `t` is right.
+
+**The name is already in use again.** An older version of Clickbox, or a statement that you ran yourself, can have added the name before the files were gone.
+
+- An index: run a query that uses it with and without `SETTINGS use_skip_indexes = 0`. If the results differ, run `ALTER TABLE t CLEAR INDEX x`, wait until that mutation is done, and then run `ALTER TABLE t MATERIALIZE INDEX x`. `MATERIALIZE INDEX` alone keeps the old files.
+- A column: rows from before the drop show the old values instead of the default. `ALTER TABLE t CLEAR COLUMN c` sets the column to its default in every row, so it also deletes the values that were written since then. If you need those, copy the rows to a new table instead.
+
+**What Clickbox cannot see.** After a server restart, or after `DETACH TABLE` and `ATTACH TABLE`, ClickHouse no longer reports the files of an index whose cleanup was stopped. Clickbox then adds an index with that name, and the index hides rows. If you stopped the cleanup of an index, run `OPTIMIZE TABLE t FINAL` before you use its name again. Clickbox still finds the files of a column. With replicated tables, it looks only at the replica that it is connected to.
 
 ## Undo or reorder a migration
 

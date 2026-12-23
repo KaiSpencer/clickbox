@@ -15,6 +15,7 @@ import {
   singleSteps,
   waits,
 } from "./model.ts";
+import { additions, notReady, waiting } from "./leftovers.ts";
 import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
@@ -74,6 +75,8 @@ type Live = {
   replaced: Map<string, string>;
   rewrites: ReadonlySet<string>;
   absent: ReadonlySet<string>;
+  // The names that each statement adds.
+  added: Effect.Success<ReturnType<typeof additions>>;
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
@@ -175,6 +178,21 @@ const execute = Effect.fn("Migrator.execute")(function* (
     step.kind === "ordinaryView" && step.replace
       ? live?.identities.get(step.target)
       : undefined;
+  const unsent = (reason: string) =>
+    new InvalidMigration({
+      path: step.path,
+      reason: reason + " This statement was not sent.",
+    });
+  if (live) {
+    const reason = yield* notReady(
+      step.target,
+      live.added.get(step.path) ?? [],
+    );
+    if (reason) return yield* unsent(reason);
+  }
+  const sender =
+    live && !nothing ? yield* waiting(step) : { db, refused: undefined };
+  if (sender.refused !== undefined) return yield* unsent(sender.refused);
   const attempt = [crypto.randomUUID(), identity, other, old]
     .filter(Boolean)
     .join(":");
@@ -278,7 +296,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const result = yield* Effect.result(
     nothing
       ? Effect.void
-      : db.command(step.sql, attempt, undefined, step.kind === "modifyColumn"),
+      : sender.db.command(
+          step.sql,
+          attempt,
+          undefined,
+          step.kind === "modifyColumn",
+        ),
   );
   if (result._tag === "Failure") {
     const error = result.failure;
@@ -505,6 +528,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     replaced: replacedBy(steps.slice(0, steps.length - pending.length)),
     rewrites: reviewed.rewrites,
     absent: reviewed.absent,
+    added: yield* additions(steps),
     ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>

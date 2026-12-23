@@ -97,6 +97,21 @@ ALTER TABLE events DROP COLUMN payload SETTINGS alter_sync = 2, mutations_sync =
 
 With `1` ClickHouse waits for the server that runs the statement, and with `2` for all replicas. Clickbox refuses `0`, because ClickHouse would then answer before the change is finished, and it refuses every other setting here.
 
+If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every `DROP COLUMN`, `RENAME COLUMN` and `DROP INDEX` that does not set it. If the account may not change the setting, Clickbox stops before it sends the statement. Allow the account to set `alter_sync` to 1, or set 1 in its settings profile.
+
+### Using a dropped name again
+
+ClickHouse deletes the files of a dropped column or index in the background. Until they are gone, a new index with the same name can hide rows. If the deletion was stopped, a new column with the same name shows the old values. So before Clickbox adds a name that was dropped or renamed earlier, it checks that the server has none of the old files, and stops if it finds some. See [a stopped cleanup](recovery.md#a-stopped-cleanup).
+
+For a table with rows, the check reads system tables. Without these grants, Clickbox stops and names what is missing:
+
+| Statement | Grant `SELECT` on |
+| --- | --- |
+| `ADD COLUMN` with a name that was used before, and `migrate resolve` for a drop or a rename | `system.mutations` and `system.parts_columns` |
+| `ADD INDEX` with a name that was used before, and `migrate resolve` for a drop | `system.mutations`, `system.parts` and `system.data_skipping_indices` |
+
+`schema push` and `schema restore` do not know which names were used before, so they need these grants for every column and index that they add to a table with rows.
+
 ### Swapping two tables
 
 `EXCHANGE TABLES` swaps the names of two tables in one step. Use it to put a rebuilt table in place of the original:
