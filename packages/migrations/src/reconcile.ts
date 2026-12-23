@@ -246,17 +246,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   }
   if (!push)
     for (const { name } of differences(expected, actual)) {
-      const wanted = expected.find((t) => t.name === name)?.engine;
+      const defined = expected.find((t) => t.name === name);
+      const wanted = defined?.engine;
       const live = actual.find((t) => t.name === name)?.engine;
       if (wanted !== "View" && live !== "View") continue;
       if (wanted === "View" && (!live || live === "View"))
         return yield* fault(
           name,
           "Clickbox cannot accept or restore ordinary views yet. " +
-            (live
-              ? "Run DROP VIEW yourself, then create the view again"
-              : "Create the view yourself") +
-            " with CREATE VIEW and its last definition in your migrations. Then write any change you want to keep in a new migration.",
+            (live ? "Run DROP VIEW yourself and then this" : "Run this") +
+            " to get back the view from your migrations. Then write any change you want to keep in a new migration.\n" +
+            defined?.sql,
         );
       return yield* fault(
         name,

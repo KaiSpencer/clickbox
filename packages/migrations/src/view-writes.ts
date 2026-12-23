@@ -122,18 +122,14 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
 });
 
 // Where to check the ordinary views: after the last statement of each migration
-// that can leave one out of date. Within a migration, a later statement can
-// still replace the view.
+// that is not an insert. Any change can leave a view out of date, and a later
+// statement in the same migration can still replace the view.
 export function viewChecks(steps: MigrationSteps, unapplied: MigrationSteps) {
   const last = new Map<string, string>();
   if (steps.some((s) => s.kind === "ordinaryView")) {
     const paths = new Set(unapplied.map((s) => s.path));
     for (const { kind, path } of steps)
-      if (
-        paths.has(path) &&
-        /^(modifyColumn|exchangeTables|ordinaryView|dropView)$/.test(kind)
-      )
-        last.set(migration(path), path);
+      if (paths.has(path) && kind !== "insert") last.set(migration(path), path);
   }
   return new Set(last.values());
 }

@@ -408,6 +408,26 @@ it.live.each<readonly [string, readonly (readonly string[])[], true | string]>([
     [[v, w], ["DROP VIEW v"]],
     "View w cannot be read",
   ],
+  // The pattern matches nothing until the last of these columns exists.
+  [
+    "a new column that breaks an aggregate",
+    [
+      ["CREATE VIEW v AS SELECT count() AS n, COLUMNS('^extra') FROM t"],
+      [
+        "ALTER TABLE t ADD COLUMN x UInt8",
+        "ALTER TABLE t ADD COLUMN extra UInt8",
+      ],
+    ],
+    "View v cannot be read after this migration",
+  ],
+  [
+    "the same in one statement",
+    [
+      ["CREATE VIEW v AS SELECT count() AS n, COLUMNS('^extra') FROM t"],
+      ["ALTER TABLE t ADD COLUMN extra UInt8, ADD COLUMN x UInt8"],
+    ],
+    "View v cannot be read after this migration",
+  ],
   // UNION matches columns by position, so w would swap a and b.
   [
     "another order of columns under a UNION",

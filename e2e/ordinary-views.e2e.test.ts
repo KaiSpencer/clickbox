@@ -129,7 +129,7 @@ serverTests("ordinary views", (it) => {
         for (const action of ["accept", "restore"])
           yield* p.exec(
             ["schema", action],
-            /v: Clickbox cannot accept or restore ordinary views yet/,
+            /v: Clickbox cannot accept or restore ordinary views yet.*CREATE VIEW v \(`id` UInt32\) AS WITH/,
           );
       });
       yield* drifted("changed");

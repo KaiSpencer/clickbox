@@ -7,7 +7,11 @@ import type { MigrationSteps } from "./source.ts";
 const addition =
   /^\s*ALTER\s+TABLE\s+\w+\s+(ADD\s+COLUMN\s+(\w+)\s+(?:(?!\b(?:DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL|COMMENT|CODEC|STATISTICS|TTL|COLLATE|SETTINGS)\b)[\w(),\s])+(?:DEFAULT\s+(?:'\w*'|\d+))?)\s*;?\s*$/i;
 
-export function replayBatches(steps: MigrationSteps): MigrationSteps {
+// A step in alone keeps its own path, because something is checked after it.
+export function replayBatches(
+  steps: MigrationSteps,
+  alone: ReadonlySet<string> = new Set(),
+): MigrationSteps {
   const result: MigrationSteps = [];
   for (let i = 0; i < steps.length;) {
     const first = steps[i]!;
@@ -17,6 +21,7 @@ export function replayBatches(steps: MigrationSteps): MigrationSteps {
     for (let j = i; j < steps.length && clauses.length < 512; j++) {
       const step = steps[j]!;
       if (step.kind !== "addColumn" || step.target !== first.target) break;
+      if (alone.has(step.path)) break;
       const match = addition.exec(step.sql);
       if (
         !match ||

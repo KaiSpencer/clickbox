@@ -324,7 +324,7 @@ If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery
 - reading a materialized view by its name. Read its `TO` table
 - a materialized view that uses an ordinary view. ClickHouse does not run it when rows arrive in the tables behind the view
 
-`adopt` cannot take over an existing ordinary view yet, and `schema accept` and `schema restore` cannot fix one that was changed outside your migrations. `schema diff` shows the change. To undo it, run `DROP VIEW` yourself and create the view again with `CREATE VIEW` and its last definition in your migrations. Do not use `CREATE OR REPLACE VIEW` for this, because it would delete a table that has taken the name.
+`adopt` cannot take over an existing ordinary view yet, and `schema accept` and `schema restore` cannot fix one that was changed outside your migrations. `schema diff` shows the change. To undo it, run `DROP VIEW` yourself and then the `CREATE VIEW` that the refusal prints. It lists the columns that the view had, which the statement in your migrations may not do. Do not use `CREATE OR REPLACE VIEW` for this, because it would delete a table that has taken the name.
 
 ### Older servers
 

@@ -328,7 +328,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       if (cached) return cached;
     }
     if (!continues) current = yield* start();
-    const rest = replayBatches(replay.slice(current.done.length));
+    const rest = replayBatches(replay.slice(current.done.length), frozen);
     // A failed statement leaves an engine that matches no history.
     engine = undefined;
     const outdated = (path: string) =>

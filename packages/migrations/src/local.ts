@@ -54,13 +54,13 @@ export const localAnalysis = (
       return Layer.effect(AnalysisEngine)(
         Effect.gen(function* () {
           const db = yield* Database;
-          const batches = replayBatches(local);
+          const frozen = viewChecks(local, checkViews ? local : []);
+          const batches = replayBatches(local, frozen);
           const checked = new Set(
             checkViews
               ? uncertainQueries(local, external).map((s) => s.path)
               : [],
           );
-          const frozen = viewChecks(batches, checkViews ? batches : []);
           const sources: SourceColumns = new Map();
           let applied = 0;
           const applyUntil = (end: number) =>
@@ -107,7 +107,7 @@ export const localAnalysis = (
             }
             if (frozen.has(path)) {
               yield* applyUntil(i + 1);
-              yield* checkOrdinaryViews(batches, path, edges, sources);
+              yield* checkOrdinaryViews(local, path, edges, sources);
             }
           }
           yield* applyUntil(batches.length);
