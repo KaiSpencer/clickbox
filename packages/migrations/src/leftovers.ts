@@ -445,32 +445,27 @@ export const reused = Effect.fn("Leftovers.reused")(function* (
   });
   if (!found.length) return notes;
   const db = yield* Database;
+  // Only tables with one copy. Nothing here shows what other replicas hold.
   const rows = yield* db
     .rows(
-      "SELECT name, toUInt8(ifNull(total_rows,1)=0) AS empty, toUInt8(match(engine,'^(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)?MergeTree$')) AS single FROM system.tables WHERE database=currentDatabase() AND endsWith(engine,'MergeTree')",
+      "SELECT name, toUInt8(ifNull(total_rows,1)=0) AS empty FROM system.tables WHERE database=currentDatabase() AND match(engine,'^(Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)?MergeTree$')",
     )
     .pipe(
       Effect.flatMap(
         Schema.decodeUnknownEffect(
           Schema.Array(
-            Schema.Struct({
-              name: Schema.String,
-              empty: Schema.Number,
-              // Whether no other replica can hold old files.
-              single: Schema.Number,
-            }),
+            Schema.Struct({ name: Schema.String, empty: Schema.Number }),
           ),
         ),
       ),
       // A note too many is better than none.
       Effect.orElseSucceed(() => []),
     );
+  const single = new Map(rows.map((row) => [row.name, row.empty]));
   for (const { path, target, table, names } of found) {
-    const row = rows.find((row) => row.name === table);
-    if (row?.empty) continue;
-    // CLEAR waits for one server only.
+    if (single.get(table)) continue;
     const left = names.filter(
-      (name) => !row?.single || !cleared.has(idleKey(path, name)),
+      (name) => !single.has(table) || !cleared.has(idleKey(path, name)),
     );
     if (!left.length) continue;
     notes.set(

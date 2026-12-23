@@ -227,7 +227,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
   )
     return yield* fault(
       name,
-      "This migration changes no definition, so there is nothing to revert. To delete what MATERIALIZE PROJECTION built, write a migration with CLEAR PROJECTION.",
+      "This migration changes no definition, so there is nothing to revert. To undo MATERIALIZE PROJECTION, write a migration with CLEAR PROJECTION, and the other way round.",
     );
   const desired = revert
     ? // They change no definition, and can name a projection that goes away.

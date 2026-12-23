@@ -389,7 +389,7 @@ it.effect.each<readonly [string, string[], number, boolean, number[]]>([
     ).pipe(
       Effect.provideService(
         Database,
-        server(() => (empty ? [{ name: "t", empty: 1, single: 1 }] : [])),
+        server(() => (empty ? [{ name: "t", empty: 1 }] : [])),
       ),
     );
     expect([...notes.keys()]).toEqual(noted.map((i) => `${i}/migration.sql`));
@@ -563,14 +563,18 @@ it.effect.each<
 );
 
 // CLEAR waits for one server only, and others can still have old files.
-it.effect.each<readonly [string, object[], number]>([
-  ["one server", [{ name: "t", empty: 0, single: 1 }], 0],
-  ["replicated", [{ name: "t", empty: 0, single: 0 }], 1],
-  ["replicated and empty", [{ name: "t", empty: 1, single: 0 }], 0],
-  ["a table that Clickbox cannot see", [], 1],
-])("settles the note for %s", ([, tables, count]) =>
+it.effect.each<readonly [string, object[], boolean, number]>([
+  ["a table with one copy", [{ name: "t", empty: 0 }], true, 0],
+  ["one without a CLEAR", [{ name: "t", empty: 0 }], false, 1],
+  ["an empty one", [{ name: "t", empty: 1 }], false, 0],
+  // The query leaves out replicated tables, whether they are empty or not.
+  ["one that is replicated or hidden", [], true, 1],
+])("settles the note for %s", ([, tables, clears, count]) =>
   Effect.gen(function* () {
-    const steps = together(yield* read([T, ADD, DROP, ADD, CLEAR]), 3);
+    const steps = together(
+      yield* read([T, ADD, DROP, ADD, clears ? CLEAR : BUILD]),
+      3,
+    );
     const { absent, idle } = yield* validateDeployment(steps);
     const pending = steps.slice(3);
     const notes = yield* reused(
