@@ -269,7 +269,7 @@ const movesRows = Effect.fn("Rebuild.movesRows")(function* (
   // NULL counts as different, which is slower and never wrong.
   const [row] = yield* read(
     { moved: Schema.Literals([0, 1]) },
-    `SELECT toUInt8(max(ifNull(_partition_value != tuple(${parts.join(", ")}), 1))) AS moved FROM (SELECT _partition_value, ${columns.join(", ")} FROM ${source.name}) SETTINGS ${storedSettings}`,
+    `SELECT toUInt8(max(ifNull(_partition_value != tuple(${parts.join(", ")}), 1))) AS moved FROM (SELECT _partition_value, ${columns.join(", ")} FROM ${source.name}) SETTINGS ${allRows}, ${storedSettings}`,
   );
   return row!.moved === 1;
 });
@@ -303,7 +303,7 @@ const split = Effect.fn("Rebuild.split")(function* (
   if (moved && key.includes(column.name.slice(1, -1))) return all;
   const [range] = yield* read(
     { rows: Schema.String, low: Schema.String, high: Schema.String },
-    `SELECT toString(count()) AS rows, toString(min(${column.number})) AS low, toString(max(${column.number})) AS high FROM ${source.name}`,
+    `SELECT toString(count()) AS rows, toString(min(${column.number})) AS low, toString(max(${column.number})) AS high FROM ${source.name} SETTINGS ${allRows}`,
   );
   // Without the deleted rows, which a merge can remove at any time.
   const wanted = (BigInt(range!.rows) + batchRows - 1n) / batchRows;
@@ -348,7 +348,9 @@ const misfit = (r: Rebuild, source: Table, target: Table) => {
 
 // A skip index can hold days from before the time zone changed. A batch and its
 // check would then miss the same rows. Every row is read anyway.
-const allRows = "use_skip_indexes = 0";
+// The other two would refuse a read of the whole table.
+const allRows =
+  "use_skip_indexes = 0, force_primary_key = 0, force_index_by_date = 0";
 
 // These keep values and rows that ClickHouse would otherwise compute again,
 // refuse or leave out as duplicates.
@@ -557,7 +559,7 @@ const checkAllRows = Effect.fn("Rebuild.checkAllRows")(function* (
   // A merge between the two numbers can remove deleted rows.
   for (let tries = 1; ; tries++) {
     const rows = yield* db.rows(
-      `SELECT ${all(r.table)} AND ${all(r.fresh)} AS ok SETTINGS apply_deleted_mask = 0`,
+      `SELECT ${all(r.table)} AND ${all(r.fresh)} AS ok SETTINGS apply_deleted_mask = 0, ${allRows}`,
     );
     if (verified(rows)) return;
     if (tries === 10)
@@ -705,7 +707,7 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
       `The server does not let this account use the settings of the copy. Allow it to set ${needed}.`,
     );
   // The final check reads all rows at once. This reads none, and ClickHouse still
-  // looks at settings such as force_primary_key and max_rows_to_read.
+  // looks at settings such as max_columns_to_read and max_rows_to_read.
   const full = yield* Effect.result(
     db.rows(
       `EXPLAIN SELECT ${source.columns.map((c) => quote(c.name)).join(", ")} FROM ${r.table} WHERE 1 SETTINGS ${allRows}`,
@@ -958,7 +960,7 @@ export const checkCopied = Effect.fn("Rebuild.checkCopied")(function* (
   // Also finds a part that somebody dropped from either table.
   const same = verified(
     yield* (yield* Database).rows(
-      `SELECT (SELECT count() FROM ${r.table}) = (SELECT count() FROM ${r.fresh}) AS ok`,
+      `SELECT (SELECT count() FROM ${r.table}) = (SELECT count() FROM ${r.fresh}) AS ok SETTINGS ${allRows}`,
     ),
   );
   yield* checkAllRows(r, step.path);

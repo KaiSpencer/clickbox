@@ -197,6 +197,8 @@ SET
   optimize_use_implicit_projections = 0,
   optimize_aggregation_in_order = 0,
   allow_aggregate_partitions_independently = 0,
+  force_primary_key = 0,
+  force_index_by_date = 0,
   session_timezone = '';
 CREATE TABLE events_late AS events;
 INSERT INTO events_late (id, tenant, day, name)
@@ -248,7 +250,7 @@ With `CLICKBOX_URL`, it also stops for:
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
 - rows that break a constraint of the table, for example because it was added after them
-- an account that may not read the whole table, for example with `force_primary_key` or a low `max_rows_to_read`
+- an account that may not read the whole table, for example because of a low `max_rows_to_read`
 
 Incremental views that read the table stay as they are. The copy does not run them, and after the swap they get new rows from the new table. A view with `REFRESH` that adds rows to the table is a writer: stop it with `SYSTEM STOP VIEW` when you pause writes, and start it after the swap.
 

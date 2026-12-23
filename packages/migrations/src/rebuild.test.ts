@@ -349,5 +349,10 @@ it("the guide sets everything that the copy sets", () => {
         return [name, value!.replace(/^'(.*)'$/, "$1")];
       }),
     ),
-  ).toEqual({ ...safeSettings, session_timezone: "" });
+  ).toEqual({
+    ...safeSettings,
+    force_primary_key: "0",
+    force_index_by_date: "0",
+    session_timezone: "",
+  });
 });

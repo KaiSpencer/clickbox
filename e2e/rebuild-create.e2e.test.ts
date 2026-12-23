@@ -665,10 +665,6 @@ serverTests("Rebuild create", (it) => {
         `ALTER USER ${reader.name} SETTINGS apply_deleted_mask = 1 CONST`,
       );
       yield* refused(settings, reader.url);
-      yield* p.command(
-        `ALTER USER ${reader.name} SETTINGS force_primary_key = 1`,
-      );
-      yield* refused(/reads all of events.*force_primary_key/, reader.url);
       yield* p.command(`ALTER USER ${reader.name} SETTINGS NONE`);
       yield* p.command(
         `REVOKE SELECT ON system.asynchronous_inserts FROM ${reader.name}`,
@@ -705,27 +701,70 @@ serverTests("Rebuild create", (it) => {
       yield* refused(/Unknown outcome for attempt/);
     }),
   );
-  it.effect("refuses rows that break a constraint", () =>
+  // The new table has partitions and the old one has none, so only reads of the
+  // new one need more than the primary key.
+  it.effect("rebuilds with settings that force an index", () =>
     Effect.gen(function* () {
       const layout = (key: string) =>
-        `CREATE TABLE events (id UInt32, tenant UInt32, day Date, \`my id\` UInt32, CONSTRAINT small CHECK (\`my id\` < 100) AND (tenant != 9)) ENGINE=MergeTree ORDER BY ${key}`;
-      const p = yield* project(layout("id"), {
-        events: layout("(tenant, id)"),
+        `CREATE TABLE events (id UInt32, tenant UInt32, day Date) ENGINE=MergeTree ${key}`;
+      const p = yield* project(layout("ORDER BY id"), {
+        events: layout("PARTITION BY toYYYYMM(day) ORDER BY (tenant, id)"),
       });
-      const create = ["rebuild", "create", "events"];
-      yield* p.cmd([...create, "--preview"]);
-      // The same definition again, which ClickHouse does not compare with the
-      // rows that are there.
-      for (const sql of [
-        "ALTER TABLE events DROP CONSTRAINT small",
-        "INSERT INTO events (id, `my id`) VALUES (500, 500)",
-        "ALTER TABLE events ADD CONSTRAINT small CHECK (`my id` < 100) AND (tenant != 9)",
-      ])
-        yield* p.command(sql);
-      yield* p.cmd(create, /break the constraint small/);
-      yield* p.command("DELETE FROM events WHERE id = 500");
-      yield* p.cmd([...create, "--preview"]);
+      const url = new URL(p.url);
+      for (const name of ["force_primary_key", "force_index_by_date"])
+        url.searchParams.set("clickhouse_setting_" + name, "1");
+      const cmd = (args: string[], failure?: RegExp) =>
+        run(
+          [process.execPath, cli, ...args, p.migrations, "--json"],
+          url.href,
+          failure,
+          p.cwd,
+        );
+      yield* cmd(["rebuild", "create", "events"]);
+      yield* cmd(["migrate", "apply"], /1 statements applied/);
+      yield* cmd(["rebuild", "run", "events", "--ingestion-paused"]);
+      const { confirmation } = JSON.parse(
+        (yield* cmd(["migrate", "plan"]))!.stdout,
+      );
+      yield* cmd(["migrate", "apply", "--confirm", confirmation]);
+      expect(yield* p.count("events")).toBe(30);
     }),
+  );
+  it.effect(
+    "refuses rows that break a constraint, and a limit that the copy exceeds",
+    () =>
+      Effect.gen(function* () {
+        const more = Array.from({ length: 40 }, (_, i) => `c${i} UInt8`).join(
+          ", ",
+        );
+        const layout = (key: string) =>
+          `CREATE TABLE events (id UInt32, tenant UInt32, day Date, \`my id\` UInt32, ${more}, CONSTRAINT small CHECK (\`my id\` < 100) AND (tenant != 9)) ENGINE=MergeTree ORDER BY ${key}`;
+        const p = yield* project(layout("id"), {
+          events: layout("(tenant, id)"),
+        });
+        const create = ["rebuild", "create", "events"];
+        yield* p.cmd([...create, "--preview"]);
+        // Only the copy reads this many columns.
+        const url = new URL(p.url);
+        url.searchParams.set("clickhouse_setting_max_columns_to_read", "30");
+        yield* run(
+          [process.execPath, cli, ...create, p.migrations],
+          url.href,
+          /reads all of events.*columns to read/,
+          p.cwd,
+        );
+        // The same definition again, which ClickHouse does not compare with the
+        // rows that are there.
+        for (const sql of [
+          "ALTER TABLE events DROP CONSTRAINT small",
+          "INSERT INTO events (id, `my id`) VALUES (500, 500)",
+          "ALTER TABLE events ADD CONSTRAINT small CHECK (`my id` < 100) AND (tenant != 9)",
+        ])
+          yield* p.command(sql);
+        yield* p.cmd(create, /break the constraint small/);
+        yield* p.command("DELETE FROM events WHERE id = 500");
+        yield* p.cmd([...create, "--preview"]);
+      }),
   );
   it.effect("checks a database that has no table yet", () =>
     Effect.gen(function* () {
