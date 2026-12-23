@@ -86,6 +86,7 @@ const plainColumns = (value: unknown): boolean => {
 };
 export const tableTTL = "the table TTL";
 export const indexClause = (name: string) => "INDEX " + name;
+export const projectionClause = (name: string) => "PROJECTION " + name;
 // Clauses other than the keys that name columns. ClickHouse refuses to drop
 // such a column. It can rename one, except in a projection.
 export function columnUses(ast: unknown): readonly ColumnUse[] {
@@ -111,7 +112,7 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
     add("CONSTRAINT " + text(constraint.name), constraint);
   for (const projection of children(list.projections))
     uses.push({
-      clause: "PROJECTION " + text(projection.name),
+      clause: projectionClause(text(projection.name)),
       columns: identifiers(projection),
       projection: true,
       star: compared(projection.query).length > 0,
@@ -152,7 +153,50 @@ export const indexes = (ast: unknown, renamed?: ReadonlyMap<string, string>) =>
     ]),
   );
 
+// The same for each projection, with the names that it gives to its columns.
+// ClickHouse never renames a column in one.
+export const projections = (ast: unknown) =>
+  new Map(
+    children(node(node(ast).columns_list).projections).map((projection) => [
+      text(projection.name),
+      JSON.stringify(projection),
+    ]),
+  );
+
 export const storageOf = (ast: unknown) => node(node(ast).storage);
+
+// Whether a projection of this CREATE TABLE or ALTER TABLE has a WHERE.
+export const filtersProjection = (ast: unknown) =>
+  [
+    ...children(node(node(ast).columns_list).projections),
+    ...children(node(ast).command_list).map((c) => node(c.projection_decl)),
+  ].some((projection) => !!node(projection.query).where);
+
+// What a CREATE TABLE or an ALTER TABLE sets, by name. RESET SETTING gives none.
+export function assignedSettings(ast: unknown) {
+  const lists = [
+    node(storageOf(ast).settings).changes,
+    ...children(node(ast).command_list).map(
+      (command) => node(command.settings_changes).changes,
+    ),
+  ];
+  return new Map(
+    lists.flatMap((list) =>
+      Array.isArray(list)
+        ? list
+            .map(node)
+            .map(({ name, value }) => [
+              text(name),
+              text(node(value).value).toLowerCase(),
+            ])
+        : [],
+    ) as [string, string][],
+  );
+}
+// What merges do with the projections of a table that removes rows, and what
+// DELETE FROM does. By default, ClickHouse refuses both.
+export const mergeMode = "deduplicate_merge_projection_mode";
+export const deleteMode = "lightweight_mutation_projection_mode";
 
 // The settings that a CREATE TABLE names.
 export function declaredSettings(ast: unknown): readonly string[] {

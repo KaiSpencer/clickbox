@@ -97,6 +97,7 @@ CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM raw WHERE c = '${at("view
       ["setting", "MODIFY SETTING merge_workload = '\\xFE'"],
       ["table", "MODIFY COMMENT '\\xFE'"],
       ["view", "WHERE c = '\\xFE'"],
+      ["projection", "ADD PROJECTION p (SELECT id WHERE c = '\\xFE'"],
     ] as const) {
       yield* save({ [place]: "FE" });
       const changed = yield* generate(root, "next", {
@@ -108,7 +109,6 @@ CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM raw WHERE c = '${at("view
     // These cannot change in place, but the difference is seen.
     for (const [place, reason] of [
       ["enum", "events.e: Type changes"],
-      ["projection", "PROJECTION (p)"],
     ] as const) {
       yield* save({ [place]: "FE" });
       expect(
@@ -269,6 +269,38 @@ it.live("keeps such bytes in ordinary views", () =>
       `CREATE VIEW x (e ${type("FF")}, \`a\\xFF\` String) AS SELECT e, \`a\\xFF\` FROM s;`,
     );
     yield* checked;
+  }).pipe(Effect.provide(platform)),
+);
+it.live("adds and drops projections whose names have such bytes", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const save = (projections: string) =>
+      fs.writeFileString(
+        file,
+        `CREATE TABLE p (id UInt8${projections}) ENGINE = MergeTree ORDER BY id;`,
+      );
+    yield* save(", PROJECTION `p\\xFF` (SELECT id ORDER BY id)");
+    yield* generate(root, "first", {});
+    yield* save(
+      ", PROJECTION `p\\xFF` (SELECT id ORDER BY id), PROJECTION `q\\xFE` (SELECT id + 1 ORDER BY id)",
+    );
+    expect((yield* generate(root, "added", {})).sql).toEqual([
+      "ALTER TABLE p ADD PROJECTION `q\\xFE` (SELECT id + 1 ORDER BY id);",
+    ]);
+    // It must not look like one that exists already, and be left out.
+    const path = yield* createMigration(
+      root,
+      "alike",
+      "ALTER TABLE p ADD PROJECTION IF NOT EXISTS `p\\xFE` (SELECT id ORDER BY id);",
+    );
+    expect(
+      String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
+    ).toContain("Clickbox cannot tell these names apart.");
+    yield* fs.remove(dirname(path), { recursive: true });
+    yield* save(", PROJECTION `p\\xFF` (SELECT id ORDER BY id)");
+    expect((yield* generate(root, "dropped", {})).sql).toEqual([
+      "ALTER TABLE p DROP PROJECTION `q\\xFE`;",
+    ]);
   }).pipe(Effect.provide(platform)),
 );
 it.live("refuses duplicate definitions even in a different file", () =>

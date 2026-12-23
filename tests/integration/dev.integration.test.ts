@@ -447,7 +447,7 @@ it.live(
         [one, two],
         [two, one],
       ]) {
-        // This request is the first look at the marker. Planning is done, which
+        // This request comes just before the first look at the marker. Planning is done, which
         // takes two more to look for files of an earlier column.
         const first = from === one ? 7 : 5;
         for (const written of [false, true]) {

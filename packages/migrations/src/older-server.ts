@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseSql } from "@clickbox/core/parser";
 import { ordinaryParts, settingNames, viewParts } from "./definition.ts";
-import { alteredSettings } from "./facts.ts";
+import { alteredSettings, filtersProjection } from "./facts.ts";
 import { editorTokens, singleSteps, type SingleStep } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -53,6 +53,7 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
         step.kind === "view" ||
         step.kind === "ordinaryView" ||
         step.kind === "addColumn" ||
+        step.kind === "addProjection" ||
         step.kind === "modifyCodec"
       )
         declared.set(
@@ -99,6 +100,12 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
         // Before 26.8 a column's COMMENT had to come before its CODEC.
         ...(clauses?.commentAfterCodec
           ? ["needs a column's COMMENT before its CODEC"]
+          : []),
+        // Also before 26.8, at least in the oldest version.
+        ...(beforeOrder &&
+        (step.kind === "create" || step.kind === "addProjection") &&
+        filtersProjection(yield* parseSql(step.sql))
+          ? ["cannot read WHERE in a projection"]
           : []),
         // Also before 26.8.
         ...(beforeOrder &&

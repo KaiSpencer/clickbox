@@ -12,7 +12,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | A migration is rejected before any statement succeeds | Nothing has run yet | Edit the migration and apply again. After the first statement succeeds, the migration can no longer be edited. |
 | A DDL statement's response is lost | The attempt is uncertain and blocks further runs | Run `npx clickbox migrate resolve <attempt-id>` with the ID exactly as the error prints it. It records the statement only when the live schema proves the expected transition. |
 | The connection drops during a column type rewrite | `apply` [waits for the server to finish](#long-running-statements), then continues | Nothing, unless the rewrite fails or you stop the CLI. Then use `migrate resolve` as above. |
-| The response to `DROP COLUMN`, `RENAME COLUMN` or `DROP INDEX` is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>`. It records the statement when the definition has changed and ClickHouse has [deleted the old files](#a-stopped-cleanup). Until then, it says what is left. |
+| The response to `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX` or `DROP PROJECTION` is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>`. It records the statement when the definition has changed and ClickHouse has [deleted the old files](#a-stopped-cleanup). Until then, it says what is left. |
 | An `INSERT`'s response is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` after the query log flushes. A single matching `QueryFinish` on the executing replica proves the seed completed. Missing, inaccessible or conflicting records leave it blocked. |
 | The server rejects a `CREATE` that passed the offline check, for example on an older version | The attempt is recorded as failed when the server returned an exception, the object is absent and the query has ended | Correct the migration or the target and run `migrate apply` again. If an earlier statement in the same migration already ran, its files can no longer change, so correct the target instead. |
 | The server rejects `MODIFY SETTING` because it does not know a setting, or cannot change it | The attempt is recorded as failed, because ClickHouse checks settings before it changes the table | As above. |
@@ -69,7 +69,7 @@ If you cannot rule it out, leave the attempt blocked, and do not create a table 
 
 ## A stopped cleanup
 
-`DROP COLUMN`, `RENAME COLUMN` and `DROP INDEX` change the definition of a table at once. ClickHouse then changes the files of each part in a mutation. `system.mutations` lists it until it is done:
+`DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX` and `DROP PROJECTION` change the definition of a table at once. ClickHouse then changes the files of each part in a mutation. `system.mutations` lists it until it is done:
 
 ```sql
 SELECT command, is_done, latest_fail_reason FROM system.mutations
@@ -89,7 +89,7 @@ WHERE database = currentDatabase() AND table = 't' AND active AND column NOT IN 
 
 For each of them, find out whether it was dropped or renamed, also by hand. `system.query_log` can show that. The stored values of a renamed column are its only copy, and `OPTIMIZE TABLE` deletes them. So repair all renames first, even if you came here for something else in this table.
 
-**A dropped column or index.** Run `OPTIMIZE TABLE t FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1`. It rewrites the whole table without the old files, so it can take a while and needs free disk space. Keep both settings: without the first one, a server or account with `optimize_skip_merged_partitions = 1` skips parts without an error, and their old files stay. On engines such as `ReplacingMergeTree` it also merges rows. Then run the Clickbox command again.
+**A dropped column, index or projection.** Run `OPTIMIZE TABLE t FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1`. It rewrites the whole table without the old files, so it can take a while and needs free disk space. Keep both settings: without the first one, a server or account with `optimize_skip_merged_partitions = 1` skips parts without an error, and their old files stay. On engines such as `ReplacingMergeTree` it also merges rows. Then run the Clickbox command again.
 
 **A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once with `SYSTEM STOP MERGES t`, pause writes and make a backup.
 
@@ -141,9 +141,31 @@ Drop `t_new` and `t_old` when `t` is right, and keep the backup until then.
 **The name is already in use again.** An older version of Clickbox, or a statement that you ran yourself, can have added the name before the files were gone.
 
 - An index: if its cleanup was stopped, or if you do not know, repair it. Run `ALTER TABLE t CLEAR INDEX x`, wait until that mutation is done, and then run `ALTER TABLE t MATERIALIZE INDEX x`. This reads the table but changes no rows. You can compare the result of a query, such as a `count()` with a filter, with and without `SETTINGS use_skip_indexes = 0` while nothing writes to the table. Another result means that the index is wrong. The same result does not prove that it is right, because another value can still be missing. `MATERIALIZE INDEX` alone keeps the old files.
+- A projection: see [old files of a projection](#old-files-of-a-projection).
 - A column: rows from before the drop show the old values instead of the default. `ALTER TABLE t CLEAR COLUMN c` sets the column to its default in every row, so it also deletes the values that were written since then. If you need those, copy the rows to a new table instead.
 
 **What Clickbox cannot see.** After a server restart, or after `DETACH TABLE` and `ATTACH TABLE`, ClickHouse no longer reports the files of an index whose cleanup was stopped. Clickbox then adds an index with that name, and the index hides rows. If you stopped the cleanup of an index, rewrite the table with the `OPTIMIZE TABLE` statement above before you use its name again. Clickbox still finds the files of a column. Clickbox notices a row policy that hides parts of the table from the account. It cannot notice one on `system.mutations` that hides an unfinished cleanup, or one on `system.parts_columns` that hides a column by its name. So the account that applies migrations needs to see all rows of the system tables. With replicated tables, Clickbox looks only at the replica that it is connected to.
+
+**Detached partitions.** A detached partition keeps its old files. If you attach it after its table dropped a column, an index or a projection and used the name again, its rows show the old values of the column, the index hides rows, or the projection gives wrong results. If you attach it before the name is used again, Clickbox finds the values of the column, but not the files of the index or projection. So attach the partition first, rewrite the table with the `OPTIMIZE TABLE` statement above, and only then use the name again. If the name is already in use, attach the partition and then use the repairs above.
+
+### Old files of a projection
+
+If the cleanup of a dropped projection was stopped and you add a projection with the same name, the new one can read the old files. To repair it, run these two statements right after you add it:
+
+```sql
+ALTER TABLE t CLEAR PROJECTION p SETTINGS mutations_sync = 1;
+ALTER TABLE t MATERIALIZE PROJECTION p SETTINGS mutations_sync = 1;
+```
+
+The first one deletes all files of the projection, old and new. That is the whole repair. The second one builds the projection for the stored rows and reads the whole table. Without it, queries are right but slower. No rows change. This also works when results are already wrong. `MATERIALIZE PROJECTION` alone, or `OPTIMIZE TABLE`, does not repair them.
+
+**Results can be right at first and become wrong only after the next restart of the server,** or after `DETACH TABLE` and `ATTACH TABLE`. So a comparison right after you add the projection proves nothing.
+
+Clickbox finds the old files only until the server restarts, because ClickHouse does not report them after that. So it prints a note when an earlier run dropped a projection and a migration adds the name again. If the cleanup was never stopped and you attached no old partition, there is nothing to do.
+
+To look first, run `CHECK TABLE t SETTINGS check_query_single_value_result = 0`. It reads the whole table and reports `Found unexpected projection directories` for old files. Run it before you add the projection. When results are already wrong, it finds nothing.
+
+`ATTACH PARTITION` can bring old files too, also long after you added the projection. Clickbox prints no note then, so run the two statements after you attach the partition.
 
 ## Undo or reorder a migration
 

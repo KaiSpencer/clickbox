@@ -230,22 +230,41 @@ export function defaultExpressions(tokens: readonly EditorToken[]) {
   return found;
 }
 
-// The original text of tokens. Migrations need two names quoted that
-// ClickHouse does not quote inside an expression.
+// Migrations need two names quoted that ClickHouse does not quote inside an
+// expression.
+const quotedToken = (
+  { text, word }: EditorToken,
+  next: EditorToken | undefined,
+) =>
+  word &&
+  (/^async$/i.test(text) || (/^settings$/i.test(text) && next?.text !== "("))
+    ? "`" + text + "`"
+    : text;
+// The original text of tokens.
 export function written(bytes: Buffer, tokens: readonly EditorToken[]) {
   let result = "";
   let from = tokens[0]?.begin ?? 0;
-  for (const [i, { text, word, begin, end }] of tokens.entries()) {
-    const quote =
-      word &&
-      (/^async$/i.test(text) ||
-        (/^settings$/i.test(text) && tokens[i + 1]?.text !== "("));
+  for (const [i, token] of tokens.entries()) {
     result +=
-      bytes.toString("utf8", from, begin) + (quote ? "`" + text + "`" : text);
-    from = end;
+      bytes.toString("utf8", from, token.begin) +
+      quotedToken(token, tokens[i + 1]);
+    from = token.end;
   }
   return result;
 }
+// The same on one line.
+const oneLine = (tokens: readonly EditorToken[]) =>
+  tokens
+    .map((token, i) => {
+      const before = tokens[i - 1];
+      const space =
+        before &&
+        token.begin > before.end &&
+        before.text !== "(" &&
+        token.text !== ")";
+      return (space ? " " : "") + quotedToken(token, tokens[i + 1]);
+    })
+    .join("");
 // The parser rounds large numbers, so compare these as they are written.
 const numbersIn = (tokens: readonly EditorToken[]) =>
   tokens
@@ -337,8 +356,9 @@ const tableComment = (tokens: readonly EditorToken[]) => {
     : undefined;
 };
 
-// What follows the name of each column and index in a rendered CREATE TABLE,
-// and every TTL. ClickHouse quotes column names there, and does not quote INDEX.
+// What follows the name of each column, index and projection in a rendered
+// CREATE TABLE, and every TTL. ClickHouse quotes column names there, and does
+// not quote INDEX or PROJECTION.
 export function clausesOf(sql: string, all: readonly EditorToken[]) {
   const tokens = all.at(-1)?.text === ";" ? all.slice(0, -1) : all;
   const bytes = Buffer.from(sql);
@@ -348,6 +368,7 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
   });
   const columns = new Map<string, Clause>();
   const indexes = new Map<string, Clause>();
+  const projections = new Map<string, Clause>();
   const ttls = new Map<string, Clause>();
   const codecs = new Map<string, string>();
   let depth = 0;
@@ -359,9 +380,18 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
     const end = !depth && t.text === ")";
     if (!end && !(depth === 1 && t.text === ",")) continue;
     const index = tokens[start]?.text === "INDEX";
-    const [name, ...rest] = tokens.slice(start + Number(index), i);
+    const projection = tokens[start]?.text === "PROJECTION";
+    const [name, ...rest] = tokens.slice(
+      start + Number(index || projection),
+      i,
+    );
     start = i + 1;
-    if (name && (index || name.text.startsWith("`")) && rest.length) {
+    if (name && projection)
+      projections.set(name.text.replace(/^`([^]*)`$/, "$1"), {
+        sql: oneLine(rest),
+        numbers: numbersIn(rest),
+      });
+    else if (name && (index || name.text.startsWith("`")) && rest.length) {
       const key = name.text.replace(/^`([^]*)`$/, "$1");
       (index ? indexes : columns).set(key, clause(rest));
       const ttl = index ? undefined : columnTTL(rest);
@@ -378,6 +408,7 @@ export function clausesOf(sql: string, all: readonly EditorToken[]) {
   return {
     columns,
     indexes,
+    projections,
     ttls,
     codecs,
     ttl: range && clause(tokens.slice(...range)),
@@ -454,9 +485,22 @@ export type Reviewed = {
   >;
   // Views that select * and so do not show the columns that a statement adds.
   unseen: ReadonlyMap<string, ReadonlySet<string>>;
-  // DROP … IF EXISTS of something that the migrations before it do not have.
+  // Statements that are never sent: DROP … IF EXISTS of something that the
+  // migrations before it do not have, and projection actions that change nothing.
   absent: ReadonlySet<string>;
+  // Statements that give a table its first projection, so that DELETE FROM
+  // fails, and whether something can already depend on it.
+  undeletable: ReadonlyMap<string, boolean>;
+  // What else to say about a statement, as it depends on the table.
+  notes: ReadonlyMap<string, readonly string[]>;
+  // IF [NOT] EXISTS for a projection that makes the action do nothing, by path
+  // and name.
+  idle: ReadonlySet<string>;
 };
+// A name for a statement that somebody can copy.
+export const quotedName = (name: string) =>
+  /^[a-z_]\w*$/i.test(name) ? name : "`" + name.replace(/[`\\]/g, "\\$&") + "`";
+export const idleKey = (path: string, name: string) => path + " " + name;
 
 type Classified = Omit<ReturnType<typeof classifySingle>, "kind"> & {
   kind: Written["kind"];
@@ -496,6 +540,7 @@ function classifySingle(
     refreshing,
     replacing,
     ordinary,
+    undeletable,
     absent,
   }: Partial<Reviewed>,
 ) {
@@ -517,6 +562,8 @@ function classifySingle(
   const behavioral =
     requery ||
     kind === "dropIndex" ||
+    kind === "dropProjection" ||
+    !!undeletable?.get(step.path) ||
     kind === "removeTTL" ||
     kind === "removeColumnTTL" ||
     kind === "modifySetting" ||
@@ -553,6 +600,7 @@ function classifySingle(
       kind === "exchangeTables" ||
       !!refreshing?.get(step.path) ||
       kind === "modifyColumn" ||
+      !!undeletable?.get(step.path) ||
       // This deletes values that are older than it allows.
       !!expiring?.get(step.path),
   };
@@ -561,6 +609,6 @@ function classifySingle(
 // These change a table or view in place. The attempt records which one, so recovery
 // cannot accept a replacement that only has the same definition.
 export const altersInPlace = (kind: string) =>
-  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)Index|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
+  /^(alter|renameTable|exchangeTables|modifyColumn|modifyCodec|commentColumn|modifyComment|modifyQuery|modifyRefresh|(add|drop)(Index|Projection)|(modify|remove)(Column)?TTL|(modify|reset)Setting)$/.test(
     kind,
   );
