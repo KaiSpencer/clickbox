@@ -70,12 +70,13 @@ Clickbox verifies every batch, then the full range. When `status` reports `verif
 
 ## What `create` supports
 
-The view must read one table and contain only `SELECT`, `FROM` and `GROUP BY`. Clickbox refuses other views and tells you which part it can't handle.
+The view must read one table and contain only `SELECT`, `FROM`, `WHERE` and `GROUP BY`. Clickbox refuses other views and tells you which part it can't handle.
 
 | Part of the view | Supported |
 | --- | --- |
 | Keys | One or more columns of the source table, or [`toDate` of a `DateTime`](#days-of-a-datetime). One of them must be an unsigned integer of up to 64 bits, a `Date`, a `DateTime` in UTC or without a time zone, or `toDate` of a `DateTime`. |
 | Aggregates | `count()`, and `sum`, `min` or `max` of one column. For `AggregatingMergeTree`, also the [states](#aggregate-states) of these, of `avg` and `uniqExact`. |
+| `WHERE` | [Columns compared with fixed values](#views-with-where), such as `status = 'paid'` |
 | Destination | `MergeTree`, `SummingMergeTree`, `AggregatingMergeTree` or `Memory`, with exactly the columns that the view returns. A `Memory` table must have `max_rows_to_keep` and `max_bytes_to_keep` at 0, the default |
 
 This view has two keys and two aggregates.
@@ -110,6 +111,37 @@ Some views are refused because the result could be wrong or could not be checked
 `SummingMergeTree` deletes a row when all its sums are zero. If the view has no `count()`, the check ignores such groups, because a missing row is then correct. It still fails if an empty group has a value in the destination, or the other way round. If one of the sums is `Nullable`, add `count()` to the view, so that every group stays visible.
 
 If merges change or remove rows in the source, as with `ReplacingMergeTree` or a `TTL`, the source can give another result after the copy. The check then fails, even though the copy was right when it ran. Write the job yourself for such a table, with a query and a check that suit your data.
+
+### Views with `WHERE`
+
+A view can count only some of the rows.
+
+```sql
+CREATE MATERIALIZED VIEW paid_orders_mv TO paid_orders AS
+SELECT day, count() AS orders FROM orders
+WHERE status IN ('paid', 'sent') AND amount > 0 GROUP BY day;
+```
+
+`create` puts the filter into `backfill.sql` and `verify.sql`, and as `filter` into `backfill.json`.
+
+The filter can compare a column with fixed values. Combine comparisons with `AND`, `OR`, `NOT` and brackets.
+
+| Type of the column | Comparisons | Values |
+| --- | --- | --- |
+| `Int8` to `Int64`, `UInt8` to `UInt64`, `Decimal` | `=`, `!=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN`, `NOT IN` | Whole numbers that the type can hold, up to 9007199254740991 |
+| `String` | The same, `LIKE` and `NOT LIKE` | Strings |
+| `Date` | As for numbers | Days such as `'2026-01-31'` |
+| `DateTime` with a time zone in its type | As for numbers | Times such as `'2026-01-31 08:00:00'` |
+| `Enum` | `=`, `!=`, `IN`, `NOT IN` | Its labels |
+| `Bool` | `=`, `!=`, or the column alone, as in `WHERE paid` | `true`, `false`, 1 and 0 |
+
+Every column can also use `IS NULL` and `IS NOT NULL`, and can be `LowCardinality`. `IN` and `NOT IN` don't work for a `Nullable` column, because the setting `transform_null_in` changes which rows they find. Use `=` with `OR`, or `!=` with `AND`.
+
+`create` refuses everything else, and says why. A view filters with the settings of whoever inserts, and at the time of the insert. With `now()`, a function, a subquery or a `DateTime` without a time zone, the backfill could find other rows than the view did.
+
+The backfill filters rows by the values that they have now. If you changed the `status` of an old row after the view had read it, the backfill counts it by its new status.
+
+`run`, `resume` and `reverify` check that `backfill.json`, `backfill.sql`, `verify.sql` and the definition of the view have the same filter. They stop if you edit one of these files, other than its spaces. To change the filter, change the view and create a new job. A [job that you write yourself](#write-a-job-yourself) can't have a `filter`.
 
 ### Days of a `DateTime`
 
@@ -306,7 +338,7 @@ npx clickbox migrate apply
 
 Any change counts, even a comment or a new column that the job doesn't use.
 
-- **Before the first batch,** delete the job's directory and create the job again. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
+- **Before the first batch,** delete the job's directory and create the job again. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows. A job for a [view with `WHERE`](#views-with-where) needs `checked`, so create it again.
 - **After a batch,** restore the view that the job was created for and `resume`. Otherwise inspect the destination and start over with an empty table and a new job. Don't remove `checked` to get past the error: some rows would then follow the old query and some the new one. Don't edit the definitions in it either, because Clickbox can only compare what they say.
 
 On a new database, all migrations run before a job that none of them waits for. If a later one changes the view, the old job stops there too. A migration that [waits for the job](#make-a-migration-wait-for-a-backfill) prevents this, because the job then runs before the later changes.
@@ -322,7 +354,7 @@ ClickHouse can skip rows that a query should find, without an error. There are t
 - **The time zone changed after rows were written.** ClickHouse stores the results of expressions in a partition key, a sorting key or a skip index, such as the month in `PARTITION BY toYYYYMM(ts)`. It computes them in the time zone of the column when a row is written. If that changes later, it can skip some of these rows, even when a query filters by `ts` itself.
 - **The files of a dropped index are still there.** If the cleanup was stopped and a new index has the same name, ClickHouse reads the old files for it. See [A stopped cleanup](recovery.md#a-stopped-cleanup).
 
-A backfill and its check would then miss the same rows. So `run`, `resume` and `reverify` count the rows of the job with and without the filter, before the first batch and before the final check. If the counts differ, the job stops.
+A backfill and its check would then miss the same rows. So `run`, `resume` and `reverify` count the rows of the job with and without its `WHERE`, which includes the filter of the view, before the first batch and before the final check. If the counts differ, the job stops.
 
 If only single batches skip rows, these counts can be equal, because the whole range still finds every row. The final check of the job then fails, and the job is never `verified`. [Copy the source](#copy-the-source) and use a [new destination](#fill-a-new-destination).
 

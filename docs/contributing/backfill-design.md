@@ -85,6 +85,19 @@ The condition cache gave correct answers in all three versions for a filter on `
 
 **Not covered:** a time zone that changes and changes back within one insert, or between the comparison and the final check.
 
+## Filters
+
+A view filters with the settings of whoever inserts, and a job with its own. So `kinds` in `filter.ts` lists only comparisons whose result no setting changes. `backfill-where.e2e.test.ts` generates its filters from this list, and compares each with a real view. Before you add a type, an operator or a kind of value, run its filters with every setting changed on all supported versions.
+
+- `transform_null_in` changes `IN` and `NOT IN` for `Nullable` columns, so they are refused.
+- `date_time_overflow_behavior` and the settings for enum labels change what values outside a type do, so these are refused too.
+- The parser returns numbers as JSON, which rounds those above 2^53. Two filters that differ would look the same.
+- `BETWEEN` gives the same tree as two comparisons, so it is written as two.
+
+A filter is in three files and in the stored definition of the view. `checkFilter` writes `backfill.sql` and `verify.sql` again from `backfill.json` and compares them as syntax trees. **A change to what `render` writes for such a job would refuse every job that an earlier version created. It needs a new `version` in `backfill.json`, and the old code for the old one.** For the same reason a handwritten job can't have a `filter`: nothing could tell whether its files agree.
+
+`checkFindsAll` counts with the range and the filter together, because a skip index or a partition key can also skip rows for a column of the filter.
+
 ## Deployment dependencies
 
 A job can require a migration, and a later migration can require verified completion of that job. For example, add a replacement column, backfill and verify it, then allow the migration that removes the old column.
