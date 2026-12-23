@@ -76,6 +76,29 @@ export function storageSettings(tokens: readonly EditorToken[]) {
 // Reading a definition from ClickHouse replaces bytes that are not UTF-8, so
 // '\xFF' and '\xFE' look the same.
 export const losesBytes = (sql: string) => sql.includes("\uFFFD");
+// Describe a definition for an exact comparison. The parser rounds integers
+// beyond 2^53, so read the statement again with those as strings. The first
+// reading tells a number from a string, and the second has all its digits.
+// Check losesBytes first.
+export const exactly = Effect.fn("Definition.exactly")(function* (
+  sql: string,
+  describe: (ast: unknown) => string,
+) {
+  const bytes = Buffer.from(sql);
+  let exact = "";
+  let end = 0;
+  for (const token of yield* editorTokens(sql))
+    if (/^\d\w{15,}$/.test(token.text)) {
+      exact += bytes.toString("utf8", end, token.begin) + `'${token.text}'`;
+      end = token.end;
+    }
+  exact += bytes.toString("utf8", end);
+  return JSON.stringify([
+    describe(yield* parseSql(sql)),
+    describe(yield* parseSql(exact)),
+  ]);
+});
+
 export const settingNames = Effect.fn("Definition.settingNames")(function* (
   sql: string,
 ) {

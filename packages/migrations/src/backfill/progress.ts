@@ -42,8 +42,10 @@ export function reduceBatches(
     reason = "Inconsistent journal. Inspect batch attempts before retrying.",
   ) => result("blocked", reason);
   const base = events.filter((e) => !e.path.startsWith("reverified/"));
-  const original = base[0]?.digest ?? digest;
-  if (base.some((e) => e.digest !== original)) return blocked();
+  // Rejected batches wrote nothing, so they do not tie the job to a schema.
+  const sent = withoutRejections(base);
+  const original = sent[0]?.digest ?? digest;
+  if (sent.some((e) => e.digest !== original)) return blocked();
   const [revision, identity] = digest.split(":");
   if (revision !== original.split(":")[0])
     return blocked(
@@ -97,6 +99,10 @@ export function reduceBatches(
     if (ack.duration_ms !== undefined && passed[0]?.duration_ms !== undefined)
       b.durationMs = Number(ack.duration_ms) + Number(passed[0].duration_ms);
   }
+  // A job that sent nothing can be created again with fewer batches or in the
+  // other format. Its rejected batches then belong to none of these.
+  for (const [path, rows] of groups)
+    if (!withoutRejections(rows).length) groups.delete(path);
   const final = groups.get("verified");
   groups.delete("verified");
   if (
@@ -135,21 +141,6 @@ export function reduceBatches(
       true,
     );
   return result(events.length ? "paused" : "pending");
-}
-
-// Jobs that have started and were never verified. A schema change to their tables
-// strands them. That includes a job whose only batch was rejected, because its
-// history already records the schema.
-export function unfinished(events: readonly Event[]) {
-  const verified = new Set(
-    events.filter((e) => e.phase === "verified").map((e) => e.path),
-  );
-  const names = events.flatMap((e) =>
-    e.path.includes("/") ? e.path.split("/")[0]! : [],
-  );
-  return [...new Set(names)]
-    .filter((name) => !verified.has(name + "/verified"))
-    .sort();
 }
 
 // Use observed parallelism because a resume can lower the worker ceiling. Do

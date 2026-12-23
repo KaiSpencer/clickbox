@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { singleSteps } from "./model.ts";
+import { exchange, singleSteps } from "./model.ts";
 import {
   alteredSettings,
   declaredColumns,
@@ -129,6 +129,8 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
       declared.delete(step.target);
       if (names) declared.set(step.to, names);
     }
+    if (step.kind === "exchangeTables")
+      exchange(declared, step.target, step.to);
   }
   return yield* Effect.forEach(snapshot, (t) =>
     (security.has(t.name)
@@ -166,6 +168,7 @@ const addsNothing = Effect.fn("Schema.addsNothing")(function* (
     tables.delete(step.target);
     tables.set(step.to, table);
   }
+  if (step.kind === "exchangeTables") exchange(tables, step.target, step.to);
   // An exact name goes first. Otherwise this drops the fields of a Nested column.
   if (step.kind === "dropColumn" && !table?.delete(step.column))
     for (const name of table ?? [])
@@ -200,6 +203,12 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
     if (step.kind === "dropTable") names.delete(step.target);
     if (step.kind === "renameTable" && names.delete(step.target))
       names.add(step.to);
+    if (
+      step.kind === "exchangeTables" &&
+      names.has(step.target) !== names.has(step.to)
+    )
+      for (const name of [step.target, step.to])
+        if (!names.delete(name)) names.add(name);
     // Only these declare types, which a version can belong to.
     if (!["create", "addColumn", "view", "modifyQuery"].includes(step.kind))
       continue;

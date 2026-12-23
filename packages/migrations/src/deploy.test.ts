@@ -207,6 +207,120 @@ it.effect.each([
     ["archive", "events", "other"],
   ],
   [
+    "a table name behind an alias",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH 'events' AS t SELECT id FROM mergeTreeIndex('app', t)",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a table name behind the alias of a query",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH (SELECT 'events') AS t SELECT id FROM mergeTreeIndex('app', t)",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a database name behind an alias",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH 'app' AS d SELECT id FROM mergeTreeIndex(d, events)",
+    "reports",
+    ["events"],
+  ],
+  [
+    "a computed table name",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM mergeTreeIndex('app', concat('ev', 'ents'))",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a table name from a query parameter",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM mergeTreeIndex('app', {t:String})",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "a computed name in another database",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM mergeTreeIndex('reports', concat('ev', 'ents'))",
+    "reports",
+    [],
+  ],
+  [
+    "remote() with a computed table name",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', 'app', concat('ev', 'ents'))",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "remote() with an alias",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH 'app.events' AS t SELECT id FROM remote('127.0.0.1', t)",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "merge() with a pattern behind an alias",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH '^ev' AS p SELECT id FROM merge('app', p)",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "merge() with a database pattern behind an alias",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH '^app$' AS p SELECT id FROM merge(REGEXP(p), '^events$')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "remote() with an alias and a user",
+    "CREATE VIEW x.v (`id` UInt32) AS WITH 'app.events' AS t SELECT id FROM remote('127.0.0.1', t, 'reader', '')",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "remote() with a computed qualified name",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', concat('app', '.events'), 'reader', '')",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "remote() with the current database",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', currentDatabase(), events)",
+    "reports",
+    ["events"],
+  ],
+  [
+    "remote() with a named collection",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote(saved, table = 'events')",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "remote() around merge() with a user",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT id FROM remote('127.0.0.1', merge('app', '^ev'), 'reader', '')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "hasColumnInTable()",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT 1 AS id WHERE hasColumnInTable('app', 'events', 'n')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "hasColumnInTable() with a host",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT 1 AS id WHERE hasColumnInTable('127.0.0.1', 'reader', '', 'app', 'events', 'n')",
+    "reports",
+    ["events"],
+  ],
+  [
+    "hasColumnInTable() with a computed name",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT hasColumnInTable(currentDatabase(), concat('ev', 'ents'), 'n') AS id",
+    "reports",
+    ["archive", "events", "other"],
+  ],
+  [
+    "hasColumnInTable() in another database",
+    "CREATE VIEW x.v (`id` UInt32) AS SELECT 1 AS id WHERE hasColumnInTable('reports', 'events', 'n')",
+    "reports",
+    [],
+  ],
+  [
     "an ordinary table",
     "CREATE TABLE app.t (`events` UInt32) ENGINE = MergeTree ORDER BY events",
     "app",
@@ -370,6 +484,226 @@ it.live.each<
   }),
 );
 
+// One table of another database that stores its own rows.
+it.live.each<readonly [string, string, string | undefined, string?]>([
+  [
+    "an unreadable definition that names the table",
+    "CREATE TABLE NEW SYNTAX app.t",
+    "Cannot tell whether",
+  ],
+  [
+    "an unreadable definition that does not",
+    "CREATE TABLE NEW SYNTAX app.tt IN",
+    undefined,
+  ],
+  ["a definition that cannot be seen", "", "other.o: Cannot read"],
+  [
+    "a dictionary that uses a named collection",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(NAME c TABLE 'x')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "an engine that Clickbox does not know",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Unknown(x)",
+    "Cannot tell whether",
+    "Unknown",
+  ],
+  [
+    "an alias with the database in one name",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('app.t')",
+    "other.o uses t",
+    "Alias",
+  ],
+  [
+    "an alias with a database and a table",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('app', 't')",
+    "other.o uses t",
+    "Alias",
+  ],
+  [
+    "an alias with a table of its own database",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('t')",
+    undefined,
+    "Alias",
+  ],
+  [
+    "an alias with a table of another database in one name",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('other.t')",
+    undefined,
+    "Alias",
+  ],
+  [
+    "an alias with a table of another database",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('other', 't')",
+    undefined,
+    "Alias",
+  ],
+  [
+    "an alias with a table whose name has a dot",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('app', 'app.t')",
+    undefined,
+    "Alias",
+  ],
+  [
+    "an alias with two dots in one name",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('a.app.t')",
+    "Cannot tell whether",
+    "Alias",
+  ],
+  [
+    "an alias with an empty database",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('', 't')",
+    "Cannot tell whether",
+    "Alias",
+  ],
+  [
+    "an alias with two dots and another table",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('a.app.x')",
+    undefined,
+    "Alias",
+  ],
+  [
+    "an alias with an empty database and another table",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('', 'x')",
+    undefined,
+    "Alias",
+  ],
+  [
+    "an alias with three names",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias('x', 'app', 't')",
+    "Cannot tell whether",
+    "Alias",
+  ],
+  [
+    "an alias with an expression",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Alias(concat('app.', 't'))",
+    "Cannot tell whether",
+    "Alias",
+  ],
+  [
+    "a table from an unknown function",
+    "CREATE TABLE other.o (id UInt32) AS newFunction('app', 'x')",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a view with an unknown function",
+    "CREATE VIEW other.o (id UInt32) AS SELECT id FROM newFunction('SELECT 1')",
+    "Cannot tell whether",
+    "View",
+  ],
+  [
+    "a view of a view with parameters",
+    "CREATE VIEW other.o (id UInt32) AS SELECT id FROM other.v(a = 1, b = 't')",
+    undefined,
+    "View",
+  ],
+  [
+    "a view with a function that makes rows",
+    "CREATE VIEW other.o (number UInt64) AS SELECT number FROM numbers(3)",
+    undefined,
+    "View",
+  ],
+  [
+    "a Merge table without its arguments",
+    "CREATE TABLE other.o (id UInt32) ENGINE = Merge",
+    "Cannot tell whether",
+    "Merge",
+  ],
+  [
+    "a materialized view that writes to it",
+    "CREATE MATERIALIZED VIEW other.o TO app.t (id UInt32) AS SELECT id FROM other.x",
+    "other.o uses t",
+    "MaterializedView",
+  ],
+  [
+    "a materialized view with its own table",
+    "CREATE MATERIALIZED VIEW other.o (id UInt32) ENGINE = MergeTree ORDER BY id AS SELECT id FROM other.x",
+    undefined,
+    "MaterializedView",
+  ],
+  [
+    "a materialized view with an unknown destination",
+    "CREATE MATERIALIZED VIEW other.o TO {x:Identifier} (id UInt32) AS SELECT id FROM other.x",
+    "Cannot tell whether",
+    "MaterializedView",
+  ],
+  [
+    "a dictionary with an unknown source",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(NEWSOURCE(TABLE 'x')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary that reads another system",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(MYSQL(TABLE 'x')) LAYOUT(FLAT()) LIFETIME(0)",
+    undefined,
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE finds it by pattern",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN (SELECT id FROM merge(\\'app\\', \\'^.$\\'))')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE cannot be read",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id NEW SYNTAX')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary with another WHERE",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id > 1')) LAYOUT(FLAT()) LIFETIME(0)",
+    undefined,
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose invalidate query finds it by pattern",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' INVALIDATE_QUERY 'SELECT count() FROM merge(\\'app\\', \\'^.$\\')')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has an unknown function",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM newFunction(1)')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+])("a swap and %s", ([, sql, reason, engine = "MergeTree"]) =>
+  Effect.gen(function* () {
+    const checked = liveDependencies(
+      [
+        {
+          kind: "exchangeTables",
+          target: "t",
+          to: "u",
+          path: "m",
+          digest: "",
+          sql: "EXCHANGE TABLES t AND u",
+        } as never,
+      ],
+      [],
+    ).pipe(
+      Effect.provide(
+        Layer.succeed(Database)({
+          rows: (query: string) =>
+            Effect.succeed(
+              query.includes("is_temporary")
+                ? [{ ...reader("View", sql), engine }]
+                : [],
+            ),
+          command: () => Effect.die("Unexpected write"),
+          append: () => Effect.die("Unexpected write"),
+        }),
+      ),
+    );
+    if (!reason) return yield* checked;
+    expect(String(yield* Effect.flip(checked))).toContain(reason);
+  }),
+);
+
 const definitionsOf = (views: Readonly<Record<string, string>>) =>
   Layer.succeed(Database)({
     rows: () =>
@@ -523,5 +857,50 @@ it.effect.each([
       const error = String(yield* Effect.flip(checked));
       expect(error).toContain("View app.w, which Clickbox does not manage");
       expect(error).toContain(reason);
+    }),
+);
+
+it.effect("a changed view and an unreadable view that names it", () =>
+  checkReplacingViews(
+    [
+      single("modifyQuery", "ALTER TABLE v MODIFY QUERY SELECT 1", {
+        target: "v",
+      }),
+    ],
+    [{ name: "v", engine: "MaterializedView", sql: incremental }],
+  ).pipe(
+    Effect.provide(
+      definitionsOf({
+        "app.w": "CREATE MATERIALIZED VIEW app.w REFRESH NEW SYNTAX app.v",
+      }),
+    ),
+  ),
+);
+
+// A managed view had the first name of the swap before.
+it.effect.each(["EXCHANGE TABLES v AND t", "EXCHANGE TABLES t AND v"])(
+  "a replaced table in %s",
+  (sql) =>
+    Effect.gen(function* () {
+      const names = sql.split(" ");
+      const change = {
+        kind: "exchangeTables",
+        path: "x",
+        digest: "x",
+        sql,
+        target: names[2]!,
+        to: names[4]!,
+      } as const;
+      const error = yield* Effect.flip(
+        checkReplacingViews(
+          [change],
+          [{ name: "v", engine: "MaterializedView", sql: incremental }],
+        ).pipe(
+          Effect.provide(
+            definitionsOf({ "app.w": replaces("app.w", "app.t") }),
+          ),
+        ),
+      );
+      expect(String(error)).toContain("replaces t on every refresh");
     }),
 );

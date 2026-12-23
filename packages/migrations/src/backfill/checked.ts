@@ -118,17 +118,11 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
     applied: MigrationSteps,
     // The journal's fingerprint covers the tables after the first batch.
     started: boolean,
-    // The journal knows this job, even if ClickHouse rejected its only batch.
-    attempted: boolean,
   ) {
     const { source, destination, requires } = tables;
     const advice = started
       ? `The job has already copied rows. Restore the definition that the job was created for and resume, or inspect ${destination} and start over with an empty table and a new job.`
-      : `${
-          attempted
-            ? `Create a new job with another name, because the history of ${name} belongs to this one, and delete backfills/${name}.`
-            : `Delete backfills/${name} and create the job again.`
-        } If you wrote or edited the job, compare it with the current definitions yourself and then remove "checked" from backfill.json.`;
+      : `Delete backfills/${name} and create the job again. If you wrote or edited the job, compare it with the current definitions yourself and then remove "checked" from backfill.json.`;
     const unclear = (reason: string) =>
       fault(
         name,

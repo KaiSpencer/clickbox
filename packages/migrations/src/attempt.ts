@@ -2,8 +2,14 @@ import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
-import type { jobJournal } from "./journal.ts";
-import type { Event } from "./plan.ts";
+import {
+  backfillTable,
+  consistent,
+  type jobJournal,
+  JournalName,
+  MigrationJournal,
+} from "./journal.ts";
+import { Event, newAttempts, withoutRejections } from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
 // If either reconciliation request fails, leave the attempt unresolved.
@@ -27,6 +33,99 @@ export const startAttempt = Effect.fn("Attempt.start")(function* (
       }).pipe(Effect.ignore),
     ),
   );
+});
+
+// Stop a batch whose start is recorded and whose insert was never sent. Only the
+// process that made the attempt can know that.
+const unsent = Effect.fn("Attempt.unsent")(function* (
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+  reason: string,
+  advice: string,
+) {
+  const recorded = yield* Effect.isSuccess(
+    journal.append({ ...event, phase: "failed" }),
+  );
+  return yield* fault(
+    event.path,
+    reason +
+      " This batch was not sent. " +
+      (recorded
+        ? advice
+        : `Clickbox could not record that, so attempt ${event.attempt} stays uncertain and the job stays blocked.`),
+  );
+});
+
+const sameJob = Schema.decodeUnknownEffect(Schema.Array(Event));
+// Call this after the start of every batch is recorded and before its insert is
+// sent. Another run may have written the batch, or have finished the job, after
+// which a swap can have given the name of the destination to another table. The
+// argument is in docs/contributing/migration-design.md.
+export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
+  id: string,
+  job: string,
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+) {
+  const db = yield* Database;
+  const verified = job + "/verified";
+  // Only the rows that matter, by the sorting key: this runs for every batch.
+  const found = yield* db
+    .rows(
+      "SELECT path, digest, attempt, phase FROM " +
+        backfillTable(yield* JournalName) +
+        " WHERE project={id:UUID} AND database_name=currentDatabase() AND path IN ({batch:String},{verified:String})" +
+        consistent,
+      { id, batch: event.path, verified },
+    )
+    .pipe(Effect.flatMap(sameJob), Effect.result);
+  if (
+    found._tag === "Failure" ||
+    // An answer without this attempt is too old to show the others.
+    !found.success.some((e) => e.attempt === event.attempt)
+  )
+    return yield* unsent(
+      journal,
+      event,
+      "Cannot read the history of this backfill again.",
+      "Run the backfill again.",
+    );
+  if (withoutRejections(found.success).some((e) => e.attempt !== event.attempt))
+    return yield* unsent(
+      journal,
+      event,
+      "Another run is or was working on this backfill.",
+      `Make sure that no other run is active, then check clickbox backfill status ${job}.`,
+    );
+});
+
+// A swap can start after a backfill has read the migrations and before it records
+// its first batch, and would not see the job. So the job looks again, after that
+// first start and before its insert. Later batches need only checkOtherRuns.
+export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
+  id: string,
+  known: readonly Event[],
+  journal: ReturnType<typeof jobJournal>,
+  event: Omit<Event, "phase">,
+) {
+  const migrations = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const history = yield* Effect.result(migrations.read);
+  if (history._tag === "Failure")
+    return yield* unsent(
+      journal,
+      event,
+      "Cannot read the migration journal again.",
+      "Check migrate status, then run the backfill again.",
+    );
+  if (newAttempts(history.success, new Set(known.map((e) => e.attempt))))
+    return yield* unsent(
+      journal,
+      event,
+      "A migration has run or started since this backfill began.",
+      "Check migrate status, then run the backfill again.",
+    );
 });
 
 // Which limit stopped a write, for the end of a message. ClickHouse can have
@@ -153,7 +252,44 @@ export const createAbsent = Effect.fn("Attempt.createAbsent")(function* (
   }).pipe(Effect.catch(() => Effect.succeed(false)));
 });
 
-const createException = Schema.is(
+const swap = Schema.is(
+  Schema.Tuple([
+    Schema.Struct({
+      // Only here does one server hold the whole outcome.
+      engine: Schema.Literal("Atomic"),
+      active: Schema.Literal(0),
+      a: Schema.String,
+      b: Schema.String,
+    }),
+  ]),
+);
+// Proves that an EXCHANGE TABLES which ended in a server exception swapped
+// nothing. The caller supplies the exception. Give the UUIDs from before it.
+export const exchangeAbsent = Effect.fn("Attempt.exchangeAbsent")(function* (
+  attempt: string,
+  step: { readonly target: string; readonly to: string },
+  before: readonly [string, string],
+) {
+  const db = yield* Database;
+  return yield* db
+    .rows(
+      `SELECT
+        (SELECT engine FROM system.databases WHERE name=currentDatabase()) AS engine,
+        (SELECT toUInt32(count()) FROM system.processes WHERE query_id={attempt:String}) AS active,
+        (SELECT toString(any(uuid)) FROM system.tables WHERE database=currentDatabase() AND name={target:String}) AS a,
+        (SELECT toString(any(uuid)) FROM system.tables WHERE database=currentDatabase() AND name={to:String}) AS b`,
+      { attempt, target: step.target, to: step.to },
+    )
+    .pipe(
+      Effect.map(
+        (rows) =>
+          swap(rows) && rows[0].a === before[0] && rows[0].b === before[1],
+      ),
+      Effect.catch(() => Effect.succeed(false)),
+    );
+});
+
+const loggedException = Schema.is(
   Schema.Tuple([
     Schema.Struct({
       type: Schema.Literals([
@@ -173,13 +309,39 @@ export const createRejected = Effect.fn("Attempt.createRejected")(function* (
   target: string,
   sql: string,
 ) {
+  return (
+    (yield* rejection(attempt, sql, "query_kind='Create'")) &&
+    (yield* createAbsent(attempt, target))
+  );
+});
+export const exchangeRejected = Effect.fn("Attempt.exchangeRejected")(
+  function* (
+    attempt: string,
+    step: {
+      readonly target: string;
+      readonly to: string;
+      readonly sql: string;
+    },
+    before: readonly [string, string],
+  ) {
+    return (
+      (yield* rejection(attempt, step.sql)) &&
+      (yield* exchangeAbsent(attempt, step, before))
+    );
+  },
+);
+const rejection = Effect.fn("Attempt.rejection")(function* (
+  attempt: string,
+  sql: string,
+  kind = "1",
+) {
   const db = yield* Database;
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Create' AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND ${kind} AND replaceRegexpAll(query,'^\\\\s+|[\\\\s;]+$','')={sql:String}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
       { attempt, sql: sql.replace(/^\s+|[\s;]+$/g, "") },
     )
     .pipe(Effect.catch(() => Effect.succeed([])));
-  return createException(rows) && (yield* createAbsent(attempt, target));
+  return loggedException(rows);
 });

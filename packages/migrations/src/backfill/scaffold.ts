@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
 import type { Backfill } from "../backfill.ts";
 import { effective } from "../catalog.ts";
+import { exchange } from "../model.ts";
 import { definedViews, viewParts } from "../definition.ts";
 import { fault, reconstruct, type Snapshot } from "../schema.ts";
 import { load, type MigrationSteps } from "../source.ts";
@@ -501,6 +502,7 @@ export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
       tables.delete(step.target);
       if (columns) tables.set(step.to, columns);
     }
+    if (step.kind === "exchangeTables") exchange(tables, step.target, step.to);
     if (
       !/^(create|addColumn|dropColumn|renameColumn|modifyColumn)$/.test(
         step.kind,
@@ -1081,9 +1083,12 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     (s) =>
       s.path === definition.path ||
       (s.kind !== "insert" &&
-        [source, destination].includes(
-          s.kind === "renameTable" ? s.to : s.target,
-        )),
+        (s.kind === "renameTable"
+          ? [s.to]
+          : s.kind === "exchangeTables"
+            ? [s.target, s.to]
+            : [s.target]
+        ).some((name) => name === source || name === destination)),
   );
   const requires = (last ?? definition).path.split("/")[0]!;
   let spec: Backfill | Spec;

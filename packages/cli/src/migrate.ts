@@ -138,6 +138,10 @@ const live = Effect.fn("CLI.migrate")(function* (
         report.blocker.path +
         (report.blocker.reason ? "\n" + report.blocker.reason : ""),
     );
+  for (const job of report.jobsWithoutFiles ?? [])
+    lines.push(
+      `! Backfill ${job} has started and is not verified, or its history shows inserts that overlap or have no outcome, and backfills/${job} is not in this checkout. The swap can put a table in place that holds only a part of its rows, or rows twice, also through a view. Check both tables and that it is not running anywhere. The approval covers this.`,
+    );
   if (report.confirmation)
     lines.push(
       "Sensitive changes. After review, pass --confirm " + report.confirmation,
@@ -678,7 +682,9 @@ const execute = Effect.fn("CLI.execute")(function* (
       text: data.rejected
         ? "ClickHouse rejected " +
           data.path +
-          " and created nothing. " +
+          " and " +
+          (data.swap ? "changed" : "created") +
+          " nothing. " +
           correction(data.pinned) +
           ", then run clickbox migrate apply."
         : "Verified " + data.path,

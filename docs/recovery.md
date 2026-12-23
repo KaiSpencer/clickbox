@@ -16,6 +16,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | The server rejects a `CREATE` that passed the offline check, for example on an older version | The attempt is recorded as failed when the server returned an exception, the object is absent and the query has ended | Correct the migration or the target and run `migrate apply` again. If an earlier statement in the same migration already ran, its files can no longer change, so correct the target instead. |
 | The server rejects `MODIFY SETTING` because it does not know a setting, or cannot change it | The attempt is recorded as failed, because ClickHouse checks settings before it changes the table | As above. |
 | The response to `DROP VIEW` is lost, for a view that [replaces its table](migration-reference.md#views-that-replace-their-table) | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>`. It records the statement when the view is gone and the query has ended. This needs `SELECT` on `system.processes`, or on `system.query_log` after the log flushes. |
+| The response to `EXCHANGE TABLES` is lost | The attempt stays blocked | See [recover from a lost table swap](#recover-from-a-lost-table-swap). Do not run the statement again before you check, because a second swap undoes the first. |
 | A rejected `CREATE` left an uncertain attempt | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` with the original files after the query log flushes. It records the rejection when `system.query_log` holds the exception and the object is absent. |
 | Other server errors and interrupted writes | The attempt stays blocked | Inspect the target before continuing. |
 
@@ -23,14 +24,40 @@ A DROP refused by the table size guard is recorded as failed. Review the guard a
 
 Proving that a rejected `CREATE` left nothing behind needs `SHOW TABLES` on the target and read access to `system.processes`. `migrate resolve` also reads `system.query_log`. If an object with that name exists, including one that `IF NOT EXISTS` would have kept, the attempt stays blocked until you rename or remove it. ClickHouse Cloud and `Replicated` databases apply DDL across replicas, so one replica cannot prove absence and the attempt stays blocked there.
 
+## Recover from a lost table swap
+
+`EXCHANGE TABLES` that runs twice puts the original tables back, so Clickbox never sends it again after an unknown outcome. Each attempt records the UUIDs of both tables. Keep writes paused and run `npx clickbox migrate resolve <attempt-id>`. This needs `SELECT` on `system.processes`.
+
+- **The statement is still running.** Clickbox records nothing. Try again later, and do not run the statement yourself.
+- **The tables are swapped.** Clickbox records the statement. Run `migrate plan` and `migrate apply` for the rest of the migration.
+- **The tables are not swapped, and `system.query_log` shows that ClickHouse refused the statement.** Clickbox records the rejection. Correct the cause and apply again.
+- **The tables are not swapped, and there is no such record.** The attempt stays blocked, because the request could still arrive and would then undo a swap that you made. See below.
+- **One of the names now has a third table.** The attempt stays blocked. Find out who replaced it before you continue.
+
+In the blocked case, do not run `EXCHANGE TABLES` yourself until you have ruled out that the first request can still arrive:
+
+1. Make sure that the CLI process has ended.
+2. Restart every proxy or load balancer between the CLI and ClickHouse, or have its operator confirm that it no longer holds the request and does not send it again.
+3. Restart ClickHouse, which drops a request that it has received but not yet started. This deletes the rows of every `Memory` table on the server.
+4. Run `migrate resolve` again. If it records the swap or a rejection, stop here and continue as described above.
+5. If it reports again that the tables are not swapped, check that both tables still have the UUIDs that the message prints, run the statement once and resolve the attempt again.
+
+If you cannot rule it out, leave the attempt blocked.
+
+Two `migrate apply` processes do not both send a swap: each one looks for other attempts after it records its own, and stops if it finds one. If `migrate resolve` still reports **more than one attempt that Clickbox cannot rule out**, for example because a process was stopped before it could record that it sent nothing, it records nothing for either. Each request could still arrive and undo the other. Clickbox has no command to settle this. Keep writes paused, do not run `EXCHANGE TABLES` yourself, and compare the UUIDs of both tables with the ones in the journal before you decide which table holds which rows.
+
+In a project whose journal records table UUIDs, `schema diff` reports both tables as replaced if they are swapped again later.
+
+If the migration stops between `EXCHANGE TABLES events AND events_new` and `RENAME TABLE events_new TO events_old`, then `events` is already the rebuilt table and `events_new` holds the original rows. Do not drop `events_new`. Run `migrate plan` and `migrate apply` again, which continue with the rename. If the rename itself has an unknown outcome, resolve it first. When it never ran, run it yourself and then resolve it.
+
 ## Undo or reorder a migration
 
 Two more commands produce forward corrections.
 
-- `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows.
+- `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows. It refuses a migration with `EXCHANGE TABLES`.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
-The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. It lists backfills that have started but are not verified under `unfinished`, or `null` if it cannot read their history. Finish them before you apply the migration, because a schema change to their tables would stop them from resuming.
+The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. It lists backfills that have started but are not verified, or whose history shows overlapping runs, under `unfinished`, or `null` if it cannot read their history. Finish them before you apply the migration, because a schema change to their tables would stop them from resuming.
 
 `rebase` stops if a job names your migration in `requires` and an applied migration already waited for that job. Your migration would come after the one that waited, so a new database could never run either. Set `requires` back to an earlier migration.
 

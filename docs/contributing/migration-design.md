@@ -113,6 +113,47 @@ A failed journal write before dispatch means no SQL is sent. A failed journal wr
 
 Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
 
+Two cases are still made safe, because a mistake there loses or duplicates rows without an error: two processes that apply the same `EXCHANGE TABLES`, and a swap or a second run that overlaps a backfill. Each process appends its started event, waits for the acknowledgment and only then reads what the others wrote. Of two processes, the one that appends later therefore sees the other. A process that stops records `failed`, which only it can do, because it owns the attempt and has sent nothing. If a read fails, it sends nothing. If recording `failed` fails, the attempt stays unresolved.
+
+### Why a backfill cannot write after a swap
+
+A backfill inserts by table name, so after a swap its rows would go to the wrong table. Every insert follows these steps:
+
+1. Append `started` for the batch.
+2. Read this job's rows for the batch and for `verified` (`checkOtherRuns`). Stop if another run has an attempt for the batch, or if the job is verified.
+3. Before the first insert of the process, read the migration journal (`checkMigrations`). Stop if it has an attempt that was not there when the process began.
+4. Insert, then append `succeeded`.
+
+A swap appends its own `started`, then reads the migration journal (`soleAttempt`), then the whole backfill journal (`checkUnfinished`), and only then sends `EXCHANGE TABLES`. It continues only if every job in that journal is finished: one `verified` row, exactly one acknowledged attempt per batch, and nothing open.
+
+Take any insert and any swap that is sent, and compare the insert's `started` row with the swap's read of the backfill journal:
+
+- **The row was there.** The job was finished, so this attempt was either acknowledged, and the insert ended before the swap, or `failed`, and it was never sent or wrote nothing. An open attempt stops the swap, however long the process stalls between steps 1 and 4.
+- **The row came later, and the job had other rows.** The job was finished, so its `verified` row was there before this `started` row. Step 2 sees it and stops.
+- **The row came later, and the job had no rows.** This is then the first attempt of the job, so also the first of its process, and step 3 runs. The swap's `started` row is older than this row, so step 3 sees it. If it was already there when the process began, then either the swap was open and the process refused to begin, or the swap was over and the process read the tables after it.
+
+With several workers, step 3 runs for every batch until one has passed it. A batch that skips it therefore started its insert after a row of the job was there with no swap in sight. A later swap finds that row and the first two cases apply.
+
+Two runs of one job cannot both insert a batch either. Both append `started` before they read, so the later one sees the earlier one, unless that one is `failed` and sent nothing. Both can stop. The next run then continues, because neither attempt counts. Workers of one process never share a batch, so they do not stop each other.
+
+The other rows of a job do not insert anything:
+
+| Row | Why it cannot hide an insert |
+| --- | --- |
+| `verified` | A run writes it after it has seen every batch acknowledged. If another attempt is open or acknowledged for any batch, the job is not finished, whatever this row says. |
+| `reverified` and a check of one batch | They only read. The job must still have its `verified` row and one attempt per batch. |
+| `succeeded` from `backfill resolve` | It needs proof from the query log that this insert has ended. |
+| `failed` after an insert was sent | It needs an answer from the server that proves that nothing was written. |
+| Pause and resume requests | They are not part of the state of a job. |
+
+The argument relies on three things:
+
+- **An acknowledged append is visible to every later read.** On one server this holds, because the journals are `MergeTree` tables and appends use `async_insert = 0`. Journal reads set `select_sequential_consistency = 1`. That is enough on ClickHouse Cloud, where swaps are not supported anyway. A `ReplicatedMergeTree` journal needs quorum inserts for the same guarantee, and Clickbox does not use them, so every process must connect to the same server.
+- **Every process has these checks.** An older version does not look for the others.
+- **The journal shows the job.** A project with another ID has rows of its own that nobody else reads. A job without files in the checkout is left to the approval, so the user must know that it is not running.
+
+It covers only `EXCHANGE TABLES`. A rename or drop does not look for running backfills.
+
 ## Design influences and future work
 
 [Drizzle](https://orm.drizzle.team/docs/upgrade-v1) informed the directory layout, [Kysely](https://github.com/kysely-org/kysely/blob/master/src/migration/migrator.ts) the source boundary and ordering checks, and [Reylo](https://reylo.dev/docs/migrate/cli) the separation of reviewable history and deployment. Clickbox owns its planner and execution semantics.

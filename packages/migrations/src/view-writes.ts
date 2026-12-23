@@ -1,9 +1,16 @@
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { replayReason } from "./catalog.ts";
+import { readSchema, replayReason } from "./catalog.ts";
+import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { appendingView, definedViews } from "./definition.ts";
+import { columnShape, readsStorage, storageShape } from "./facts.ts";
+import {
+  appendingView,
+  definedViews,
+  exactly,
+  losesBytes,
+} from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import type { ViewEdges } from "./validate.ts";
 
@@ -113,14 +120,17 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   if (unwritable) return yield* unwritable;
 });
 
-// The MODIFY QUERY statements to check when nothing tells which are applied. An
-// external table can have changed since a query was replaced, so then check only
-// the query that each view has now.
+// The MODIFY QUERY and EXCHANGE TABLES statements to check when nothing tells
+// which are applied. An external table can have changed since a query was
+// replaced, so then check only the query that each view has now.
 export function uncertainQueries(steps: MigrationSteps, external: boolean) {
-  const queries = steps.filter((s) => s.kind === "modifyQuery");
+  const queries = steps.filter(
+    (s) => s.kind === "modifyQuery" || s.kind === "exchangeTables",
+  );
   return external
     ? queries.filter(
         (step) =>
+          step.kind === "exchangeTables" ||
           !steps
             .slice(steps.indexOf(step) + 1)
             .some(
@@ -175,4 +185,66 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
       );
   yield* change;
   yield* checkViewWrites([view], edges);
+});
+
+// Run EXCHANGE TABLES. Views follow the names, so each one that uses either name
+// gets another table. A view keeps its meaning only if the columns stay the
+// same: a new type can lose values, and a new default changes what it reads. Give
+// the steps before the swap, as definedViews returns them, or none to skip the
+// checks for an applied statement.
+export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
+  A,
+  E,
+  R,
+>(
+  step: Extract<MigrationSteps[number], { kind: "exchangeTables" }>,
+  before: MigrationSteps,
+  edges: ReadonlyMap<string, ViewEdges>,
+  change: Effect.Effect<A, E, R>,
+) {
+  const swapped = [step.target, step.to];
+  const views = new Map<string, MigrationSteps[number]>();
+  for (const s of before) {
+    if (s.kind === "view") views.set(s.target, s);
+    if (s.kind === "dropView") views.delete(s.target);
+  }
+  const using = [...views.values()].filter((view) => {
+    const edge = edges.get(view.path);
+    return (
+      edge &&
+      swapped.some((name) => [edge.destination, ...edge.sources].includes(name))
+    );
+  });
+  if (using.length) {
+    const live = yield* readSchema(yield* Database, new Set(swapped));
+    const unclear = live.find((t) => losesBytes(t.sql));
+    if (unclear)
+      return yield* fault(
+        step.path,
+        `View ${using[0]!.target} uses one of these tables, and the definition of ${unclear.name} has text that is not valid UTF-8, so Clickbox cannot compare them. Drop the view first and create it again after the swap.`,
+      );
+    const [a, b] = yield* Effect.forEach(swapped, (name) => {
+      const table = live.find((t) => t.name === name);
+      const sql = table?.sql ?? "";
+      return Effect.all({
+        columns: Effect.map(exactly(sql, columnShape), (shape) =>
+          JSON.stringify([table?.columns, shape]),
+        ),
+        storage: exactly(sql, storageShape),
+      });
+    });
+    if (a!.columns !== b!.columns)
+      return yield* fault(
+        step.path,
+        `View ${using[0]!.target} uses one of these tables, so both need the same columns with the same types and defaults, in the same order, and the same constraints. Drop the view first and create it again after the swap.`,
+      );
+    if (a!.storage !== b!.storage)
+      for (const view of using)
+        if (readsStorage(yield* parseSql(view.sql)))
+          return yield* fault(
+            step.path,
+            `The query of view ${view.target} uses FINAL, SAMPLE or a virtual column, so both tables need the same engine, keys, indexes and projections. Drop the view first and create it again after the swap.`,
+          );
+  }
+  yield* change;
 });
