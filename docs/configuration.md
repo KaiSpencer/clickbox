@@ -25,7 +25,7 @@ The variable means different things to different tools, so that a development sh
 | `clickbox dev` | Ignores the URL and runs a local Docker container. Sets the variable for the command after `--`. |
 | `clickbox check` | Uses it only for live analysis: `--live`, `--source live`, `--compare live` or a mapper `source` of `live`. Offline is the default. |
 | `clickbox explain` | Requires it, and plans the query on that server without running it |
-| `clickbox insights` | Requires it, and reads the query log of that server for the database it names |
+| `clickbox insights` | Requires it, and reads the query log of that server for the database it names. With `--suggest`, benchmark files do not get it. |
 | `clickbox migrate`, `schema`, `backfill` | Commands that read or write the target require it. `migrate check`, `create` and `generate` work offline. |
 | Mapper and language server | Use live analysis when the variable is set and no `source` option is configured |
 
