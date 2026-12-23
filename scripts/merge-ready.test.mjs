@@ -1,11 +1,21 @@
 import { expect, it } from "vitest";
-import range from "../compatibility.json" with { type: "json" };
 import { problems } from "./merge-ready.mjs";
 
+const range = { minimum: "26.3", testedThrough: "26.12" };
 const check = (name, conclusion = "SUCCESS", status = "COMPLETED") => ({
   name,
+  workflowName: "CI",
   status,
   conclusion,
+});
+const run = (
+  version,
+  conclusion = "success",
+  startedAt = "2026-12-23T10:00:00Z",
+) => ({
+  displayTitle: "Server compatibility " + version,
+  conclusion,
+  startedAt,
 });
 const ready = {
   pull: {
@@ -15,7 +25,8 @@ const ready = {
     mergeable: "MERGEABLE",
   },
   checks: [check("CI"), check("Site", "SKIPPED")],
-  servers: { [range.minimum]: "success", [range.testedThrough]: "success" },
+  range,
+  runs: [run("26.3"), run("26.12")],
   files: ["packages/cli/src/index.ts"],
   mainFiles: ["docs/insights.md"],
 };
@@ -25,11 +36,11 @@ it("accepts a branch behind main if main changed other files", () => {
 });
 
 it("needs server runs only for code that they test", () => {
-  expect(problems({ ...ready, servers: {} })).toEqual([
-    "ClickHouse " + range.minimum + ": not run",
-    "ClickHouse " + range.testedThrough + ": not run",
+  expect(problems({ ...ready, runs: [] })).toEqual([
+    "ClickHouse 26.3: not run",
+    "ClickHouse 26.12: not run",
   ]);
-  expect(problems({ ...ready, servers: {}, files: ["docs/x.md"] })).toEqual([]);
+  expect(problems({ ...ready, runs: [], files: ["docs/x.md"] })).toEqual([]);
 });
 
 it.each([
@@ -72,8 +83,35 @@ it.each([
   ],
   [
     "server failure",
-    { servers: { ...ready.servers, [range.minimum]: "failure" } },
-    "ClickHouse " + range.minimum + ": failure",
+    { runs: [run("26.3", "failure"), run("26.12")] },
+    "ClickHouse 26.3: failure",
+  ],
+  [
+    "a failure that started after a success",
+    {
+      runs: [
+        run("26.3"),
+        run("26.3", "failure", "2026-12-23T11:00:00Z"),
+        run("26.12"),
+      ],
+    },
+    "ClickHouse 26.3: failure",
+  ],
+  [
+    "server still running",
+    { runs: [run("26.3", ""), run("26.12")] },
+    "ClickHouse 26.3: still running",
+  ],
+  [
+    "CI from elsewhere",
+    { checks: [{ ...check("CI"), workflowName: undefined }] },
+    "The CI check has not run on this commit",
+  ],
+  ["skipped CI", { checks: [check("CI", "SKIPPED")] }, "CI: skipped"],
+  [
+    "too many checks",
+    { checks: Array(100).fill(check("CI")) },
+    "GitHub lists only the first 100 checks",
   ],
 ])("refuses: %s", (_, change, expected) => {
   expect(problems({ ...ready, ...change })).toEqual([expected]);

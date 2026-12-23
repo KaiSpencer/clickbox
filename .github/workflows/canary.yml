@@ -1,4 +1,6 @@
 name: Server compatibility
+# scripts/merge-ready.mjs finds the runs of a version by this title.
+run-name: Server compatibility ${{ inputs.version }}
 
 on:
   schedule:

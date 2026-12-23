@@ -4,12 +4,14 @@
 // it prints the commit that the verdict must name.
 import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import range from "../compatibility.json" with { type: "json" };
 
 // What the server runs of canary.yml test.
 const serverPaths = /^(packages|e2e)\/|^compatibility\.json$|^pnpm-lock\.yaml$/;
 
-export function problems({ pull, checks, servers, files, mainFiles }) {
+// GitHub returns at most this many checks and runs at once.
+const limit = 100;
+
+export function problems({ pull, checks, runs, range, files, mainFiles }) {
   const found = [];
   if (pull.state !== "OPEN") found.push("It is " + pull.state.toLowerCase());
   if (pull.isDraft) found.push("It is a draft");
@@ -21,8 +23,13 @@ export function problems({ pull, checks, servers, files, mainFiles }) {
         ? "It conflicts with main"
         : "GitHub has not worked out yet whether it conflicts with main",
     );
-  if (!checks.some(({ name }) => name === "CI"))
-    found.push("The CI check has not run on this commit");
+  // Another workflow or a commit status can use the same name.
+  const ci = checks.find((c) => c.name === "CI" && c.workflowName === "CI");
+  if (!ci) found.push("The CI check has not run on this commit");
+  else if (ci.conclusion === "SKIPPED" || ci.conclusion === "NEUTRAL")
+    found.push("CI: " + ci.conclusion.toLowerCase());
+  if (checks.length >= limit)
+    found.push("GitHub lists only the first " + limit + " checks");
   for (const { name, status, conclusion } of checks)
     if (status !== "COMPLETED") found.push(name + " is still running");
     else if (!["SUCCESS", "SKIPPED", "NEUTRAL"].includes(conclusion))
@@ -31,12 +38,16 @@ export function problems({ pull, checks, servers, files, mainFiles }) {
   if (shared.length)
     found.push("main has changed files it also changes: " + shared.join(", "));
   if (files.some((file) => serverPaths.test(file)))
-    for (const version of [range.minimum, range.testedThrough])
-      // The newest run counts: a rerun replaces an earlier result.
-      if (servers[version] !== "success")
-        found.push(
-          "ClickHouse " + version + ": " + (servers[version] ?? "not run"),
-        );
+    for (const version of [range.minimum, range.testedThrough]) {
+      // canary.yml puts the version in the title. The run that started last
+      // counts, and a rerun has a new start.
+      const run = runs
+        .filter((r) => r.displayTitle === "Server compatibility " + version)
+        .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt))[0];
+      const result = run ? run.conclusion || "still running" : "not run";
+      if (result !== "success")
+        found.push("ClickHouse " + version + ": " + result);
+    }
   return found;
 }
 
@@ -63,7 +74,6 @@ function read(number) {
   const head = pull.headRefOid;
   git("fetch", "--quiet", "origin", "main", "refs/pull/" + number + "/head");
   const base = git("merge-base", "origin/main", head).trim();
-  const servers = {};
   const runs = gh(
     "run",
     "list",
@@ -71,18 +81,15 @@ function read(number) {
     "canary.yml",
     "--commit",
     head,
+    "--limit",
+    String(limit),
     "--json",
-    "databaseId",
+    "displayTitle,conclusion,startedAt",
   );
-  for (const { databaseId } of runs)
-    for (const job of gh("run", "view", String(databaseId), "--json", "jobs")
-      .jobs) {
-      const version = /^Server (.+)$/.exec(job.name)?.[1];
-      if (version) servers[version] ??= job.conclusion || "still running";
-    }
   return {
     pull,
-    servers,
+    runs,
+    range: JSON.parse(git("show", head + ":compatibility.json")),
     checks: pull.statusCheckRollup.map((check) =>
       // A commit status has other fields than a check run.
       check.state

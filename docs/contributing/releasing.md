@@ -38,7 +38,7 @@ For a local rehearsal in a disposable checkout, run `nub run version:packages` f
 
 ## Which checks run
 
-CI skips all jobs for the repository’s `changeset-release/main` branch. The staging workflow verifies the packages and the extension after merge. GitHub holds back workflows on this PR because a bot opened it. Choose **Approve workflows to run** on the PR before you merge it, so that the required `CI` check can pass. For other PRs, CI compares the merge result with its base.
+On the repository’s `changeset-release/main` branch, CI skips every job except the final `CI` check, which then passes. The staging workflow verifies the packages and the extension after merge. GitHub holds back workflows on this PR because a bot opened it. Choose **Approve workflows to run** on the PR before you merge it, so that the required `CI` check can pass. For other PRs, CI compares the merge result with its base.
 
 - A PR that only adds or edits Changesets notes runs a trial version bump, tests both tarballs and builds the extension on Linux arm64.
 - A manually prepared version PR must remove notes and raise only versions, with their changelogs. The two npm packages change together to the same higher stable version. The extension can change with them or alone. CI builds and smoke tests both packages and builds the extension on Linux arm64.
