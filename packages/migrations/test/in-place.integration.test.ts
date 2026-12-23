@@ -51,7 +51,7 @@ it.live("applies changed bytes that are not UTF-8", () =>
     expect(yield* plan([byte("FF")], [byte("FE")])).toMatchObject({
       safe: true,
       statements: [
-        "ALTER TABLE events MODIFY COLUMN name String DEFAULT '\\xFE';",
+        "ALTER TABLE events MODIFY COLUMN name String DEFAULT '\\xFE';\n",
       ],
     });
     expect(yield* plan([byte("FF")], [byte("FF")])).toMatchObject({

@@ -328,7 +328,8 @@ serverTests("clickbox insights", (it) => {
         const admin = (query: string) =>
           Effect.promise(() => p.admin.command({ query }));
         const users = (index = "") =>
-          `CREATE TABLE users (id UInt64, created DateTime, userEmail String, state Enum8('open' = 1, 'closed' = 2)${index}) ENGINE = MergeTree ORDER BY id`;
+          // A byte that is not UTF-8 must not stop a trial.
+          `CREATE TABLE users (id UInt64, created DateTime, userEmail String, state Enum8('open' = 1, 'closed' = 2), note String DEFAULT '\\xFF'${index}) ENGINE = MergeTree ORDER BY id`;
         // The trials run for real, but their times would vary by chance.
         yield* p.file(
           "times.cjs",
@@ -360,7 +361,7 @@ JSON.parse = (...args) => {
         yield* p.addMigration("events", events.replace(";", ""));
         yield* p.addMigration("users", users());
         yield* p.command(
-          "INSERT INTO users SELECT number, now(), toString(number), 1 FROM numbers(200000)",
+          "INSERT INTO users SELECT number, now(), toString(number), 1, '' FROM numbers(200000)",
         );
         const log = (runs: number, rows: number, sql = byEmail) =>
           admin(
@@ -425,7 +426,7 @@ export default [
           );
         yield* p.file(
           "benchmarks/users.sql",
-          "SELECT number, toDateTime('2026-01-01', 'UTC') + number, concat('u', toString(cityHash64(number)), '@example.com'), if(number < 100, 'open', 'closed') FROM numbers({offset:UInt64}, {size:UInt64})\n",
+          "SELECT number, toDateTime('2026-01-01', 'UTC') + number, concat('u', toString(cityHash64(number)), '@example.com'), if(number < 100, 'open', 'closed'), 'note' FROM numbers({offset:UInt64}, {size:UInt64})\n",
         );
         yield* sample(1000);
         expect(suggest()).toMatchObject({
