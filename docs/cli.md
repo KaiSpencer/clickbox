@@ -180,7 +180,7 @@ Needs `clickbox-cli` 0.9.0 or later, and Docker.
 | `dev list` | Show the development databases on this machine |
 | `dev remove` | Delete this project's container and data. `--yes` skips the question. |
 
-Uses the definitions in `schema/`, or your migrations if there is no `schema/`. Never connects to the database in your own `CLICKBOX_URL`. See [local development](dev.md).
+Uses the definitions in `schema/`, or your migrations if there is no `schema/`, which needs 0.10.0 or later. Never connects to the database in your own `CLICKBOX_URL`. See [local development](dev.md).
 
 ## explain
 

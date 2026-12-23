@@ -119,7 +119,7 @@ npx tsrs --noEmit --runExternalCode
 
 ## Run it
 
-With Docker running, let Clickbox start a local ClickHouse, create the table from your migration and run the app against it. This needs `clickbox-cli` 0.9.0 or later.
+With Docker running, let Clickbox start a local ClickHouse, create the table from your migration and run the app against it. This needs `clickbox-cli` 0.10.0 or later.
 
 ```sh
 npx clickbox dev -- node --import clickbox-cli/register app.ts

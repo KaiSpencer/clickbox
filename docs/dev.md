@@ -1,6 +1,6 @@
 # Local development
 
-`clickbox dev` runs a local ClickHouse for your project. It creates your tables from `schema/` or `migrations/`, loads sample rows from `seed/` and applies schema changes when you save them. The command needs `clickbox-cli` 0.9.0 or later, Docker running on your machine, and [table definitions](migrations.md) in one of those directories.
+`clickbox dev` runs a local ClickHouse for your project. It creates your tables from `schema/` or `migrations/`, loads sample rows from `seed/` and applies schema changes when you save them. The command needs `clickbox-cli` 0.9.0 or later, Docker running on your machine, and [table definitions](migrations.md) in one of those directories. [Using only migrations](#use-only-migrations) needs 0.10.0 or later.
 
 ```sh
 npx clickbox dev -- npm run dev
