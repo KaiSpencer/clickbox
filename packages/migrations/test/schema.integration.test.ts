@@ -131,6 +131,36 @@ CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM raw WHERE c = '${at("view
     ]);
   }).pipe(Effect.provide(platform)),
 );
+it.live("tells column names with such bytes apart", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const save = (comment: string) =>
+      fs.writeFileString(
+        file,
+        "CREATE TABLE s (`a\\xFF` UInt8, `a\\\\xFF` String, `a\uFFFD` Date, e Enum8('\\xFF' = 1)) ENGINE = MergeTree ORDER BY tuple();" +
+          "CREATE TABLE d (`a\\xFF` UInt8, `a\\\\xFF` String, e Enum8('\\xFF' = 1)) ENGINE = MergeTree ORDER BY tuple() COMMENT '" +
+          comment +
+          "';" +
+          "CREATE MATERIALIZED VIEW v TO d AS SELECT `a\\xFF`, `a\\\\xFF`, e FROM s;",
+      );
+    yield* save("one");
+    expect((yield* generate(root, "first", {})).sql).toHaveLength(3);
+    yield* save("two");
+    expect((yield* generate(root, "next", {})).sql).toEqual([
+      "ALTER TABLE d MODIFY COMMENT 'two';",
+    ]);
+    // Only text shows the columns of a query, so these two look the same.
+    yield* fs.writeFileString(
+      file,
+      (yield* fs.readFileString(file)) +
+        "CREATE TABLE d2 (`b\\xFF` UInt8, `b\\xFE` UInt8) ENGINE = MergeTree ORDER BY tuple();" +
+        "CREATE MATERIALIZED VIEW v2 TO d2 AS SELECT `a\\xFF` AS `b\\xFF`, 1 AS `b\\xFE` FROM s;",
+    );
+    expect(String(yield* Effect.flip(generate(root, "both", {})))).toContain(
+      "differ only in bytes that are not UTF-8",
+    );
+  }).pipe(Effect.provide(platform)),
+);
 it.live("refuses duplicate definitions even in a different file", () =>
   Effect.gen(function* () {
     const { schema, fs, sql } = yield* fixture;

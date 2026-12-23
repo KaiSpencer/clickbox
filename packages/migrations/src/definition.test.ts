@@ -600,24 +600,35 @@ it.effect.each([
     }),
 );
 
-it.effect("stops if DESCRIBE loses bytes of an inferred type", () =>
+it.effect("reads an inferred type exactly if DESCRIBE cannot show it", () =>
   Effect.gen(function* () {
     const type = (name: string) => `Enum8('${name}' = 1)`;
-    const compare = (stored: string, inferred: string) =>
+    const compare = (stored: string, inferred: string | undefined) =>
       alignLive(
         {
-          rows: () => Effect.succeed([{ name: "s", type: type(inferred) }]),
+          rows: (sql: string) =>
+            sql.startsWith("DESCRIBE")
+              ? Effect.succeed([{ name: "s", type: type("\uFFFD") }])
+              : inferred === undefined
+                ? Effect.fail(new Error("refused"))
+                : Effect.succeed([{ type: `Array(Array(${type(inferred)}))` }]),
         } as unknown as Pick<DatabaseShape, "rows">,
         view("Float64"),
         source(),
         view(type(stored)),
       );
-    expect(String(yield* Effect.flip(compare("\\xFF", "\uFFFD")))).toContain(
-      "Cannot compare the type of s, because it contains bytes that are not UTF-8.",
+    const same = view("Float64");
+    expect(yield* compare("\\xFF", "\\xFF")).toEqual(same);
+    expect(yield* compare("\uFFFD", "\uFFFD")).toEqual(same);
+    for (const [stored, inferred] of [
+      ["\uFFFD", "\\xFF"],
+      ["\\xFF", "\uFFFD"],
+      ["\\xFF", "\\xFE"],
+    ] as const)
+      expect(yield* compare(stored, inferred)).toEqual(view(type(stored)));
+    expect(String(yield* Effect.flip(compare("\uFFFD", undefined)))).toContain(
+      "Cannot read the type of s",
     );
-    // The stored type has this character itself.
-    expect(yield* compare("\uFFFD", "\uFFFD")).toEqual(view("Float64"));
-    expect(yield* compare("a", "\uFFFD")).toEqual(view(type("a")));
   }),
 );
 

@@ -27,10 +27,10 @@ export type Keys = ReadonlyMap<string, TableKey>;
 const keyRows = Schema.Array(
   Schema.Struct({
     name: Schema.String,
-    sorting_key: Schema.String,
-    primary_key: Schema.String,
+    sorting_key: DefinitionText,
+    primary_key: DefinitionText,
     projected: Schema.Number,
-    expressions: Schema.String,
+    expressions: DefinitionText,
   }),
 );
 const comparison =
@@ -39,12 +39,12 @@ export const tableKeys = Effect.gen(function* () {
   const db = yield* AnalysisEngine;
   const rows = yield* db
     .rows(
-      `SELECT name, sorting_key, primary_key,
+      `SELECT name, ${definitionText("t.sorting_key")} AS sorting_key, ${definitionText("t.primary_key")} AS primary_key,
   toUInt8(name IN (SELECT table FROM system.projections WHERE database = currentDatabase())) AS projected,
-  concat(sorting_key, ' ', partition_key, ' ', ifNull(i.expressions, '')) AS expressions
+  ${definitionText("concat(t.sorting_key, ' ', t.partition_key, ' ', ifNull(i.expressions, ''))")} AS expressions
 FROM system.tables AS t
 LEFT JOIN (SELECT table, arrayStringConcat(groupArray(expr), ' ') AS expressions FROM system.data_skipping_indices WHERE database = currentDatabase() GROUP BY table) AS i ON i.table = t.name
-WHERE database = currentDatabase() AND sorting_key != ''`,
+WHERE database = currentDatabase() AND t.sorting_key != ''`,
       {},
     )
     .pipe(Effect.flatMap(Schema.decodeUnknownEffect(keyRows)));

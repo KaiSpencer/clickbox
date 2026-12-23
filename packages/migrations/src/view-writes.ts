@@ -1,4 +1,9 @@
-import { DefinitionText, definitionText } from "@clickbox/core/exact";
+import {
+  DefinitionName,
+  DefinitionText,
+  definitionText,
+  unmarked,
+} from "@clickbox/core/exact";
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -18,8 +23,18 @@ const columns = Schema.Array(
   }),
 );
 
+const exactColumns = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      text: Schema.String,
+      name: DefinitionName,
+      type: DefinitionText,
+    }),
+  ),
+);
+
 const quoteIdentifier = (name: string) =>
-  "`" + name.replace(/[\\`]/g, "\\$&") + "`";
+  "`" + unmarked(name.replace(/[\\`]/g, "\\$&")) + "`";
 
 const quoteString = (value: string) =>
   "'" + value.replace(/[\\']/g, "\\$&") + "'";
@@ -62,8 +77,17 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     const stored = new Map(
       (yield* describe(destination))
         .filter((c) => !/^(MATERIALIZED|ALIAS)$/.test(c.default_type))
-        .map((c) => [c.name, c.type]),
+        .map((c) => [c.name, { name: c.name, type: c.type }]),
     );
+    // DESCRIBE does not show bytes that are not UTF-8.
+    if ([...stored.values()].some((c) => (c.name + c.type).includes("\uFFFD")))
+      for (const { text, ...column } of yield* exactColumns(
+        yield* db.rows(
+          `SELECT c.name AS text, ${definitionText("c.name")} AS name, ${definitionText("c.type")} AS type FROM system.columns AS c WHERE database = currentDatabase() AND table = {name:String}`,
+          { name: step.destination },
+        ),
+      ))
+        if (stored.has(text)) stored.set(text, column);
     // SELECT * can return more columns than the destination has, once the source
     // gets a new one. ClickHouse ignores the others.
     const outputs = (yield* describe(source).pipe(
@@ -78,7 +102,9 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     )).filter((c) => stored.has(c.name));
     if (!outputs.length) continue;
     const writes = (list: typeof outputs, from = source) => {
-      const names = list.map((c) => quoteIdentifier(c.name)).join(", ");
+      const names = list
+        .map((c) => quoteIdentifier(stored.get(c.name)!.name))
+        .join(", ");
       return db
         .command(
           `INSERT INTO ${destination} (${names}) SELECT ${names} FROM ${from} LIMIT 0`,
@@ -86,13 +112,22 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
         .pipe(Effect.isSuccess);
     };
     if (yield* writes(outputs)) continue;
+    const lossy = outputs
+      .map((c) => c.name)
+      .filter((c) => c.includes("\uFFFD"));
+    if (new Set(lossy).size < lossy.length)
+      return yield* fault(
+        step.path,
+        `Cannot check what view ${name} writes, because the names of several columns differ only in bytes that are not UTF-8. Rename them.`,
+      );
     // An insert into the destination also runs the views that read from it. If
     // the table cannot take rows of its own types, one of those views is at fault.
     // null() gives no rows of these types. The destination cannot be read
     // instead, because it does not store an EPHEMERAL column.
-    const same = outputs.map(
-      (c) => quoteIdentifier(c.name) + " " + stored.get(c.name),
-    );
+    const same = outputs.map((c) => {
+      const column = stored.get(c.name)!;
+      return quoteIdentifier(column.name) + " " + column.type;
+    });
     if (!(yield* writes(outputs, `null(${quoteString(same.join(", "))})`))) {
       unwritable ??= fault(
         step.path,
@@ -104,7 +139,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       if (!(yield* writes([output])))
         return yield* fault(
           step.path,
-          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)} in ${step.destination}. ${fails}`,
+          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)!.type} in ${step.destination}. ${fails}`,
         );
     return yield* fault(
       step.path,

@@ -10,7 +10,13 @@ import {
   names,
   storedColumns,
 } from "./facts.ts";
-import { DefinitionText, definitionText, hasBytes } from "@clickbox/core/exact";
+import {
+  DefinitionName,
+  DefinitionText,
+  definitionText,
+  exactType,
+  hasBytes,
+} from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
 import {
   keepSettings,
@@ -41,7 +47,7 @@ const rowsSchema = Schema.Array(
     database: Schema.String,
     uuid: Schema.optional(Schema.String),
     sql: DefinitionText,
-    columns: Schema.Array(Schema.Tuple([DefinitionText, DefinitionText])),
+    columns: Schema.Array(Schema.Tuple([DefinitionName, DefinitionText])),
   }),
 );
 export const readSchema = Effect.fn("Schema.read")(function* (
@@ -309,16 +315,32 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         );
       if (inferred.length !== live.columns.length) return view;
       for (const [i, column] of live.columns.entries()) {
-        const { name, type } = inferred[i]!;
-        if (name === column.name && (yield* sameType(type, column.type, exact)))
-          continue;
-        // DESCRIBE cannot be part of a query, so only text shows this type.
-        if (type.includes("\uFFFD") && hasBytes(column.type))
-          return yield* fault(
-            view.name,
-            `Cannot compare the type of ${column.name}, because it contains bytes that are not UTF-8. Declare the columns of the view in its definition.`,
+        let { name, type } = inferred[i]!;
+        // This can be a byte that is not UTF-8, which DESCRIBE does not show.
+        if (
+          (name + type).includes("\uFFFD") &&
+          (name === column.name || hasBytes(column.name))
+        ) {
+          const found = yield* exactType(
+            db,
+            live.select,
+            "`" + column.name + "`",
+          ).pipe(
+            Effect.mapError(() =>
+              fault(
+                view.name,
+                `Cannot read the type of ${column.name}, which contains the character \uFFFD or bytes that are not UTF-8. Declare the columns of the view in its definition.`,
+              ),
+            ),
           );
-        return view;
+          name = column.name;
+          if (type.includes("\uFFFD")) type = found;
+        }
+        if (
+          name !== column.name ||
+          !(yield* sameType(type, column.type, exact))
+        )
+          return view;
       }
       return { ...view, sql: other.sql, columns: other.columns };
     }),

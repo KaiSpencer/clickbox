@@ -511,6 +511,12 @@ it.effect("keeps bytes that are not UTF-8 apart in the parser's tree", () =>
       // The characters that can stand for a byte while parsing.
       "\uE080\uE0FF",
       "\uE080\\xFF\uE1FF\u{10FFFF}",
+      "\uE000\uE001\\xFF\\xFE\\xFF",
+      // One from every block of 256.
+      "\\xFF" +
+        Array.from({ length: 0x1020 }, (_, i) =>
+          String.fromCodePoint(0xe000 + i * 256),
+        ).join(""),
     ])
       expect(
         commentOf(

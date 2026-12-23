@@ -2,7 +2,7 @@ import { Schema } from "effect";
 import { globSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { expect, test } from "vitest";
-import { DefinitionText, hasBytes, sqlFrom } from "./exact.ts";
+import { DefinitionName, DefinitionText, hasBytes, sqlFrom } from "./exact.ts";
 
 const read = (...parts: readonly (string | readonly number[])[]) =>
   sqlFrom(
@@ -45,6 +45,9 @@ test("takes text as it is unless it was selected as bytes", () => {
   }
   expect(read("\u000027FF27")).toBe("'\\xFF'");
   expect(hasBytes("'\\\\\\xFF'")).toBe(true);
+  const name = Schema.decodeUnknownSync(DefinitionName);
+  expect(name("\u000061FF")).not.toBe(name("a\\xFF"));
+  expect(name("\u000061FF")).not.toBe(name("\u000061FE"));
 });
 
 test("is how every query reads a definition", () => {
@@ -54,10 +57,10 @@ test("is how every query reads a definition", () => {
     const code = readFileSync(resolve(packages, file), "utf8");
     // What is left names a column that was not selected with definitionText.
     const rest = code
-      .replace(/definitionText\(\s*"[^"]*",?\s*\)/g, "")
+      .replace(/definitionText\(\s*"[^"]*",?\s*\)|\bis_in_sorting_key\b/g, "")
       .replace(/ AS \w+/g, "");
     expect(rest, file).not.toMatch(
-      /\bSELECT\b[^;]*?\b(create_table_query|as_select|engine_full|default_expression)\b[^;]*?\bFROM system\./,
+      /\bSELECT\b[^;]*?\b(create_table_query|as_select|engine_full|default_expression|sorting_key|primary_key|partition_key)\b[^;]*?\bFROM system\./,
     );
     return code !== rest && code.includes("definitionText(");
   });

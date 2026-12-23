@@ -186,6 +186,27 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
     120_000,
   );
 
+  it.effect("differ from a real U+FFFD in the inferred type of a view", () =>
+    Effect.gen(function* () {
+      const { exec, addMigration, command } = yield* emptyProject;
+      const enumOf = (name: string) => `Enum8('${name}' = 1)`;
+      const query = "AS SELECT e FROM s";
+      yield* addMigration(
+        "initial",
+        `CREATE TABLE s (e ${enumOf("\\xFF")}) ENGINE = MergeTree ORDER BY e;
+         CREATE TABLE d (e String) ENGINE = MergeTree ORDER BY e;
+         CREATE MATERIALIZED VIEW mv TO d ${query}`,
+      );
+      yield* exec(["migrate", "apply"]);
+      expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+      yield* command("DROP VIEW mv SYNC");
+      yield* command(
+        `CREATE MATERIALIZED VIEW mv TO d (e ${enumOf("\uFFFD")}) ${query}`,
+      );
+      yield* exec(["schema", "diff"], /mv/);
+    }),
+  );
+
   it.effect(
     "are adopted and pulled",
     () =>
