@@ -20,7 +20,8 @@ const uses = ["Identifier", "Function", "TableIdentifier", "QueryParameter"];
 /**
  * Whether the filter of a job surely reads the column of the source with this
  * name. An alias, a REPLACE or a list of column aliases can give the name to
- * another value, and `WITH source AS (SELECT …)` can replace the source itself.
+ * another value, as can the prefix of an APPLY, and `WITH source AS (SELECT …)`
+ * can replace the source itself.
  * The rules for that depend on settings and on the version. So any of them stops
  * the job, wherever it is, as does anything else with that name that is not
  * known here. Not even `source.key AS key` is sure, because a column can have a
@@ -32,6 +33,7 @@ export const readsColumn = (ast: unknown, key: string): boolean => {
   const { type, name, alias } = ast as Record<string, unknown>;
   return (
     type !== "WithElement" &&
+    type !== "ColumnsApplyTransformer" &&
     !("column_aliases" in ast) &&
     (alias !== key || (type === "Identifier" && name === key)) &&
     (name !== key || uses.includes(String(type))) &&
@@ -72,7 +74,7 @@ const unfinished = (error: Parameters<typeof limitOf>[0], next: Next) => {
         : ".")
     : error.reason
       ? ` ClickHouse answered with ${error.reason}. Fix that first.`
-      : " No answer came back, because the connection was lost or timed out. It was only a read, so it can run again.";
+      : " It found nothing wrong, but no answer came back, because the connection was lost or timed out. It was only a read, so it can run again.";
   return (
     why +
     {
@@ -149,13 +151,13 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
         ? causes
         : index
           ? `${wrong}, then run the same command again.`
-          : `${moved} Copy ${source} into a new table and create the job for that.`,
+          : `${moved} Copy ${source} for the backfill as described in ${docs}backfills#copy-the-source.`,
     resume:
       index === undefined
         ? causes
         : index
           ? `${wrong}, then resume. If the final check then fails, insert what is missing as described in ${docs}backfills#insert-the-missing-rows and resume again.`
-          : `${moved} Copy ${source} into a new table, and fill a new destination from it as described in ${docs}backfills#fill-a-new-destination.`,
+          : `${moved} Copy ${source} for the backfill as described in ${docs}backfills#copy-the-source, and use a new destination.`,
     reverify: `${index === undefined ? causes : index ? wrong + ", then reverify." : moved} ${kept}`,
   }[next];
   return yield* fault(

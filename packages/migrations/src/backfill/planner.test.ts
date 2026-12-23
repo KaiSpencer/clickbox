@@ -176,6 +176,7 @@ it.effect("knows when the filter of a job surely reads its column", () =>
       // These can replace the source or rename its columns.
       ["WITH s(k) AS (SELECT other FROM s) SELECT k FROM s", false],
       ["WITH s AS (SELECT * FROM o) SELECT k FROM s", false],
+      ["SELECT COLUMNS('^x$') APPLY(toUInt64, 'k') FROM s", false],
       ["SELECT k FROM s AS s(k)", false],
       ["SELECT k FROM s AS s(other, k)", false],
       ["SELECT k AS day, max(k) AS last FROM s", true],

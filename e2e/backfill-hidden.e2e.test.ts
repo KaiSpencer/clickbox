@@ -100,7 +100,7 @@ const moved = Effect.fn(function* (
   return f;
 });
 const skips =
-  /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips some rows of visits when it filters by ts\. These rows were stored under another time zone\. Copy visits into a new table, and fill a new destination from it as described in \S+#fill-a-new-destination/;
+  /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips some rows of visits when it filters by ts\. These rows were stored under another time zone\. Copy visits for the backfill as described in \S+#copy-the-source, and use a new destination/;
 
 serverTests("Rows that ClickHouse skips", (it) => {
   const time = "2025-01-01 01:00:00";
@@ -216,6 +216,79 @@ serverTests("Rows that ClickHouse skips", (it) => {
             `SELECT path FROM ${backfills} WHERE path LIKE '%verified%' OR path LIKE '%zone%'`,
           ),
         ).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "copies the source and fills a new destination, as in the docs",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* moved("PARTITION BY toYYYYMM(ts) ORDER BY id");
+        yield* f.job("run", f.released, undefined, "--batches 1");
+        yield* f.job("resume", undefined, skips);
+        yield* f.addMigration(
+          "again",
+          `CREATE TABLE visits_copy (ts DateTime, id UInt32) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE counts_new (ts DateTime, n UInt64) ENGINE = MergeTree ORDER BY ts;
+         CREATE MATERIALIZED VIEW new_mv TO counts_new AS SELECT ts, count() AS n FROM visits GROUP BY ts`,
+        );
+        yield* f.exec(["migrate", "apply"]);
+        const docs = yield* Effect.promise(() =>
+          readFile(new URL("../docs/backfills.md", import.meta.url), "utf8"),
+        );
+        const [copy, check] = [
+          .../### Copy the source\n[^]*?\n### /
+            .exec(docs)![0]
+            .matchAll(/```sql\n([^]*?)```/g),
+        ].map(([, sql]) => sql!.replaceAll("events", "visits"));
+        const same = Effect.map(f.rows(check!), ([row]) =>
+          Boolean((row as { ok: unknown }).ok),
+        );
+        expect(yield* same).toBe(false);
+        // A limit of the profile must not cut the copy or its check short.
+        const short = new URL(f.url);
+        short.search =
+          "?clickhouse_setting_max_rows_to_read=1&clickhouse_setting_read_overflow_mode=break";
+        const cut = createClient({ url: short });
+        for (const query of [copy!, check!])
+          expect(
+            yield* Effect.promise(() =>
+              cut.command({ query }).then(
+                () => "finished",
+                (error: { type?: string }) => error.type,
+              ),
+            ),
+          ).toBe("TOO_MANY_ROWS");
+        yield* Effect.promise(() => cut.close());
+        yield* f.command("TRUNCATE TABLE visits_copy");
+        yield* f.command(copy!);
+        expect(yield* same).toBe(true);
+        const dir = f.dir + "/backfills/";
+        yield* f.fs.makeDirectory(dir + "again");
+        for (const file of ["backfill.json", "backfill.sql", "verify.sql"]) {
+          const text = (yield* f.fs.readFileString(dir + "job/" + file))
+            .replaceAll("visit_counts", "counts_new")
+            .replaceAll(/\bvisits\b/g, "visits_copy");
+          const { checked: _, ...spec } =
+            file === "backfill.json" ? JSON.parse(text) : {};
+          yield* f.file(
+            "backfills/again/" + file,
+            file === "backfill.json" ? JSON.stringify(spec) : text,
+          );
+        }
+        const run = clickboxJson(
+          ["backfill", "run", "again", "--ingestion-paused", f.migrations],
+          f.url,
+          undefined,
+          f.cwd,
+        );
+        expect((yield* run).state).toBe("verified");
+        // New rows reach both tables.
+        yield* f.command(visits[1]!);
+        expect(
+          yield* f.rows("SELECT toUInt32(sum(n)) AS n FROM counts_new"),
+        ).toEqual([{ n: 3000 }]);
+        expect(yield* f.copied).toBe(2000);
       }),
   );
 
