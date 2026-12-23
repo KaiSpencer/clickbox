@@ -248,11 +248,26 @@ it.live("finds a policy that comes while it reads a journal", () =>
   }),
 );
 
-it("takes the parts of a partition key", () => {
-  expect(partitionParts("(toYYYYMM(ts), id % 2)")).toBe("toYYYYMM(ts), id % 2");
-  expect(partitionParts("toYYYYMM(ts)")).toBe("toYYYYMM(ts)");
-  expect(partitionParts("(a + b) % (c)")).toBe("(a + b) % (c)");
-});
+it.effect("takes the parts of a partition key", () =>
+  Effect.gen(function* () {
+    const count = (key: string) =>
+      Effect.map(partitionParts(key), (parts) => parts.length);
+    expect(yield* partitionParts("(a, id % 2)")).toEqual([
+      "tupleElement((a, id % 2), 1)",
+      "tupleElement((a, id % 2), 2)",
+    ]);
+    for (const key of ["toYYYYMM(ts)", "(a + b) % (c)"])
+      expect(yield* partitionParts(key)).toEqual([key]);
+    expect(yield* count("")).toBe(0);
+    expect(yield* count("tuple()")).toBe(0);
+    expect(yield* count("tuple(a)")).toBe(1);
+    expect(yield* count("(a, concat(')', b))")).toBe(2);
+    expect(yield* count("(a, concat('😀', b))")).toBe(2);
+    expect(yield* Effect.flip(partitionParts("a b c"))).toMatchObject({
+      reason: "Cannot read this key.",
+    });
+  }),
+);
 it("splits only on a plain first column with a simple type", () => {
   const range = (sortingKey: string, type: string) =>
     rangeColumn({

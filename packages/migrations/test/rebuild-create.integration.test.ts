@@ -191,6 +191,38 @@ live("writes nothing if the sources changed since they were compared", () =>
   }),
 );
 
+live("notices an edit that comes while it reads the sources", () =>
+  Effect.gen(function* () {
+    const p = yield* project(EVENTS, { events: change(byTenant) });
+    const [initial] = (yield* p.fs.readDirectory(p.root)).filter((f) =>
+      f.endsWith("_initial"),
+    );
+    const file = join(p.root, initial!, "migration.sql");
+    let edited = false;
+    const fs = {
+      ...p.fs,
+      // The first reader still gets the old text.
+      readFileString: (path: string, encoding?: string) =>
+        p.fs.readFileString(path, encoding).pipe(
+          Effect.tap((text) => {
+            if (path !== file || edited) return Effect.void;
+            edited = true;
+            return p.fs.writeFileString(
+              file,
+              text.replace("tenant UInt32", "tenant UInt32 COMMENT 'x'"),
+            );
+          }),
+        ),
+    };
+    const failed = Effect.gen(function* () {
+      const { write } = yield* createRebuild(p.root, "events");
+      return yield* write;
+    }).pipe(Effect.provideService(FileSystem.FileSystem, fs), Effect.flip);
+    expect(String(yield* failed)).toMatch(/changed while/);
+    expect(edited).toBe(true);
+  }),
+);
+
 live("names the views that write and the other changes", () =>
   Effect.gen(function* () {
     const others = {

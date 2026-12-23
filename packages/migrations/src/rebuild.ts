@@ -1,5 +1,7 @@
 import { Database } from "@clickbox/core";
+import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   checkMigrations,
@@ -196,28 +198,69 @@ export const rangeColumn = ({
 };
 
 // partitionId() wants the parts of a key, and ClickHouse writes several as one
-// tuple.
-export const partitionParts = (key: string) => {
-  if (!key.startsWith("(")) return key;
-  let depth = 0;
-  for (const [i, c] of [...key].entries()) {
-    if (c === "(") depth++;
-    if (c === ")" && !--depth)
-      return i === key.length - 1 ? key.slice(1, -1) : key;
-  }
-  return key;
-};
+// tuple. `tuple()` means no partitions.
+const selected = Schema.decodeUnknownOption(
+  Schema.Struct({
+    list_of_selects: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Struct({
+          select: Schema.Struct({
+            children: Schema.Tuple([
+              Schema.Struct({
+                type: Schema.String,
+                name: Schema.optional(Schema.String),
+                arguments: Schema.optional(
+                  Schema.Struct({
+                    children: Schema.optional(Schema.Array(Schema.Unknown)),
+                  }),
+                ),
+              }),
+            ]),
+          }),
+        }),
+      ]),
+    }),
+  }),
+);
+export const partitionParts = Effect.fn("Rebuild.partitionParts")(function* (
+  key: string,
+) {
+  if (!key) return [];
+  const ast = yield* Effect.option(parseSql("SELECT " + key));
+  const query = selected(Option.getOrUndefined(ast));
+  if (query._tag === "None")
+    return yield* fault("PARTITION BY " + key, "Cannot read this key.");
+  const [part] = query.value.list_of_selects.children[0].select.children;
+  return part.type === "Function" && part.name === "tuple"
+    ? (part.arguments?.children ?? []).map(
+        (_, i) => `tupleElement(${key}, ${i + 1})`,
+      )
+    : [key];
+});
+
+// A type with a time that takes the time zone of the server.
+const unzoned = (type: string) =>
+  /\bDateTime(?![\w(])|\bDateTime64\(\d+\)/.test(type);
 
 // Whether a copied row can go to another partition than the one that holds it. A
 // partition key such as toYYYYMM(ts) depends on the time zone of the server if ts
 // has none, and nothing moves the rows when that changes.
-const movesRows = Effect.fn("Rebuild.movesRows")(function* (source: Table) {
-  const key = source.partitionKey;
+const movesRows = Effect.fn("Rebuild.movesRows")(function* (
+  source: Table,
+  parts: readonly string[],
+) {
+  // A loaded table keeps the time zone of the session that created it, and a
+  // cast takes the one of the server. So every account gets the same answer.
+  const columns = source.columns.map((c) =>
+    unzoned(c.type)
+      ? `CAST(${quote(c.name)}, ${literal(c.type)}) AS ${quote(c.name)}`
+      : quote(c.name),
+  );
   // No condition, because ClickHouse would answer it from the stored values.
   // NULL counts as different, which is slower and never wrong.
   const [row] = yield* read(
     { moved: Schema.Literals([0, 1]) },
-    `SELECT toUInt8(max(ifNull(_partition_value != tuple(${partitionParts(key)}), 1))) AS moved FROM ${source.name} SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0`,
+    `SELECT toUInt8(max(ifNull(_partition_value != tuple(${parts.join(", ")}), 1))) AS moved FROM (SELECT _partition_value, ${columns.join(", ")} FROM ${source.name}) SETTINGS ${storedSettings}`,
   );
   return row!.moved === 1;
 });
@@ -230,28 +273,30 @@ const split = Effect.fn("Rebuild.split")(function* (
   content: Effect.Success<ReturnType<typeof contentOf>>,
 ) {
   const key = source.partitionKey;
-  const moved = key !== "" && (yield* movesRows(source));
-  if (key && !moved) {
+  const parts = yield* partitionParts(key);
+  const moved = parts.length > 0 && (yield* movesRows(source, parts));
+  if (parts.length && !moved) {
     const id =
       target.partitionKey === key
         ? "_partition_id"
-        : `partitionId(${partitionParts(key)})`;
+        : `partitionId(${parts.join(", ")})`;
     return content.partitions.map((p) => ({
       source: `_partition_id = ${literal(p.id)}`,
       target: `${id} = ${literal(p.id)}`,
     }));
   }
   const all = [{ source: "1", target: "1" }];
-  const wanted = (content.rows + batchRows - 1n) / batchRows;
   const column = rangeColumn(source);
-  if (wanted < 2n || !column) return all;
+  if (content.rows <= batchRows || !column) return all;
   // ClickHouse skips whole partitions by the stored value of the key, so a
   // condition on its columns would miss rows.
   if (moved && key.includes(column.name.slice(1, -1))) return all;
   const [range] = yield* read(
-    { low: Schema.String, high: Schema.String },
-    `SELECT toString(min(${column.number})) AS low, toString(max(${column.number})) AS high FROM ${source.name}`,
+    { rows: Schema.String, low: Schema.String, high: Schema.String },
+    `SELECT toString(count()) AS rows, toString(min(${column.number})) AS low, toString(max(${column.number})) AS high FROM ${source.name}`,
   );
+  // Without the deleted rows, which a merge can remove at any time.
+  const wanted = (BigInt(range!.rows) + batchRows - 1n) / batchRows;
   const low = BigInt(range!.low);
   const width = BigInt(range!.high) - low + 1n;
   const limit = wanted < maxBatches ? wanted : maxBatches;
@@ -295,6 +340,10 @@ const misfit = (r: Rebuild, source: Table, target: Table) => {
 // refuse or leave out as duplicates.
 const copySettings =
   "insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0";
+
+// The partition of every row by what is stored, in the time zone of the server.
+const storedSettings =
+  "optimize_use_projections = 0, optimize_use_implicit_projections = 0, session_timezone = ''";
 
 // Every value of a row, so that NULL and an empty value, or a value that moved to
 // the next column, count as different. The sum has room for 2^128 rows.
@@ -560,7 +609,8 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
         `The copy and the swap need more grants. Grant ${grant} on ${table}.`,
       );
   // A server can forbid an account to change a setting.
-  const allowed = yield* db.rows(`SELECT 1 SETTINGS ${copySettings}`).pipe(
+  const needed = `${copySettings}, apply_deleted_mask = 0, ${storedSettings}`;
+  const allowed = yield* db.rows(`SELECT 1 SETTINGS ${needed}`).pipe(
     Effect.as(true),
     Effect.catch((error) =>
       serverException(error) ? Effect.succeed(false) : Effect.fail(error),
@@ -568,24 +618,28 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
   );
   if (!allowed)
     return yield* refuse(
-      `The server does not let this account use the settings of the copy. Allow it to set ${copySettings}.`,
+      `The server does not let this account use the settings of the copy. Allow it to set ${needed}.`,
     );
   // The new table would keep the time zone of this session until the server
-  // restarts, and put rows into other partitions than the source.
-  const zoned = source.columns.some(
-    (c) =>
-      /\bDateTime/.test(c.type) &&
-      !c.type.includes("'") &&
-      source.partitionKey.includes(c.name),
-  );
+  // restarts. Then ClickHouse would look for its rows in other partitions, or
+  // under other values of the sorting key.
   const [zone] = yield* read(
     { session: Schema.String, server: Schema.String },
     "SELECT timezone() AS session, serverTimezone() AS server",
   );
-  if (zoned && zone!.session !== zone!.server)
+  if (
+    source.columns.some((c) => unzoned(c.type)) &&
+    zone!.session !== zone!.server
+  )
     return yield* refuse(
-      `The partitions of ${r.table} depend on the time zone. This account uses ${zone!.session}, and the server uses ${zone!.server}. Set session_timezone = '' for this account.`,
+      `${r.table} has times without a time zone, and a new table would store them for the zone of this account. This account uses ${zone!.session}, and the server uses ${zone!.server}. Set session_timezone = '' for this account.`,
     );
+  // The copy reads these only when writes are paused.
+  yield* db
+    .rows("SELECT 1 FROM system.processes, system.asynchronous_inserts LIMIT 0")
+    .pipe(Effect.mapError(unreadable("the running and queued inserts")));
+  const parts = yield* partitionParts(source.partitionKey);
+  if (parts.length) yield* movesRows(source, parts);
   // `rebuild run` creates this table and writes to it.
   const jobs = backfillTable(yield* JournalName);
   if (
@@ -643,10 +697,10 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
       "Cannot check the free disk space. Grant SELECT on system.disks and system.storage_policies.",
     );
   const copied = target ? (yield* contentOf(r.fresh)).bytes : 0n;
-  const needed = (content.bytes * 12n) / 10n - copied;
-  if (needed > free)
+  const space = (content.bytes * 12n) / 10n - copied;
+  if (space > free)
     return yield* refuse(
-      `The copy can need ${size(needed)}, and ${size(free)} are free.`,
+      `The copy can need ${size(space)}, and ${size(free)} are free.`,
     );
   return { content, free };
 });

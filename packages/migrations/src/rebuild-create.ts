@@ -41,6 +41,7 @@ import {
   desiredDirectory,
   differences,
   fault,
+  hash,
   openReplay,
   type Snapshot,
 } from "./schema.ts";
@@ -210,14 +211,8 @@ const parseRebuild = Effect.fn("Rebuild.parse")(function* (
 }, Effect.scoped);
 
 // Everything that the migration is made from.
-const sources = Effect.fn("Rebuild.sources")(function* (root: string) {
-  const steps = [
-    yield* load(root),
-    yield* definitions(yield* desiredDirectory(root)),
-    yield* externalSteps(root),
-  ];
-  return JSON.stringify(steps.map((s) => s.map((x) => [x.path, x.sql])));
-});
+const fingerprint = (...sources: MigrationSteps[]) =>
+  hash(sources.map((s) => s.map((x) => [x.path, x.digest, x.sql])));
 
 /** Writes the migration that gives a table the layout that schema/ defines. */
 export const createRebuild = Effect.fn("Rebuild.create")(function* (
@@ -233,7 +228,6 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       "This name is a keyword of ClickHouse, and a rebuild cannot swap such a table. Rename it in a migration first.",
     );
   const history = yield* load(root);
-  const reviewed = yield* sources(root);
   const id = yield* projectId(root);
   if (!id)
     return yield* fault(
@@ -388,7 +382,17 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         : [],
     );
     const others = differences(wanted, current).filter((d) => d.name !== table);
-    return { rebuild, steps, contents, sql, change, writers, others };
+    return {
+      rebuild,
+      steps,
+      contents,
+      sql,
+      change,
+      writers,
+      others,
+      // Of what was compared, not of another look at the files.
+      compared: fingerprint(history, saved, replay.external),
+    };
   }).pipe(Effect.scoped);
   const { rebuild, change, writers, others } = built;
   const notes = [
@@ -420,7 +424,12 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       : Effect.gen(function* () {
           // The checks take time, and the migration contains a whole definition.
           // After an edit it could undo what it never compared.
-          if ((yield* sources(root)) !== reviewed)
+          const now = fingerprint(
+            yield* load(root),
+            yield* definitions(yield* desiredDirectory(root)),
+            yield* externalSteps(root),
+          );
+          if (now !== built.compared)
             return yield* fault(
               table,
               "The migrations or schema/ changed while this command was running, so nothing was written. Run it again.",

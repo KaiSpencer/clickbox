@@ -168,14 +168,20 @@ If `apply` or `migrate resolve` says that the table was written to right before 
 
 ```sql
 CREATE TABLE events_late AS events;
-INSERT INTO events_late SELECT * FROM events_old_20261223150000 EXCEPT SELECT * FROM events;
+INSERT INTO events_late (id, tenant, day, name)
+SETTINGS insert_allow_materialized_columns = 1
+SELECT id, tenant, day, name FROM events_old_20261223150000
+EXCEPT ALL
+SELECT id, tenant, day, name FROM events;
 ALTER TABLE events ATTACH PARTITION ALL FROM events_late;
 DROP TABLE events_late;
 ```
 
+Use the columns of the `INSERT` in your rebuild migration. They include `MATERIALIZED` columns, which `SELECT *` leaves out and ClickHouse would compute again.
+
 Look at the rows in `events_late` before you attach them. Do not insert them into `events` directly: incremental views saw these rows when they first arrived, and an `INSERT` would run the views again and count the rows twice. `ATTACH PARTITION` does not run views.
 
-`EXCEPT` does not show a row that is there twice in one table and once in the other. Compare the number of rows of both tables afterwards. `MATERIALIZED` columns are computed again for the added rows.
+Afterwards, run the `SELECT … EXCEPT ALL SELECT …` on its own. When it returns nothing, no row is missing.
 
 ### What Clickbox can miss
 
@@ -204,7 +210,7 @@ With `CLICKBOX_URL`, it also stops for:
 - a backfill or another rebuild that has started and is not verified
 - a running mutation, or lightweight updates that are not merged yet
 - a migration whose outcome is unknown, or a history that differs from your files
-- an account with another `session_timezone` than the server, if the partition key uses a time without a zone
+- an account with another `session_timezone` than the server, if the table has a time without a zone
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
 

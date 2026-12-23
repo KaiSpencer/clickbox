@@ -135,13 +135,15 @@ serverTests("Rebuild create", (it) => {
       );
       const late = `INSERT INTO ${old} (id, tenant, day) VALUES (100, 1, '2026-11-20'), (101, 1, '2027-01-20')`;
       yield* p.command(late);
+      // Also one more of a row that the new table has once.
+      yield* p.command(`INSERT INTO ${old} SELECT * FROM ${old} WHERE id = 1`);
       for (const sql of missing!.split(/;\s*/).filter(Boolean))
         yield* p.command(sql.replace(/events_old_\d+/, old));
-      expect(yield* p.count("events")).toBe(32);
+      expect(yield* p.count("events")).toBe(33);
       expect(yield* p.count("seen")).toBe(0);
       yield* p.command("DROP VIEW sees");
       yield* p.command("DROP TABLE seen");
-      expect(yield* p.count(old)).toBe(32);
+      expect(yield* p.count(old)).toBe(33);
       expect(
         yield* p.rows(
           "SELECT sorting_key AS k FROM system.tables WHERE database=currentDatabase() AND name='events'",
@@ -241,7 +243,14 @@ serverTests("Rebuild create", (it) => {
 
   // The value of the partition key depends on the time zone of the server, and
   // rows stay in the partition that they were written to.
-  const zoned = Effect.fn(function* (key: string, order: string, rows: number) {
+  const zoned = Effect.fn(function* (
+    key: string,
+    order: string,
+    rows: number,
+    after: (
+      p: Effect.Success<ReturnType<typeof project>>,
+    ) => Effect.Effect<unknown, unknown, any>,
+  ) {
     const layout = (by: string) =>
       `CREATE TABLE events (id UInt64, b UInt64, ts DateTime) ENGINE=MergeTree PARTITION BY ${key} ORDER BY ${by}`;
     const p = yield* project(
@@ -254,37 +263,74 @@ serverTests("Rebuild create", (it) => {
     yield* p.command(
       `INSERT INTO events SELECT number, 0, toDateTime('2025-01-01 00:00:00', 'UTC') + number % 36000 FROM numbers(${rows})`,
     );
-    yield* reload(p.url, "events", "UTC");
+    yield* after(p);
     yield* p.cmd(["rebuild", "create", "events"]);
     yield* p.cmd(["migrate", "apply"], /1 statements applied/);
     return p;
   });
   it.effect("copies rows whose partition key has another value now", () =>
     Effect.gen(function* () {
-      const run = ["rebuild", "run", "events", "--ingestion-paused"];
       const copied = Effect.fn(function* (
         key: string,
         order: string,
         rows: number,
         total: number,
+        after: Parameters<typeof zoned>[3] = (p) =>
+          reload(p.url, "events", "UTC"),
       ) {
-        const p = yield* zoned(key, order, rows);
-        expect(yield* p.cmd(run)).toMatchObject({ state: "verified", total });
+        const p = yield* zoned(key, order, rows, after);
+        const before = yield* p.count("events");
+        expect(
+          yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
+        ).toMatchObject({ state: "verified", total });
         yield* p.apply;
-        expect(yield* p.count("events")).toBe(rows);
+        expect(yield* p.count("events")).toBe(before);
       });
       yield* copied("toYYYYMM(ts)", "id", 100_000, 1);
       yield* copied("(id % 2, toYYYYMM(ts))", "ts", 100_000, 1);
+      // The table still has the time zone of the session that created it, and
+      // the new one gets the time zone of the server.
+      yield* copied("toYYYYMM(ts)", "id", 100_000, 1, () => Effect.void);
       // Two ranges of the sorting key, but only of a column that is not in the
       // partition key. Otherwise ClickHouse looks in the wrong partitions.
       yield* copied("toYYYYMM(ts)", "id", 10_000_001, 2);
       yield* copied("toYYYYMM(ts)", "ts", 10_000_001, 1);
+      // A merge can remove deleted rows at any time, so they do not count.
+      yield* copied("toYYYYMM(ts)", "id", 10_000_001, 1, (p) =>
+        Effect.andThen(
+          reload(p.url, "events", "UTC"),
+          p.command("DELETE FROM events WHERE id < 5"),
+        ),
+      );
+    }),
+  );
+  it.effect("copies tables whose partition key is a tuple", () =>
+    Effect.gen(function* () {
+      for (const [key, total] of [
+        ["tuple()", 1],
+        ["tuple(id % 2)", 2],
+        ["(id % 2, concat(')\u{1F600}', name))", 2],
+      ] as const) {
+        const layout = (order: string) =>
+          `CREATE TABLE events (id UInt32, tenant UInt32, day Date, name String) ENGINE=MergeTree PARTITION BY ${key} ORDER BY ${order}`;
+        const p = yield* project(layout("id"), {
+          events: layout("(tenant, id)"),
+        });
+        yield* p.cmd(["rebuild", "create", "events"]);
+        yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+        expect(
+          yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
+        ).toMatchObject({ state: "verified", total });
+        yield* p.apply;
+        expect(yield* p.count("events")).toBe(30);
+      }
     }),
   );
   it.effect("refuses a session with another time zone, before the pause", () =>
     Effect.gen(function* () {
       const p = yield* project(
-        "CREATE TABLE events (id UInt64, ts DateTime) ENGINE=MergeTree PARTITION BY toYYYYMM(ts) ORDER BY id",
+        // Only the new table would have partitions that depend on it.
+        "CREATE TABLE events (id UInt64, ts DateTime) ENGINE=MergeTree ORDER BY id",
         {
           events:
             "CREATE TABLE events (id UInt64, ts DateTime) ENGINE=MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (ts, id)",
@@ -469,7 +515,17 @@ serverTests("Rebuild create", (it) => {
       yield* p.command(
         `ALTER USER ${reader.name} SETTINGS insert_deduplicate = 1 CONST`,
       );
-      yield* refused(/does not let this account use the settings/, reader.url);
+      const settings = /does not let this account use the settings/;
+      yield* refused(settings, reader.url);
+      yield* p.command(
+        `ALTER USER ${reader.name} SETTINGS apply_deleted_mask = 1 CONST`,
+      );
+      yield* refused(settings, reader.url);
+      yield* p.command(`ALTER USER ${reader.name} SETTINGS NONE`);
+      yield* p.command(
+        `REVOKE SELECT ON system.asynchronous_inserts FROM ${reader.name}`,
+      );
+      yield* refused(/Cannot check the running and queued/, reader.url);
       const user = yield* role(p.url, [
         `SELECT ON ${p.database}.*`,
         `SHOW ON ${p.database}.*`,
