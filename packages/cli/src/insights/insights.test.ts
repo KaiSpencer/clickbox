@@ -6,9 +6,11 @@ import { expect, test } from "vitest";
 import {
   explainFailure,
   fit,
+  merge,
   readLog,
   type Log,
   type Previous,
+  type Server,
   type Usage,
 } from "./log.ts";
 import type { History } from "./history.ts";
@@ -23,6 +25,7 @@ const usage = (hash: string, values: Partial<Usage> = {}): Usage => ({
   refused: 0,
   totalMs: 1000,
   p95Ms: 100,
+  servers: 1,
   readRows: 5000,
   readBytes: 2048,
   peakMemory: 1024,
@@ -36,20 +39,22 @@ const usage = (hash: string, values: Partial<Usage> = {}): Usage => ({
   },
   ...values,
 });
-const log = (rows: Usage[], server: Partial<Log["server"]> = {}): Log => ({
-  server: {
-    name: "ch-1",
-    database: "app",
-    version: "26.8.1.1",
-    now,
-    logStart: 0,
-    logQueries: true,
-    logProbability: 1,
-    logMinMs: 0,
-    logMinType: "QUERY_START",
-    mayStopEarly: false,
-    ...server,
-  },
+const server: Server = {
+  name: "ch-1",
+  version: "26.8.1.1",
+  now,
+  logStart: 0,
+  logQueries: true,
+  logProbability: 1,
+  logMinMs: 0,
+  logMinType: "QUERY_START",
+  mayStopEarly: false,
+};
+const log = (rows: Usage[], values: Partial<Server> = {}): Log => ({
+  database: "app",
+  cluster: undefined,
+  servers: [{ ...server, ...values }],
+  incomplete: false,
   compared: true,
   abandoned: false,
   limits: { time: true, memory: true, threads: true },
@@ -136,7 +141,7 @@ test("tells a first-time user why nothing matches and what to do", () => {
 });
 
 test("says when the totals can be too low", () => {
-  const notes = (server: Partial<Log["server"]>) =>
+  const notes = (server: Partial<Server>) =>
     summarize(log([usage("a")], server), files, options).notes.slice(0, -1);
   expect(notes({})).toEqual([]);
   expect(notes({ logQueries: false })).toEqual([
@@ -363,15 +368,14 @@ test("compares the cost of a run, not the traffic", () => {
   expect(label(900, before(100, 0))).toMatch(/ was 0$/);
   expect(label(0, before(100, 0))).toMatch(/ same$/);
   expect(label(900, before(19, 1000))).toMatch(/ too few runs$/);
-  const { server } = log([]);
   expect(change(slower, "time", { compared: false })).toBeNull();
   expect(
     change(slower, "time", {
-      server: { ...server, logStart: now - 2 * week + 60 },
+      servers: [{ ...server, logStart: now - 2 * week + 60 }],
     }),
   ).toBeNull();
   expect(
-    change(slower, "time", { server: { ...server, mayStopEarly: true } }),
+    change(slower, "time", { servers: [{ ...server, mayStopEarly: true }] }),
   ).toBeNull();
   const show = (values: Partial<Usage>) =>
     text(summarize(log([usage("a", values)]), files, options), {
@@ -434,7 +438,7 @@ test("keeps the current numbers when both periods are too much", () => {
 test("calls a version new only when the log and Git show it", () => {
   const since = (
     rows: Usage[],
-    server: Partial<Log["server"]> = {},
+    server: Partial<Server> = {},
     known: History | undefined = past,
   ) =>
     summarize(log(rows, server), files, options, known).queries[0]!
@@ -732,4 +736,163 @@ test("marks the version that the named file has now", () => {
   expect(current()).toEqual({ a: true, b: true });
   expect(current(["a.sql"])).toEqual({ a: true, b: false });
   expect(current(["b.sql"])).toEqual({ b: true });
+});
+
+// Two servers of a cluster, where "a" is new and ran on both.
+const pair = (
+  second: Partial<Server> = {},
+  values: Partial<Log> = {},
+  [one, two] = [
+    { runs: 40, totalMs: 4000, p95Ms: 120, previous: before(30, 3000) },
+    { runs: 20, totalMs: 5000, p95Ms: 1230, previous: before(30, 3000) },
+  ],
+): Log => ({
+  ...log([]),
+  cluster: "pair",
+  servers: [server, { ...server, name: "ch-2", ...second }],
+  usage: merge([
+    usage("old", {
+      runs: 0,
+      totalMs: 0,
+      servers: 0,
+      ...{ previous: one.previous },
+    }),
+    usage("a", { ...one, first: now - 2 * day, previous: before(0, 0) }),
+    usage("old", {
+      runs: 0,
+      totalMs: 0,
+      servers: 0,
+      ...{ previous: two.previous },
+    }),
+    usage("a", { ...two, first: now - 3 * day, previous: before(0, 0) }),
+  ]),
+  ...values,
+});
+
+test("adds up the servers of a cluster", () => {
+  const result = summarize(pair(), files, options, past);
+  expect(result).toMatchObject({
+    cluster: "pair",
+    complete: true,
+    compared: true,
+    servers: [
+      { name: "ch-1", version: "26.8.1.1" },
+      { name: "ch-2", version: "26.8.1.1" },
+    ],
+    queries: [
+      {
+        runs: 60,
+        totalMs: 9000,
+        previous: { runs: 60, totalMs: 6000 },
+        change: 0.5,
+        // The earliest of the servers.
+        newVersionSince: new Date((now - 3 * day) * 1000).toISOString(),
+        versions: [
+          { hash: "a", runs: 60, p95Ms: 1230, servers: 2 },
+          { hash: "old", runs: 0, servers: 0, previous: { runs: 60 } },
+        ],
+      },
+    ],
+    notes: [
+      "Read from 2 servers of cluster pair: ch-1 (ClickHouse 26.8.1.1), ch-2 (ClickHouse 26.8.1.1).",
+    ],
+  });
+  // One version, but the p95 of each server is all that is known.
+  for (const only of [undefined, ["a.sql"]])
+    expect(text(result, { tagged: 0, now, only })).toContain(" ≤ 1.3 s ");
+  const many = Array.from({ length: 12 }, (_, i) => ({
+    ...server,
+    name: "s" + String(i).padStart(2, "0"),
+  }));
+  expect(
+    summarize(pair({}, { servers: many }), files, options).notes.at(-1),
+  ).toMatch(
+    /^Read from 12 servers .* s09 \(ClickHouse 26\.8\.1\.1\) and 2 more\.$/,
+  );
+});
+
+test.each([
+  [
+    "did not answer",
+    pair({}, { incomplete: "did not answer" }),
+    "because a server can be missing",
+    "At least one server of cluster pair did not answer. Its queries are missing",
+  ],
+  [
+    "can be missing",
+    pair({}, { incomplete: "unknown" }),
+    "because a server can be missing",
+    "settings leave out servers of the cluster that do not answer",
+  ],
+  [
+    "has a shorter log",
+    pair({ logStart: now - 12 * day }),
+    "because the shortest log of these servers starts at 2027-01-03 08:00 UTC.",
+    undefined,
+  ],
+  [
+    "has a log that starts in the period",
+    pair({ logStart: now - 6 * day }),
+    "because the shortest log of these servers starts at",
+    "The shortest log of these servers starts at",
+  ],
+  [
+    "leaves out quick queries",
+    pair({ logMinMs: 100 }),
+    "because a server of this cluster does not log every query",
+    "A server of this cluster logs only this account's queries that take at least 100 ms",
+  ],
+  [
+    "logs only failures",
+    pair({ logMinType: "EXCEPTION_WHILE_PROCESSING" }),
+    "because a server of this cluster does not log every query",
+    "A server of this cluster logs only this account's failed queries",
+  ],
+  [
+    "logs nothing",
+    pair({ logQueries: false }),
+    "because a server of this cluster does not log every query",
+    "Query logging is off for this account on a server of this cluster",
+  ],
+  [
+    "can stop early",
+    pair({ mayStopEarly: true }),
+    "because part of the log can be missing",
+    "let ClickHouse stop early",
+  ],
+])("compares nothing when a server %s", (_, read, reason, note) => {
+  const result = summarize(read, files, options, past);
+  expect(result).toMatchObject({
+    compared: false,
+    complete: !read.incomplete,
+    queries: [
+      { runs: 60, previous: null, change: null, newVersionSince: null },
+    ],
+  });
+  const notes = result.notes.join("\n");
+  expect(notes).toContain("no comparison with the previous 7d, " + reason);
+  if (note) expect(notes).toContain(note);
+  expect(text(result, { tagged: 0, now })).not.toMatch(
+    /new version|vs previous/,
+  );
+});
+
+test("explains failures of a cluster", () => {
+  const explain = (code: string, cluster?: string) =>
+    explainFailure(
+      Object.assign(new Error("PROD_READER"), { code }),
+      true,
+      cluster,
+    );
+  expect(explain("701", "pair")).toContain("has no cluster pair");
+  expect(explain("279", "pair")).toContain("may not leave it out");
+  expect(explain("210", "pair")).toContain("was lost");
+  expect(explain("516", "pair")).toContain(
+    "refused the connection from another",
+  );
+  expect(explain("497", "pair")).toMatch(
+    /on every server\n {2}GRANT SELECT\(event_date, .*\) ON system\.query_log TO <account>\n {2}GRANT READ ON REMOTE TO <account>$/,
+  );
+  expect(explain("497")).not.toContain("REMOTE");
+  expect(explain("516")).toContain("credentials in CLICKBOX_URL");
 });

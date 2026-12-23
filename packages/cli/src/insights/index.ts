@@ -20,7 +20,7 @@ import { LogError, readLog } from "./log.ts";
 import { isOrder, period, summarize, text } from "./report.ts";
 
 const usage =
-  "Usage: clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. Name one file to see each of its versions. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
+  "Usage: clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [--cluster <name>] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. Name one file to see each of its versions. Reads one server, or all servers of a cluster with --cluster. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
 
 function options(args: string[]) {
   let values, positionals;
@@ -33,6 +33,7 @@ function options(args: string[]) {
         since: { type: "string", default: "7d" },
         by: { type: "string", default: "time" },
         limit: { type: "string", default: "20" },
+        cluster: { type: "string" },
         json: { type: "boolean" },
         help: { type: "boolean", short: "h" },
       },
@@ -51,6 +52,12 @@ function options(args: string[]) {
     throw new InputError("Expected --by time, rows, bytes or memory");
   if (!/^[1-9]\d{0,3}$/.test(limit))
     throw new InputError("Expected --limit from 1 to 9999");
+  // It is part of messages, so it has to be one that can be shown.
+  if (
+    values.cluster !== undefined &&
+    !/^[^\p{C}]{1,200}$/u.test(values.cluster)
+  )
+    throw new InputError("Expected --cluster with the name of a cluster");
   return { ...values, by, seconds, limit: Number(limit), path: positionals[0] };
 }
 
@@ -81,7 +88,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
     if (same) same.push(display(target.root, file));
     else files.set(hash, [display(target.root, file)]);
   }
-  const log = yield* readLog(values.seconds);
+  const log = yield* readLog(values.seconds, values.cluster);
   // The connection worked, so the URL is valid. Leave out its credentials.
   const { host } = new URL(url);
   const current = new Set([...files.values()].flat());
@@ -108,11 +115,15 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
     only = [...names].sort();
   }
   const insights = summarize(log, files, { ...values, host, only }, past);
-  const message = warning(log.server.version);
-  if (message) console.error("Clickbox: " + message);
+  for (const message of new Set(log.servers.map((s) => warning(s.version))))
+    if (message) console.error("Clickbox: " + message);
   if (json) return JSON.stringify(insights);
   const tagged = log.usage.reduce((ms, u) => ms + (u.hash ? u.totalMs : 0), 0);
-  return text(insights, { tagged, now: log.server.now, only });
+  return text(insights, {
+    tagged,
+    now: Math.max(...log.servers.map((s) => s.now)),
+    only,
+  });
 });
 
 function failure(error: unknown) {

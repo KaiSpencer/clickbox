@@ -1,5 +1,5 @@
 import type { History } from "./history.ts";
-import type { Cost, Log, Previous, Usage } from "./log.ts";
+import type { Cost, Log, Previous, Server, Usage } from "./log.ts";
 
 export const orders = {
   time: (u: Previous) => u.totalMs,
@@ -26,7 +26,10 @@ export type Version = Cost & {
    * named, that one.
    */
   current: boolean;
+  /** With runs on several servers, the highest p95 of one of them. */
   p95Ms: number;
+  /** How many servers it ran on in this period. */
+  servers: number;
   previous: Previous | null;
   /** Its first run in the part of the log that was read. */
   firstSeen: string;
@@ -36,7 +39,10 @@ export type Query = Cost & {
   files: string[];
   /** The files that no longer exist. */
   deleted: string[];
-  /** The highest p95 of the versions, which is at least the p95 of all runs. */
+  /**
+   * The highest p95 of a version on one server, which is at least the p95 of
+   * all runs.
+   */
   p95MsUpperBound: number;
   previous: Previous | null;
   /** Change of the cost for each run, or of peak memory. 0.1 is 10% more. */
@@ -47,7 +53,13 @@ export type Query = Cost & {
 };
 export type Insights = {
   version: 1;
-  server: { host: string; name: string; database: string; version: string };
+  host: string;
+  database: string;
+  cluster: string | null;
+  /** The servers whose logs were read. */
+  servers: { name: string; version: string }[];
+  /** Whether every server of the cluster is known to be among them. */
+  complete: boolean;
   since: string;
   by: Order;
   /** Whether at most 20 seconds, 1 GB and two threads were allowed. */
@@ -115,6 +127,20 @@ function same(by: Order, now: Previous, before: Previous) {
   return a === b || (10n * a < 11n * b && 10n * a > 9n * b);
 }
 
+/** The servers as one, with the least that any of their logs can show. */
+const weakest = (servers: Server[]) => ({
+  now: Math.max(...servers.map((s) => s.now)),
+  logStart: Math.max(...servers.map((s) => s.logStart)),
+  logQueries: servers.every((s) => s.logQueries),
+  // Off everywhere is a choice for the account that runs this command.
+  someLogQueries: servers.some((s) => s.logQueries),
+  logProbability: Math.min(...servers.map((s) => s.logProbability)),
+  logMinMs: Math.max(...servers.map((s) => s.logMinMs)),
+  onlyFailed: servers.some((s) => s.logMinType.startsWith("EXCEPTION")),
+  mayStopEarly: servers.some((s) => s.mayStopEarly),
+});
+type Weakest = ReturnType<typeof weakest>;
+
 /**
  * The versions of a file that are newer in Git than all that ran before. One
  * that Git has both before and after another is not known to be newer.
@@ -151,7 +177,8 @@ function newer(file: string, versions: Iterable<Usage>, past?: History) {
 function newVersion(
   { files, versions }: { files: string[]; versions: Usage[] },
   newerIn: (file: string) => ReadonlySet<Usage>,
-  { server, compared }: Log,
+  { compared, incomplete, cluster }: Log,
+  server: Weakest,
   seconds: number,
   past: History | undefined,
 ) {
@@ -159,13 +186,18 @@ function newVersion(
   if (
     // It can have run in the period before, which was not read.
     !compared ||
+    // Or on a server that is missing.
+    incomplete ||
+    server.logQueries !== server.someLogQueries ||
     server.logStart > start ||
+    // It can have run earlier on the server with the shortest log.
+    (cluster !== undefined && server.logStart > start - seconds) ||
     past?.missing ||
     // Earlier runs can be missing from what was read.
     server.mayStopEarly ||
     server.logProbability < 1 ||
     server.logMinMs > 0 ||
-    server.logMinType.startsWith("EXCEPTION")
+    server.onlyFailed
   )
     return undefined;
   const readFrom = Math.max(server.logStart, start - seconds);
@@ -198,12 +230,25 @@ export function summarize(
   },
   past?: History,
 ): Insights {
-  const { server, limits, usage } = log;
+  const { limits, usage, cluster, incomplete } = log;
+  const server = weakest(log.servers);
   const { host, since, seconds, by, limit, only } = options;
   const order = orders[by];
   const start = server.now - seconds;
+  const oneServer = cluster === undefined;
+  // Servers that log different parts cannot be added up into one cost.
+  const uneven =
+    !oneServer &&
+    (server.logQueries !== server.someLogQueries ||
+      server.logProbability < 1 ||
+      server.logMinMs > 0 ||
+      server.onlyFailed);
   const compared =
-    log.compared && !server.mayStopEarly && server.logStart <= start - seconds;
+    log.compared &&
+    !incomplete &&
+    !uneven &&
+    !server.mayStopEarly &&
+    server.logStart <= start - seconds;
 
   // Versions belong together when they can belong to exactly the same files.
   const groups = new Map<string, { files: string[]; versions: Usage[] }>();
@@ -244,6 +289,7 @@ export function summarize(
         { files: names, versions },
         newerIn,
         log,
+        server,
         seconds,
         past,
       );
@@ -267,6 +313,7 @@ export function summarize(
             ),
             ...cost(u),
             p95Ms: u.p95Ms,
+            servers: u.servers,
             previous: compared ? u.previous : null,
             firstSeen: iso(u.first),
           })),
@@ -286,6 +333,13 @@ export function summarize(
   const other = usage.find((u) => !u.hash && u.runs > 0);
 
   const notes: string[] = [];
+  const logs = oneServer ? "The server logs" : "A server of this cluster logs";
+  if (incomplete)
+    notes.push(
+      incomplete === "unknown"
+        ? "This account's settings leave out servers of the cluster that do not answer, without saying so. Queries can be missing here and the totals can be too low."
+        : `At least one server of cluster ${cluster} did not answer. Its queries are missing, so the totals can be too low.`,
+    );
   if (!all.length && !other)
     notes.push(
       "The log has no queries for this database in this period. Check that CLICKBOX_URL names the database your application connects to, or try a longer --since.",
@@ -298,23 +352,24 @@ export function summarize(
   // Whatever makes the numbers lower than what the application really did.
   if (!server.logQueries)
     notes.push(
-      "Query logging is off for this account. If it is off for your application too, its queries are missing here.",
+      `Query logging is off for this account${oneServer ? "" : " on a server of this cluster"}. If it is off for your application too, its queries are missing here.`,
     );
   if (server.logProbability < 1)
     notes.push(
-      `The server logs about ${percent(server.logProbability, 1)} of this account's queries. If your application has the same setting, the totals are too low.`,
+      `${logs} about ${percent(server.logProbability, 1)} of this account's queries. If your application has the same setting, the totals are too low.`,
     );
   if (server.logMinMs > 0)
     notes.push(
-      `The server logs only this account's queries that take at least ${number(server.logMinMs)} ms. If your application has the same setting, the totals are too low.`,
+      `${logs} only this account's queries that take at least ${number(server.logMinMs)} ms. If your application has the same setting, the totals are too low.`,
     );
-  if (server.logMinType.startsWith("EXCEPTION"))
+  if (server.onlyFailed)
     notes.push(
-      "The server logs only this account's failed queries. If your application has the same setting, its successful ones are missing here.",
+      logs +
+        " only this account's failed queries. If your application has the same setting, its successful ones are missing here.",
     );
   if (server.logStart > start)
     notes.push(
-      `The log of this server starts at ${minute(iso(server.logStart))}. Queries that ran before that are missing, so the totals can be too low.`,
+      `The ${oneServer ? "log of this server" : "shortest log of these servers"} starts at ${minute(iso(server.logStart))}. Queries that ran before that are missing, so the totals can be too low.`,
     );
   if (server.mayStopEarly)
     notes.push(
@@ -328,9 +383,13 @@ export function summarize(
             (log.abandoned
               ? " That query may still be running, because this account does not accept a time limit."
               : "")
-          : server.mayStopEarly
-            ? "part of the log can be missing."
-            : `the log starts at ${minute(iso(server.logStart))}.`),
+          : incomplete
+            ? "a server can be missing."
+            : server.mayStopEarly
+              ? "part of the log can be missing."
+              : uneven
+                ? "a server of this cluster does not log every query."
+                : `${oneServer ? "the log" : "the shortest log of these servers"} starts at ${minute(iso(server.logStart))}.`),
     );
   const missing = Object.entries(limits).flatMap(([name, applied]) =>
     applied ? [] : [name],
@@ -350,18 +409,22 @@ export function summarize(
     );
   else if (past?.missing)
     notes.push(`Older versions can be missing here, because ${past.missing}.`);
+  const names = log.servers
+    .map((s) => `${s.name} (ClickHouse ${s.version})`)
+    .sort();
   notes.push(
-    `Read from one server, ${server.name} (ClickHouse ${server.version}). Each server keeps its own log, so queries that ran on others are not included.`,
+    oneServer
+      ? `Read from one server, ${names[0]}. Each server keeps its own log, so queries that ran on others are not included.`
+      : `Read from ${plural(names.length, "server")} of cluster ${cluster}: ${names.slice(0, 10).join(", ")}${names.length > 10 ? ` and ${number(names.length - 10)} more` : ""}.`,
   );
   const seen = new Set(all.flatMap((q) => q.files));
   return {
     version: 1,
-    server: {
-      host,
-      name: server.name,
-      database: server.database,
-      version: server.version,
-    },
+    host,
+    database: log.database,
+    cluster: cluster ?? null,
+    servers: log.servers.map(({ name, version }) => ({ name, version })),
+    complete: !incomplete,
     since,
     by,
     limits,
@@ -440,6 +503,9 @@ const cells = (u: Cost, p95: string) => [
   bytes(u.readBytes),
   bytes(u.peakMemory),
 ];
+/** The highest of several is a bound for all of them together. */
+const p95 = (ms: number, parts: number) =>
+  parts > 1 ? "≤ " + duration(ms, true) : duration(ms);
 const name = (q: Query) => {
   const deleted = new Set(q.deleted);
   return (
@@ -477,9 +543,10 @@ export function text(
     only,
   }: { tagged: number; now: number; only?: string[] | undefined },
 ): string {
-  const { server, since, by, queries, omitted, untagged, unused } = insights;
+  const { host, database, since, by, queries, omitted, untagged, unused } =
+    insights;
   const lines = [
-    `${server.host}, database ${server.database}, last ${since}` +
+    `${host}, database ${database}, last ${since}` +
       (only === undefined ? `, by ${labels[by]}` : ""),
     "",
   ];
@@ -499,7 +566,7 @@ export function text(
             .map((v) => [
               v.hash + (v.current ? " (current)" : ""),
               minute(v.firstSeen),
-              ...cells(v, duration(v.p95Ms)),
+              ...cells(v, p95(v.p95Ms, v.servers)),
             ]),
         ]),
       );
@@ -520,9 +587,10 @@ export function text(
           name(q),
           ...cells(
             q,
-            q.versions.filter((v) => v.runs).length > 1
-              ? "≤ " + duration(q.p95MsUpperBound, true)
-              : duration(q.p95MsUpperBound),
+            p95(
+              q.p95MsUpperBound,
+              q.versions.reduce((sum, v) => sum + v.servers, 0),
+            ),
           ),
           ...(compare ? [trends[i]!] : []),
         ]),
