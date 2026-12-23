@@ -1,6 +1,6 @@
 import { rename } from "node:fs/promises";
 import { join } from "node:path";
-import { Effect } from "effect";
+import { Effect, Option } from "effect";
 import { expect } from "@effect/vitest";
 import { clickboxJson } from "./fixtures.ts";
 import { hold, start, STARTED } from "./hold.ts";
@@ -10,6 +10,7 @@ import { createUsers, fixture, role, serverTests } from "./server.ts";
 // A copy that is wrong, or that writes after the swap, loses or repeats rows. So
 // every case compares both tables, and how often each insert was sent.
 const COPY = /^\s*INSERT INTO events_new /;
+const ASIDE = /^RENAME TABLE events_new TO events_new_drop_/;
 const DROP = /^DROP TABLE events_new/;
 const CREATE = /^\s*CREATE TABLE events_new/;
 const CLOSED = /"path":"rebuild:[^"]*\/closed"/;
@@ -365,6 +366,50 @@ serverTests("Rebuild", (it) => {
       yield* p.finish(5);
     }),
   );
+  it.effect("notices other values in as many rows of the new table", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      yield* p.command(
+        "INSERT INTO events_new SELECT 1, day, v FROM events_new WHERE id = 2",
+      );
+      yield* p.command(
+        "ALTER TABLE events_new DELETE WHERE id = 2 SETTINGS mutations_sync = 1",
+      );
+      expect(yield* p.count("events_new")).toBe(4);
+      yield* p.apply(p.url, /events_new was written to after/);
+      expect(yield* p.count("events_old_1").pipe(Effect.option)).toEqual(
+        Option.none(),
+      );
+    }),
+  );
+  it.effect("does not verify a copy that something is changing", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      yield* p.command("SYSTEM STOP MERGES events_new");
+      yield* p.command("ALTER TABLE events_new DELETE WHERE id = 99");
+      yield* p.rebuild("run", paused, /Something else is changing this table/);
+      yield* p.command("SYSTEM START MERGES events_new");
+      yield* p.command(
+        "ALTER TABLE events_new DELETE WHERE id = 98 SETTINGS mutations_sync = 1",
+      );
+      yield* p.finish();
+    }),
+  );
+  it.effect("notices a part that somebody drops from the new table", () =>
+    Effect.gen(function* () {
+      const p = yield* created({
+        sql: rebuildSql(
+          "(id UInt32, day Date, v String) ENGINE=MergeTree ORDER BY (v, id)",
+        ),
+      });
+      yield* p.command("SYSTEM STOP MERGES events_new");
+      yield* p.rebuild("run", paused);
+      yield* p.command("ALTER TABLE events_new DROP PART 'all_1_1_0'");
+      yield* p.apply(p.url, /another number of rows/);
+    }),
+  );
   it.effect("notices rows that somebody writes to the new table", () =>
     Effect.gen(function* () {
       const p = yield* created();
@@ -372,7 +417,7 @@ serverTests("Rebuild", (it) => {
       yield* p.command(
         "INSERT INTO events_new VALUES (9, '2026-01-01', 'late')",
       );
-      yield* p.apply(p.url, /another number of rows/);
+      yield* p.apply(p.url, /events_new was written to after/);
       yield* p.restart();
       // Nothing was recorded for these.
       yield* p.command(
@@ -702,6 +747,8 @@ serverTests("Rebuild", (it) => {
   it.effect.each<readonly [string, Rule["match"], Rule["fault"]]>([
     ["before the closing record", CLOSED, "close"],
     ["after the closing record", CLOSED, "loseResponse"],
+    ["before the old copy is renamed", ASIDE, "close"],
+    ["after the old copy is renamed", ASIDE, "loseResponse"],
     ["before the drop", DROP, "close"],
     ["after the drop", DROP, "loseResponse"],
     ["before the new table", CREATE, "close"],
@@ -902,6 +949,62 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("does not drop a table that got the name of the copy", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      const { confirmation } = yield* p.rebuild("restart");
+      const slow = yield* hold(p.url, (sql) => ASIDE.test(sql));
+      const late = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      yield* p.restart();
+      yield* p.finish();
+      // The name is free again, and now the table that queries use gets it.
+      yield* p.command("RENAME TABLE events TO events_new");
+      yield* p.command(
+        "INSERT INTO events_new VALUES (9, '2026-01-01', 'live')",
+      );
+      slow.release();
+      const message = yield* Effect.promise(() => late);
+      const [, back] =
+        /(RENAME TABLE events_new_drop_\w+ TO events_new)/.exec(message) ?? [];
+      expect(slow.sent(DROP)).toHaveLength(0);
+      yield* p.command(back!);
+      expect(yield* p.count("events_new")).toBe(5);
+    }),
+  );
+  it.effect("does not record the table of an older restart", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const { confirmation } = yield* p.rebuild("restart");
+      let recreated = false;
+      const slow = yield* hold(p.url, (sql) => {
+        const hit =
+          recreated && /FROM clickbox\.j_\w+(?<!_backfills)\b/.test(sql);
+        recreated ||= CREATE.test(sql);
+        return hit;
+      });
+      const late = start(p, slow.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* slow.waiting;
+      yield* p.rebuild("restart");
+      yield* p.restart();
+      slow.release();
+      yield* Effect.promise(() => late);
+      yield* p.finish();
+    }),
+  );
   it.effect("does not drop the new table of another restart", () =>
     Effect.gen(function* () {
       const p = yield* created();

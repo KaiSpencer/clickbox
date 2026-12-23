@@ -23,11 +23,14 @@ export const checkPath = (index: number) => "v2/check/" + index;
 export const openWrites = (records: readonly Event[]) =>
   [
     ...Map.groupBy(
-      withoutRejections(records).filter((e) => e.path.startsWith("v2/insert/")),
+      records.filter((e) => e.path.startsWith("v2/insert/")),
       (e) => e.attempt,
     ).values(),
   ].flatMap((group) =>
-    group.some((e) => e.phase === "succeeded") ? [] : [group[0]!],
+    // Two commands can both have recorded the same end.
+    group.some((e) => e.phase === "succeeded" || e.phase === "failed")
+      ? []
+      : [group[0]!],
   );
 
 // Journal rows are unordered. Require one unambiguous attempt per interval,

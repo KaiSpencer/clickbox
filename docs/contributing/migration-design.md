@@ -170,10 +170,10 @@ A rebuild gives a table another sorting or partition key. It is one migration wi
 
 The copy is a job in the backfill journal with the name `rebuild:<migration>:<UUID of the new table>`. The names of backfills have no colon, so none can clash. Its batches use the same rows and the same checks as a version 2 backfill, so the argument above holds for it. The files of the job are its migration. If the migration has another name, the history no longer matches it, and no second copy starts.
 
-The last part of the digest describes what the old table stores: the highest block number of each partition and the last mutation. Any insert, mutation, lightweight update or dropped partition changes it, and a merge does not. Clickbox compares it on every run, before the job is verified, right before the swap and after it. This finds most writes during a pause. It is not proof:
+The last part of the digest describes what the old table stores: the highest block number of each partition and the last mutation. Any insert, mutation, lightweight update or dropped partition changes it, and a merge does not. Clickbox compares it on every run, before the job is verified, right before the swap and after it. The `verified` row also holds this description of the new table, read before the last comparison. The swap stops if it has changed. This finds most writes during a pause. It is not proof:
 
 - An insert that ends after the last check goes to the old table and is not copied. Clickbox reports it only if it was there when `migrate apply` looked right after the rename. If the process ends between the rename and that look, nobody looks again.
-- Dropping one part of several in a partition leaves the highest block number as it was.
+- Dropping one part of several in a partition leaves the highest block number as it was. The swap also compares the number of rows, but a drop during the copy can go unnoticed.
 - The check for running inserts before the copy sees only the queries that the user may see, and only those that name the table. An insert through a view is found once it has ended.
 
 #### Copies that were given up
@@ -183,7 +183,7 @@ The last part of the digest describes what the old table stores: the highest blo
 1. Append `closed` to the job.
 2. Read the migration journal. Stop if anything ran or started since this command began, or if the swap is not pending.
 3. Read the job. Stop if an insert is open.
-4. Check that `t_new` still has the UUID in the job name, then drop it.
+4. Check that `t_new` still has the UUID in the job name and rename it to `t_new_drop_<random>`. Check the UUID again under that name, then drop it.
 5. Create the table again and record its UUID as an `identity` row of the `CREATE TABLE`.
 
 The next copy has another UUID and is another job. `closed` is final, also when the command stops after it. A later `restart` continues from what it finds: the old table, no table, or an empty table with the definition from the migration.
@@ -194,7 +194,11 @@ The next copy has another UUID and is another job. `closed` is final, also when 
 
 **Any other swap** counts a closed copy as finished only if no insert in it is open. `checkUnfinished` looks for open inserts itself, because the `closed` row alone does not show that they have ended.
 
-**A late `DROP TABLE`** is the one statement here that nothing can stop once it is sent, because ClickHouse drops by name. If its answer is lost and it arrives much later, it can drop the table of the next copy. The next insert or check then fails. After a swap, that name belongs to the old table until the rename, and the verified copy is already in place. It can never drop the only copy of the rows.
+**A late statement cannot drop another table.** ClickHouse drops by name, and `DROP TABLE t UUID '…'` ignores the UUID. If `restart` stalled between its check and the drop, `t_new` could by then be the next copy, or a table with live rows after another migration. So it renames the table first. Each process uses a name of its own and sends that rename once, so only one table can ever get the name. The process drops it after it has seen the right UUID there. If it ends before the drop, the next `restart` finds the table by its UUID.
+
+A late rename can still move another table away from `t_new`. No rows are lost, and `restart` says how to rename it back.
+
+`t_new` must be created by the rebuild itself. With `IF NOT EXISTS` it could be a table that was there before, and `restart` would drop its rows.
 
 #### Rebuilds and backfills together
 

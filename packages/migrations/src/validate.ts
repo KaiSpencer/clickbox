@@ -714,6 +714,9 @@ const validate = Effect.fn("Migration.validate")(function* (
             return "No table " + step.copy.from + " exists at this point.";
           if (!table)
             return "No table " + step.target + " exists at this point.";
+          // restart drops this table, so it can never be one that was there.
+          if (table.created !== migration(step.path))
+            return `The rebuild must create ${step.target} itself. Leave out IF NOT EXISTS.`;
           return refusedCopy(step.copy, from, table) ?? true;
         }
         return (

@@ -82,6 +82,12 @@ it.layer(NodeServices.layer)("rebuild migrations", (it) => {
       events + ";\nCREATE VIEW v AS SELECT id FROM events",
     ],
     [
+      "a table that can be there already",
+      [create.replace("TABLE", "TABLE IF NOT EXISTS"), copy, swap, rename],
+      /must create events_new itself/,
+      events + ";\n" + create,
+    ],
+    [
       "a condition",
       [create, copy + " WHERE id > 1", swap, rename],
       /SETTINGS|literal VALUES/,
@@ -191,6 +197,9 @@ it("counts a closed copy as finished only if no insert is open", () => {
   expect(
     unfinished([...first, open, closed, { ...open, phase: "failed" }]),
   ).toEqual([]);
+  // Two commands can prove the same end.
+  const failed = { ...open, phase: "failed" } as const;
+  expect(unfinished([...first, open, closed, failed, failed])).toEqual([]);
   // Only a rebuild can be closed. For a backfill this row makes no sense.
   expect(
     unfinished([
