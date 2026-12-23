@@ -206,7 +206,7 @@ export const desired = Effect.fn("Dev.desired")(function* (
     if (kind === "dictionary" && others.has(target))
       notes.push(
         target +
-          ": this dictionary is empty here, because clickbox dev does not connect to its source",
+          ": this dictionary is empty here, because clickbox dev does not connect to its source. Lookups return the default values",
       );
   return {
     statements,

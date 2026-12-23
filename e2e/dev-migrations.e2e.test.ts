@@ -1,5 +1,7 @@
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import {
   createProject,
@@ -9,6 +11,7 @@ import {
   start,
   until,
 } from "./dev-project.ts";
+import { cli } from "./fixtures.ts";
 
 const events =
   "CREATE TABLE events (id UInt64, name String) ENGINE = MergeTree ORDER BY id";
@@ -314,6 +317,33 @@ test("dictionaries are created without their source", async () => {
   expect(created.stderr).toContain("Created 3 objects");
   expect(created.stderr).toContain("here: this dictionary is empty here");
   expect(created.stderr).toContain("elsewhere: this dictionary is empty here");
+  // Only the local server gets the empty source. The history, a new migration
+  // and the migration check have the real one.
+  const kept = await dev(
+    project,
+    ...sql(
+      "SELECT countSubstrings(statements, 'POSTGRESQL(NAME missing'), countSubstrings(statements, 'NULL()') FROM clickbox_dev.applied ORDER BY position DESC LIMIT 1",
+    ),
+  );
+  expect(kept, kept.stderr).toMatchObject({ code: 0, stdout: "1\t0\n" });
+  const before = await readFile(join(project.root, first), "utf8");
+  const clickbox = (...args: string[]) =>
+    promisify(execFile)(process.execPath, [cli, ...args], {
+      cwd: project.root,
+    });
+  await write("schema/events.sql", events.replace(")", ", y UInt8)") + ";\n");
+  await clickbox("migrate", "generate", "y");
+  await clickbox("migrate", "check");
+  await rm(join(project.root, "schema"), { recursive: true });
+  const [, , made] = (await readdir(join(project.root, "migrations")))
+    .filter((name) => !name.startsWith("."))
+    .sort();
+  const generated = join(project.root, "migrations", made!);
+  const text = await readFile(join(generated, "migration.sql"), "utf8");
+  expect(text).toContain("ADD COLUMN");
+  expect(text).not.toMatch(/DICTIONARY|NULL\(/);
+  expect(await readFile(join(project.root, first), "utf8")).toBe(before);
+  await rm(generated, { recursive: true });
   // Another change still runs in place.
   await write(third, "ALTER TABLE events ADD COLUMN x UInt8;\n");
   const altered = await dev(project, ...sql("SELECT * FROM events"));

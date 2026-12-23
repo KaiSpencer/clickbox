@@ -540,7 +540,7 @@ it.live("the history keeps the source of a dictionary", () =>
       objects: 2,
       tables: ["events"],
       notes: [
-        "kept: this dictionary is empty here, because clickbox dev does not connect to its source",
+        "kept: this dictionary is empty here, because clickbox dev does not connect to its source. Lookups return the default values",
       ],
     });
     // Another source would not show in the local database.
