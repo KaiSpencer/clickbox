@@ -316,7 +316,12 @@ const quote = (text: string) =>
 // days are not read. It is in the time zone of the server, not of the account.
 const statement = (period: number, compare: boolean, database?: string) => {
   const window = compare ? 2 * period : period;
-  const day = `toDate(now() - INTERVAL ${window} SECOND, serverTimezone())`;
+  // On a cluster, ClickHouse 26.12 does not accept serverTimezone() here. A day
+  // less than in UTC is never too late.
+  const day =
+    database === undefined
+      ? `toDate(now() - INTERVAL ${window} SECOND, serverTimezone())`
+      : `toDate(now() - INTERVAL ${window} SECOND, 'UTC') - 1`;
   return `SELECT
   hostName() AS name, ${
     database === undefined
