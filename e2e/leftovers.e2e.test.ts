@@ -401,10 +401,22 @@ serverTests("files of dropped columns and indexes", (it) => {
       // The repair in the recovery guide.
       yield* p.command("INSERT INTO t (id, d) VALUES (20000, 1)");
       yield* p.command("SYSTEM STOP MERGES t");
-      const waiting = p.rows(
-        "SELECT command FROM system.mutations WHERE database = currentDatabase() AND table = 't' AND NOT is_done UNION ALL SELECT name FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active AND startsWith(name, 'patch-')",
+      const waiting = (table: string) =>
+        p.rows(
+          `SELECT command FROM system.mutations WHERE database = currentDatabase() AND table = '${table}' AND NOT is_done UNION ALL SELECT name FROM system.parts WHERE database = currentDatabase() AND table = '${table}' AND active AND startsWith(name, 'patch-')`,
+        );
+      // It finds a lightweight update and a mutation that still wait.
+      yield* p.command(
+        "CREATE TABLE w (id UInt64, d UInt64) ENGINE=MergeTree ORDER BY id SETTINGS enable_block_number_column=1, enable_block_offset_column=1",
       );
-      expect(yield* waiting).toEqual([]);
+      yield* p.command("INSERT INTO w VALUES (1, 1)");
+      yield* p.command("SYSTEM STOP MERGES w");
+      yield* p.command("UPDATE w SET d = 2 WHERE id = 1");
+      expect(yield* waiting("w")).toHaveLength(1);
+      yield* p.command("ALTER TABLE w UPDATE d = 3 WHERE id = 1");
+      expect(yield* waiting("w")).toHaveLength(2);
+      yield* p.command("DROP TABLE w");
+      expect(yield* waiting("t")).toEqual([]);
       yield* p.command("CREATE TABLE t_new AS t");
       yield* p.command("ALTER TABLE t ADD COLUMN a UInt64");
       yield* p.command("CREATE TABLE t_old AS t");
