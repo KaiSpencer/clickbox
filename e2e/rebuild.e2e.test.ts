@@ -865,7 +865,48 @@ serverTests("Rebuild", (it) => {
       yield* backfill([], /not sent/, bad.url);
       gate.resolve();
       expect(yield* Effect.promise(() => run)).toContain("not sent");
+      // The copy waits for the backfill, and not the other way round.
+      yield* p.rebuild(
+        "run",
+        paused,
+        /Backfill one has started and is not verified/,
+      );
+      yield* backfill();
+      yield* p.finish();
+    }),
+  );
+  it.effect("keeps a refused backfill waiting while the copy runs", () =>
+    Effect.gen(function* () {
+      const { p, job } = yield* withJobs;
+      const backfill = yield* job("one");
+      const gate = Promise.withResolvers<void>();
+      const arrived = Promise.withResolvers<void>();
+      const slow = yield* faulty(
+        p.url,
+        {
+          match: STARTED,
+          fault: {
+            holdRequest: () => {
+              arrived.resolve();
+              return gate.promise;
+            },
+          },
+        },
+        // Without this answer nothing is sent.
+        { match: /path IN \(\{batch/, fault: "close" },
+      );
+      const args = ["backfill", "run", "one", ...paused];
+      const late = start(p, slow.url, args);
+      yield* Effect.promise(() => arrived.promise);
+      // The copy cannot see it yet, and starts.
       yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      gate.resolve();
+      expect(yield* Effect.promise(() => late)).toContain("not sent");
+      yield* backfill(
+        [],
+        /The copy of rebuild .* has started and is not verified/,
+      );
+      yield* p.rebuild("run", paused);
       yield* backfill();
       yield* p.finish();
     }),
@@ -1118,6 +1159,27 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
+  it.effect("does not record a newer table when apply stalls", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      let made = false;
+      const slow = yield* hold(p.url, (sql) => {
+        made ||= CREATE.test(sql);
+        return made && sql.startsWith("SELECT toString(uuid) AS uuid");
+      });
+      const late = start(p, slow.url, ["migrate", "apply"]);
+      yield* slow.waiting;
+      const old = yield* p.uuid("events_new");
+      yield* p.cmd(["migrate", "resolve", slow.sent(CREATE)[0]!.queryId!]);
+      yield* p.restart();
+      expect(yield* p.uuid("events_new")).not.toBe(old);
+      slow.release();
+      expect(yield* Effect.promise(() => late)).toContain(
+        "migrate resolve recorded it before this command did",
+      );
+      yield* p.finish();
+    }),
+  );
   it.effect("does not record a newer table when two commands resolve", () =>
     Effect.gen(function* () {
       const p = yield* project();

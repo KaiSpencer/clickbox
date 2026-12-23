@@ -189,34 +189,30 @@ const execute = Effect.fn("Migrator.execute")(function* (
   let settled: string | undefined;
   let created: string | undefined;
   const record = (phase: Event["phase"]) =>
-    Effect.gen(function* () {
-      if (phase === "succeeded" && live && step.kind === "create")
-        created = yield* createdIdentity(step.target);
-      yield* journal.append({
-        ...(live?.track && created
-          ? { table_ids: tableIds([{ name: step.target, uuid: created }]) }
-          : {}),
-        ...(phase === "succeeded" &&
-        live?.track &&
-        step.kind === "exchangeTables" &&
-        identity &&
-        other
-          ? {
-              table_ids: tableIds([
-                { name: step.target, uuid: other },
-                { name: step.to, uuid: identity },
-              ]),
-            }
-          : {}),
-        ...(phase === "succeeded" && live?.track && released && settled
-          ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
-          : {}),
-        path: step.path,
-        digest: step.digest,
-        attempt,
-        phase,
-        duration_ms: String(Math.round(performance.now() - start)),
-      });
+    journal.append({
+      ...(live?.track && created
+        ? { table_ids: tableIds([{ name: step.target, uuid: created }]) }
+        : {}),
+      ...(phase === "succeeded" &&
+      live?.track &&
+      step.kind === "exchangeTables" &&
+      identity &&
+      other
+        ? {
+            table_ids: tableIds([
+              { name: step.target, uuid: other },
+              { name: step.to, uuid: identity },
+            ]),
+          }
+        : {}),
+      ...(phase === "succeeded" && live?.track && released && settled
+        ? { table_ids: tableIds([{ name: released, uuid: settled }]) }
+        : {}),
+      path: step.path,
+      digest: step.digest,
+      attempt,
+      phase,
+      duration_ms: String(Math.round(performance.now() - start)),
     });
   live?.attempts.add(attempt);
   yield* startAttempt(journal, {
@@ -400,17 +396,29 @@ const execute = Effect.fn("Migrator.execute")(function* (
         attempt,
         cause: "DDL changed table identity.",
       });
-  if (released)
-    settled = yield* tableIdentity(released).pipe(
-      Effect.mapError(
-        (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
-      ),
-    );
-  yield* record("succeeded").pipe(
-    Effect.mapError(
-      (cause) => new ExecutionUncertain({ path: step.path, attempt, cause }),
-    ),
+  const uncertain = Effect.mapError(
+    (cause: unknown) =>
+      new ExecutionUncertain({ path: step.path, attempt, cause }),
   );
+  if (released) settled = yield* tableIdentity(released).pipe(uncertain);
+  if (live && step.kind === "create")
+    created = yield* createdIdentity(step.target).pipe(uncertain);
+  // `migrate resolve` can have ended this attempt, and then another command can
+  // have replaced the table before its UUID was read above. While the attempt is
+  // open, nothing else runs.
+  if (
+    live?.track &&
+    (created || settled) &&
+    (yield* journal.read.pipe(uncertain)).some(
+      (e) => e.attempt === attempt && e.phase === "verified",
+    )
+  )
+    return yield* new InvalidMigration({
+      path: step.path,
+      reason:
+        "This statement ran, and migrate resolve recorded it before this command did. Nothing more was run. Check migrate status, then run migrate apply again.",
+    });
+  yield* record("succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
   if (step.kind === "ordinaryView" && live)

@@ -632,11 +632,12 @@ export const jobsWithoutFiles = (
 export const finishRebuild =
   "Check clickbox rebuild status <table>, then finish it with clickbox rebuild run <table>, or give up the copy with clickbox rebuild restart <table>.";
 // Its rows would reach the table while the rebuild copies it, and neither the
-// swap nor the backfill could finish first. A job with any record must be
-// able to continue, or both would wait for each other.
+// swap nor the backfill could finish first. A job that has sent something must be
+// able to continue. One with only refused attempts can wait, because the copy
+// can finish without it.
 const refuseDuringRebuild = (name: string, history: readonly Event[]) => {
   const rebuild = unfinished(history).find(rebuildOf);
-  return rebuild && !eventsFor(history, name).length
+  return rebuild && !withoutRejections(eventsFor(history, name)).length
     ? Effect.fail(
         fault(
           name,

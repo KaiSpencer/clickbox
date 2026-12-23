@@ -921,8 +921,9 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 1))
     return yield* fault(table, "Expected positive --batches.");
   // Only a copy that has sent nothing waits for the others. One that has started
-  // must be able to finish, or they would wait for each other.
-  if (!state.records.length)
+  // must be able to finish, or they would wait for each other. No backfill waits
+  // for a copy that has only refused attempts.
+  if (!withoutRejections(state.records).length)
     yield* checkOthers(root, job, history, options.confirm);
   const { steps, pending, events } = picked;
   // Whatever would refuse the swap should do so before the copy.
