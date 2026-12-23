@@ -50,7 +50,7 @@ import {
   type Planned,
 } from "./backfill/planner.ts";
 import { openWrites, reduceBatches } from "./backfill/progress.ts";
-import { checkFindsAll, readsColumn } from "./backfill/visible.ts";
+import { checkFindsAll, unclear } from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -222,7 +222,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
   )
     return yield* fault(
       name,
-      "Expected INSERT INTO destination SELECT ... FROM source WHERE key >= {from:UInt64} AND key < {to:UInt64} and a verification SELECT.",
+      "Expected INSERT INTO destination SELECT ... FROM source WHERE key >= {from:UInt64} AND key < {to:UInt64} and a verification SELECT. FROM can't have a join or ARRAY JOIN.",
     );
   return {
     name,
@@ -231,7 +231,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
     verify,
     checked,
     key,
-    certain: readsColumn(ast, key),
+    unclear: unclear(ast, key),
     revision: hash([spec, sql, verify]),
   };
 });
@@ -1002,7 +1002,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     return { ...summary, state: "pause requested" };
   }
   if (action === "plan") {
-    const { checked, key, certain: _, ...plan } = job;
+    const { checked, key, unclear: _, ...plan } = job;
     return {
       ...summary,
       ...plan,
@@ -1065,14 +1065,14 @@ const runAction = Effect.fn("Backfill.action")(function* (
     source,
     destination,
     column: job.key,
-    certain: job.certain,
+    unclear: job.unclear,
     where: (column: string) =>
       `${column} >= {from:UInt64} AND ${column} < {to:UInt64}`,
     bounds: { from: String(from), to: String(to) },
   };
   // A job whose filter is unclear must not copy more batches either.
   const next = action === "reverify" ? action : "resume";
-  if (status.completed === 0 || !job.certain)
+  if (status.completed === 0 || job.unclear)
     yield* checkFindsAll(name, rows, status.completed === 0 ? "start" : next);
   const save = (part: string, attempt: string, phase: Event["phase"]) =>
     journal.append({ path: name + "/" + part, attempt, digest, phase });

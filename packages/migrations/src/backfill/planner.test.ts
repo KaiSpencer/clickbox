@@ -3,7 +3,7 @@ import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { stoppedBy } from "../attempt.ts";
-import { readsColumn } from "./visible.ts";
+import { unclear } from "./visible.ts";
 import { readJob } from "../backfill.ts";
 import { loadDefinition } from "./planner.ts";
 import type { Spec } from "./ranges.ts";
@@ -178,7 +178,7 @@ it.effect("knows when the rows of a job surely depend only on its range", () =>
       ["WITH s AS (SELECT * FROM o) SELECT k FROM s", false],
       ["SELECT COLUMNS('^x$') APPLY(toUInt64, 'k') FROM s", false],
       ["SELECT real AS {name:Identifier} FROM s", false],
-      ["SELECT DISTINCT k FROM s FINAL", true],
+      ["SELECT k, count(DISTINCT x) AS n FROM s", true],
       ["SELECT k, tag FROM s ARRAY JOIN tags AS tag", true],
       // A second filter can skip other rows than the range.
       ["SELECT k FROM s PREWHERE paid", false],
@@ -204,7 +204,10 @@ it.effect("knows when the rows of a job surely depend only on its range", () =>
       ["SELECT k FROM s AS k", false],
     ] as const) {
       const ast = yield* parseSql(`INSERT INTO d ${query} ${filter}`);
-      expect([query, readsColumn(ast, "k")]).toEqual([query, certain]);
+      expect([query, unclear(ast, "k") === undefined]).toEqual([
+        query,
+        certain,
+      ]);
     }
     for (const [clause, certain] of [
       ["GROUP BY k", true],
@@ -217,20 +220,36 @@ it.effect("knows when the rows of a job surely depend only on its range", () =>
     ] as const)
       expect([
         clause,
-        readsColumn(
+        unclear(
           yield* parseSql(`INSERT INTO d SELECT k FROM s ${filter} ${clause}`),
           "k",
-        ),
+        ) === undefined,
       ]).toEqual([clause, certain]);
+    const nested = (query: string) => `SELECT k, x IN (${query}) AS o FROM s`;
+    for (const [query, message] of [
+      ["SELECT DISTINCT k FROM s", /uses DISTINCT\..* Use GROUP BY instead\.$/],
+      ["SELECT k FROM s FINAL", /uses FINAL\..* Use argMax with GROUP BY /],
+      ["SELECT count() OVER (PARTITION BY k) FROM s", /uses a window function/],
+      ["SELECT 1 + row_number() OVER () FROM s", /uses a window function/],
+      [nested("SELECT DISTINCT x FROM s"), /uses DISTINCT/],
+      [nested("SELECT x FROM s FINAL"), /uses FINAL/],
+      [nested("SELECT count() OVER () FROM s"), /uses a window function/],
+      [nested("SELECT x FROM s UNION DISTINCT SELECT x FROM s"), /else/],
+      [nested("SELECT x FROM s UNION ALL SELECT x FROM s"), /else/],
+      [nested("SELECT x FROM s EXCEPT DISTINCT SELECT x FROM s"), /else/],
+    ] as const)
+      expect(
+        unclear(yield* parseSql(`INSERT INTO d ${query} ${filter}`), "k"),
+      ).toMatch(message);
     // Names that functions, parameters and tables have too.
     for (const key of ["count", "from", "s"])
       expect(
-        readsColumn(
+        unclear(
           yield* parseSql(
             `INSERT INTO d SELECT \`${key}\`, count() AS n FROM s WHERE \`${key}\` >= {from:UInt64} GROUP BY \`${key}\``,
           ),
           key,
         ),
-      ).toBe(true);
+      ).toBeUndefined();
   }),
 );

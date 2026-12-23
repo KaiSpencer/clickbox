@@ -288,7 +288,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   yield* journal.prepare;
   // A job whose filter is unclear must not copy more batches either.
   const next = action === "reverify" ? action : "resume";
-  if (unwritten || !job.certain)
+  if (unwritten || job.unclear)
     yield* checkFindsAll(name, rowsOf(job), unwritten ? "start" : next);
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)

@@ -298,7 +298,7 @@ The error says which of these applies:
 
 ### Queries that Clickbox can't check
 
-For this comparison, Clickbox must be sure that only the range decides which rows the job reads. It stops if something else in the query could change that. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the source is `events` and the range column is `id`:
+For this comparison, Clickbox must be sure that only the range decides which rows the job reads. It stops if something else in the query could change that. It also stops for `DISTINCT`, `FINAL` and window functions: ClickHouse can run them for each partition alone, and after a time zone change the rows of one day or key can lie in two partitions. The destination could then get rows twice, or wrong values. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the source is `events` and the range column is `id`:
 
 | In `backfill.sql` | Example | Instead |
 | --- | --- | --- |
@@ -308,13 +308,19 @@ For this comparison, Clickbox must be sure that only the range decides which row
 | The same in a subquery | `id IN (SELECT user_id AS id FROM users)` | Use another alias, or none |
 | A name in `WITH`, or of a table | `WITH 5 AS id` or `FROM events AS id` | Use another name |
 | An alias from a parameter | `SELECT user_id AS {name:Identifier}` | Write the name |
+| `DISTINCT` | `SELECT DISTINCT toDate(ts)` | `GROUP BY toDate(ts)`. `count(DISTINCT x)` is fine. |
+| `FINAL` | `SELECT id, name FROM events FINAL` | `SELECT id, argMax(name, version) … GROUP BY id`, with the sorting key and the version column of the table |
+| A window function | `count() OVER (PARTITION BY toDate(ts))` | Calculate it when you query the destination |
 | A second filter, also in a subquery: `PREWHERE`, `HAVING`, `QUALIFY`, `SAMPLE`, `LIMIT` or `JOIN` | `PREWHERE paid = 1` | Copy the rows that you need into another table, and use that as the source. Or filter when you query the destination. |
 | A `WHERE` in a subquery | `id IN (SELECT id FROM users WHERE …)` | The same |
+| `UNION`, `INTERSECT` or `EXCEPT` in a subquery | `id IN (SELECT … UNION ALL SELECT …)` | Copy the rows that you need into another table |
 | Any `WITH` that names a query | `WITH u AS (SELECT …)` | Write it as a subquery |
 | `APPLY` | `SELECT COLUMNS('x') APPLY(toString)` | List the columns |
 | A list of column names for a table | `FROM events AS e(id, name)` | Leave out the list |
 
-`SELECT id`, `SELECT id AS id`, `SELECT *`, `SELECT id AS event_id`, `WITH 5 AS n`, `DISTINCT`, `FINAL`, `ARRAY JOIN`, `GROUP BY` and `ORDER BY` are fine. A job that an older version started stops too, before its next batch.
+`SELECT id`, `SELECT id AS id`, `SELECT *`, `SELECT id AS event_id`, `WITH 5 AS n`, `GROUP BY` and `ORDER BY` are fine. A job that an older version started stops too, before its next batch.
+
+The table in `FROM` must be the source alone. A join or `ARRAY JOIN` next to it is refused in every job.
 
 If SQL reads the name of the range column as a value, such as `null` or `true`, put it in backticks. Otherwise the job is refused.
 
@@ -342,6 +348,7 @@ Also check a job in these rarer cases (all versions up to 0.8.0):
 - **The default of its range column changed** before the job ran, and that column was added to a table that already had rows. ClickHouse 26.8 and later can then remember an old answer for the filter of the job.
 - **The source had an index or a projection whose cleanup was stopped,** and a new one with the same name was added.
 - **You wrote the job yourself, and it groups by an expression such as `toDate(ts)`.** After a new time zone, a projection or the sorting key can then give rows an old day.
+- **You wrote the job yourself, and it uses `FINAL`, `DISTINCT` or a window function.** After a new time zone, the destination can have rows twice or wrong values. The query below doesn't show this. [Fill a new destination](#fill-a-new-destination) with a query from [the table above](#queries-that-clickbox-cant-check), and compare the two tables.
 
 Compare the destination with the source, and read both without a `WHERE`. For a view with `SELECT ts, count() AS n FROM events GROUP BY ts` and a job for January 2025, run this query with your own tables and range:
 

@@ -23,7 +23,6 @@ const uses = ["Identifier", "Function", "TableIdentifier", "QueryParameter"];
 const parts: Record<string, readonly string[]> = {
   SelectQuery: [
     "with",
-    "distinct",
     "select",
     "tables",
     "group_by",
@@ -31,34 +30,48 @@ const parts: Record<string, readonly string[]> = {
     "order_by",
   ],
   TablesInSelectQueryElement: ["table_expression", "array_join"],
-  TableExpression: [
-    "database_and_table_name",
-    "table_function",
-    "subquery",
-    "final",
-  ],
+  TableExpression: ["database_and_table_name", "table_function", "subquery"],
 };
+// ClickHouse can run these for each partition alone. After a new time zone, the
+// rows of one key or one day can lie in two partitions, and the result is wrong
+// without any skipped row. Settings turn that off, but every version can add
+// another one. GROUP BY has only one such setting, which is off for all jobs.
+const alone = (node: Record<string, unknown>) =>
+  node.final
+    ? "FINAL. After a time zone change, ClickHouse can then keep several versions of a row. Use argMax with GROUP BY instead"
+    : node.distinct
+      ? "DISTINCT. After a time zone change, ClickHouse can then write rows twice. Use GROUP BY instead"
+      : node.is_window_function
+        ? "a window function. After a time zone change, ClickHouse can then calculate it from only some of the rows. Calculate it when you query the destination instead"
+        : undefined;
 /**
- * Whether the rows of a job surely depend only on its range, and the range on
- * the column of the source with this name. An alias, a REPLACE, the prefix of
- * an APPLY or a list of column aliases can give the name to another value, and
- * `WITH source AS (SELECT …)` can replace the source itself. The rules for that
- * depend on settings and on the version. So any of them stops the job, wherever
- * it is, as does anything else with that name that is not known here. Not even
- * `source.key AS key` is sure, because a column can have a dot in its name.
+ * Why the rows of a job may not depend only on its range and on the column of
+ * the source with this name, or nothing if they surely do. An alias, a REPLACE,
+ * the prefix of an APPLY or a list of column aliases can give the name to
+ * another value, and `WITH source AS (SELECT …)` can replace the source itself.
+ * The rules for that depend on settings and on the version. So any of them stops
+ * the job, wherever it is, as does anything else with that name that is not
+ * known here. Not even `source.key AS key` is sure, because a column can have a
+ * dot in its name.
  */
-export const readsColumn = (ast: unknown, key: string): boolean => {
+export const unclear = (ast: unknown, key: string): string | undefined => {
   // The planner has already compared the one WHERE that a job must have.
   let ranges = 0;
+  let clause: string | undefined;
   const sure = (node: unknown): boolean => {
     if (!node || typeof node !== "object") return true;
     if (Array.isArray(node)) return node.every(sure);
     const { type, name, alias } = node as Record<string, unknown>;
     const known = parts[String(type)];
     if ("where" in node) ranges++;
+    clause = alone(node as Record<string, unknown>);
     return (
+      !clause &&
       type !== "WithElement" &&
       type !== "ColumnsApplyTransformer" &&
+      // UNION, INTERSECT and EXCEPT, which can be DISTINCT.
+      type !== "SelectIntersectExceptQuery" &&
+      !("list_of_modes" in node) &&
       !("column_aliases" in node) &&
       !("parametrised_alias" in node) &&
       (!known ||
@@ -70,27 +83,30 @@ export const readsColumn = (ast: unknown, key: string): boolean => {
       Object.values(node).every(sure)
     );
   };
-  return sure(ast) && ranges === 1;
+  if (sure(ast) && ranges === 1) return;
+  return clause
+    ? `The query of this job uses ${clause}.`
+    : `The WHERE of this job reads ${key}, but something else in its query can change which rows that finds.`;
 };
 
 type Rows = {
   readonly source: string;
   readonly destination: string;
   readonly column: string;
-  // Whether the rows of the job surely depend only on its range.
-  readonly certain: boolean;
+  // Why its rows may depend on more than its range.
+  readonly unclear: string | undefined;
   readonly where: (column: string) => string;
   readonly bounds: Record<string, string>;
 };
 export const rowsOf = ({
   spec: { source, destination, range },
-  certain,
+  unclear,
   full,
 }: Planned): Rows => ({
   source,
   destination,
   column: range.column,
-  certain,
+  unclear,
   where: (column) => predicate({ ...range, column }),
   bounds: params(range.type, full),
 });
@@ -126,17 +142,17 @@ const unfinished = (error: Parameters<typeof limitOf>[0], next: Next) => {
 // between would look skipped.
 export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
   name: string,
-  { source, destination, column, certain, where: filter, bounds }: Rows,
+  { source, destination, column, unclear, where: filter, bounds }: Rows,
   // How the job continues if this stops it. Before "start", nothing is copied.
   next: Next,
 ) {
   const db = yield* Database;
   const copied = next !== "start";
   const state = stateOf(destination, next);
-  if (!certain)
+  if (unclear)
     return yield* fault(
       name,
-      `${state} The WHERE of this job reads ${column}, but something else in its query can change which rows that finds. See https://clickbox.dev/docs/backfills#queries-that-clickbox-cant-check. ` +
+      `${state} ${unclear} See https://clickbox.dev/docs/backfills#queries-that-clickbox-cant-check. ` +
         (copied
           ? `Compare ${destination} with ${source} yourself, as described in https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier. To have Clickbox check it, change the query in a new job with a new destination table.`
           : "Change the query, in a new job if you already tried to run this one."),

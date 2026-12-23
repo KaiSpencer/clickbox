@@ -12,7 +12,7 @@ import {
   type Partition,
   type Spec,
 } from "./ranges.ts";
-import { readsColumn } from "./visible.ts";
+import { unclear } from "./visible.ts";
 
 const ident = Schema.Struct({
   type: Schema.Literal("Identifier"),
@@ -148,7 +148,8 @@ export const loadDefinition = Effect.fn("Backfill.definition")(function* (
         " SELECT ... FROM " +
         source +
         " WHERE " +
-        where,
+        where +
+        ". FROM can't have FINAL (use argMax with GROUP BY instead), a join or ARRAY JOIN.",
     );
   const check = yield* parse(verify, name);
   const bindings = parameters(check);
@@ -273,8 +274,17 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
     partition,
     layout.batches,
   ]);
-  const certain = readsColumn(job.ast, spec.range.column);
-  return { name, spec, sql, verify, revision, partition, certain, ...layout };
+  const reason = unclear(job.ast, spec.range.column);
+  return {
+    name,
+    spec,
+    sql,
+    verify,
+    revision,
+    partition,
+    unclear: reason,
+    ...layout,
+  };
 });
 export type Planned = Effect.Success<ReturnType<typeof planDefinition>>;
 
