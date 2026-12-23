@@ -1,4 +1,6 @@
 name: Server compatibility
+# scripts/merge-ready.mjs finds the runs of a version by this title.
+run-name: Server compatibility ${{ inputs.version }}
 
 on:
   schedule:
@@ -20,7 +22,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: compatibility-${{ github.event_name }}-${{ github.ref }}
+  # Runs of different versions do not wait for each other.
+  group: compatibility-${{ github.event_name }}-${{ github.ref }}-${{ inputs.version }}
   cancel-in-progress: false
 
 env:
