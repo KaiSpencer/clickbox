@@ -84,7 +84,7 @@ Put `MODIFY SETTING` or `RESET SETTING` last, because ClickHouse reads the rest 
 - a second change to the same column, index or projection
 - `DROP COLUMN IF EXISTS` of a column that does not exist
 - `MODIFY QUERY` and `MODIFY REFRESH`
-- `MATERIALIZE PROJECTION`
+- `MATERIALIZE PROJECTION` and `CLEAR PROJECTION`
 
 `migrate generate` writes one change in each statement.
 
@@ -100,7 +100,7 @@ With `1` ClickHouse waits for the server that runs the statement, and with `2` f
 
 If the account has `alter_sync = 0`, Clickbox sends `alter_sync = 1` with every `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX` and `DROP PROJECTION` that does not set it. If the account may not change the setting, Clickbox stops before it sends the statement. Allow the account to set `alter_sync` to 1, or set 1 in its settings profile.
 
-`MATERIALIZE PROJECTION` always waits for one server only. Clickbox sends it with `mutations_sync = 1`, whatever the account has, and refuses `2`. If the account may not change that setting, ClickHouse refuses the statement and changes nothing.
+`MATERIALIZE PROJECTION` and `CLEAR PROJECTION` always wait for one server only. Clickbox sends `mutations_sync = 1` with both, and `alter_sync = 1` with `CLEAR PROJECTION`, whatever the account has. It refuses `2` in the statement. If the account may not change these settings, the statement does not run.
 
 ### Using a dropped name again
 
@@ -116,7 +116,7 @@ For a table with rows, the check reads system tables. Without these grants, Clic
 
 The account must also see all rows of these tables, without a row policy. `schema push` and `schema restore` do not know which names were used before, so they need these grants for every column, index and projection that they add to a table with rows.
 
-After a restart of the server, ClickHouse no longer reports old files of a projection. So if an earlier run dropped a projection and the table has rows, `migrate plan` and `migrate apply` print a note when a migration adds the name again. The previews of `schema push` and `schema restore` print it too, but only for names that a migration dropped. See [old files of a projection](recovery.md#old-files-of-a-projection).
+After a restart of the server, ClickHouse no longer reports old files of a projection. So if an earlier run dropped a projection and the table has rows or is replicated, `migrate plan` and `migrate apply` print a note when a migration adds the name again. On a table that is not replicated, the note is left out if the same run also clears the projection after it adds it. The previews of `schema push` and `schema restore` print it too, but only for names that a migration dropped. See [old files of a projection](recovery.md#old-files-of-a-projection).
 
 ### Swapping two tables
 
@@ -190,7 +190,9 @@ It changes no rows, but it can read the whole table and take hours, so it always
 
 `migrate apply` waits until ClickHouse has finished. **On a replicated table, that means finished on the replica that Clickbox is connected to.** The others can still be working. See [projections of stored rows](recovery.md#projections-of-stored-rows) for how to check them, and for what happens if the connection drops, or if the statement fails or is stopped.
 
-Clickbox checks the name of the projection, because ClickHouse accepts a wrong one and does nothing. `IN PARTITION` is not supported, and neither is a table with `deduplicate_merge_projection_mode = 'ignore'`, because queries could then return wrong results. The account needs `SELECT` on `system.mutations` and `system.projections`. `migrate revert` cannot undo the statement, because it changes no definition. To delete what it built, run `ALTER TABLE events CLEAR PROJECTION by_user` yourself.
+Clickbox checks the name of the projection, because ClickHouse accepts a wrong one and does nothing. `IN PARTITION` is not supported, and neither is a table with `deduplicate_merge_projection_mode = 'ignore'`, because queries could then return wrong results. The account needs `SELECT` on `system.mutations` and `system.projections`. `migrate revert` cannot undo the statement, because it changes no definition.
+
+**Deleting the stored data.** `ALTER TABLE events CLEAR PROJECTION by_user` deletes what is stored of a projection and keeps its definition. It needs no approval, but queries may be slower until the projection is built again. Use it to undo `MATERIALIZE PROJECTION`, or to remove [old files](recovery.md#old-files-of-a-projection) of a projection with the same name. Write it before `MATERIALIZE PROJECTION`, because it also deletes what that statement built. `migrate plan` warns if it comes after it. It needs the same grants as `MATERIALIZE PROJECTION`, and cannot have `IN PARTITION` either. Unlike that one, it also works with `deduplicate_merge_projection_mode = 'ignore'`. `migrate revert` leaves it out too.
 
 **`DELETE FROM`.** By default, ClickHouse refuses `DELETE FROM` on a table with a projection. So adding the first projection to an existing table needs [approval](migrations.md#confirm-destructive-changes). To keep `DELETE FROM` working, set `lightweight_mutation_projection_mode` before you add the projection. Then no approval is needed:
 

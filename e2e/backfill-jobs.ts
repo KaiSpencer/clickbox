@@ -33,6 +33,9 @@ export const reload = Effect.fn(function* (
   for (const query of [`DETACH TABLE ${table} SYNC`, `ATTACH TABLE ${table}`])
     yield* Effect.tryPromise(() => client.command({ query }));
 });
+// The comparison with a read of the whole table.
+export const comparing = /^SELECT \(SELECT countIf/;
+
 export const range = (from: number, to: number) =>
   Array.from({ length: to - from }, (_, i) => from + i);
 export const never = () => new Promise<never>(() => {});

@@ -50,6 +50,13 @@ import {
   type Planned,
 } from "./backfill/planner.ts";
 import { openWrites, reduceBatches } from "./backfill/progress.ts";
+import {
+  checkFinal,
+  checkFindsAll,
+  FinalIsOn,
+  readFinal,
+  unclear,
+} from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
@@ -123,19 +130,23 @@ const boundedInsert = Schema.is(
     }),
   }),
 );
-export const validateBounds = (
+// The column that splits the rows into batches, or nothing if the insert does
+// not have the expected form.
+export const boundedKey = (
   value: unknown,
   source: string,
   destination: string,
 ) => {
-  if (!boundedInsert(value) || value.table.name !== destination) return false;
+  if (!boundedInsert(value) || value.table.name !== destination) return;
   const query = value.select.list_of_selects.children[0];
   const [lower, upper] = query.where.arguments.children;
-  return (
+  const key = lower.arguments.children[0].name;
+  if (
     query.tables.children[0].table_expression.database_and_table_name.name ===
       source &&
-    lower.arguments.children[0].name === upper.arguments.children[0].name
-  );
+    key === upper.arguments.children[0].name
+  )
+    return key;
 };
 export const readJob = Effect.fn("Backfill.read")(function* (
   root: string,
@@ -208,15 +219,16 @@ export const readJob = Effect.fn("Backfill.read")(function* (
         Effect.mapError(() => fault(name, "Invalid verification SQL.")),
       )
     : undefined;
+  const key = boundedKey(ast, source, destination);
   if (
-    !validateBounds(ast, source, destination) ||
+    key === undefined ||
     hasSettings(ast) ||
     hasSettings(check) ||
     !/^SELECT\s/i.test(verify)
   )
     return yield* fault(
       name,
-      "Expected INSERT INTO destination SELECT ... FROM source WHERE key >= {from:UInt64} AND key < {to:UInt64} and a verification SELECT.",
+      "Expected INSERT INTO destination SELECT ... FROM source WHERE key >= {from:UInt64} AND key < {to:UInt64} and a verification SELECT. FROM can't have a join or ARRAY JOIN.",
     );
   return {
     name,
@@ -224,6 +236,8 @@ export const readJob = Effect.fn("Backfill.read")(function* (
     sql,
     verify,
     checked,
+    key,
+    unclear: unclear(ast, key),
     revision: hash([spec, sql, verify]),
   };
 });
@@ -794,12 +808,27 @@ const safeSettings: Record<string, string> = {
   distinct_overflow_mode: "throw",
   limit: "0",
   offset: "0",
+  // These also change which rows a plain SELECT returns: only the newest version,
+  // no new parts, one share for each replica, or none that break a constraint
+  // which was added after them.
+  final: "0",
+  ignore_cold_parts_seconds: "0",
+  parallel_replicas_count: "0",
+  optimize_using_constraints: "0",
   additional_table_filters: "{}",
   additional_result_filter: "",
   apply_deleted_mask: "1",
   apply_patch_parts: "1",
   skip_unavailable_shards: "0",
   use_query_cache: "0",
+  // Remembers which rows a filter found, also after their values changed.
+  use_query_condition_cache: "0",
+  // Projections, and grouping by stored order or partition, can use a day that
+  // was computed in an older time zone. See "Stored values" in the design notes.
+  optimize_use_projections: "0",
+  optimize_use_implicit_projections: "0",
+  optimize_aggregation_in_order: "0",
+  allow_aggregate_partitions_independently: "0",
 };
 
 // A connection that uses the safe settings. A server can forbid changing one.
@@ -986,8 +1015,13 @@ const runAction = Effect.fn("Backfill.action")(function* (
     return { ...summary, state: "pause requested" };
   }
   if (action === "plan") {
-    const { checked, ...plan } = job;
-    return { ...summary, ...plan, comparesDefinitions: !!checked };
+    const { checked, key, unclear: _, ...plan } = job;
+    return {
+      ...summary,
+      ...plan,
+      comparesDefinitions: !!checked,
+      readsAll: `${source}.${key}`,
+    };
   }
   if (status.state === "blocked") return yield* fault(name, status.reason);
   if (status.state === "verified") return summary;
@@ -1040,6 +1074,28 @@ const runAction = Effect.fn("Backfill.action")(function* (
       });
     }
   }
+  const rows = {
+    source,
+    destination,
+    column: job.key,
+    unclear: job.unclear,
+    where: (column: string) =>
+      `${column} >= {from:UInt64} AND ${column} < {to:UInt64}`,
+    bounds: { from: String(from), to: String(to) },
+  };
+  yield* checkFinal(
+    name,
+    rows,
+    action === "reverify"
+      ? action
+      : status.completed === 0
+        ? "start"
+        : "resume",
+  );
+  // A job whose filter is unclear must not copy more batches either.
+  const next = action === "reverify" ? action : "resume";
+  if (status.completed === 0 || job.unclear)
+    yield* checkFindsAll(name, rows, status.completed === 0 ? "start" : next);
   const save = (part: string, attempt: string, phase: Event["phase"]) =>
     journal.append({ path: name + "/" + part, attempt, digest, phase });
   let completed = status.completed;
@@ -1101,10 +1157,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
     completed++;
   }
   if (completed < total) return { ...summary, completed, state: "paused" };
-  const check = yield* db.rows(job.verify, {
-    from: String(from),
-    to: String(to),
-  });
+  yield* checkFindsAll(name, rows, next);
+  const check = yield* db.rows(job.verify, rows.bounds);
   if (
     check.length !== 1 ||
     !Schema.is(Schema.Struct({ ok: Schema.Literals([1, true]) }))(check[0])
@@ -1127,8 +1181,21 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   ...args: Parameters<typeof runAction>
 ) {
   const [, name, action] = args;
-  const db = ["run", "resume", "reverify"].includes(action)
-    ? yield* safely(name)
-    : yield* Database;
-  return yield* runAction(...args).pipe(Effect.provideService(Database, db));
+  if (!["run", "resume", "reverify"].includes(action))
+    return yield* runAction(...args);
+  const db = yield* Database;
+  const safe = yield* safely(name);
+  // The user's own value, read with all other safe settings, or the query cache
+  // or a limit could spoil the answer. If the server lets Clickbox change none,
+  // the connection is the user's own, and safely has seen that final is off.
+  const { final: _, ...others } = safeSettings;
+  const final =
+    safe !== db &&
+    (yield* readFinal.pipe(
+      Effect.provideService(Database, db.withSettings?.(others) ?? db),
+    ));
+  return yield* runAction(...args).pipe(
+    Effect.provideService(Database, safe),
+    Effect.provideService(FinalIsOn, final),
+  );
 });

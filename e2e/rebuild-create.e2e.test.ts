@@ -237,13 +237,15 @@ serverTests("Rebuild create", (it) => {
     }),
   );
 
+  const indexed = (key: string) =>
+    `CREATE TABLE events (id UInt32, tenant UInt32, day Date, INDEX by_day day TYPE minmax GRANULARITY 1, PROJECTION totals (SELECT tenant, count() GROUP BY tenant)) ENGINE=MergeTree ORDER BY ${key}`;
+  const indexedProject = project(indexed("id"), {
+    events: indexed("(tenant, id)"),
+  });
+
   it.effect("rebuilds a table that has an index and a projection", () =>
     Effect.gen(function* () {
-      const layout = (key: string) =>
-        `CREATE TABLE events (id UInt32, tenant UInt32, day Date, INDEX by_day day TYPE minmax GRANULARITY 1, PROJECTION totals (SELECT tenant, count() GROUP BY tenant)) ENGINE=MergeTree ORDER BY ${key}`;
-      const p = yield* project(layout("id"), {
-        events: layout("(tenant, id)"),
-      });
+      const p = yield* indexedProject;
       // It changes no definition, so the rebuild has nothing to keep of it.
       yield* p.addMigration(
         "materialize",
@@ -265,6 +267,49 @@ serverTests("Rebuild create", (it) => {
           "SELECT tenant, toUInt32(count()) AS n FROM events GROUP BY tenant ORDER BY tenant SETTINGS force_optimize_projection = 1",
         ),
       ).toEqual([0, 1, 2].map((tenant) => ({ tenant, n: 10 })));
+      yield* p.cmd(["migrate", "check"]);
+      expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  );
+
+  // They change no definition, but they work on the table that has the name when
+  // they run.
+  it.effect("leaves MATERIALIZE and CLEAR PROJECTION where they are", () =>
+    Effect.gen(function* () {
+      const p = yield* indexedProject;
+      const groups = (table: string) =>
+        Effect.map(
+          p.rows(
+            `SELECT toUInt32(sum(rows)) AS n FROM system.projection_parts WHERE active AND database=currentDatabase() AND table='${table}' AND name='totals'`,
+          ),
+          (rows) => (rows as { n: number }[])[0]!.n,
+        );
+      yield* p.command("ALTER TABLE events CLEAR PROJECTION totals");
+      yield* p.addMigration(
+        "materialize",
+        "ALTER TABLE events MATERIALIZE PROJECTION totals",
+      );
+      const { old } = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.addMigration(
+        "zz_clear",
+        "ALTER TABLE events CLEAR PROJECTION totals",
+      );
+      const { confirmation } = yield* p.cmd(["migrate", "plan"]);
+      yield* p.cmd(
+        ["migrate", "apply", "--confirm", confirmation],
+        /2 statements applied/,
+      );
+      expect(yield* groups("events")).toBe(3);
+      expect(
+        yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
+      ).toMatchObject({ state: "verified" });
+      yield* p.apply;
+      expect(yield* groups("events")).toBe(0);
+      expect(yield* groups(old)).toBe(3);
+      expect(yield* p.count("events")).toBe(30);
+      expect(yield* p.cmd(["rebuild", "status", "events"])).toMatchObject({
+        state: "finished",
+      });
       yield* p.cmd(["migrate", "check"]);
       expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
     }),

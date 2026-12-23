@@ -339,10 +339,13 @@ const misfit = (r: Rebuild, source: Table, target: Table) => {
     : undefined;
 };
 
+// A skip index can hold days from before the time zone changed. A batch and its
+// check would then miss the same rows. Every row is read anyway.
+const allRows = "use_skip_indexes = 0";
+
 // These keep values and rows that ClickHouse would otherwise compute again,
 // refuse or leave out as duplicates.
-const copySettings =
-  "insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0";
+const copySettings = `insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0, ${allRows}`;
 
 // The partition of every row by what is stored, in the time zone of the server.
 const storedSettings =
@@ -370,7 +373,7 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
       : `CAST(${quote(c.name)}, ${literal(c.type)})`;
   });
   const same = (range: { source: string; target: string }) =>
-    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok`;
+    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok SETTINGS ${allRows}`;
   const batches = ranges.map((range) => ({
     sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS ${copySettings}`,
     verify: same(range),
