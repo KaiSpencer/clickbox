@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { rename } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { journalDdl } from "@clickbox/migrations/journal";
@@ -304,6 +304,25 @@ serverTests("Rebuild create", (it) => {
       );
     }),
   );
+  it.effect("finds late rows of an earlier rebuild before the next one", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      const { old } = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
+      yield* p.apply;
+      yield* p.file("schema/events.sql", EVENTS + ";\n");
+      yield* p.cmd(["rebuild", "create", "events"]);
+      const status = (failure: RegExp) =>
+        p.cmd(["rebuild", "status", "events"], failure);
+      yield* status(/Run clickbox migrate apply first/);
+      yield* p.command(`INSERT INTO ${old} (id) VALUES (100)`);
+      yield* status(/has changed since the copy, so rows can be missing/);
+      // Nothing says that this table is unchanged if nobody can see it.
+      yield* p.command(`DROP TABLE ${old}`);
+      yield* status(/Clickbox cannot check events_old_/);
+    }),
+  );
   it.effect("copies a table with a column that is called _partition_id", () =>
     Effect.gen(function* () {
       for (const column of [
@@ -350,6 +369,8 @@ serverTests("Rebuild create", (it) => {
   );
   it.effect("refuses a session with another time zone, before the pause", () =>
     Effect.gen(function* () {
+      const rows =
+        "INSERT INTO events SELECT number, 1735689600 + number FROM numbers(36000)";
       const p = yield* project(
         // The table has no time, and only the new one has partitions.
         "CREATE TABLE events (id UInt64, ts UInt32) ENGINE=MergeTree ORDER BY id",
@@ -357,7 +378,7 @@ serverTests("Rebuild create", (it) => {
           events:
             "CREATE TABLE events (id UInt64, ts UInt32) ENGINE=MergeTree PARTITION BY toYYYYMM(toDateTime(ts)) ORDER BY (ts, id)",
         },
-        "INSERT INTO events SELECT number, 1735689600 + number FROM numbers(36000)",
+        rows,
       );
       const user = yield* role(p.url, [
         `ALL ON ${p.database}.*`,
@@ -377,6 +398,13 @@ serverTests("Rebuild create", (it) => {
       const zone =
         /uses the time zone America\/New_York, and the server uses UTC/;
       yield* cmd(["rebuild", "create", "events"], zone);
+      // Also an empty table, because it gets rows later.
+      yield* p.command("TRUNCATE TABLE events");
+      yield* cmd(["rebuild", "create", "events"], zone);
+      const { path } = yield* p.cmd(["rebuild", "create", "events"]);
+      yield* cmd(["migrate", "apply"], zone);
+      yield* p.fs.remove(dirname(path), { recursive: true });
+      yield* p.command(rows);
       yield* p.cmd(["rebuild", "create", "events"]);
       yield* cmd(["migrate", "apply"], zone);
       yield* p.cmd(["migrate", "apply"], /1 statements applied/);

@@ -577,7 +577,7 @@ export const uncheckedType = (
 // restarts. After that, ClickHouse would look for its rows in other partitions, or
 // under other values of the sorting key. An expression such as toDateTime(n) needs
 // no column with a time for this.
-const checkZone = Effect.fn("Rebuild.checkZone")(function* (r: Rebuild) {
+export const checkZone = Effect.fn("Rebuild.checkZone")(function* (r: Rebuild) {
   const [zone] = yield* read(
     { session: Schema.String, server: Schema.String },
     "SELECT timezone() AS session, serverTimezone() AS server",
@@ -786,8 +786,11 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
   const history = yield* jobJournal(id).read;
   for (const r of rebuilds) {
     // Without its UUID, no command could settle or restart the copy.
-    if (pending.includes(r.create)) yield* recordsTables(r.create.path);
-    else {
+    if (pending.includes(r.create)) {
+      yield* recordsTables(r.create.path);
+      // Also for an empty table, because it gets rows later.
+      yield* checkZone(r);
+    } else {
       const tracked = (yield* recordedIdentities(
         steps.slice(0, steps.length - pending.length),
         events,
@@ -896,6 +899,9 @@ const hasLateRows = Effect.fn("Rebuild.hasLateRows")(function* (
   const [done] = eventsFor(yield* jobJournal(id).read, job).filter(
     (e) => e.path === "verified",
   );
+  // A table that this account cannot see looks empty.
+  if (!(yield* inspect(old)))
+    return yield* fault(old, "Cannot see this table.");
   const { digest, rows } = yield* contentOf(old);
   return done ? done.digest.split(":")[2] !== digest : rows > 0n;
 });
@@ -926,6 +932,29 @@ export const checkResolved = Effect.fn("Rebuild.checkResolved")(function* (
     yield* checkLateWrites(yield* projectId(root), steps, step!).pipe(
       Effect.provideService(Database, yield* safely(path)),
     );
+});
+
+// The apply that ended a rebuild can have stopped before it looked for late rows.
+// This says only what is known about the old table. Whether writes are safe can
+// also depend on later migrations.
+const lookAgain = Effect.fn("Rebuild.lookAgain")(function* (
+  id: string,
+  r: Rebuild,
+  now: { table?: string; old?: string },
+) {
+  const late =
+    now.table && now.old
+      ? yield* Effect.option(hasLateRows(id, r.migration, now.table, now.old))
+      : Option.none();
+  return {
+    unchanged: late._tag === "Some" && !late.value,
+    text:
+      late._tag === "None"
+        ? `Clickbox cannot check ${now.old ?? "the old table"} for rows that came after the copy. If migrate apply or migrate resolve ended with an error, compare both tables before you resume writes.`
+        : late.value
+          ? `${now.old} has changed since the copy, so rows can be missing from ${now.table}. Unless you have added them already, keep writes paused and compare both tables.`
+          : "Clickbox sees no changes to it since the copy.",
+  };
 });
 
 const pick = Effect.fn("Rebuild.pick")(function* (
@@ -984,12 +1013,6 @@ const pick = Effect.fn("Rebuild.pick")(function* (
         table,
         "This rebuild is done. A later migration dropped the table.",
       );
-    // The last apply can have ended before it looked.
-    const late = now.old
-      ? yield* Effect.option(
-          hasLateRows(id, last.migration, now.table, now.old),
-        )
-      : Option.none();
     return yield* fault(
       table,
       [
@@ -998,11 +1021,7 @@ const pick = Effect.fn("Rebuild.pick")(function* (
           ? ""
           : `A later migration renamed the table to ${now.table}.`,
         now.old ? `The rebuild kept the old rows in ${now.old}.` : "",
-        late._tag === "None"
-          ? `Clickbox cannot check ${now.old ?? "the old table"} for rows that came after the copy. Writes are safe only if migrate apply or migrate resolve ended without an error.`
-          : late.value
-            ? `That table has changed since the copy, so rows can be missing from ${now.table}. Unless you have added them already, keep writes paused and compare both tables.`
-            : "Clickbox sees no changes to it since the copy. Writes are safe again.",
+        (yield* lookAgain(id, last, now)).text,
       ]
         .filter(Boolean)
         .join(" "),
@@ -1034,11 +1053,25 @@ const pick = Effect.fn("Rebuild.pick")(function* (
         ? "The tables are swapped, but the old one still has the new name. Keep writes paused and run clickbox migrate apply."
         : "No migration rebuilds this table. Check migrate status.",
     );
-  if (!applied.includes(r.create))
+  if (!applied.includes(r.create)) {
+    // An earlier rebuild of this table can still miss rows, and this one would
+    // copy the table without them.
+    const earlier = rebuildsIn(applied)
+      .filter((x) => applied.includes(x.rename))
+      .map((x) => ({
+        x,
+        now: afterRebuild(x, applied.slice(applied.indexOf(x.rename) + 1)),
+      }))
+      .findLast(({ now }) => now.table === table);
+    if (earlier?.now.old) {
+      const { unchanged, text } = yield* lookAgain(id, earlier.x, earlier.now);
+      if (!unchanged) return yield* fault(earlier.x.rename.path, text);
+    }
     return yield* fault(
       r.create.path,
       `Run clickbox migrate apply first. It creates ${r.fresh}.`,
     );
+  }
   return { r, steps, migrations, events, pending, applied };
 });
 

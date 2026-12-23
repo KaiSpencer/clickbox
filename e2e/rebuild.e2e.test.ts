@@ -255,7 +255,7 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild(
         "status",
         [],
-        /rebuild is done\..*no changes to it since the copy\. Writes are safe again/,
+        /rebuild is done\..*no changes to it since the copy\."/,
       );
     }),
   );
@@ -356,7 +356,11 @@ serverTests("Rebuild", (it) => {
         fault: "loseResponse",
       });
       yield* p.apply(net.url, /Unknown outcome/);
-      yield* p.rebuild("status", [], /events_old_1.*Writes are safe again/);
+      yield* p.rebuild(
+        "status",
+        [],
+        /old rows in events_old_1.*no changes to it since/,
+      );
       const attempt = net.sent(/^\s*CREATE VIEW/)[0]!.queryId!;
       yield* p.cmd(["migrate", "resolve", attempt]);
       expect(
@@ -790,7 +794,7 @@ serverTests("Rebuild", (it) => {
     Effect.gen(function* () {
       const p = yield* created();
       yield* p.finish();
-      yield* p.rebuild("status", [], /Writes are safe again/);
+      yield* p.rebuild("status", [], /This rebuild is done/);
       const second = yield* p.addMigration(
         "second",
         rebuildSql().replace("events_old_1", "events_old_2"),
@@ -1355,7 +1359,7 @@ serverTests("Rebuild", (it) => {
         [],
         late
           ? /events_old_1.*has changed since the copy.*keep writes paused/
-          : /no changes to it since the copy\. Writes are safe again/,
+          : /no changes to it since the copy/,
       );
     }),
   );

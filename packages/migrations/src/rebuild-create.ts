@@ -27,6 +27,7 @@ import {
 import { plan } from "./plan.ts";
 import {
   checkSource,
+  checkZone,
   describeSize,
   inspect,
   otherJobs,
@@ -458,6 +459,7 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
     const pending = yield* Effect.fromResult(plan(steps, events));
     // A journal that does not exist yet gets the column.
     yield* recordsTables(r.create.path);
+    yield* checkZone(r);
     yield* preflight(
       root,
       steps,
