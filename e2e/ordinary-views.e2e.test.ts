@@ -1,0 +1,374 @@
+import { join } from "node:path";
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { clickboxJson, run } from "./fixtures.ts";
+
+import { proxy, type Rule } from "./proxy.ts";
+import { emptyProject, fixture, serverTests } from "./server.ts";
+
+const REPLACE = /^CREATE OR REPLACE VIEW/;
+const create = "CREATE VIEW v AS SELECT id FROM events WHERE id > 1";
+const replace =
+  "CREATE OR REPLACE VIEW v AS SELECT id FROM events WHERE id > 2";
+const memory = {
+  status: 500,
+  body: "Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)",
+};
+
+// events holds the rows 1 to 3.
+const project = Effect.gen(function* () {
+  const p = yield* fixture;
+  yield* p.command("INSERT INTO events VALUES (1), (2), (3)");
+  const at =
+    (url: string) =>
+    (args: string[], failure?: RegExp): Effect.Effect<any> =>
+      clickboxJson([...args, p.migrations], url, failure, p.cwd) as any;
+  const apply = (url = p.url, failure?: RegExp) =>
+    Effect.gen(function* () {
+      const { confirmation } = yield* at(p.url)(["migrate", "plan"]);
+      return yield* at(url)(
+        [
+          "migrate",
+          "apply",
+          ...(confirmation ? ["--confirm", confirmation] : []),
+        ],
+        failure,
+      );
+    });
+  return {
+    ...p,
+    at,
+    apply,
+    ids: (source: string) =>
+      Effect.map(p.rows(`SELECT id FROM ${source} ORDER BY id`), (rows) =>
+        (rows as { id: number }[]).map((r) => r.id),
+      ),
+    phases: (path: string) =>
+      Effect.map(
+        p.rows(
+          `SELECT phase FROM ${p.journal} WHERE database_name = currentDatabase() AND path = '${path}' ORDER BY phase`,
+        ),
+        (rows) => (rows as { phase: string }[]).map((r) => r.phase),
+      ),
+    clean: Effect.gen(function* () {
+      expect(yield* at(p.url)(["migrate", "status"])).toMatchObject({
+        pending: 0,
+      });
+      expect(yield* at(p.url)(["schema", "diff"])).toMatchObject({
+        changes: [],
+      });
+    }),
+  };
+});
+
+serverTests("ordinary views", (it) => {
+  it.effect("creates, replaces and drops views, and finds drift", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const query =
+        "CREATE VIEW v AS WITH [2, 3] AS list SELECT * FROM events WHERE id IN list UNION ALL SELECT id FROM latest FINAL";
+      yield* p.addMigration(
+        "views",
+        [
+          "CREATE TABLE names (id UInt32, name String, n UInt8) ENGINE=MergeTree ORDER BY id",
+          "CREATE TABLE latest (id UInt32) ENGINE=ReplacingMergeTree ORDER BY id",
+          "INSERT INTO latest VALUES (2), (2)",
+          "INSERT INTO names VALUES (2, 'b', 7)",
+          "CREATE VIEW IF NOT EXISTS joined COMMENT 'names' AS SELECT e.id, n.name, n.n + 1 AS next FROM events AS e LEFT JOIN names AS n ON e.id = n.id WHERE e.id IN (SELECT id FROM names) SETTINGS join_use_nulls = 1",
+          query,
+          "CREATE OR REPLACE VIEW w AS SELECT x.id AS a, n.* EXCEPT (i) REPLACE (n + 1 AS n) FROM (SELECT id FROM v) AS x INNER JOIN (SELECT id AS i, n FROM names) AS n ON x.id = n.i",
+          "CREATE VIEW declared (id UInt32) AS SELECT id FROM v WHERE (id > 0)",
+        ].join(";\n"),
+      );
+      // Nothing is replaced yet, so this needs no approval.
+      expect((yield* p.exec(["migrate", "plan"])).confirmation).toBeUndefined();
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.clean;
+      expect(yield* p.rows("SELECT name, next FROM joined")).toEqual([
+        { name: "b", next: 8 },
+      ]);
+      expect(yield* p.ids("v")).toEqual([2, 2, 3]);
+
+      // A wider column needs every view that returns it.
+      const widen = "ALTER TABLE names MODIFY COLUMN n UInt32";
+      const dir = yield* p.addMigration("widen", widen);
+      yield* p.exec(
+        ["migrate", "plan"],
+        /View joined has next as .*CREATE OR REPLACE VIEW in this migration/,
+      );
+      yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+      yield* p.addMigration(
+        "widen",
+        [
+          widen,
+          "CREATE OR REPLACE VIEW joined AS SELECT e.id, n.n FROM events AS e INNER JOIN names AS n ON e.id = n.id",
+          "DROP VIEW w",
+        ].join(";\n"),
+      );
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.confirmation).toBeTruthy();
+      const statements = plan.statements.slice(-2).map((s: any) => s.warning);
+      expect(statements).toEqual([
+        "Queries that read the view get the new result.",
+        "Queries that read the view fail until it exists again.",
+      ]);
+      yield* p.exec(["migrate", "apply"], /current approval/);
+      yield* p.apply();
+      yield* p.command("INSERT INTO names VALUES (3, 'c', 100000)");
+      expect(yield* p.rows("SELECT n FROM joined WHERE id = 3")).toEqual([
+        { n: 100000 },
+      ]);
+      yield* p.clean;
+
+      yield* p.command("CREATE OR REPLACE VIEW v AS SELECT id FROM events");
+      const drifted = Effect.fnUntraced(function* (change: string) {
+        yield* p.exec(
+          ["schema", "diff"],
+          RegExp(`"name":"v","change":"${change}"`),
+        );
+        for (const action of ["accept", "restore"])
+          yield* p.exec(
+            ["schema", action],
+            /v: Clickbox cannot accept or restore ordinary views yet/,
+          );
+      });
+      yield* drifted("changed");
+      yield* p.command("DROP VIEW v");
+      yield* drifted("missing");
+      yield* p.command(query);
+      yield* p.clean;
+      // Other drift can still be restored.
+      yield* p.command("ALTER TABLE names ADD COLUMN extra UInt8");
+      expect((yield* p.exec(["schema", "restore"])).sql).toEqual([
+        "ALTER TABLE names DROP COLUMN extra;",
+      ]);
+    }),
+  );
+
+  it.effect("keeps the desired schema and generated migrations working", () =>
+    Effect.gen(function* () {
+      const p = yield* emptyProject;
+      yield* p.ddl(", n UInt8");
+      yield* p.exec(["migrate", "generate", "initial"]);
+      const query = "CREATE VIEW v AS SELECT id FROM events";
+      yield* p.addMigration("view", query);
+      yield* p.exec(["migrate", "check"], /Desired schema differs/);
+      yield* p.file("schema/a_view.sql", query + ";");
+      yield* p.exec(["migrate", "check"]);
+      // Queries can read the view, from the history or the desired schema.
+      yield* p.fs.makeDirectory(join(p.dir, "queries"));
+      const check = Effect.fnUntraced(function* (
+        read: string,
+        failure?: RegExp,
+      ) {
+        yield* p.file("queries/read.sql", read);
+        for (const source of ["history", "desired"])
+          yield* run(
+            [
+              "node",
+              "../packages/cli/dist/index.js",
+              "check",
+              "-p",
+              p.dir,
+              "--source",
+              source,
+              "--json",
+            ],
+            undefined,
+            failure,
+          );
+      });
+      yield* check("SELECT id + 1 AS next FROM v WHERE id = {id:UInt32}");
+      yield* check("SELECT n FROM v", /UNKNOWN_IDENTIFIER/);
+      // The view stays as it is.
+      yield* p.ddl(", n UInt32");
+      const { sql } = yield* p.exec([
+        "migrate",
+        "generate",
+        "widen",
+        "--allow-rewrite",
+      ]);
+      expect(sql).toEqual(["ALTER TABLE events MODIFY COLUMN n UInt32;"]);
+      yield* p.exec(["migrate", "check"]);
+      // Clickbox does not write changes to views yet.
+      yield* p.file(
+        "schema/a_view.sql",
+        query.replace("id FROM", "n FROM") + ";",
+      );
+      yield* p.exec(
+        ["migrate", "generate", "change"],
+        /cannot write changes to ordinary views yet/,
+      );
+      yield* p.fs.remove(p.dir + "/schema/a_view.sql");
+      yield* p.exec(
+        ["migrate", "generate", "remove"],
+        /cannot write changes to ordinary views yet/,
+      );
+    }),
+  );
+
+  // An equal definition leaves only the UUID to prove the replacement.
+  it.effect.each([
+    ["another query", replace, [3]],
+    ["the same query", create.replace("CREATE", "CREATE OR REPLACE"), [2, 3]],
+  ] as const)("resolves a lost answer with %s", ([, sql, expected]) =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", create);
+      yield* p.apply();
+      const path = (yield* p.addMigration("replace", sql)) + "/migration.sql";
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: REPLACE, fault: "loseResponse", once: true }],
+      });
+      yield* p.apply(faulty.url, /Unknown outcome/);
+      yield* p.at(faulty.url)(["migrate", "apply"], /Unknown outcome/);
+      const attempt = faulty.sent(REPLACE)[0]!.queryId!;
+      expect(
+        yield* p.at(faulty.url)(["migrate", "resolve", attempt]),
+      ).toMatchObject({ path });
+      expect(faulty.sent(REPLACE)).toHaveLength(1);
+      expect(yield* p.phases(path)).toEqual(["started", "unknown", "verified"]);
+      expect(yield* p.ids("v")).toEqual(expected);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("stays blocked when a replacement may still arrive", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", create);
+      yield* p.apply();
+      const path =
+        (yield* p.addMigration("replace", replace)) + "/migration.sql";
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: REPLACE, fault: "close" }],
+      });
+      yield* p.apply(faulty.url, /Unknown outcome/);
+      const attempt = faulty.requests.find((r) =>
+        REPLACE.test(r.sql),
+      )!.queryId!;
+      yield* p.exec(
+        ["migrate", "resolve", attempt],
+        /still the view from before this statement/,
+      );
+      yield* p.exec(["migrate", "apply"], /Unknown outcome/);
+      expect(yield* p.phases(path)).toEqual(["started", "unknown"]);
+      // Another view does not prove it, and the intended one does.
+      yield* p.command("CREATE OR REPLACE VIEW v AS SELECT id FROM events");
+      yield* p.exec(
+        ["migrate", "resolve", attempt],
+        /Cannot prove the intended change/,
+      );
+      yield* p.command(replace);
+      yield* p.exec(["migrate", "resolve", attempt]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("clears a replacement that ClickHouse refused", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", create);
+      yield* p.apply();
+      const path =
+        (yield* p.addMigration("replace", replace)) + "/migration.sql";
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: REPLACE, fault: memory, once: true }],
+      });
+      yield* p.apply(faulty.url, /rejected this statement .* changed nothing/);
+      expect(yield* p.phases(path)).toEqual(["failed", "started"]);
+      expect(yield* p.ids("v")).toEqual([2, 3]);
+      yield* p.apply(faulty.url);
+      expect(yield* p.ids("v")).toEqual([3]);
+      yield* p.clean;
+    }),
+  );
+
+  // ClickHouse replaces a table with a view without a word. Someone creates it
+  // after the plan was approved and after apply checked the target.
+  it.effect.each([
+    ["the view", create, ["DROP VIEW v"]],
+    ["a new name", undefined, []],
+  ] as const)("keeps a table that took the place of %s", ([, first, before]) =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      if (first) {
+        yield* p.addMigration("view", first);
+        yield* p.apply();
+      }
+      const path =
+        (yield* p.addMigration("replace", replace)) + "/migration.sql";
+      const arrived = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const hold: Rule = {
+        match: /"phase":"started"/,
+        once: true,
+        fault: {
+          holdRequest: () => {
+            arrived.resolve();
+            return gate.promise;
+          },
+        },
+      };
+      const slow = yield* proxy(p.url, { rules: [hold] });
+      yield* Effect.all(
+        [
+          p.apply(
+            slow.url,
+            /CREATE OR REPLACE VIEW would delete it.* This statement was not sent/,
+          ),
+          Effect.gen(function* () {
+            yield* Effect.promise(() => arrived.promise);
+            for (const sql of [
+              ...before,
+              "CREATE TABLE v (id UInt32) ENGINE=MergeTree ORDER BY id",
+              "INSERT INTO v VALUES (42)",
+            ])
+              yield* p.command(sql);
+            gate.resolve();
+          }),
+        ],
+        { concurrency: 2 },
+      );
+      expect(slow.sent(REPLACE)).toHaveLength(0);
+      expect(yield* p.ids("v")).toEqual([42]);
+      expect(yield* p.phases(path)).toEqual(["failed", "started"]);
+      // The next plan finds it too.
+      yield* p.exec(
+        ["migrate", "plan"],
+        first ? /Managed schema drift/ : /Existing unmanaged object v/,
+      );
+    }),
+  );
+
+  it.effect("finds unmanaged objects that read a view", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "view",
+        "ALTER TABLE events ADD COLUMN n UInt8;\nALTER TABLE events ADD COLUMN m UInt8;\n" +
+          create,
+      );
+      yield* p.apply();
+      yield* p.command("CREATE VIEW reader AS SELECT id FROM v");
+      // The view itself is managed, so it does not stop this.
+      yield* p.addMigration("column", "ALTER TABLE events DROP COLUMN n");
+      yield* p.apply();
+      for (const sql of [replace, "DROP VIEW v"]) {
+        const dir = yield* p.addMigration("change", sql);
+        yield* p.exec(
+          ["migrate", "plan"],
+          /Live dependency from \w+\.reader reads v/,
+        );
+        yield* p.fs.remove(`${p.migrations}/${dir}`, { recursive: true });
+      }
+      // Adding a column does not change what v returns.
+      yield* p.addMigration("add", "ALTER TABLE events ADD COLUMN k UInt8");
+      yield* p.apply();
+      yield* p.command("DROP VIEW reader");
+      yield* p.addMigration("change", replace);
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+});

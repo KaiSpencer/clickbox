@@ -51,8 +51,8 @@ export const creationOrder = Effect.fn("Schema.creationOrder")(function* <T>(
       const ast = yield* parseSql(view.sql).pipe(
         Effect.orElseSucceed(() => undefined),
       );
-      const { tables, members } = queryReads(ast);
-      for (const name of [...tables, ...members]) {
+      const { tables, memberTables } = queryReads(ast);
+      for (const name of [...tables, ...memberTables]) {
         const source = views.get(name);
         if (source) yield* visit(source);
       }

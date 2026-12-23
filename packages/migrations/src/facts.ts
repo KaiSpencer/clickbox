@@ -267,16 +267,18 @@ type Scope = ReadonlyMap<
   { readonly query: unknown; readonly scope: Scope }
 >;
 const none: Scope = new Map();
-function within(select: Node, outer: Scope): Scope {
-  let scope = outer;
-  for (const element of children(select.with))
-    if (element.type === "WithElement")
-      scope = new Map(scope).set(text(element.name), {
-        query: element.subquery,
-        scope,
-      });
-  return scope;
-}
+// WITH [1, 2] AS a gives a name to a value. After IN it hides the table a, and
+// after FROM it does not. No table has a name like this one.
+const valueName = (name: string) => "\0" + name;
+const extend = (scope: Scope, element: Node): Scope =>
+  new Map(scope).set(
+    element.type === "WithElement"
+      ? text(element.name)
+      : valueName(text(element.alias)),
+    { query: element.subquery, scope },
+  );
+const within = (select: Node, outer: Scope): Scope =>
+  children(select.with).reduce(extend, outer);
 
 export type TableFunction = {
   readonly name: string;
@@ -319,6 +321,8 @@ export type Reads = {
   readonly tables: ReadonlySet<string>;
   // Names after IN. Each may be a table, a column or an alias.
   readonly members: ReadonlySet<string>;
+  // Those of them that WITH does not define, so ClickHouse looks for a table.
+  readonly memberTables: ReadonlySet<string>;
   // Tables that must keep their number of columns: those after IN, and those
   // read with a wildcard where ClickHouse compares the number of columns.
   readonly width: ReadonlySet<string>;
@@ -389,6 +393,7 @@ export function queryReads(query: unknown): Reads {
   const aliased = new Set(aliases(query));
   const tables = new Set<string>();
   const members = new Set<string>();
+  const memberTables = new Set<string>();
   const width = new Set<string>();
   const columns = new Set<string>();
   const roots = new Set<string>();
@@ -487,12 +492,7 @@ export function queryReads(query: unknown): Reads {
       const { with: elements, ...rest } = current;
       let inner = scope;
       for (const element of children(elements)) {
-        const next = new Map(inner);
-        if (element.type === "WithElement")
-          next.set(text(element.name), {
-            query: element.subquery,
-            scope: inner,
-          });
+        const next = extend(inner, element);
         const selects = children(
           node(children(element.subquery)[0]).list_of_selects,
         );
@@ -539,7 +539,10 @@ export function queryReads(query: unknown): Reads {
         if (named) widen(named.query, named.scope);
         else {
           members.add(name);
-          width.add(name);
+          if (!scope.has(valueName(name))) {
+            memberTables.add(name);
+            width.add(name);
+          }
         }
       }
     }
@@ -573,6 +576,7 @@ export function queryReads(query: unknown): Reads {
   return {
     tables,
     members,
+    memberTables,
     width,
     functions,
     functionWidth,

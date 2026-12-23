@@ -15,6 +15,7 @@ import {
   keepSettings,
   definedViews,
   namesStateVersion,
+  ordinaryParts,
   sameDefinition,
   sameType,
   sameViewQuery,
@@ -33,6 +34,9 @@ const table = Schema.Struct({
   columns: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
 });
 export const tables = Schema.Array(table);
+// Replacing a view gives it another UUID, so that is no identity.
+export const isView = (engine: string | undefined) =>
+  engine === "MaterializedView" || engine === "View";
 export type Snapshot = typeof tables.Type;
 const rowsSchema = Schema.Array(
   Schema.Struct({
@@ -79,8 +83,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         "Missing definition. Verify metadata privileges.",
       );
     const { sql, engine } = yield* portable(row.sql, row.database, row.engine);
-    if (row.uuid && engine !== "MaterializedView")
-      identities?.set(row.name, row.uuid);
+    if (row.uuid && !isView(engine)) identities?.set(row.name, row.uuid);
     result.push({
       name: row.name,
       engine,
@@ -210,7 +213,11 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
       for (const name of [step.target, step.to])
         if (!names.delete(name)) names.add(name);
     // Only these declare types, which a version can belong to.
-    if (!["create", "addColumn", "view", "modifyQuery"].includes(step.kind))
+    if (
+      !["create", "addColumn", "view", "ordinaryView", "modifyQuery"].includes(
+        step.kind,
+      )
+    )
       continue;
     if (yield* namesStateVersion(step.sql)) names.add(step.target);
   }
@@ -267,7 +274,7 @@ export const align = Effect.fn("Schema.align")(function* (
   );
 });
 
-// Without a declared column list, a TO view stores the types its own server
+// Without a declared column list, a view stores the types its own server
 // inferred. These can differ from local replay for the same query. Accept
 // them only if the server still infers exactly the stored list. A list that
 // the migration declares must match as written.
@@ -278,9 +285,12 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
   actual: Snapshot,
 ) {
   const inferredList = new Set<string>();
+  const partsOf = (engine: string, sql: string) =>
+    engine === "View" ? ordinaryParts(sql) : viewParts(sql);
   for (const step of yield* definedViews(steps))
-    if (step.kind === "view") {
-      if ((yield* viewParts(step.sql))?.columns.length === 0)
+    if (step.kind === "view" || step.kind === "ordinaryView") {
+      const engine = step.kind === "view" ? "MaterializedView" : "View";
+      if ((yield* partsOf(engine, step.sql))?.columns.length === 0)
         inferredList.add(step.target);
       else inferredList.delete(step.target);
     }
@@ -291,12 +301,12 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         !other ||
         other.sql === view.sql ||
         !inferredList.has(view.name) ||
-        view.engine !== "MaterializedView" ||
+        !isView(view.engine) ||
         other.engine !== view.engine
       )
         return view;
-      const wanted = yield* viewParts(other.sql);
-      const live = yield* viewParts(view.sql);
+      const wanted = yield* partsOf(other.engine, other.sql);
+      const live = yield* partsOf(view.engine, view.sql);
       // The query must match first, so only replayed SQL is ever described.
       if (
         !wanted ||

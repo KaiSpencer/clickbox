@@ -19,13 +19,16 @@ import { creationOrder } from "./order.ts";
 import {
   checkExchange,
   checkNewQuery,
+  checkOrdinaryViews,
   checkViewWrites,
   uncertainQueries,
+  viewChecks,
 } from "./view-writes.ts";
 import {
   align,
   alignLive,
   differences,
+  isView,
   readSchema,
   replayed,
   replayReason,
@@ -99,7 +102,7 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   const steps = yield* readSteps(directory, [files]);
   const seen = new Set<string>();
   for (const s of steps) {
-    if (s.kind !== "create" && s.kind !== "view")
+    if (s.kind !== "create" && s.kind !== "view" && s.kind !== "ordinaryView")
       return yield* fault(
         s.path,
         "Desired schema files may contain only CREATE statements.",
@@ -111,7 +114,12 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   return yield* creationOrder(steps, (s) => ({
     name: s.target,
     sql: s.sql,
-    kind: s.kind === "view" ? "materialized view" : "table",
+    kind:
+      s.kind === "view"
+        ? "materialized view"
+        : s.kind === "ordinaryView"
+          ? "view"
+          : "table",
   }));
 });
 
@@ -268,6 +276,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     // An empty history has no schema. Contracts still have to replay.
     if (!replay.length && !external.length) return [];
     let current: Engine = engine ?? (yield* start());
+    const frozen = viewChecks(steps, [...created, ...unapplied]);
     const queries = new Set(
       unapplied
         .filter((s) => s.kind === "modifyQuery" || s.kind === "exchangeTables")
@@ -275,7 +284,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     );
     const continues =
       current.done.length <= replay.length &&
-      !current.done.some((s) => queries.has(s.path)) &&
+      !current.done.some((s) => queries.has(s.path) || frozen.has(s.path)) &&
       current.done.every((s, i) => s.sql.trim() === replay[i]!.sql.trim());
     if (
       !views.length &&
@@ -296,6 +305,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               ...(views.length ? [views.map((s) => s.sql)] : []),
               ...(queries.size
                 ? [{ unapplied: ddl.map((s) => queries.has(s.path)) }]
+                : []),
+              ...(frozen.size
+                ? [{ frozen: ddl.map((s) => frozen.has(s.path)) }]
                 : []),
             ]),
           )
@@ -323,6 +335,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
             edges,
             replayStep(step),
           );
+          if (frozen.has(step.path)) yield* checkOrdinaryViews(step.path);
           continue;
         }
         yield* checkNewQuery(
@@ -332,6 +345,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
           queries.has(step.path) ? edges : undefined,
           replayStep(step),
         );
+        if (frozen.has(step.path)) yield* checkOrdinaryViews(step.path);
       }
       yield* checkViewWrites(views, edges);
       return (yield* replayed(yield* inspectSchema(), [
@@ -405,9 +419,7 @@ export function tableIds(
 ) {
   return JSON.stringify(
     tables
-      .filter(
-        (t) => t.engine !== "MaterializedView" && !/^0[-0]+$/.test(t.uuid),
-      )
+      .filter((t) => !isView(t.engine) && !/^0[-0]+$/.test(t.uuid))
       .map((t) => [t.name, t.uuid]),
   );
 }

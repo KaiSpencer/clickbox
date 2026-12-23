@@ -21,6 +21,7 @@ import {
   awaitRewrite,
   preflight,
   provenAbsent,
+  replaceable,
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
@@ -162,7 +163,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // ones even if a table was replaced since the check above.
   if (identity) yield* unchanged(step.target, identity);
   if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
-  const attempt = [crypto.randomUUID(), identity, other]
+  // The view that CREATE OR REPLACE VIEW may replace. Its UUID shows later
+  // whether the statement ran.
+  const replaces = live && step.kind === "ordinaryView" && step.replace;
+  const old = replaces ? live.identities.get(step.target) : undefined;
+  const attempt = [crypto.randomUUID(), identity, other, old]
     .filter(Boolean)
     .join(":");
   const start = performance.now();
@@ -231,6 +236,26 @@ const execute = Effect.fn("Migrator.execute")(function* (
       ),
     );
   }
+  if (replaces)
+    yield* replaceable(step, old).pipe(
+      Effect.catch((error) =>
+        Effect.gen(function* () {
+          const recorded = yield* Effect.isSuccess(record("failed"));
+          return yield* new InvalidMigration({
+            path: step.path,
+            reason:
+              ("reason" in error && error._tag === "InvalidMigration"
+                ? error.reason
+                : "Cannot check what this statement would replace. " +
+                  error.message) +
+              " This statement was not sent." +
+              (recorded
+                ? ""
+                : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+          });
+        }),
+      ),
+    );
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
     nothing
@@ -281,9 +306,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
     if (
       refused ||
       (live &&
-        (step.kind === "create" || step.kind === "view") &&
+        /^(create|view|ordinaryView)$/.test(step.kind) &&
         serverException(error) &&
-        (yield* createAbsent(attempt, step.target))) ||
+        (yield* createAbsent(attempt, step.target, old))) ||
       swapRefused
     ) {
       yield* record("failed");
@@ -294,7 +319,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           "ClickHouse rejected this statement (" +
           (error.reason ?? "invalid setting") +
           ") and " +
-          (refused || swapRefused ? "changed" : "created") +
+          (refused || swapRefused || old ? "changed" : "created") +
           " nothing. " +
           (error.cause instanceof Error
             ? error.cause.message.trim().slice(0, 500) + "\n"
@@ -358,6 +383,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
   );
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
+  if (step.kind === "ordinaryView" && live)
+    live.identities.set(step.target, yield* createdIdentity(step.target));
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
     live?.identities.delete(step.destination);

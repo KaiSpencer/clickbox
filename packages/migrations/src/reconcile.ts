@@ -27,6 +27,7 @@ import {
   replacedIn,
   viewParts,
 } from "./definition.ts";
+import { isView } from "./catalog.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
@@ -162,9 +163,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   if (
     !accept &&
     expected.some(
-      (t) =>
-        t.engine !== "MaterializedView" &&
-        !actual.some((o) => o.name === t.name),
+      (t) => !isView(t.engine) && !actual.some((o) => o.name === t.name),
     )
   )
     return yield* fault(
@@ -245,6 +244,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     // The live state may already match the desired definitions.
     actual = yield* alignLive(db, desired, source, actual);
   }
+  if (!push)
+    for (const { name } of differences(expected, actual))
+      if (
+        [...expected, ...actual].some(
+          (t) => t.name === name && t.engine === "View",
+        )
+      )
+        return yield* fault(
+          name,
+          "Clickbox cannot accept or restore ordinary views yet. Run the last CREATE VIEW or CREATE OR REPLACE VIEW statement for it from your migrations against this database yourself, then write any change you want to keep in a new migration.",
+        );
   // Refuse to create a view that cannot write. Leave existing ones alone.
   if (!accept)
     yield* replay.checked(

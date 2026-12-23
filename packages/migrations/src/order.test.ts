@@ -77,6 +77,36 @@ it.effect("only a view that is read moves, not a column or an alias", () =>
   }),
 );
 
+// WITH gives the name to a list, so IN does not read the view a. Following it
+// would create a before b, which a reads.
+it.effect("a list from WITH after IN is no view", () =>
+  Effect.gen(function* () {
+    const a = view("a", "SELECT x AS id FROM b");
+    for (const query of [
+      "WITH [1, 2] AS a SELECT 1 IN a AS x",
+      "WITH [1, 2] AS a SELECT x FROM (SELECT 1 IN (a) AS x)",
+      "WITH [1, 2] AS a, c AS (SELECT 1 IN a AS x) SELECT x FROM c",
+      "WITH [1, 2] AS a SELECT 1 AS x UNION ALL SELECT 1 IN a",
+    ])
+      expect(yield* order([a, view("b", query)])).toEqual(["b", "a"]);
+  }),
+);
+
+// ClickHouse reads a table for each of these.
+it.effect("other names after IN are views", () =>
+  Effect.gen(function* () {
+    for (const query of [
+      "SELECT [1, 2] AS b, 1 IN b AS x",
+      "WITH c AS (SELECT 1 IN b AS x), [1, 2] AS b SELECT x FROM c",
+      "SELECT (WITH [1, 2] AS b SELECT 1 IN b) AS x, 1 IN b AS y",
+      "WITH [1, 2] AS b SELECT x FROM b",
+    ])
+      expect(
+        yield* order([view("a", query), view("b", "SELECT 1 AS x")]),
+      ).toEqual(["b", "a"]);
+  }),
+);
+
 it.effect("a cycle or a definition that does not parse loses no object", () =>
   Effect.gen(function* () {
     expect(

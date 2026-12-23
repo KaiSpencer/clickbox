@@ -109,6 +109,39 @@ export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
         " exists, but no migration created it. This statement did not run. Review ownership before applying.",
     );
 });
+// CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
+// rows. Call this right before the statement, with the UUID of the view that it
+// may replace, or none if nothing may have the name.
+export const replaceable = Effect.fn("Migration.replaceable")(function* (
+  step: MigrationSteps[number],
+  expected: string | undefined,
+) {
+  const db = yield* Database;
+  const { target } = step;
+  const grant = "SHOW TABLES ON " + target;
+  if (!granted(yield* db.rows("CHECK GRANT " + grant)))
+    return yield* fault(
+      step.path,
+      `Cannot check what CREATE OR REPLACE VIEW would delete. Missing grant ${grant}.`,
+    );
+  const found = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={target:String}",
+      { target },
+    ),
+  );
+  if (
+    expected === undefined
+      ? found.length
+      : found[0]?.engine !== "View" || found[0].uuid !== expected
+  )
+    return yield* fault(
+      step.path,
+      `${target} is not the ${expected === undefined ? "new name" : "view"} that was planned, and CREATE OR REPLACE VIEW would delete it. Review migrate plan again.`,
+    );
+});
 export const createdIdentity = Effect.fn("Migration.createdIdentity")(
   function* (name: string) {
     const uuid = yield* tableUuid(name);
@@ -772,6 +805,11 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   const db = yield* Database;
   // ClickHouse tracks MV source edges but omits explicit TO destinations.
   // Managed views were checked column-by-column by validateReplay.
+  const own = new Set(managed.map((t) => t.name));
+  // The ordinary views that these steps drop or replace.
+  const ordinary = new Set(
+    managed.filter((t) => t.engine === "View").map((t) => t.name),
+  );
   const checked = new Set(
     managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
   );
@@ -786,7 +824,9 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         "modifyColumn",
         "dropColumn",
         "renameColumn",
-      ].includes(step.kind)
+      ].includes(step.kind) ||
+      ((step.kind === "dropView" || step.kind === "ordinaryView") &&
+        ordinary.has(step.target))
     )
       targets.set(step.target, step.path);
   // Some queries fail once a table has another column, or read that column
@@ -843,6 +883,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   const wide = [...unmanaged];
   for (const row of readers) {
+    if (row.db === row.local && own.has(row.name)) continue;
     const ast = yield* Effect.option(parseSql(row.sql));
     const name = row.db + "." + row.name;
     if (row.engine === "View") {
@@ -988,7 +1029,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   if (!pending.some((s) => s.kind === "view")) return;
   const managed = new Set<string>();
   for (const step of applied) {
-    if (step.kind === "create" || step.kind === "view")
+    if (/^(create|view|ordinaryView)$/.test(step.kind))
       managed.add(step.target);
     if (step.kind === "dropView" || step.kind === "dropTable")
       managed.delete(step.target);
@@ -1181,7 +1222,8 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // first statement, not after part of the migration has run.
   for (const target of new Set(
     pending
-      .filter((s) => altersInPlace(s.kind))
+      // Replacing a view changes its UUID, and that proves the outcome.
+      .filter((s) => altersInPlace(s.kind) || s.kind === "ordinaryView")
       .flatMap((s) =>
         s.kind === "exchangeTables" ? [s.target, s.to] : [s.target],
       ),
@@ -1209,7 +1251,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   );
   for (const step of pending) {
     if (reviewed.absent.has(step.path)) yield* canSeeDrop(step);
-    if (step.kind === "create" || step.kind === "view") {
+    if (
+      step.kind === "create" ||
+      step.kind === "view" ||
+      step.kind === "ordinaryView"
+    ) {
       if (unmanaged.has(step.target))
         return yield* occupied(step.path, step.target);
       names.add(step.target);
@@ -1458,8 +1504,13 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     yield* journal.append(resolved);
     return { path, attempt };
   }
-  const created = step.kind === "create" || step.kind === "view";
-  if (created && (yield* createRejected(attempt, step.target, step.sql))) {
+  const created =
+    step.kind === "create" ||
+    step.kind === "view" ||
+    step.kind === "ordinaryView";
+  // The UUID of the view that CREATE OR REPLACE VIEW was sent to replace.
+  const old = step.kind === "ordinaryView" ? attempt.split(":")[1] : undefined;
+  if (created && (yield* createRejected(attempt, step.target, step.sql, old))) {
     const rejected = { ...event, phase: "failed" } as const;
     yield* Effect.fromResult(plan(steps, [...events, rejected]));
     yield* journal.append(rejected);
@@ -1470,13 +1521,21 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       pinned: pinned(events, step.digest),
     };
   }
+  if (old && (yield* tableUuid(step.target)) === old)
+    return yield* fault(
+      path,
+      `${step.target} is still the view from before this statement, but ClickHouse has no record that it refused it, so the request may still arrive. If system.query_log on the executing server gets its exception, resolve again. If not, run the statement yourself and then resolve. No history was recorded.`,
+    );
   const replay = yield* openReplay(root);
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
   if (
-    // Two tables with the same definition can swap. The UUIDs prove it.
-    (step.kind !== "exchangeTables" && !differences(before, after).length) ||
+    // Two tables with the same definition can swap, and a view can be replaced
+    // by an equal one. The UUIDs prove it.
+    (step.kind !== "exchangeTables" &&
+      !old &&
+      !differences(before, after).length) ||
     differences(
       after,
       yield* inspectAgainst(after, steps.slice(0, index + 1), names),
@@ -1485,7 +1544,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     return yield* fault(
       path,
       "Cannot prove the intended change is present." +
-        (created
+        (created && !old
           ? " A rejected CREATE can be cleared once " +
             step.target +
             " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."

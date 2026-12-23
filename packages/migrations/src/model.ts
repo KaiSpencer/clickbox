@@ -34,6 +34,10 @@ export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
     return actions.map((action) => ({ ...action, path, digest }));
   });
 
+// The migration that a statement is in. Generated ones have no directory yet.
+export const migration = (path: string) =>
+  path.split("/")[0]!.replace(/#\d+$/, "");
+
 // What is known by table name, after EXCHANGE TABLES a AND b.
 export function exchange<A>(known: Map<string, A>, a: string, b: string) {
   const values = [known.get(b), known.get(a)];
@@ -378,6 +382,13 @@ export type Reviewed = {
   refreshing: ReadonlyMap<string, boolean>;
   // Statements on views whose refresh replaces the TO table, and what they do.
   replacing: ReadonlyMap<string, Replacing>;
+  // Statements on ordinary views, with the tables and views that a new one reads.
+  ordinary: ReadonlyMap<
+    string,
+    { readonly reads: ReadonlySet<string>; readonly replaces: boolean }
+  >;
+  // Views that select * and so do not show the columns that a statement adds.
+  unseen: ReadonlyMap<string, ReadonlySet<string>>;
   // DROP … IF EXISTS of something that the migrations before it do not have.
   absent: ReadonlySet<string>;
 };
@@ -414,12 +425,22 @@ export function classify(
 }
 function classifySingle(
   step: SingleStep,
-  { rewrites, expiring, refreshing, replacing, absent }: Partial<Reviewed>,
+  {
+    rewrites,
+    expiring,
+    refreshing,
+    replacing,
+    ordinary,
+    absent,
+  }: Partial<Reviewed>,
 ) {
   const rewrite = !!rewrites?.has(step.path);
   const { kind, target, sql } = step;
   const drops = !absent?.has(step.path);
   const created = replacing?.get(step.path);
+  const requery =
+    step.kind === "ordinaryView" &&
+    (ordinary?.get(step.path)?.replaces ?? !!step.replace);
   const destructive =
     (drops && (kind === "dropTable" || kind === "dropColumn")) ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
@@ -429,6 +450,7 @@ function classifySingle(
     // EMPTY only delays this until the first refresh.
     (created?.does === "create" && created.deletes);
   const behavioral =
+    requery ||
     kind === "dropIndex" ||
     kind === "removeTTL" ||
     kind === "removeColumnTTL" ||
@@ -459,6 +481,7 @@ function classifySingle(
     approval:
       destructive ||
       (drops && kind === "dropView") ||
+      requery ||
       kind === "modifyQuery" ||
       kind === "modifyRefresh" ||
       kind === "renameTable" ||

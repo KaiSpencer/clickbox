@@ -15,8 +15,10 @@ import { definedViews } from "./definition.ts";
 import {
   checkExchange,
   checkNewQuery,
+  checkOrdinaryViews,
   checkViewWrites,
   uncertainQueries,
+  viewChecks,
 } from "./view-writes.ts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -56,6 +58,7 @@ export const localAnalysis = (
               ? uncertainQueries(local, external).map((s) => s.path)
               : [],
           );
+          const frozen = viewChecks(batches, checkViews ? batches : []);
           let applied = 0;
           const applyUntil = (end: number) =>
             Effect.suspend(() => {
@@ -94,6 +97,10 @@ export const localAnalysis = (
                 edges,
                 applyUntil(i + 1),
               );
+            }
+            if (frozen.has(path)) {
+              yield* applyUntil(i + 1);
+              yield* checkOrdinaryViews(path);
             }
           }
           yield* applyUntil(batches.length);
