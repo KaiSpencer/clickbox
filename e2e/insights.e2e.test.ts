@@ -328,22 +328,22 @@ serverTests("clickbox insights", (it) => {
         const admin = (query: string) =>
           Effect.promise(() => p.admin.command({ query }));
         const users = (index = "") =>
-          `CREATE TABLE users (id UInt64, created DateTime, userEmail String${index}) ENGINE = MergeTree ORDER BY id`;
+          `CREATE TABLE users (id UInt64, created DateTime, userEmail String, state Enum8('open' = 1, 'closed' = 2)${index}) ENGINE = MergeTree ORDER BY id`;
         const byEmail =
           "SELECT count() FROM users WHERE userEmail = {email:String}\n";
         yield* p.file("queries/user.sql", byEmail);
         yield* p.file("schema/users.sql", users() + ";\n");
         yield* p.command(users());
         yield* p.command(
-          "INSERT INTO users SELECT number, now(), toString(number) FROM numbers(200000)",
+          "INSERT INTO users SELECT number, now(), toString(number), 1 FROM numbers(200000)",
         );
-        const log = (runs: number, rows: number) =>
+        const log = (runs: number, rows: number, sql = byEmail) =>
           admin(
             `INSERT INTO system.query_log (type, event_date, event_time,
                 query_duration_ms, query_id, current_database,
                 is_initial_query, read_rows)
               SELECT 'QueryFinish', today(), now() - 60, 50,
-                'clickbox-${sourceHash(byEmail)}-' || toString(generateUUIDv4(number)),
+                'clickbox-${sourceHash(sql)}-' || toString(generateUUIDv4(number)),
                 '${p.database}', 1, ${rows} FROM numbers(${runs})`,
           );
         const suggest = (...args: string[]) => {
@@ -387,7 +387,7 @@ export default [
           );
         yield* p.file(
           "benchmarks/users.sql",
-          "SELECT number, toDateTime('2026-01-01', 'UTC') + number, concat('u', toString(cityHash64(number)), '@example.com') FROM numbers({offset:UInt64}, {size:UInt64})\n",
+          "SELECT number, toDateTime('2026-01-01', 'UTC') + number, concat('u', toString(cityHash64(number)), '@example.com'), if(number < 100, 'open', 'closed') FROM numbers({offset:UInt64}, {size:UInt64})\n",
         );
         yield* sample(1000);
         expect(suggest()).toMatchObject({
@@ -438,6 +438,29 @@ export default [
         expect(text.stderr).not.toContain("address");
 
         expect(yield* files).toEqual(before);
+
+        // The application matches an Enum by name, not by number. Nearly all
+        // rows are closed, so an index cannot help.
+        const byState =
+          "SELECT count() FROM users WHERE state = {state:Enum('closed', 'open')}\n";
+        yield* p.file("queries/state.sql", byState);
+        yield* p.file(
+          "benchmarks/state.bench.ts",
+          `import query from "../queries/state.sql";
+export default [{ name: "State", query, params: { state: "closed" } }];
+`,
+        );
+        yield* log(20, 200_000, byState);
+        const state = p.start(
+          ["queries/state.sql", "--suggest", "--json"],
+          url,
+        );
+        expect(state.status, state.stdout + state.stderr).toBe(0);
+        expect(JSON.parse(state.stdout).suggestion).toMatchObject({
+          result: "none",
+          message: expect.stringContaining("INDEX state_bloom"),
+        });
+        yield* p.fs.remove(join(p.dir, "benchmarks/state.bench.ts"));
 
         // Without schema/, the statement goes into a new migration.
         // Another schema for the analysis does not change what is compared.

@@ -6,6 +6,7 @@ import { test } from "vitest";
 import type { Report, Sample } from "../bench/engine.ts";
 import { suggestion } from "./report.ts";
 import {
+  asSent,
   candidates,
   difference,
   granules,
@@ -99,6 +100,19 @@ it.effect("compares what decides how much of a table is read", () =>
       ],
     ] as const)
       expect(yield* difference(table(index), other), other).toBe(expected);
+  }),
+);
+
+it.effect("sends Enum parameters as the application does", () =>
+  Effect.gen(function* () {
+    const other = "SELECT 1 FROM t WHERE at > {at:DateTime('Europe/Paris')}";
+    expect(yield* asSent(other)).toBe(other);
+    expect(yield* asSent(other + " AND s = {s:Enum('b', 'a')}")).toBe(
+      other + " AND s = CAST({s:Enum('b', 'a')} AS String)",
+    );
+    expect(yield* asSent("SELECT 1 SETTINGS max_threads = 1")).toBe(
+      "SELECT 1 SETTINGS max_threads = 1",
+    );
   }),
 );
 

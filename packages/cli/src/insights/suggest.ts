@@ -2,6 +2,7 @@ import { catalog } from "@clickbox/analyzer/catalog";
 import { fileNotes } from "@clickbox/analyzer/notes";
 import { performanceQuery, probeTables } from "@clickbox/analyzer/performance";
 import { createProber } from "@clickbox/analyzer/prober";
+import { bindEnums } from "@clickbox/analyzer/query";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { parseSql } from "@clickbox/core/parser";
 import { platform, processResult } from "@clickbox/core/platform";
@@ -199,6 +200,16 @@ export function granules(plan: string, table: string, index: string) {
   }
   return kept.total ? kept : null;
 }
+
+/** A query as the application sends it, for values written for the file. */
+export const asSent = Effect.fn("Suggest.asSent")(
+  function* (sql: string) {
+    const tree = yield* parseSql(sql);
+    return yield* Effect.try(() => bindEnums(sql, tree));
+  },
+  // An application cannot import this one either.
+  (effect, sql) => Effect.catch(effect, () => Effect.succeed(sql)),
+);
 
 const number = (value: number) => value.toLocaleString("en-US");
 
@@ -443,8 +454,12 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     console.error(
       `Clickbox: Trying ${possible.length === 1 ? "an index" : possible.length + " indexes"} on your sample data in a temporary ClickHouse server.`,
     );
+    const project = snapshot(target.root, directory, work.tests);
     const base = {
-      ...snapshot(target.root, directory, work.tests),
+      ...project,
+      queries: yield* Effect.forEach(project.queries, (query) =>
+        query === undefined ? Effect.succeed(query) : asSent(query),
+      ),
       label: "without the index",
     };
     const results = [];
