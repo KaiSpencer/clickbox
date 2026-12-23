@@ -289,8 +289,10 @@ ClickHouse can skip rows that a query should find, without an error. There are t
 
 A backfill and its check would then miss the same rows. So `run`, `resume` and `reverify` count the rows of the job with and without the filter, before the first batch and before the final check. If the counts differ, the job stops.
 
-- **After a stopped cleanup,** repair the index first. If nothing was copied, run the job again. Otherwise empty the destination and create a new job under another name.
-- **After a new time zone,** copy the source into a new table with `INSERT INTO … SELECT` and no `WHERE`. Empty the destination if it has rows, and create a new job for the new table under another name. If the source is partitioned by a time, `clickbox rebuild` can't make this copy: its check of a batch looks for the rows under their old partition and stops.
+The error says which of these applies:
+
+- **An index holds wrong values,** from a stopped cleanup or from before a new time zone. Rewrite the table as described in [A stopped cleanup](recovery.md#a-stopped-cleanup), which also builds its indexes again. If nothing was copied, run the job again. Otherwise empty the destination and create a new job under another name.
+- **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. Copy the source into a new table with `INSERT INTO … SELECT` and no `WHERE`. Empty the destination if it has rows, and create a new job for the new table under another name. If the source is partitioned by a time, `clickbox rebuild` can't make this copy: its check of a batch looks for the rows under their old partition and stops.
 
 ### What the check costs
 
@@ -328,25 +330,29 @@ FROM (
   SELECT
     ts,
     countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS expected,
-    0 AS copied
+    0 AS copied,
+    countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS source_rows,
+    0 AS destination_rows
   FROM events
   GROUP BY ts
   UNION ALL
   SELECT
     ts,
     0 AS expected,
-    sumIf(n, ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS copied
+    sumIf(n, ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS copied,
+    0 AS source_rows,
+    countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS destination_rows
   FROM event_counts
   GROUP BY ts
 )
 GROUP BY ts
-HAVING in_source != in_destination
+HAVING in_source != in_destination OR (sum(source_rows) > 0) != (sum(destination_rows) > 0)
 ORDER BY ts
 LIMIT 100
 SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0, use_query_condition_cache = 0, use_skip_indexes = 0
 ```
 
-No rows means that nothing is missing. For a `sum`, use `sumIf(amount, …)` in place of `countIf(…)`. If the view has more keys, add them next to `ts`.
+No rows means that nothing is missing. For a `sum`, use `sumIf(amount, …)` for `expected` only, and keep `countIf` for the row counts. They find a group that is missing although its sum is 0. A `SummingMergeTree` removes such groups itself, so there they are no mistake. If the view has more keys, add them next to `ts`.
 
 The result only counts if both tables still hold what the job copied. Rows that expired, were deleted or were replaced in one of the tables since then also show up as differences. So do rows that reached the source but not the view.
 
@@ -357,20 +363,37 @@ The result only counts if both tables still hold what the job copied. Rows that 
 If the query shows missing rows, fill the destination again with the query of the view and without a `WHERE`. This replaces everything in the destination, so first make sure that the source still has every row that the destination was made from. If rows of the source expired or were deleted, don't empty the destination. Insert only what the comparison shows as missing.
 
 1. Pause all writes to the source, and wait for running inserts.
-2. Empty the destination: `TRUNCATE TABLE event_counts`.
-3. Fill it. Use the `SELECT` of your view:
+2. Check whether other materialized views read the destination:
+
+   ```sql
+   SELECT dependencies_database, dependencies_table FROM system.tables
+   WHERE database = currentDatabase() AND name = 'event_counts'
+   ```
+
+   Each of them gets every row that you insert again, so its own table would count rows twice. If the lists are not empty, empty the tables of these views together with the destination in step 3. Do that only if all their rows came from the destination. Otherwise repair them by hand.
+3. Empty the destination: `TRUNCATE TABLE event_counts`.
+4. Fill it. Use the `SELECT` of your view:
+
+   ```sql
+   INSERT INTO event_counts
+   SELECT ts, count() AS n
+   FROM events
+   GROUP BY ts
+   SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0, use_query_condition_cache = 0, use_skip_indexes = 0
+   ```
+
+5. Run the comparison again. Resume writes once it returns no rows.
+
+**If the insert fails or its connection drops,** it can still be running and add its rows later. Don't empty the table or insert again before it has ended. Look for it on the server that ran it, or on every replica if you don't know which one did:
 
 ```sql
-INSERT INTO event_counts
-SELECT ts, count() AS n
-FROM events
-GROUP BY ts
-SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0, use_query_condition_cache = 0, use_skip_indexes = 0
+SELECT query_id, query FROM system.processes
+WHERE query_kind = 'Insert' AND query LIKE '%event_counts%'
 ```
 
-4. Run the comparison again. Resume writes once it returns no rows.
+Wait until this returns nothing, or stop the insert with `KILL QUERY WHERE query_id = '…' SYNC`. Then begin again at step 3.
 
-If the insert fails or its connection drops, begin again at step 2. The job stays `verified`, and you don't need a new one.
+The job stays `verified`, and you don't need a new one.
 
 ## Write a job yourself
 

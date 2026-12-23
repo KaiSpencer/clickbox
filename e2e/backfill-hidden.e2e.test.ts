@@ -100,7 +100,7 @@ const moved = Effect.fn(function* (
   return f;
 });
 const skips =
-  /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips some rows of visits when it filters by ts.*Empty visit_counts, copy visits into a new table and create a new job for that under another name/;
+  /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips some rows of visits when it filters by ts\. These rows were stored under another time zone\. Empty visit_counts, copy visits into a new table and create a new job for that under another name/;
 
 serverTests("Rows that ClickHouse skips", (it) => {
   const time = "2025-01-01 01:00:00";
@@ -177,7 +177,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
                 `SELECT toUInt32(sum(n)) AS n FROM d${i}`,
               )) as [{ n: number }];
               if (exit._tag === "Success") return row.n;
-              return /Nothing was copied\. ClickHouse skips some rows of s\d+ when it filters by k,/.test(
+              return /Nothing was copied\. ClickHouse skips some rows of s\d+ when it filters by k\./.test(
                 String(exit.cause),
               )
                 ? "stopped with " + row.n
@@ -231,7 +231,9 @@ serverTests("Rows that ClickHouse skips", (it) => {
         rules: [{ match: comparing, fault: "close" }],
       });
       yield* job("reverify", lost.url, /It was only a read.*Then reverify\./);
-      yield* job("reverify", undefined, skips);
+      yield* job("reverify", undefined, [
+        /visit_counts was not changed\. ClickHouse skips some rows of visits when it filters by ts\. These rows were stored under another time zone\. Do not empty visit_counts, because it can have newer rows\. .*backfills#check-a-job/,
+      ]);
     }),
   );
 
@@ -349,7 +351,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
             );
             expect(yield* f.copied).toBe(400_000);
           }),
-        { concurrency: 2 },
+        { discard: true },
       ),
   );
 
@@ -358,7 +360,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
       const docs = yield* Effect.promise(() =>
         readFile(new URL("../docs/backfills.md", import.meta.url), "utf8"),
       );
-      const repair = /```sql\n(INSERT INTO event_counts\n[^]*?)```/
+      const repair = /```sql\n\s*(INSERT INTO event_counts\n[^]*?)```/
         .exec(docs)![1]!
         .replace("INTO event_counts", "INTO visit_counts")
         .replace("FROM events", "FROM visits");
@@ -393,6 +395,15 @@ serverTests("Rows that ClickHouse skips", (it) => {
       yield* reload(f.url, "visits", "UTC");
       expect(yield* counts).toEqual([{ n: 1000 }]);
       yield* f.command("TRUNCATE TABLE visit_counts");
+      // Missing groups also show if their sum is 0.
+      expect(
+        yield* f.rows(
+          published.replace("countIf(", "sumIf(toInt32(id % 2) * 2 - 1, "),
+        ),
+      ).toMatchObject([
+        { in_source: 0, in_destination: 0 },
+        { in_source: 0, in_destination: 0 },
+      ]);
       yield* f.command(repair);
       expect(yield* differences).toEqual([]);
       yield* f.command(
@@ -419,8 +430,10 @@ serverTests("Rows that ClickHouse skips", (it) => {
       const compared = server.sent(comparing);
       expect(compared).toHaveLength(2);
       for (const { sql, params } of compared) {
-        expect(sql).toContain(`FROM visits WHERE ${filter})`);
-        expect(sql.split(filter)).toHaveLength(4);
+        // The same, with the column in quotes.
+        const quoted = filter.replaceAll(/\bts\b/g, "`ts`");
+        expect(sql).toContain(`FROM visits WHERE ${quoted})`);
+        expect(sql.split(quoted)).toHaveLength(4);
         for (const bound of ["param_from", "param_to"])
           expect(params.get(bound)).toBe(final.params.get(bound));
       }
@@ -478,6 +491,114 @@ serverTests("Rows that ClickHouse skips", (it) => {
     }),
   );
 
+  // Jobs whose WHERE does not read the column that its name suggests.
+  const month = (column: string) =>
+    `PARTITION BY toYYYYMM(toDateTime(${column})) ORDER BY id`;
+  it.effect.each([
+    // The first format, with a column that needs quotes.
+    ["`null`", "`null` UInt32", month("`null`"), "`null`", "`null`", 1],
+    ["real AS k", "k UInt32, real UInt32", month("real"), "real AS k", "k", 1],
+    ["real AS k", "k UInt32, real UInt32", month("real"), "real AS k", "k", 2],
+    // Only the first format accepts a key that is no column.
+    ["AS k alone", "real UInt32", month("real"), "real AS k", "k", 1],
+    [
+      "real + 0 AS k",
+      "k UInt32, real UInt32",
+      month("real"),
+      "real + 0 AS k",
+      "k",
+      2,
+    ],
+  ] as const)(
+    "compares the rows that the filter finds: %s",
+    ([label, columns, storage, select, key, version]) =>
+      Effect.gen(function* () {
+        const f = yield* fixture;
+        yield* f.addMigration(
+          "tables",
+          `CREATE TABLE visits (${columns}, id UInt32) ENGINE = MergeTree ${storage};
+           CREATE TABLE copied (k UInt32) ENGINE = MergeTree ORDER BY k`,
+        );
+        yield* f.exec(["migrate", "apply"]);
+        const fill = Effect.fn(function* (zone: string) {
+          yield* f.command("TRUNCATE TABLE visits");
+          yield* reload(f.url, "visits", zone);
+          const value = "toUnixTimestamp('2025-01-01 01:00:00', 'UTC')";
+          yield* f.command(
+            `INSERT INTO visits SELECT ${columns.includes(",") ? value + ", " : ""}${value}, number FROM numbers(1000)`,
+          );
+          yield* reload(f.url, "visits", "UTC");
+        });
+        const [from, to] = [1735689600, 1735776000];
+        const where = `WHERE ${key} >= {from:UInt64} AND ${key} < {to:UInt64}`;
+        const dir = "backfills/job/";
+        yield* f.fs.makeDirectory(f.dir + "/" + dir, { recursive: true });
+        yield* f.file(
+          dir + "backfill.json",
+          JSON.stringify({
+            source: "visits",
+            destination: "copied",
+            ...(version === 1
+              ? { from, to }
+              : {
+                  version,
+                  strategy: "range",
+                  range: { type: "UInt64", column: key, from, to },
+                }),
+            batchSize: 86400,
+          }),
+        );
+        yield* f.file(
+          dir + "backfill.sql",
+          `INSERT INTO copied SELECT ${select} FROM visits ${where}`,
+        );
+        yield* f.file(
+          dir + "verify.sql",
+          `SELECT (SELECT count() FROM copied WHERE k >= {from:UInt64} AND k < {to:UInt64}) = (SELECT count() FROM (SELECT ${select} FROM visits ${where})) AS ok`,
+        );
+        const run = (failure?: RegExp) =>
+          clickboxJson(
+            ["backfill", "run", "job", "--ingestion-paused", f.migrations],
+            f.url,
+            failure,
+            f.cwd,
+          );
+        const copied = Effect.map(
+          f.rows("SELECT toUInt32(count()) AS n FROM copied"),
+          ([row]) => (row as { n: number }).n,
+        );
+        yield* fill("America/New_York");
+        if (label.includes("+")) {
+          yield* run(
+            /Nothing was copied\. The WHERE of this job reads k, which is also an alias/,
+          );
+          return;
+        }
+        yield* run(/Nothing was copied\. ClickHouse skips some rows of visits/);
+        expect(yield* copied).toBe(0);
+        yield* fill("UTC");
+        expect((yield* run()).state).toBe("verified");
+        expect(yield* copied).toBe(1000);
+      }),
+  );
+
+  it.effect("says where to look if it cannot tell the cause", () =>
+    Effect.gen(function* () {
+      const { job, url, copied } = yield* moved(
+        "PARTITION BY toYYYYMM(ts) ORDER BY id",
+      );
+      const server = yield* proxy(url, {
+        rules: [{ match: /use_skip_indexes = 0/, fault: "close" }],
+      });
+      yield* job(
+        "run",
+        server.url,
+        /ClickHouse skips some rows of visits when it filters by ts\. See \S+backfills#if-clickhouse-skips-rows /,
+      );
+      expect(yield* copied).toBe(0);
+    }),
+  );
+
   it.effect("compares again before it stops", () =>
     Effect.gen(function* () {
       const { job, url, copied } = yield* fresh("DateTime", january, 1000);
@@ -512,7 +633,10 @@ serverTests("Rows that ClickHouse skips", (it) => {
       yield* reload(f.url, "visits", "America/New_York");
       yield* f.command("OPTIMIZE TABLE visits FINAL");
       yield* reload(f.url, "visits", "UTC");
-      yield* f.job("resume", undefined, skips);
+      yield* f.job("resume", undefined, [
+        /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips /,
+        /An index of visits holds wrong values.*then empty visit_counts and create a new job under another name/,
+      ]);
       expect((yield* f.state).state).toBe("paused");
     }),
   );
@@ -561,12 +685,18 @@ serverTests("Rows that ClickHouse skips", (it) => {
         )) as [{ n: number }];
         expect(found.n).toBeLessThan(20_000);
         if (kind === "index") {
-          yield* job(
-            "run",
-            undefined,
-            /Nothing was copied\. ClickHouse skips /,
+          const stopped = yield* Effect.exit(job("run"));
+          expect(String(stopped)).toMatch(
+            /Nothing was copied\. ClickHouse skips some rows of visits when it filters by ts\. An index of visits holds wrong values: either it still has the files of a dropped index.*recovery#a-stopped-cleanup, then run the same command again\./,
           );
+          expect(String(stopped)).not.toMatch(/into a new table/);
           expect(yield* copied).toBe(0);
+          // The repair from the docs.
+          yield* command(
+            "OPTIMIZE TABLE visits FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1",
+          );
+          expect((yield* job("run")).state).toBe("verified");
+          expect(yield* copied).toBe(40_000);
         } else {
           expect((yield* job("run")).state).toBe("verified");
           expect(yield* copied).toBe(40_000);

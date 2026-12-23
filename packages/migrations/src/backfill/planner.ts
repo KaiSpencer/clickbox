@@ -12,6 +12,7 @@ import {
   type Partition,
   type Spec,
 } from "./ranges.ts";
+import { filterColumn } from "./visible.ts";
 
 const ident = Schema.Struct({
   type: Schema.Literal("Identifier"),
@@ -278,7 +279,9 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
     partition,
     layout.batches,
   ]);
-  return { name, spec, sql, verify, revision, partition, ...layout };
+  // What the filter reads, for the comparison before and after the copy.
+  const column = filterColumn(job.ast, spec.source, spec.range.column);
+  return { name, spec, sql, verify, revision, partition, column, ...layout };
 });
 export type Planned = Effect.Success<ReturnType<typeof planDefinition>>;
 

@@ -229,7 +229,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             spec,
             comparesDefinitions: !!context.checked,
             // A run reads this column of the whole table.
-            readsAll: `${spec.source}.${spec.range.column}`,
+            readsAll: `${spec.source}.${job.column ?? spec.range.column}`,
           }
         : {}),
     };
