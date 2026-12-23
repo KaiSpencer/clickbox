@@ -1483,8 +1483,14 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     current,
   );
   const repairs = found.length
-    ? yield* awaitsRepair(applied, expected)
-    : new Map<string, string>();
+    ? yield* awaitsRepair(
+        applied,
+        pending,
+        expected,
+        reviewed.rewrites,
+        new Set(found.map((c) => c.name)),
+      )
+    : new Set<string>();
   const changes = found.filter((c) => !repairs.has(c.name));
   if (changes.length) {
     const cause = (yield* explained(changes)).find((c) => c.view);
@@ -1597,6 +1603,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     expected,
     proposed.expected,
     replay,
+    reviewed.rewrites,
   );
   return { ...(yield* approve(expected)), proposed, views };
 }, Effect.scoped);

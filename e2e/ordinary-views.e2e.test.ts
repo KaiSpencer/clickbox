@@ -1381,44 +1381,130 @@ serverTests("ordinary views", (it) => {
       }),
   );
 
+  for (const [name, v, columns, types] of [
+    ["wider", dates.v, "ts", "Date, but .* returns Date32"],
+    [
+      "narrower",
+      "VIEW v AS SELECT ts FROM t",
+      "toDate(ts) AS ts",
+      "Date32, but .* returns Date\\.",
+    ],
+  ] as const)
+    it.effect.skipIf(!createUsers)(
+      "still looks at the views after a run that stopped halfway, with a " +
+        name +
+        " type",
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          const url = yield* extended(p);
+          const at = p.at(url);
+          yield* p.addMigration(
+            "base",
+            [dates.table, "CREATE " + v, "CREATE " + dates.a].join(";\n"),
+          );
+          yield* at(["migrate", "apply"]);
+          yield* p.addMigration(
+            "change",
+            final(columns) + ";\nCREATE VIEW z AS SELECT ts FROM t",
+          );
+          const faulty = yield* proxy(url, {
+            rules: [{ match: /^\s*CREATE VIEW z/, fault: memory, once: true }],
+          });
+          const { confirmation } = yield* at(["migrate", "plan"]);
+          yield* p.at(faulty.url)(
+            ["migrate", "apply", "--confirm", confirmation],
+            /rejected this statement .* created nothing/,
+          );
+          // The rest of the migration can run, but the view is not forgotten.
+          const plan = yield* at(["migrate", "plan"]);
+          expect(plan.statements.at(-1).warning).toMatch(
+            new RegExp("View a needs another migration. It has x as " + types),
+          );
+          const failure =
+            /a: The migrations ran, but this view needs another one/;
+          yield* at(["migrate", "apply"], failure);
+          expect((yield* at(["migrate", "status"])).pending).toBe(0);
+          // Nor when nothing is left to run.
+          yield* at(["migrate", "apply"], failure);
+          yield* p.addMigration("fix", "CREATE OR REPLACE " + dates.a);
+          const fix = yield* at(["migrate", "plan"]);
+          yield* at(["migrate", "apply", "--confirm", fix.confirmation]);
+          yield* at(["migrate", "apply"]);
+        }),
+    );
+
+  it.effect("still refuses to deploy over a view that someone changed", () =>
+    Effect.gen(function* () {
+      const apply = ["migrate", "apply"];
+      for (const [declared, failure] of [
+        [" (x UInt32)", /a: Managed schema drift/],
+        ["", /a: The migrations ran, but this view needs another one/],
+      ] as const) {
+        const p = yield* project;
+        yield* p.addMigration(
+          "base",
+          [
+            "CREATE TABLE t (x UInt32) ENGINE=MergeTree ORDER BY x",
+            "CREATE VIEW v AS SELECT x FROM t",
+            `CREATE VIEW a${declared} AS SELECT x FROM v`,
+            "CREATE OR REPLACE VIEW v AS SELECT x FROM t WHERE x > 0",
+          ].join(";\n"),
+        );
+        yield* p.apply();
+        yield* p.command(
+          "CREATE OR REPLACE VIEW a (x UInt8) AS SELECT x FROM v",
+        );
+        yield* p.addMigration("next", "ALTER TABLE t ADD COLUMN n UInt8");
+        yield* p.exec(apply, failure);
+        expect((yield* p.exec(["migrate", "status"])).pending).toBe(1);
+      }
+    }),
+  );
+
   it.effect.skipIf(!createUsers)(
-    "still looks at the views after a run that stopped halfway",
+    "only looks at changes that can give a view other types",
     () =>
       Effect.gen(function* () {
         const p = yield* project;
-        const url = yield* extended(p);
-        const at = p.at(url);
         yield* p.addMigration(
           "base",
-          [dates.table, "CREATE " + dates.v, "CREATE " + dates.a].join(";\n"),
+          "CREATE TABLE t (ts DateTime64(3), n UInt8 DEFAULT 0) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW a AS SELECT toStartOfMonth(ts) AS x FROM t",
         );
-        yield* at(["migrate", "apply"]);
+        yield* p.apply();
+        // The view had these types before, so this migration may run.
         yield* p.addMigration(
-          "change",
-          final("ts") + ";\nCREATE VIEW z AS SELECT ts FROM t",
+          "default",
+          "ALTER TABLE t MODIFY COLUMN n UInt8 DEFAULT 1",
         );
-        const faulty = yield* proxy(url, {
-          rules: [{ match: /^\s*CREATE VIEW z/, fault: memory, once: true }],
-        });
-        yield* p.apply(
-          faulty.url,
-          /rejected this statement .* created nothing/,
-        );
-        // The rest of the migration can run, but the view is not forgotten.
+        const at = p.at(yield* extended(p));
         const plan = yield* at(["migrate", "plan"]);
-        expect(plan.statements.at(-1).warning).toMatch(
-          /View a needs another migration. It has x as Date, but on the target its query returns Date32/,
-        );
-        const failure =
-          /a: The migrations ran, but this view needs another one/;
-        yield* at(["migrate", "apply"], failure);
-        expect((yield* at(["migrate", "status"])).pending).toBe(0);
-        // Nor when nothing is left to run.
-        yield* at(["migrate", "apply"], failure);
-        yield* p.addMigration("fix", "CREATE OR REPLACE " + dates.a);
-        yield* p.apply(url);
-        yield* at(["migrate", "apply"]);
+        yield* at([
+          "migrate",
+          "apply",
+          ...(plan.confirmation ? ["--confirm", plan.confirmation] : []),
+        ]);
       }),
+  );
+
+  it.effect("warns if a query can switch off the stand-ins", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "base",
+        [
+          dates.table,
+          "CREATE " + dates.v,
+          `CREATE ${dates.a} SETTINGS enable_global_with_statement = 0`,
+        ].join(";\n"),
+      );
+      yield* p.apply();
+      yield* p.addMigration("change", dates.change);
+      const plan = yield* p.exec(["migrate", "plan"]);
+      expect(plan.statements.at(-1).warning).toMatch(undecided);
+      yield* p.apply();
+      yield* p.clean;
+    }),
   );
 
   it.effect("only asks the target about queries that it replayed", () =>

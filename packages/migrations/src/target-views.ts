@@ -9,8 +9,9 @@ import {
   type Snapshot,
 } from "./catalog.ts";
 import { fault, readsOf } from "./changes.ts";
-import { ordinaryParts, sameViewQuery } from "./definition.ts";
+import { definedViews, ordinaryParts, sameViewQuery } from "./definition.ts";
 import { declarations } from "./facts.ts";
+import { batchKey } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { quoteIdentifier, quoteString } from "./view-writes.ts";
@@ -30,6 +31,8 @@ type Names = ReadonlyMap<string, Later | undefined>;
 // that statement, so this looks at the whole history.
 const keptReaders = Effect.fn("Schema.keptReaders")(function* (
   steps: MigrationSteps,
+  // The paths of the statements that give a column another type.
+  retyped: ReadonlySet<string>,
 ) {
   const views = new Map<string, ReadonlySet<string>>();
   const kept = new Map<string, string>();
@@ -39,7 +42,7 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
       kept.delete(step.target);
     }
     const view = step.kind === "ordinaryView";
-    if (!view && !(step.kind === "modifyColumn" && step.dataType)) continue;
+    if (!view && !retyped.has(step.path)) continue;
     for (const [name, tables] of views)
       if (tables.has(step.target)) kept.set(name, step.path);
     if (!view) continue;
@@ -68,6 +71,12 @@ const returns = Effect.fn("Schema.returns")(function* (
     if (!source) return undefined;
     found.push([name, source]);
   }
+  // The query can switch off what the stand-ins need, for itself.
+  if (
+    found.length &&
+    /\b(enable_global_with_statement|compatibility)\b/i.test(parts.select)
+  )
+    return undefined;
   const ask = (withHidden: boolean) => {
     const standIns = found.map(([name, { columns, hidden }]) => {
       // materialize() because a function can return another type for a constant.
@@ -162,8 +171,9 @@ export const checkKeptViews = Effect.fn("Schema.checkKeptViews")(function* (
   current: Snapshot,
   proposed: Snapshot,
   replay: Pick<Replay, "at">,
+  retyped: ReadonlySet<string>,
 ) {
-  const kept = yield* keptReaders(steps);
+  const kept = yield* keptReaders(steps, retyped);
   const warnings = new Map<string, string>();
   const [first] = pending;
   if (!kept.size || !first) return { kept, warnings };
@@ -253,22 +263,56 @@ const outdatedNow = Effect.fn("Schema.outdatedNow")(function* (
   return found;
 });
 
+const needsAnother = (name: string, outdated: string) =>
+  fault(
+    name,
+    `The migrations ran, but this view needs another one. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
+  );
+
 // An earlier run can leave a view with outdated types. That looks like drift if
-// local replay sees the new types, but only another migration can repair it.
+// local replay sees the new types, but only a migration can repair it. Returns
+// the views that the pending statements may start with: those that they repair,
+// and those that an unfinished migration left like this. Nobody can tell
+// whether somebody changed the view instead, so refuse everything else.
 export const awaitsRepair = Effect.fn("Schema.awaitsRepair")(function* (
   applied: MigrationSteps,
+  pending: MigrationSteps,
   current: Snapshot,
+  retyped: ReadonlySet<string>,
+  drifted: ReadonlySet<string>,
 ) {
-  return yield* outdatedNow(yield* keptReaders(applied), current);
+  const kept = yield* keptReaders(applied, retyped);
+  for (const step of yield* definedViews(applied))
+    // Declared types are the same everywhere, so this is drift.
+    if (
+      step.kind === "ordinaryView" &&
+      (yield* ordinaryParts(step.sql))?.columns.length
+    )
+      kept.delete(step.target);
+  for (const name of kept.keys()) if (!drifted.has(name)) kept.delete(name);
+  const outdated = yield* outdatedNow(kept, current);
+  const [next] = pending;
+  const allowed = new Set(
+    [...outdated.keys()].filter(
+      (name) =>
+        (next && batchKey(next.path) === batchKey(kept.get(name)!)) ||
+        pending.some(
+          (step) =>
+            (step.kind === "ordinaryView" || step.kind === "dropView") &&
+            step.target === name,
+        ),
+    ),
+  );
+  if ([...drifted].every((name) => outdated.has(name)))
+    for (const [name, reason] of outdated)
+      if (!allowed.has(name)) return yield* needsAnother(name, reason);
+  return allowed;
 });
 
 // The same question after the last statement, when every object exists.
 export const checkAppliedViews = Effect.fn("Schema.checkAppliedViews")(
   function* (kept: ReadonlyMap<string, string>, proposed: Snapshot) {
     for (const [name, outdated] of yield* outdatedNow(kept, proposed))
-      return yield* fault(
-        name,
-        `The migrations ran, but this view needs another one. ${outdated} Replace it with CREATE OR REPLACE VIEW, without a column list.`,
-      );
+      return yield* needsAnother(name, outdated);
   },
 );
