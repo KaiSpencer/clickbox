@@ -170,7 +170,7 @@ serverTests("files of dropped columns and indexes", (it) => {
       const { confirmation } = yield* p.at(p.url)(restore);
       yield* p.at(p.url)(
         [...restore, "--confirm", confirmation],
-        /still deleting the files of index t\.x.*This statement was not sent/s,
+        /still deleting the files of a dropped index of t.*This statement was not sent/s,
       );
       yield* p.command("SYSTEM START MERGES t");
       yield* p.until(0);
@@ -198,7 +198,10 @@ serverTests("files of dropped columns and indexes", (it) => {
         expect(status).toMatchObject({ blocked: true });
         const resolve = ["migrate", "resolve", status.attempt];
         yield* p.addMigration("add", `ALTER TABLE t ADD ${index("b")}`);
-        yield* p.at(p.url)(resolve, /still deleting the files of index t\.x/);
+        yield* p.at(p.url)(
+          resolve,
+          /still deleting the files of a dropped index of t/,
+        );
         yield* p.at(link.url)(
           ["migrate", "apply"],
           /Unknown outcome for attempt/,
@@ -246,6 +249,25 @@ serverTests("files of dropped columns and indexes", (it) => {
       yield* p.apply();
       expect(yield* p.found).toBe(B);
       yield* p.clean;
+    }),
+  );
+
+  // ClickHouse writes this name into system.mutations with escapes.
+  it.effect("waits for a dropped index with a quoted name", () =>
+    Effect.gen(function* () {
+      const p = yield* project("");
+      const add = "ALTER TABLE t ADD INDEX `x\\`y` b TYPE minmax GRANULARITY 1";
+      yield* p.command(add);
+      yield* p.command("SYSTEM STOP MERGES t");
+      yield* p.command(
+        "ALTER TABLE t DROP INDEX `x\\`y` SETTINGS alter_sync=0",
+      );
+      yield* p.addMigration("add", add);
+      yield* p.apply(p.url, /still deleting the files of a dropped index of t/);
+      yield* p.command("SYSTEM START MERGES t");
+      yield* p.until(0);
+      yield* p.apply();
+      expect(yield* p.found).toBe(B);
     }),
   );
 

@@ -119,23 +119,22 @@ const columnFiles = `SELECT
 // count all of them, and the other table only those of the defined indexes.
 // A restart makes both count only the defined ones, so files that an earlier
 // stopped cleanup did not delete are then no longer found.
+// ClickHouse writes a name into a command as SQL, with escapes of its own, so
+// wait for every unfinished drop of an index and not only for this name.
 const indexSizes = {
   all: `SELECT toString(sum(secondary_indices_compressed_bytes)) AS bytes, concat(toString(count()),':',toString(sum(cityHash64(name)))) AS parts FROM system.parts WHERE ${here} AND active`,
   defined: `SELECT toString(sum(data_compressed_bytes)) AS bytes FROM system.data_skipping_indices WHERE ${here}`,
-  running: `SELECT toUInt32(count()) AS running FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})`,
+  running: `SELECT toUInt32(count()) AS running FROM system.mutations WHERE ${here} AND NOT is_done AND position(command,'DROP INDEX ')>0`,
 };
 const bytes = Schema.Struct({ bytes: Schema.String });
-const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (
-  table: string,
-  pattern: string,
-) {
+const indexFiles = Effect.fn("Leftovers.indexFiles")(function* (table: string) {
   const db = yield* Database;
   const parts = Effect.flatMap(
     db.rows(indexSizes.all, { table }),
     one(Schema.Struct({ ...bytes.fields, parts: Schema.String })),
   );
   const [{ running }] = yield* one(Schema.Struct({ running: count }))(
-    yield* db.rows(indexSizes.running, { table, pattern }),
+    yield* db.rows(indexSizes.running, { table }),
   );
   if (running) return { files: 0, running };
   // An insert or a merge between the two reads changes one size only. So the
@@ -223,13 +222,10 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
       `This account does not see the table. Grant SHOW TABLES on ${table}.`,
     );
   const quoted = '[`"]?' + literal(name) + '[`"]?';
-  const pattern =
-    kind === "index"
-      ? `DROP INDEX (IF EXISTS )?${quoted}([ ),]|$)`
-      : `(DROP COLUMN (IF EXISTS )?${quoted}([ ),]|$)|RENAME COLUMN (IF EXISTS )?${quoted} TO )`;
+  const pattern = `(DROP COLUMN (IF EXISTS )?${quoted}([ ),]|$)|RENAME COLUMN (IF EXISTS )?${quoted} TO )`;
   const state = yield* Effect.result(
     kind === "index"
-      ? indexFiles(table, pattern)
+      ? indexFiles(table)
       : db.rows(columnFiles, { table, name, pattern }).pipe(
           Effect.flatMap(one(Schema.Struct({ files: count, running: count }))),
           Effect.map(([row]) => row),
@@ -256,7 +252,7 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     );
   const { files, running } = state.success;
   if (running)
-    return `ClickHouse is still deleting the files of ${object}. Until it has finished, ${kind === "index" ? "a new index with this name can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
+    return `ClickHouse is still deleting the files of ${kind === "index" ? `a dropped index of ${table}` : object}. Until it has finished, ${kind === "index" ? "a new index can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;
   if (!files) return undefined;
   return (
     (kind === "index"
