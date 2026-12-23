@@ -112,7 +112,7 @@ If `events` holds rows, `apply` [checks them](#the-check-before-the-pause), crea
 1 statements applied. events holds 12,400,000 rows (1.9 GiB, 80.0 GiB free). Pause writes, then run clickbox rebuild run events --ingestion-paused. Keep writes to events paused until clickbox migrate apply has swapped the tables.
 ```
 
-Writes can continue until you start the copy. If something would stop the copy now, such as a running mutation, the message says so.
+Writes can continue until you start the copy. If Clickbox finds something that would stop the copy now, such as a running mutation, the message says so. It can [miss problems](#the-check-before-the-pause).
 
 If `events` is empty, as in CI or a new environment, there is nothing to copy. `plan` then prints a token for the swap, and `migrate apply --confirm <token>` runs the whole migration. You are done.
 
@@ -174,7 +174,7 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 | You paused the copy, or used `--batches` | Run `rebuild resume events --ingestion-paused` after a pause, or `rebuild run` again. Keep writes paused. |
 | You need to write again before the swap | Resume writes. The copy is then out of date. Later, run `rebuild restart events` and start again at step 3. |
 | "was written to after the copy started" | Find the writer and pause it. Then run `rebuild restart events` and start again at step 3. |
-| "Unknown outcome for batch", because the connection was lost or the command was stopped | Wait until the insert has ended, then run `rebuild resolve events`. It looks in the query log. If the insert succeeded, continue with `rebuild run`. If it failed, run `rebuild restart events`. |
+| "Unknown outcome for batch", because the connection was lost or the command was stopped | Wait until the insert has ended, then run `rebuild resolve events`. It looks in the query log. If the insert succeeded, continue with `rebuild run`. If it failed, run `rebuild restart events`. If the log has no record of the insert, for example because it was turned off or cleaned up, the outcome stays unknown and `restart` refuses too. `events` stays in use, and you can resume writes, but this rebuild cannot go on, and later migrations wait for it. |
 | "is not the same in both tables" | Something wrote during the copy. Pause it, then run `rebuild restart events`. |
 | A limit such as `max_execution_time` or `max_memory_usage` stopped a statement | Raise the limit that the error names. Then run `rebuild status events`, which says how to go on. |
 | A row does not fit the new table, for example because it arrived after the check | Run `rebuild status events`, which says how to go on. If you need time to correct the row, resume writes. Then run `rebuild restart events` and start again at step 3. |
@@ -261,7 +261,7 @@ It changes the sorting key, the primary key, the partition key, the sampling key
 - any other change to the table in `schema/`. Make it in a migration of its own, before or after the rebuild.
 - a new column type while a view that Clickbox manages reads the table. Drop the view in a migration before the rebuild, and create it again in one after it.
 
-With `CLICKBOX_URL`, it also stops for:
+With `CLICKBOX_URL`, it also stops if it finds one of these:
 
 - a row policy on the table, because a policy hides rows from the copy
 - views, dictionaries and tables that use this one and that Clickbox does not manage. Drop them before the rebuild and create them again after it.
@@ -271,8 +271,8 @@ With `CLICKBOX_URL`, it also stops for:
 - an account with another `session_timezone` than the server
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
-- rows that do not fit the new table, such as text that the new key cannot read as a date, or rows that are older than a constraint and break it
-- a limit that stops the [check before the pause](#the-check-before-the-pause), or a limit on the bytes or columns that a statement reads
+- rows that do not fit the new table, such as text that the new key cannot read as a date, or rows that are older than a constraint and break it. The [check before the pause](#the-check-before-the-pause) finds most of them, not all.
+- a limit that stops this check, or a limit on the bytes or columns that a statement reads
 
 Incremental views that read the table stay as they are. The copy does not run them, and after the swap they get new rows from the new table. A view with `REFRESH` that adds rows to the table is a writer: stop it with `SYSTEM STOP VIEW` when you pause writes, and start it after the swap.
 
