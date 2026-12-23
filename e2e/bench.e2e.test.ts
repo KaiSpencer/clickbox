@@ -5,6 +5,11 @@ import { join } from "node:path";
 import { cli } from "./fixtures.ts";
 import { history } from "../tests/integration/bench-fixture.ts";
 import { capture } from "../tests/integration/process.ts";
+import {
+  benchmark,
+  pullRequest,
+  read,
+} from "../tests/integration/ci-fixture.ts";
 import type { Report } from "../packages/cli/src/bench/engine.ts";
 
 it.live(
@@ -274,6 +279,48 @@ export default [
       ["Shapes", 4],
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("ci adds the benchmarks of a pull request to its comment", () =>
+  Effect.gen(function* () {
+    const sql = "SELECT sum(size) AS n FROM events WHERE id = 7";
+    const pr = yield* pullRequest(
+      { [read]: sql.replace("AS", "+ 1 AS") },
+      {
+        ...benchmark,
+        [read]: sql,
+        "clickbox.config.ts":
+          "export default { benchmarks: { iterations: 4, warmup: 1 } }",
+      },
+    );
+    const env = { DOCKER_HOST: process.env.DOCKER_HOST };
+    const { writes, stdout } = yield* pr.run(
+      0,
+      ["--json", "--html", "bench.html"],
+      env,
+    );
+    expect(JSON.parse(stdout)).toMatchObject({
+      problems: [],
+      reviews: [],
+      unchecked: [],
+      benchmarks: {
+        compared: true,
+        cases: [{ name: "Read", changed: true, fails: false }],
+      },
+    });
+    const [running, done] = writes;
+    expect(writes).toHaveLength(2);
+    expect(running).toContain("⏳ Running");
+    expect(done).toContain("## Clickbox: 1 benchmark with other results");
+    expect(done).toContain("| 🟡 `Read` |");
+    expect(done).not.toContain("SELECT");
+    expect(pr.state.comments).toHaveLength(1);
+    const html = yield* pr.fs.readFileString(join(pr.project, "bench.html"));
+    expect(html).toContain("+ 1 AS n");
+    // The project can refuse that.
+    const refused = yield* pr.run(1, ["--fail-on", "results"], env);
+    expect(refused.stdout).toContain("| 🟡 `Read` |");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live(
