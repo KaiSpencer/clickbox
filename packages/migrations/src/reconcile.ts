@@ -29,8 +29,8 @@ import {
   viewParts,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
-import { isView } from "./catalog.ts";
-import { changedViews } from "./changes.ts";
+import { isView, outdatedColumns } from "./catalog.ts";
+import { changedViews, readsOf } from "./changes.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
@@ -39,6 +39,7 @@ import {
   load,
   projectId,
   createMigration,
+  InvalidMigration,
   type MigrationSteps,
 } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
@@ -51,7 +52,6 @@ import {
   liveDependencies,
   deploymentIdentity,
   rewriteState,
-  tableUuid,
 } from "./deploy.ts";
 import {
   verifiedChanges,
@@ -126,6 +126,10 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
   return { base, resets };
 });
 
+const engines = Schema.Array(
+  Schema.Struct({ engine: Schema.String, uuid: Schema.String }),
+);
+
 // Send statements that no journal records. Look at the target right before each
 // one, and never send one twice.
 const send = Effect.fn("Schema.send")(function* (
@@ -141,6 +145,8 @@ const send = Effect.fn("Schema.send")(function* (
   // The UUIDs that were approved. A table that a view replaces has none.
   approved: Map<string, string>,
   actual: Snapshot,
+  // The views that got a column list which no migration declares.
+  listed: ReadonlySet<string>,
 ) {
   const db = yield* Database;
   for (const [i, step] of statements.entries()) {
@@ -159,16 +165,31 @@ const send = Effect.fn("Schema.send")(function* (
     const uuid = approved.get(target);
     const engine = actual.find((t) => t.name === target)?.engine;
     yield* Effect.gen(function* () {
-      if (step.kind === "ordinaryView")
-        return yield* asPlanned(step, undefined);
+      if (step.kind === "ordinaryView") {
+        yield* asPlanned(step, undefined);
+        const outdated =
+          listed.has(target) && (yield* outdatedColumns(db, step.sql));
+        if (outdated) return yield* fault(target, outdated);
+        return;
+      }
       if (step.kind === "dropView")
         return yield* asPlanned(
           step,
           uuid,
           engine === "View" ? "View" : "MaterializedView",
         );
-      if (uuid === undefined || kind === "create" || kind === "view") return;
-      if ((yield* tableUuid(target)) !== uuid)
+      if (kind === "create" || kind === "view") return;
+      // Without UUIDs, only the engine can tell two tables apart.
+      const [found] = yield* Schema.decodeUnknownEffect(engines)(
+        yield* db.rows(
+          "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={target:String}",
+          { target },
+        ),
+      );
+      if (
+        (uuid !== undefined && found?.uuid !== uuid) ||
+        (engine !== undefined && found?.engine !== engine)
+      )
         return yield* fault(target, "It was replaced after the preview.");
     }).pipe(
       Effect.mapError((error) =>
@@ -423,26 +444,58 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           ),
         )
       : [];
-  const verified = yield* named(
-    verifiedChanges(
-      base,
-      accept ? current : normalized,
-      desired,
-      {
-        ...options,
-        preview: true,
-        // The base has no such view, so nothing can change it.
-        ...(rebuilt.size && { views: "replace" as const }),
-        recreatedViews: recreated,
-        // A live or recorded view can be older than a column of its table.
-        declaredViews: push
-          ? yield* declaredViews(source)
-          : new Set(desired.map((t) => t.name)),
+  const declared = accept ? new Set<string>() : yield* declaredViews(source);
+  const attempt = (declaredViews: ReadonlySet<string>) =>
+    named(
+      verifiedChanges(
+        base,
+        accept ? current : normalized,
+        desired,
+        {
+          ...options,
+          preview: true,
+          // The base has no such view, so nothing can change it.
+          ...(rebuilt.size && { views: "replace" as const }),
+          recreatedViews: recreated,
+          declaredViews,
+        },
+        replay.at,
+        replaced,
+      ),
+    );
+  // The target gives a view without a column list the right types itself. Only a
+  // view that is older than a column of its table cannot be written like that.
+  const views = desired.filter((t) => t.engine === "View").map((t) => t.name);
+  let listed = new Set<string>();
+  const verified = yield* attempt(declared).pipe(
+    Effect.catchIf(
+      (error) => !push && views.length > 0 && error instanceof InvalidMigration,
+      () => {
+        listed = new Set(views.filter((name) => !declared.has(name)));
+        return attempt(new Set(views));
       },
-      replay.at,
-      replaced,
     ),
   );
+  const changing = new Set(verified.changes.map((change) => change.target));
+  for (const { kind, target } of verified.changes) {
+    if (kind !== "ordinaryView" || (!accept && !listed.has(target))) continue;
+    const view = desired.find((t) => t.name === target)!;
+    // What it reads is not in its final state yet. Look again before creating it.
+    if (
+      !accept &&
+      [...(yield* readsOf(view)).tables].some((name) => changing.has(name))
+    )
+      continue;
+    const outdated = yield* outdatedColumns(db, view.sql);
+    if (outdated)
+      return yield* fault(
+        target,
+        outdated +
+          (accept
+            ? " Create the view again on the target without a column list, then accept it."
+            : " Restore cannot create it safely. Write a migration that replaces the view."),
+      );
+  }
   // Such a setting may decide what a TTL deletes, so neither order is safe.
   const expires = new Set<string>();
   if (resets.length)
@@ -603,6 +656,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     ],
     new Map(identities.map((row) => [row.name, row.uuid])),
     actual,
+    listed,
   );
   const managed = new Set([...current, ...desired].map((t) => t.name));
   if (

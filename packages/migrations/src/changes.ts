@@ -119,7 +119,7 @@ const inTheWay = (reads: Reads, { table, column, to, adds }: Touched) =>
   breaksView(readsOnly(reads), table, column, adds) ||
   (to !== undefined && renameBreaksView(readsOnly(reads), table, to));
 
-const readsOf = (view: Snapshot[number]) =>
+export const readsOf = (view: Snapshot[number]) =>
   parseSql(view.sql).pipe(
     Effect.map((ast) => queryReads((ast as { select?: unknown }).select)),
     Effect.mapError(() => fault(view.name, "Cannot read this view.")),
