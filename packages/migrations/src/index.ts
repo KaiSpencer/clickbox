@@ -901,7 +901,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               )
             : new Map<string, string>();
           const reads = preview
-            ? yield* readsStored(pending, views)
+            ? yield* readsStored(steps, pending, views)
             : new Map<string, string>();
           return {
             ...(blocked

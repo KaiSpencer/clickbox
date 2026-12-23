@@ -220,8 +220,9 @@ const cost = Schema.Struct({
 });
 /** How much each pending MATERIALIZE PROJECTION reads on this server. */
 export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
+  steps: MigrationSteps,
   pending: MigrationSteps,
-  { absent, builds }: Pick<Reviewed, "absent" | "builds">,
+  { absent, idle, builds }: Pick<Reviewed, "absent" | "idle" | "builds">,
 ) {
   const notes = new Map<string, string>();
   // The names that the tables have now, before this run renames any.
@@ -232,7 +233,10 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
   // Parts can have a projection that this run replaces.
   const replaced = new Set<string>();
   const db = yield* Database;
-  for (const step of effective(pending)) {
+  const waiting = new Set(pending.map((step) => step.path));
+  // All steps, because CREATE TABLE IF NOT EXISTS can name an older table.
+  for (const step of effective(steps)) {
+    if (!waiting.has(step.path) || absent.has(step.path)) continue;
     const { target, path } = step;
     const table = now(target);
     if (step.kind === "create") fresh.add(target);
@@ -240,15 +244,12 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
       const to = now(step.to);
       current.set(step.to, table).set(target, to);
     }
-    if (step.kind === "addProjection" || step.kind === "clearProjection")
-      replaced.add(idleKey(table, yield* nameIn(step.sql)));
+    if (step.kind === "addProjection" || step.kind === "clearProjection") {
+      const name = yield* nameIn(step.sql);
+      if (!idle.has(idleKey(path, name))) replaced.add(idleKey(table, name));
+    }
     const build = builds.get(path);
-    if (
-      step.kind !== "materializeProjection" ||
-      !build ||
-      absent.has(path) ||
-      fresh.has(table)
-    )
+    if (step.kind !== "materializeProjection" || !build || fresh.has(table))
       continue;
     const { name, columns } = build;
     const found = yield* db

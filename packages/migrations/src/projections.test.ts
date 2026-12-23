@@ -257,6 +257,28 @@ it.effect.each<readonly [string, string, string, RegExp]>([
     }),
 );
 
+it.effect("warns if the second swap brings the first projection", () =>
+  Effect.gen(function* () {
+    const other = (name: string, projection = "") =>
+      table("MergeTree", projection).replace("TABLE t", "TABLE " + name);
+    const steps = (yield* read([
+      T,
+      other("u"),
+      other("v", ", PROJECTION p (SELECT n ORDER BY n)"),
+      "EXCHANGE TABLES t AND u",
+      "EXCHANGE TABLES t AND v",
+    ])).map((step, i) => ({
+      ...step,
+      path: `${Math.min(i, 1)}/migration.sql#0000000${i}`,
+    }));
+    const reviewed = yield* validateDeployment(steps);
+    expect(review(steps[3]!, reviewed).warnings.join()).not.toMatch(/DELETE/);
+    expect(review(steps[4]!, reviewed).warnings.join()).toMatch(
+      /DELETE FROM t fails/,
+    );
+  }),
+);
+
 const server = (rows: (sql: string) => unknown[]) => ({
   rows: (sql: string) => Effect.succeed(rows(sql)),
   command: () => Effect.die("Unexpected write"),
@@ -597,7 +619,7 @@ it.effect("asks for the size of the table that has the rows now", () =>
       const steps = yield* read(sql);
       const reviewed = yield* validateDeployment(steps);
       const asked: unknown[] = [];
-      yield* readsStored(steps.slice(ran), reviewed).pipe(
+      yield* readsStored(steps, steps.slice(ran), reviewed).pipe(
         Effect.provideService(Database, {
           ...server(() => []),
           rows: (_, parameters) =>
@@ -625,6 +647,11 @@ it.effect("asks for the size of the table that has the rows now", () =>
       ["u", "1", "0"],
     ]);
     expect(yield* sizes([T, ADD, BUILD], 0)).toEqual([]);
+    const again = T.replace("TABLE t", "TABLE IF NOT EXISTS t");
+    expect(yield* sizes([T, again, ADD, BUILD], 1)).toEqual([["t", "1", "0"]]);
+    const nothing = ADD.replace("p (", "IF NOT EXISTS p (");
+    for (const sql of [nothing, nothing + ", ADD COLUMN c UInt8"])
+      expect(yield* sizes([T, ADD, sql, BUILD], 2)).toEqual([["t", "0", "0"]]);
   }),
 );
 

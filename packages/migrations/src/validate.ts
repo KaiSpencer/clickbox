@@ -721,6 +721,9 @@ const validate = Effect.fn("Migration.validate")(function* (
     }
   >();
 
+  // The tables that were there before the migration of the current statement.
+  let batch: { key: string; names: ReadonlySet<string> } | undefined;
+
   // SELECT * leaves out computed columns. Assume that an unknown table has any.
   const has = (name: string, column: string) =>
     tables.get(name)?.columns.has(column) ?? true;
@@ -737,6 +740,8 @@ const validate = Effect.fn("Migration.validate")(function* (
   for (const [i, original] of steps.entries()) {
     // These give a view that exists another definition.
     const step = defined[i]!;
+    if (batch?.key !== migration(step.path))
+      batch = { key: migration(step.path), names: new Set(tables.keys()) };
     const alters =
       original.kind === "modifyQuery" || original.kind === "modifyRefresh";
     if (!localName(step.target))
@@ -1203,7 +1208,7 @@ const validate = Effect.fn("Migration.validate")(function* (
             !refuses(name) &&
             refuses(other) &&
             // Nothing can depend on a name that this migration made up.
-            tables.get(name)!.created !== migration(step.path)
+            batch?.names.has(name)
           )
             note(step.path, noDelete(name));
         exchange(tables, step.target, step.to);
