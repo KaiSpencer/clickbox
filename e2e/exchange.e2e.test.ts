@@ -907,12 +907,15 @@ serverTests("EXCHANGE TABLES", (it) => {
         yield* p.exec(["migrate", "plan"], reason);
         yield* drop(sql);
       }
-      // The oldest version cannot parse view() here. The newest has no window
-      // views and refuses the other two. Nothing else may be left out.
+      // The oldest version cannot parse view() here, nor WHERE in a projection.
+      // The newest has no window views, and refuses the other two functions and
+      // most constraints with a table. Nothing else may be left out.
       expect(
         impossible.filter(
           (o) =>
-            !/^(TABLE x AS (view|loop|mergeTreeIndex)\(|WINDOW VIEW)/.test(o),
+            !/^(TABLE x AS (view|loop|mergeTreeIndex)\(|WINDOW VIEW|TABLE x \(id UInt32, (PROJECTION p \(SELECT id WHERE|CONSTRAINT k CHECK id (<|IN \w+\.events\))))/.test(
+              o,
+            ),
         ),
       ).toEqual([]);
       // None of these can use the tables.
