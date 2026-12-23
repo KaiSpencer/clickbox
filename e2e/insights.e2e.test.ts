@@ -4,7 +4,7 @@ import { Effect } from "effect";
 import { execFileSync, spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
-import { columns } from "../packages/cli/src/insights/log.ts";
+import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
 import { cli } from "./fixtures.ts";
 import {
   baseUrl,
@@ -183,6 +183,139 @@ serverTests("clickbox insights", (it) => {
         expect(edited.stdout).toContain(
           "1 query is not in your checkout's history. Pull, or check out",
         );
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "lists untagged queries for an account that cannot see SQL text",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.use("queries/small.sql", small, 1);
+        const { url, name, password } = yield* p.account;
+        const inApp = (query: string) =>
+          Effect.promise(() => p.app.command({ query }));
+        for (const sql of [
+          "CREATE TABLE names (id UInt64) ENGINE=MergeTree ORDER BY id",
+          "CREATE MATERIALIZED VIEW copies ENGINE=MergeTree ORDER BY id AS SELECT id FROM people",
+          "INSERT INTO people SELECT number, 'customer-4711' FROM numbers(3)",
+        ])
+          yield* inApp(sql);
+        // One query with three values, and one that cannot start.
+        for (const value of [secret, "b", "c"])
+          yield* inApp(
+            `INSERT INTO names SELECT id FROM people WHERE name = '${value}' /* ${secret} */`,
+          );
+        yield* Effect.promise(() =>
+          expect(
+            p.app.query({ query: `SELECT '${secret}' FROM missing_table` }),
+          ).rejects.toThrow(),
+        );
+        yield* p.flush;
+
+        // Today's grants are enough without the option, and it names the rest.
+        expect(p.start([], url).status).toBe(0);
+        const grant = (what: string) =>
+          Effect.promise(() =>
+            p.admin.command({ query: `GRANT ${what} TO ${name}` }),
+          );
+        const refused = p.start(["--untagged"], url);
+        expect(refused.status).toBe(2);
+        expect(refused.stderr).toContain(
+          `GRANT SELECT(${untaggedColumns.join(", ")}) ON system.query_log TO <account>`,
+        );
+        yield* grant("SELECT(query_kind, tables) ON system.query_log");
+        // It can see this one, but not read it.
+        yield* grant("SHOW COLUMNS ON system.query_log");
+        expect(p.start(["--untagged"], url).stderr).toContain(
+          "\n  GRANT SELECT(normalized_query_hash) ON system.query_log TO <account>\n",
+        );
+        yield* grant("SELECT(normalized_query_hash) ON system.query_log");
+        yield* grant("READ ON REMOTE");
+
+        // A limit on sorting must not cut the list short without a word.
+        const limit = Effect.fnUntraced(function* (settings: string) {
+          yield* Effect.promise(() =>
+            p.admin.command({
+              query: `ALTER USER ${name} SETTINGS ${settings}`,
+            }),
+          );
+        });
+        const sorting =
+          "max_rows_to_sort = 1, sort_overflow_mode = 'break', max_block_size = 1";
+        yield* limit(sorting);
+        expect(p.start(["--untagged"], url).stderr).toContain("than allowed");
+        expect(p.start([], url).status).toBe(0);
+        yield* limit(sorting + ", readonly = 1");
+        expect(p.start(["--untagged"], url).stdout).toContain(
+          "let ClickHouse stop early",
+        );
+        expect(p.start([], url).stdout).not.toContain("stop early");
+        yield* limit("NONE");
+
+        for (const cluster of [[], ["--cluster", "default"]]) {
+          const args = ["--untagged", "--limit", "100", ...cluster];
+          const json = p.start(["--json", ...args], url);
+          expect(json.status, json.stdout + json.stderr).toBe(0);
+          const { untagged, queries } = JSON.parse(json.stdout);
+          expect(queries).toMatchObject([{ files: ["queries/small.sql"] }]);
+          expect(untagged.omitted).toBe(0);
+          const sum = untagged.queries.reduce(
+            (runs: number, q: { runs: number }) => runs + q.runs,
+            0,
+          );
+          expect(sum).toBe(untagged.runs);
+          const own = (table: string) => `${p.database}.${table}`;
+          expect(untagged.queries).toContainEqual(
+            expect.objectContaining({
+              hash: expect.stringMatching(/^\d+$/),
+              kind: "Insert",
+              tables: [own("names"), own("people")],
+              runs: 3,
+              failed: 0,
+            }),
+          );
+          // Without the inner table of the materialized view.
+          expect(untagged.queries).toContainEqual(
+            expect.objectContaining({
+              kind: "Insert",
+              tables: expect.toSatisfy(
+                (tables: string[]) =>
+                  tables.includes("numbers()") &&
+                  tables.includes(own("people")) &&
+                  !tables.some((table) => table.includes(".inner")),
+              ),
+            }),
+          );
+          expect(untagged.queries).toContainEqual(
+            expect.objectContaining({ tables: [], runs: 1, failed: 1 }),
+          );
+          const text = p.start(args, url);
+          expect(text.stdout).toMatch(/^\d+ +Insert +names, people +3 +0 /m);
+          for (const { stdout, stderr } of [json, text])
+            for (const hidden of [secret, name, password])
+              expect(stdout + stderr).not.toContain(hidden);
+
+          // The statement in docs/insights.md.
+          const [{ hash }] = untagged.queries.filter(
+            (q: { kind: string; runs: number }) =>
+              q.kind === "Insert" && q.runs === 3,
+          );
+          const found = yield* Effect.promise(async () => {
+            const result = await p.admin.query({
+              query: `SELECT event_time, user, normalizeQuery(query) AS text
+                FROM system.query_log
+                WHERE event_date >= today() - 7
+                  AND normalized_query_hash = ${hash}
+                ORDER BY event_time DESC
+                LIMIT 1`,
+              format: "JSONEachRow",
+            });
+            return result.json<{ text: string }>();
+          });
+          expect(found[0]!.text).toContain("INSERT INTO names SELECT id");
+          expect(found[0]!.text).not.toContain(secret);
+        }
       }),
   );
 
@@ -411,6 +544,59 @@ serverTests("clickbox insights", (it) => {
         const text = p.start([], url).stdout;
         expect(text).toContain("Time per run vs previous 7d");
         expect(text).toMatch(/ \+50% \(new version 3 days ago\)$/m);
+
+        // Each setting that keeps queries out of the log, as the server itself
+        // reports it.
+        const filtered = yield* p.account;
+        const profile = filtered.name + "_profile";
+        const change = (query: string) =>
+          Effect.promise(() => p.admin.command({ query }));
+        yield* Effect.acquireRelease(
+          change(
+            `CREATE SETTINGS PROFILE ${profile} SETTINGS log_queries_probability = 0.5`,
+          ),
+          () => change(`DROP SETTINGS PROFILE ${profile}`),
+        );
+        const sample = "may log only a sample of this account's queries";
+        for (const [settings, note] of [
+          ["NONE", undefined],
+          ["log_queries_probability = 1", undefined],
+          ["log_queries = 1", undefined],
+          ["log_queries_probability = 0.5", sample],
+          ["log_queries_probability = 0.5, readonly = 1", sample],
+          [`PROFILE ${profile}`, sample],
+          ["log_queries_probability = 0", sample],
+          // It cannot tell these from a sample.
+          ["log_queries = 1, log_queries_probability = 1", sample],
+          ["log_queries = 0", "Query logging is off for this account"],
+          [
+            "log_queries = 0, log_queries_probability = 0.5",
+            "Query logging is off for this account",
+          ],
+          ["log_queries_min_query_duration_ms = 50", "take at least 50 ms"],
+          [
+            "log_queries_min_type = 'EXCEPTION_WHILE_PROCESSING'",
+            "logs only this account's failed queries",
+          ],
+        ] as const) {
+          yield* change(`ALTER USER ${filtered.name} SETTINGS ${settings}`);
+          // More than once, because a sample is random.
+          for (let i = 0; i < (note === sample ? 3 : 1); i++) {
+            const { stdout } = p.start(["--json"], filtered.url);
+            const { notes, queries } = JSON.parse(stdout);
+            const about = notes.filter(
+              (text: string) =>
+                /this account('s|\.)/.test(text) && !text.includes("limit"),
+            );
+            expect(about, settings).toEqual(
+              note ? [expect.stringContaining(note)] : [],
+            );
+            expect(queries[0].change, settings).toBeCloseTo(0.5);
+            expect(queries[0].newVersionSince === null, settings).toBe(
+              note !== undefined && !note.startsWith("Query logging"),
+            );
+          }
+        }
 
         // A rollback to a version from before both periods is not new.
         yield* log(first, 24, 50, 100);

@@ -242,7 +242,7 @@ If `reads` has an entry without a `table`, it can belong to any table in the que
 
 ```text Usage
 clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory]
-                  [--limit <n>] [--cluster <name>]
+                  [--limit <n>] [--cluster <name>] [--untagged]
                   [-p, --project <directory|tsconfig>] [--json]
 ```
 
@@ -274,6 +274,7 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `queries[].versions` | Always present, the latest `firstSeen` first. Each has `hash`, `current` (a file in the working tree has this text, or the file you named does), `firstSeen`, `p95Ms`, `servers` (how many it ran on in the period), `previous` and the same totals. With several servers, `p95Ms` is the highest of them. A version that only ran in the period before has no `runs`. |
 | `omitted` | How many entries `--limit` left out |
 | `untagged` | The same totals and `p95Ms` for all queries without a tag, or null. With several servers, `p95Ms` is the highest of them. |
+| `untagged.queries` | Only with `--untagged`. One entry for each `hash` (ClickHouse's `normalized_query_hash`, as a string), highest cost first, with `kind` (or null), `tables`, `servers`, `previous`, `change`, `p95Ms` and the same totals. `untagged.omitted` is how many `--limit` left out. See [untagged queries](insights.md#see-what-is-behind-the-untagged-queries). |
 | `unused` | Files without a run in the period |
 | `notes` | Sentences on why the totals can be too low, what to do when nothing matches, and other remarks. The text output ends with the same ones. |
 
