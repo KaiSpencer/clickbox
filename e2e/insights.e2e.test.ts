@@ -450,6 +450,11 @@ export default [
 export default [{ name: "State", query, params: { state: "closed" } }];
 `,
         );
+        // 0.29 * 100 is just under 29.
+        yield* log(20, 58_000, byState);
+        const small = p.start(["queries/state.sql", "--suggest"], url);
+        expect(small.stdout).toContain("One run reads 29% of users on average");
+        // Together with these, 64% on average.
         yield* log(20, 200_000, byState);
         const state = p.start(
           ["queries/state.sql", "--suggest", "--json"],

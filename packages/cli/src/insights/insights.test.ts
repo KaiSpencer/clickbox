@@ -757,10 +757,16 @@ it.live("reads a table only from the server whose log it read", () =>
   Effect.gen(function* () {
     let requests = 0;
     let hidden = false;
+    let denied = false;
     const server = yield* Effect.acquireRelease(
       Effect.callback<ReturnType<typeof createServer>>((resume) => {
         // As a load balancer in front of three servers.
         const http = createServer((_, response) => {
+          if (denied) {
+            response.statusCode = 500;
+            response.setHeader("X-ClickHouse-Exception-Code", "497");
+            return response.end("Code: 497. DB::Exception: No. (DENIED)");
+          }
           const id = "ch-" + ((requests++ % 3) + 1);
           response.end(
             JSON.stringify({
@@ -805,6 +811,10 @@ it.live("reads a table only from the server whose log it read", () =>
     // Without SHOW COLUMNS on ClickHouse 26.12.
     hidden = true;
     expect(yield* from("ch-1")).toBeUndefined();
+    denied = true;
+    expect((yield* Effect.flip(from("ch-1"))).message).toContain(
+      "GRANT SELECT ON system.tables TO <account>",
+    );
   }),
 );
 

@@ -281,7 +281,13 @@ FROM system.tables WHERE database = currentDatabase() AND name = ${quote(name)}`
       {},
     ).pipe(
       Effect.mapError(
-        (error) => new LogError(explainFailure(error.cause, true)),
+        (error) =>
+          new LogError(
+            // Only where the server restricts system tables.
+            code(error.cause) === "497"
+              ? "This account cannot read system.tables, which --suggest needs. Ask an administrator to run\n  GRANT SELECT ON system.tables TO <account>"
+              : explainFailure(error.cause, true),
+          ),
       ),
     )) as [{ server: string; engine: string; rows: string; ddl: string }];
     if (row.server !== serverId) continue;

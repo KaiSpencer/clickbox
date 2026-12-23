@@ -17,6 +17,7 @@ import { snapshot, workload, type Workload } from "../bench/workload.ts";
 import type { Options } from "../config.ts";
 import { display, type project } from "../discovery.ts";
 import type { TableInfo, Usage } from "./log.ts";
+import { percent } from "./report.ts";
 
 // Our own numbers. They only decide what is worth a trial.
 const minRuns = 20;
@@ -377,7 +378,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   if (share < minShare)
     return answer(
       "none",
-      `One run reads ${share < 0.01 ? "under 1" : Math.floor(share * 100)}% of ${name} on average. Clickbox only looks for an index from ${minShare * 100}%.`,
+      `One run reads ${percent(usage.readRows / started, info.rows)} of ${name} on average. Clickbox only looks for an index from ${minShare * 100}%.`,
     );
 
   // The same choice as `clickbox bench`.
