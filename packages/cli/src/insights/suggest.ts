@@ -25,6 +25,10 @@ const minShare = 0.5;
 /** An index cannot skip much of a table with fewer. */
 const minGranules = 10;
 const mostCandidates = 3;
+/** The times of a fast query vary by a few milliseconds from run to run. */
+const noiseMs = 5;
+/** The share of slower runs that makes a smaller slowdown count. */
+const slowerRuns = 0.7;
 
 export type Benchmark = {
   name: string;
@@ -280,6 +284,14 @@ export function judge(
       changed: c.changed,
     };
   });
+  // Both sides of a run follow each other, so each run compares them.
+  const slower = ({ i, ms }: Benchmark & { i: number }) => {
+    const more = ms.after - ms.before;
+    if (more >= noiseMs) return true;
+    const { baseline, candidate } = report.cases[i]!;
+    const worse = baseline.filter((s, run) => candidate[run]!.ms > s.ms);
+    return more > 0 && worse.length >= slowerRuns * baseline.length;
+  };
   const own = benchmarks.flatMap((b, i) => (b.own ? [{ ...b, i }] : []));
   // Fewer rows can have another cause, so the plan has to show the index too.
   const helped = own.filter(
@@ -292,8 +304,8 @@ export function judge(
   return {
     helps:
       helped.length > 0 &&
-      // Any slowdown counts, also one below the threshold of `clickbox bench`.
-      own.every((b) => !b.changed && b.ms.after <= b.ms.before),
+      // A slowdown also counts below the threshold of `clickbox bench`.
+      own.every((b) => !b.changed && !slower(b)),
     changed: own.some((b) => b.changed),
     sampled: load?.count ?? 0,
     // A file can have fewer rows than the benchmark asks for.
