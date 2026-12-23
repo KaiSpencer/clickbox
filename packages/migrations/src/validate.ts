@@ -1150,6 +1150,12 @@ const validate = Effect.fn("Migration.validate")(function* (
       );
       if (plain)
         return `A materialized view cannot use the view ${plain}. Name the tables that it reads.`;
+      // It can take the name of a view that was dropped.
+      const reader = [...ordinaryViews].find(([, r]) =>
+        r.tables.has(step.target),
+      );
+      if (reader)
+        return `View ${reader[0]} reads ${step.target}, and cannot read a materialized view. Drop ${reader[0]} first, or replace it with a query that reads ${destination}.`;
       // ClickHouse stores IN b as IN (db.b). If a table or an alias has the
       // name of the database, that is column b instead.
       const [member] = reads.members;

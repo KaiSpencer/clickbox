@@ -254,6 +254,16 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
   ["a dropped table", [v, "DROP TABLE t"], "View v reads this"],
   ["a renamed table", [v, "RENAME TABLE t TO w"], "View v reads this"],
   [
+    "a materialized view with the name of a view that is read",
+    [
+      "CREATE VIEW v AS SELECT id FROM t",
+      "CREATE VIEW w AS SELECT count() AS n FROM v",
+      "DROP VIEW v",
+      "CREATE MATERIALIZED VIEW v TO u AS SELECT id FROM t",
+    ],
+    "View w reads v, and cannot read a materialized view.",
+  ],
+  [
     "a renamed table after a drop",
     [
       v,
@@ -337,6 +347,7 @@ it.effect("reviews a replacement, a drop and columns that views miss", () =>
       approval: true,
     });
     expect(replaced!.warnings).toContain("get the new result.");
+    expect(replaced!.warnings).toContain("If this query returns new columns");
     // Replacing v does not give w its new columns.
     expect(replaced!.warnings).toContain("replace w with");
     expect(dropped).toMatchObject({
