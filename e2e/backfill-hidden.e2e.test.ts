@@ -100,7 +100,7 @@ const moved = Effect.fn(function* (
   return f;
 });
 const skips =
-  /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips some rows of visits when it filters by ts\. These rows were stored under another time zone\. Empty visit_counts, copy visits into a new table and create a new job for that under another name/;
+  /visit_counts already has rows of this job, but they are not verified\. ClickHouse skips some rows of visits when it filters by ts\. These rows were stored under another time zone\. Copy visits into a new table, and fill a new destination from it as described in \S+#fill-a-new-destination/;
 
 serverTests("Rows that ClickHouse skips", (it) => {
   const time = "2025-01-01 01:00:00";
@@ -411,19 +411,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
         { in_source: 0, in_destination: 0 },
         { in_source: 0, in_destination: 0 },
       ]);
-      // One of two groups is there, also in two views behind the destination.
-      yield* f.command(
-        "CREATE TABLE mid (n UInt64) ENGINE = MergeTree ORDER BY n",
-      );
-      yield* f.command(
-        "CREATE TABLE last (n UInt64) ENGINE = MergeTree ORDER BY n",
-      );
-      yield* f.command(
-        "CREATE MATERIALIZED VIEW mv1 TO mid AS SELECT n FROM visit_counts",
-      );
-      yield* f.command(
-        "CREATE MATERIALIZED VIEW mv2 TO last AS SELECT n FROM mid",
-      );
+      // One of two groups is there.
       yield* f.command(
         "INSERT INTO visit_counts SELECT ts, count() FROM visits WHERE ts >= toDateTime('2025-01-10 00:00:00', 'UTC') GROUP BY ts",
       );
@@ -433,15 +421,25 @@ serverTests("Rows that ClickHouse skips", (it) => {
       yield* f.command(
         "INSERT INTO visits SELECT toDateTime('2024-11-01 00:00:00', 'UTC'), 1",
       );
-      // The second time, nothing is missing any more.
-      for (const _ of [1, 2]) {
-        yield* f.command(repair);
-        expect(yield* differences).toEqual([]);
-        for (const table of ["visit_counts", "mid", "last"])
-          expect(
-            yield* f.rows(`SELECT toUInt32(sum(n)) AS n FROM ${table}`),
-          ).toEqual([{ n: 2000 }]);
-      }
+      // A limit of the profile must not cut the answer short.
+      const short = new URL(f.url);
+      short.search =
+        "?clickhouse_setting_max_rows_to_read=1&clickhouse_setting_read_overflow_mode=break";
+      const cut = createClient({ url: short });
+      for (const sql of [published, repair])
+        expect(
+          yield* Effect.promise(() =>
+            cut.command({ query: sql }).then(
+              () => "finished",
+              (error: { type?: string }) => error.type,
+            ),
+          ),
+        ).toBe("TOO_MANY_ROWS");
+      yield* Effect.promise(() => cut.close());
+      expect(yield* f.copied).toBe(1000);
+      yield* f.command(repair);
+      expect(yield* differences).toEqual([]);
+      expect(yield* f.copied).toBe(2000);
       yield* f.command(
         "INSERT INTO visit_counts SELECT ts, count() FROM visits GROUP BY ts",
       );
@@ -536,17 +534,26 @@ serverTests("Rows that ClickHouse skips", (it) => {
     ["an expression AS k", month("real"), "real + 0 AS k"],
     ["REPLACE", month("real"), "* EXCEPT (real, id) REPLACE (real AS k)"],
     ["an alias in a subquery", month("k"), nested],
+    ["a dot in a name", month("`visits.k`"), "visits.k AS k"],
+    [
+      "WITH instead of the source",
+      month("real"),
+      "WITH visits(k) AS (SELECT real FROM visits) SELECT k",
+    ],
   ] as const;
   it.effect.each([
     // A name that means something else without quotes.
-    ["`null`", "`null` UInt32", month("`null`"), "`null`", "`null`", 1],
+    ["`null`, 1", "`null` UInt32", month("`null`"), "`null`", "`null`", 1],
+    ["`null`, 2", "`null` UInt32", month("`null`"), "`null`", "`null`", 2],
     // Such a job could read other rows than it seems to, so it stops.
     ...unsure.flatMap(([label, storage, select]) =>
       ([1, 2] as const).map(
         (version) =>
           [
             `unsure: ${label}, ${version}`,
-            two,
+            label === "a dot in a name"
+              ? two.replace("real", "`visits.k`")
+              : two,
             storage,
             select,
             "k",
@@ -588,26 +595,34 @@ serverTests("Rows that ClickHouse skips", (it) => {
               : {
                   version,
                   strategy: "range",
-                  range: { type: "UInt64", column: key, from, to },
+                  range: {
+                    type: "UInt64",
+                    column: key.replaceAll("`", ""),
+                    from,
+                    to,
+                  },
                 }),
-            batchSize: 86400,
+            batchSize: 43200,
           }),
         );
-        yield* f.file(
-          dir + "backfill.sql",
-          `INSERT INTO copied SELECT ${select} FROM visits ${where}`,
-        );
-        yield* f.file(
-          dir + "verify.sql",
-          `SELECT (SELECT count() FROM copied WHERE k >= {from:UInt64} AND k < {to:UInt64}) = (SELECT count() FROM (SELECT ${select} FROM visits ${where})) AS ok`,
-        );
-        const run = (failure?: RegExp) =>
+        const write = Effect.fn(function* (select: string) {
+          const query = `${select.startsWith("WITH") ? "" : "SELECT "}${select} FROM visits ${where}`;
+          yield* f.file(dir + "backfill.sql", "INSERT INTO copied " + query);
+          yield* f.file(
+            dir + "verify.sql",
+            `SELECT (SELECT count() FROM copied WHERE k >= {from:UInt64} AND k < {to:UInt64}) = (SELECT count() FROM (${query})) AS ok`,
+          );
+        });
+        yield* write(select);
+        const cli = (action: string, failure?: RegExp, ...more: string[]) =>
           clickboxJson(
-            ["backfill", "run", "job", "--ingestion-paused", f.migrations],
+            ["backfill", action, "job", ...more, f.migrations],
             f.url,
             failure,
             f.cwd,
           );
+        const run = (failure?: RegExp) =>
+          cli("run", failure, "--ingestion-paused");
         const copied = Effect.map(
           f.rows("SELECT toUInt32(count()) AS n FROM copied"),
           ([row]) => (row as { n: number }).n,
@@ -615,9 +630,24 @@ serverTests("Rows that ClickHouse skips", (it) => {
         yield* fill("America/New_York");
         if (label.startsWith("unsure")) {
           yield* run(
-            /Nothing was copied\. The WHERE of this job reads k, but its query also gives that name to something else/,
+            /Nothing was copied\. The WHERE of this job reads k, but Clickbox can't be sure which column that is/,
           );
           expect(yield* copied).toBe(0);
+          // A job that an older version started copies no further batch.
+          yield* fill("UTC");
+          yield* write("k");
+          yield* cli("run", undefined, "--ingestion-paused", "--batches", "1");
+          yield* write(select);
+          yield* cli("pause");
+          yield* f.command(
+            `ALTER TABLE ${f.backfills} UPDATE digest = (SELECT any(digest) FROM ${f.backfills} WHERE path = 'job.pause') WHERE 1 SETTINGS mutations_sync = 2`,
+          );
+          yield* cli(
+            "resume",
+            /copied already has rows of this job.*can't be sure which column/,
+            "--ingestion-paused",
+          );
+          expect(yield* cli("status")).toMatchObject({ completed: 1 });
           return;
         }
         yield* run(/Nothing was copied\. ClickHouse skips some rows of visits/);

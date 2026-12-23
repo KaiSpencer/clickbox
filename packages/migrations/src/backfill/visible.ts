@@ -19,32 +19,23 @@ const stateOf = (destination: string, next: Next) =>
 const uses = ["Identifier", "Function", "TableIdentifier", "QueryParameter"];
 /**
  * Whether the filter of a job surely reads the column of the source with this
- * name. An alias, a REPLACE or a CTE can give the name to another value, and
- * the rules for that depend on settings and on the version. So any of them stops
+ * name. An alias, a REPLACE or a list of column aliases can give the name to
+ * another value, and `WITH source AS (SELECT …)` can replace the source itself.
+ * The rules for that depend on settings and on the version. So any of them stops
  * the job, wherever it is, as does anything else with that name that is not
- * known here.
+ * known here. Not even `source.key AS key` is sure, because a column can have a
+ * dot in its name.
  */
-export const readsColumn = (
-  ast: unknown,
-  source: string,
-  key: string,
-): boolean => {
+export const readsColumn = (ast: unknown, key: string): boolean => {
   if (!ast || typeof ast !== "object") return true;
-  if (Array.isArray(ast)) return ast.every((n) => readsColumn(n, source, key));
-  const {
-    type,
-    name,
-    alias,
-    name_parts: parts,
-  } = ast as Record<string, unknown>;
-  // The same column, as in `id AS id` or `events.id AS id`.
-  const same =
-    type === "Identifier" &&
-    (name === key || (name === `${source}.${key}` && Array.isArray(parts)));
+  if (Array.isArray(ast)) return ast.every((n) => readsColumn(n, key));
+  const { type, name, alias } = ast as Record<string, unknown>;
   return (
-    (alias !== key || same) &&
+    type !== "WithElement" &&
+    !("column_aliases" in ast) &&
+    (alias !== key || (type === "Identifier" && name === key)) &&
     (name !== key || uses.includes(String(type))) &&
-    Object.values(ast).every((n) => readsColumn(n, source, key))
+    Object.values(ast).every((n) => readsColumn(n, key))
   );
 };
 
@@ -111,10 +102,10 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
   if (!certain)
     return yield* fault(
       name,
-      `${state} The WHERE of this job reads ${column}, but its query also gives that name to something else. Clickbox can then not be sure which rows to look for. ` +
+      `${state} The WHERE of this job reads ${column}, but Clickbox can't be sure which column that is, because of an alias or a WITH in the query. See https://clickbox.dev/docs/backfills#queries-that-clickbox-cant-check. ` +
         (copied
-          ? `Compare ${destination} with ${source} yourself, as described in https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier. To have Clickbox check it, use another name in a new job with an empty destination.`
-          : "Use another name there, in a new job if you already tried to run this one."),
+          ? `Compare ${destination} with ${source} yourself, as described in https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier. To have Clickbox check it, change the query in a new job with a new destination table.`
+          : "Change the query, in a new job if you already tried to run this one."),
     );
   const where = filter("`" + column + "`");
   const compare = (settings = "") =>
@@ -164,7 +155,7 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
         ? causes
         : index
           ? `${wrong}, then resume. If the final check then fails, insert what is missing as described in ${docs}backfills#insert-the-missing-rows and resume again.`
-          : `${moved} Empty ${destination}, copy ${source} into a new table and create a new job for that under another name. First see ${docs}backfills#if-clickhouse-skips-rows if other views read ${destination}.`,
+          : `${moved} Copy ${source} into a new table, and fill a new destination from it as described in ${docs}backfills#fill-a-new-destination.`,
     reverify: `${index === undefined ? causes : index ? wrong + ", then reverify." : moved} ${kept}`,
   }[next];
   return yield* fault(

@@ -292,24 +292,27 @@ A backfill and its check would then miss the same rows. So `run`, `resume` and `
 The error says which of these applies:
 
 - **An index holds wrong values,** from a stopped cleanup or from before a new time zone. Rewrite the table as described in [A stopped cleanup](recovery.md#a-stopped-cleanup), which also builds its indexes again. Then run the job again or `resume`. If the final check fails after that, some batches missed rows. [Insert the missing rows](#insert-the-missing-rows) and `resume` again.
-- **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. Copy the source into a new table with `INSERT INTO … SELECT` and no `WHERE`, and create a new job for that table under another name. If the source is partitioned by a time, `clickbox rebuild` can't make this copy: its check of a batch looks for the rows under their old partition and stops.
+- **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. Copy the source into a new table with `INSERT INTO … SELECT` and no `WHERE`, and use that table as the source. If the stopped job copied nothing, create a new job for it. Otherwise [fill a new destination](#fill-a-new-destination). If the source is partitioned by a time, `clickbox rebuild` can't make this copy: its check of a batch looks for the rows under their old partition and stops.
 
-  If the stopped job has already copied rows, empty the destination first. Other materialized views that read the destination, directly or through another view, have counted those rows too, and would count them twice. Empty their tables as well, or [insert the missing rows](#insert-the-missing-rows) instead of creating a new job. The stopped job then never becomes `verified`, so a migration that waits for it stays blocked.
-
-**If `reverify` stops,** don't empty the destination. The job was verified earlier, so the table can have newer rows. [Compare it with the source](#check-a-job-from-version-080-or-earlier), insert what is missing, and repair the source.
+**If `reverify` stops,** don't empty the destination. The job was verified earlier, so the table can have newer rows. [Compare it with the source](#check-a-job-from-version-080-or-earlier), repair the source, and insert what is missing or fill a new destination.
 
 ### Queries that Clickbox can't check
 
-For this comparison, Clickbox must know which column the `WHERE` of the job reads. It stops if the query also gives the name of the range column to something else, because ClickHouse may then filter by that. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the range column is `id`:
+For this comparison, Clickbox must be sure which column the `WHERE` of the job reads. It stops if something in the query could change that. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the source is `events` and the range column is `id`:
 
-| In `backfill.sql` | Example |
-| --- | --- |
-| Another column or an expression with that name | `SELECT user_id AS id` or `SELECT id + 1 AS id` |
-| `REPLACE` | `SELECT * REPLACE (user_id AS id)` |
-| The same in a subquery | `SELECT id, id IN (SELECT user_id AS id FROM users)` |
-| A `WITH` clause or a table alias with that name | `WITH 5 AS id` or `FROM events AS id` |
+| In `backfill.sql` | Example | Instead |
+| --- | --- | --- |
+| Another column or an expression with that name | `SELECT user_id AS id` or `SELECT id + 1 AS id` | Use another alias, or none. `INSERT INTO copies (id)` doesn't need one. |
+| The column with its table, under that name | `SELECT events.id AS id` | `SELECT id` |
+| `REPLACE` | `SELECT * REPLACE (user_id AS id)` | List the columns |
+| The same in a subquery | `id IN (SELECT user_id AS id FROM users)` | Use another alias, or none |
+| A name in `WITH`, or of a table | `WITH 5 AS id` or `FROM events AS id` | Use another name |
+| Any `WITH` that names a query | `WITH u AS (SELECT …)` | Write it as a subquery |
+| A list of column names for a table | `FROM events AS e(id, name)` | Leave out the list |
 
-Use another name there. `SELECT id`, `SELECT id AS id`, `SELECT *` and `SELECT id AS event_id` are fine.
+`SELECT id`, `SELECT id AS id`, `SELECT *`, `SELECT id AS event_id` and `WITH 5 AS n` are fine. A job that an older version started stops too, before its next batch.
+
+If SQL reads the name of the range column as a value, such as `null` or `true`, put it in backticks. Otherwise the job is refused.
 
 ### What the check costs
 
@@ -364,10 +367,23 @@ FROM (
 )
 GROUP BY ts
 HAVING in_source != in_destination OR (sum(source_rows) > 0) != (sum(destination_rows) > 0)
-ORDER BY ts
+ORDER BY in_destination > in_source DESC, ts
 LIMIT 100
-SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0, use_query_condition_cache = 0, use_skip_indexes = 0
+SETTINGS
+  use_skip_indexes = 0, optimize_use_projections = 0, optimize_use_implicit_projections = 0,
+  optimize_aggregation_in_order = 0, allow_aggregate_partitions_independently = 0,
+  use_query_condition_cache = 0, use_query_cache = 0, skip_unavailable_shards = 0,
+  apply_deleted_mask = 1, apply_patch_parts = 1, limit = 0, offset = 0,
+  additional_table_filters = {}, additional_result_filter = '',
+  read_overflow_mode = 'throw', read_overflow_mode_leaf = 'throw',
+  timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw',
+  group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
+  result_overflow_mode = 'throw', set_overflow_mode = 'throw',
+  join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
+  distinct_overflow_mode = 'throw'
 ```
+
+The settings make sure that a limit of your profile causes an error instead of a wrong answer.
 
 No rows means that nothing is missing. For a `sum`, use `sumIf(amount, …)` for `expected` only, and keep `countIf` for the row counts. They find a group that is missing although its sum is 0. A `SummingMergeTree` removes such groups itself, so there they are no mistake. If the view has more keys, add them next to `ts`.
 
@@ -375,23 +391,38 @@ The result only counts if both tables still hold what the job copied. Rows that 
 
 **Don't use the row counts of the source for this.** A count with and without `WHERE` can be equal today although the job missed rows, for example after a merge or once the time zone was set back.
 
+### Fill a new destination
+
+This works for every view and engine. It leaves the old destination as it is, so nothing is lost or counted twice, whatever goes wrong.
+
+1. Add a new table with the definition of the destination to your schema, and a view that writes the same query to it. If the old source can't be read correctly, the view has to read the copy of it.
+2. If other views read the old destination, they missed the same rows. Add new tables and views for them too, behind the new destination, before you fill it.
+3. [Create a job](#fill-a-materialized-view) for the new view, and run it with writes paused.
+4. Switch your application to the new tables, and also writes if you copied the source. A migration that waits for a stopped job stays blocked, so let it wait for the new job.
+
+Rows that expired or were deleted in the source won't be in the new destination. Rows that something other than the view wrote to the old tables won't be there either. Compare the tables, and keep the old ones until you are sure that you don't need them. If something goes wrong, drop the new tables and begin again.
+
 ### Insert the missing rows
 
-This adds only the difference between the two tables, so the destination keeps everything it has. Views that read the destination missed the same rows and get them now.
+For simple counts there is a shorter way, which adds only the difference between the two tables. The destination keeps everything it has.
 
-**Use it only if all of this is true:**
+**Use it only if all of this is true.** Otherwise [fill a new destination](#fill-a-new-destination).
 
-- **The destination is a `MergeTree`, `SummingMergeTree` or `Memory` table,** or an `AggregatingMergeTree` whose column is a `SimpleAggregateFunction(sum, …)`. Its replicated and shared forms count too. In any other engine, such as `ReplacingMergeTree`, the new row could replace the old one instead of adding to it.
-- **The view returns only its keys and `count()` or `sum`.** Queries of the destination must then add up the rows of a group, as they already have to for the view.
-- **You can run it on the same source rows that the job copied.** Rows that expired or were deleted since can't be found again.
+- **The view returns only its keys and `count()`.** A difference of `min`, `max`, or a state such as `avgState` can't be computed. With a `sum`, a missing group whose sum is 0 would not be found.
+- **The destination is a `MergeTree` or `SummingMergeTree` table,** or an `AggregatingMergeTree` whose column is a `SimpleAggregateFunction(sum, …)`. Their replicated and shared forms count too. In a `ReplacingMergeTree`, for example, the new row could replace the old one instead of adding to it.
+- **Queries of the destination add up the rows of a group,** as they already have to for the view.
+- **No materialized view reads the destination.** If one fails during the insert, its table misses rows and the comparison doesn't show it. This query must return `[]`:
 
-For a `sum`, use `sumIf(amount, …)` for `expected` and `HAVING missing != 0`. Amounts can be negative, so step 2 can't tell you then whether something else changed the tables. If the view has several of these, add an `expected` and a `copied` for each.
+  ```sql
+  SELECT dependencies_table FROM system.tables
+  WHERE database = currentDatabase() AND name = 'event_counts'
+  ```
 
-**For everything else,** don't use this statement. The difference of `min`, `max`, or a state such as `avgState` or `uniqExactState` can't be computed. Create a new table like the destination and a new job that fills it from the source, with a view or a query that writes to the new table. If the source itself still has the old values, copy it first, as described [above](#if-clickhouse-skips-rows). Compare the new table with the destination before you switch your queries to it, and keep the destination until then.
+- **The source still has all rows that the job copied.** Rows that expired or were deleted since can't be found again.
 
 1. Pause writes to the source and the destination, and wait for running inserts.
-2. Run the comparison above. In every row, `in_destination` must be smaller than `in_source`. If it is larger somewhere, the tables differ for another reason, such as rows that expired. Find that out first.
-3. Insert the difference. Name the columns of the destination, because `INSERT` goes by their position, not by their name:
+2. Run the comparison above. In every row, `in_destination` must be smaller than `in_source`. Rows where it is larger come first. If there are any, the tables differ for another reason, such as rows that expired. Then don't use this statement.
+3. Insert the difference, once. Name the columns of the destination, because `INSERT` goes by their position, not by their name:
 
    ```sql
    INSERT INTO event_counts (ts, n)
@@ -413,19 +444,23 @@ For a `sum`, use `sumIf(amount, …)` for `expected` and `HAVING missing != 0`. 
    )
    GROUP BY ts
    HAVING missing > 0
-   SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0, optimize_aggregation_in_order = 0, use_query_condition_cache = 0, use_skip_indexes = 0
+   SETTINGS
+     use_skip_indexes = 0, optimize_use_projections = 0, optimize_use_implicit_projections = 0,
+     optimize_aggregation_in_order = 0, allow_aggregate_partitions_independently = 0,
+     use_query_condition_cache = 0, use_query_cache = 0, skip_unavailable_shards = 0,
+     apply_deleted_mask = 1, apply_patch_parts = 1, limit = 0, offset = 0,
+     additional_table_filters = {}, additional_result_filter = '',
+     read_overflow_mode = 'throw', read_overflow_mode_leaf = 'throw',
+     timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw',
+     group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
+     result_overflow_mode = 'throw', set_overflow_mode = 'throw',
+     join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
+     distinct_overflow_mode = 'throw'
    ```
 
 4. Run the comparison again. Resume writes once it returns no rows.
 
-**If the insert fails or its connection drops,** it can still be running and add its rows later. Don't insert again before it has ended. Look for it on the server that ran it, or on every replica if you don't know which one did:
-
-```sql
-SELECT query_id, query FROM system.processes
-WHERE query_kind = 'Insert' AND query LIKE '%event_counts%'
-```
-
-Wait until this returns nothing, or stop the insert with `KILL QUERY WHERE query_id = '…' SYNC`. Then begin again at step 2. The comparison takes into account what the first insert wrote.
+**If the insert fails or its connection drops, don't run it again.** Some of its rows may be in the table, and others can still arrive, even if `system.processes` doesn't show the insert. A second one could then count rows twice. [Fill a new destination](#fill-a-new-destination) instead.
 
 A finished job stays `verified`, and you don't need a new one.
 

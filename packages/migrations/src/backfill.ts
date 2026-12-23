@@ -231,7 +231,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
     verify,
     checked,
     key,
-    certain: readsColumn(ast, source, key),
+    certain: readsColumn(ast, key),
     revision: hash([spec, sql, verify]),
   };
 });
@@ -1070,7 +1070,10 @@ const runAction = Effect.fn("Backfill.action")(function* (
       `${column} >= {from:UInt64} AND ${column} < {to:UInt64}`,
     bounds: { from: String(from), to: String(to) },
   };
-  if (status.completed === 0) yield* checkFindsAll(name, rows, "start");
+  // A job whose filter is unclear must not copy more batches either.
+  const next = action === "reverify" ? action : "resume";
+  if (status.completed === 0 || !job.certain)
+    yield* checkFindsAll(name, rows, status.completed === 0 ? "start" : next);
   const save = (part: string, attempt: string, phase: Event["phase"]) =>
     journal.append({ path: name + "/" + part, attempt, digest, phase });
   let completed = status.completed;
@@ -1132,7 +1135,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     completed++;
   }
   if (completed < total) return { ...summary, completed, state: "paused" };
-  yield* checkFindsAll(name, rows, action === "reverify" ? action : "resume");
+  yield* checkFindsAll(name, rows, next);
   const check = yield* db.rows(job.verify, rows.bounds);
   if (
     check.length !== 1 ||

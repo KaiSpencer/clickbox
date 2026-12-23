@@ -286,7 +286,10 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
-  if (unwritten) yield* checkFindsAll(name, rowsOf(job), "start");
+  // A job whose filter is unclear must not copy more batches either.
+  const next = action === "reverify" ? action : "resume";
+  if (unwritten || !job.certain)
+    yield* checkFindsAll(name, rowsOf(job), unwritten ? "start" : next);
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)
       yield* journal.append({
@@ -437,11 +440,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   // An index can be built again during a pause, with the values of another time
   // zone. Compare before the final check: as long as the time zone stays, rows
   // that ClickHouse finds now are also found by that check.
-  yield* checkFindsAll(
-    name,
-    rowsOf(job),
-    action === "reverify" ? action : "resume",
-  );
+  yield* checkFindsAll(name, rowsOf(job), next);
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,

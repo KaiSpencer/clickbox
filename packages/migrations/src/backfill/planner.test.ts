@@ -170,7 +170,14 @@ it.effect("knows when the filter of a job surely reads its column", () =>
       ["SELECT k FROM s", true],
       ["SELECT * FROM s", true],
       ["SELECT k, other AS o, count() AS n FROM s", true],
-      ["SELECT k AS k, s.k AS k FROM s", true],
+      ["SELECT k AS k, s.k AS o FROM s", true],
+      // A column can be named `s.k`, or `s` can be a tuple.
+      ["SELECT s.k AS k FROM s", false],
+      // These can replace the source or rename its columns.
+      ["WITH s(k) AS (SELECT other FROM s) SELECT k FROM s", false],
+      ["WITH s AS (SELECT * FROM o) SELECT k FROM s", false],
+      ["SELECT k FROM s AS s(k)", false],
+      ["SELECT k FROM s AS s(other, k)", false],
       ["SELECT k AS day, max(k) AS last FROM s", true],
       ["SELECT toDate(k) AS d, arrayMap(k -> k + 1, [1]) AS a FROM s", true],
       ["WITH 5 AS n SELECT k + n FROM s", true],
@@ -188,7 +195,7 @@ it.effect("knows when the filter of a job surely reads its column", () =>
       ["SELECT k FROM s AS k", false],
     ] as const) {
       const ast = yield* parseSql(`INSERT INTO d ${query} ${filter}`);
-      expect([query, readsColumn(ast, "s", "k")]).toEqual([query, certain]);
+      expect([query, readsColumn(ast, "k")]).toEqual([query, certain]);
     }
     // Names that functions, parameters and tables have too.
     for (const key of ["count", "from", "s"])
@@ -197,7 +204,6 @@ it.effect("knows when the filter of a job surely reads its column", () =>
           yield* parseSql(
             `INSERT INTO d SELECT \`${key}\`, count() AS n FROM s WHERE \`${key}\` >= {from:UInt64} GROUP BY \`${key}\``,
           ),
-          "s",
           key,
         ),
       ).toBe(true);
