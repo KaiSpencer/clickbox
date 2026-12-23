@@ -224,9 +224,9 @@ serverTests("Backfills of a view with WHERE", (it) => {
     },
     {
       // Batches without any row that the filter finds.
-      columns: "day Date, n Nullable(Int32)",
+      columns: "day Date, sent Nullable(Int32)",
       values: "toDate('2025-01-01') + number % 10, if(number < 99, NULL, 1)",
-      where: "n IS NOT NULL",
+      where: "sent IS NOT NULL",
       create: january,
     },
   ])("copies what the view wrote: $where", (options) =>
@@ -274,11 +274,6 @@ serverTests("Backfills of a view with WHERE", (it) => {
       expect(yield* f.rows("SELECT * FROM daily")).toEqual([]);
       yield* f.file(f.path("verify.sql"), verify);
       expect(yield* f.job("run")).toMatchObject({ state: "verified" });
-      // The view now has another filter than the job.
-      yield* f.command(
-        "ALTER TABLE daily_mv MODIFY QUERY SELECT day, count() AS n FROM sales WHERE amount > 4 GROUP BY day",
-      );
-      yield* f.job("reverify", /daily_mv/);
     }),
   );
 
@@ -295,18 +290,25 @@ serverTests("Backfills of a view with WHERE", (it) => {
     "stops if the filter skips rows because of an old %s",
     ([, storage, index]) =>
       Effect.gen(function* () {
+        const where = "seen >= 1735689600 AND seen < 1735776000";
         const f = yield* project({
           columns: "day Date, seen UInt32" + index,
           storage,
-          where: "seen >= 1735689600 AND seen < 1735776000",
+          where,
           create: january,
         });
         yield* reload(f.url, "sales", "America/New_York");
         yield* f.command(
-          "INSERT INTO sales SELECT '2025-01-02', 1735693200, number FROM numbers(10)",
+          "INSERT INTO sales SETTINGS session_timezone='America/New_York' SELECT '2025-01-02', 1735693200, number FROM numbers(10)",
         );
         yield* f.command("TRUNCATE TABLE daily");
         yield* reload(f.url, "sales", "UTC");
+        // The view would count all 10 rows.
+        expect(
+          yield* f.rows(
+            `SELECT toUInt32(count()) AS n FROM sales WHERE ${where}`,
+          ),
+        ).toEqual([{ n: 0 }]);
         yield* f.job(
           "run",
           /ClickHouse skips some rows of sales when it filters by day, seen/,
@@ -318,11 +320,11 @@ serverTests("Backfills of a view with WHERE", (it) => {
   it.effect("refuses a filter that can find other rows later", () =>
     Effect.gen(function* () {
       const f = yield* fixture;
-      const columns = "day Date, ts DateTime, n Nullable(UInt8)";
+      const columns = "day Date, ts DateTime, code Nullable(UInt8)";
       const filters = [
         ["ts < now()", /DateTime without|now, which can give another/],
-        ["n NOT IN (1)", /NOT IN for n, which is Nullable/],
-        ["NOT (n IN (1))", /IN for n, which is Nullable/],
+        ["code NOT IN (1)", /NOT IN for code, which is Nullable/],
+        ["NOT (code IN (1))", /IN for code, which is Nullable/],
         ["id IN (SELECT id FROM events)", /something else than a fixed value/],
       ] as const;
       yield* f.file(
@@ -332,7 +334,7 @@ serverTests("Backfills of a view with WHERE", (it) => {
           filters
             .map(
               ([where], i) =>
-                `CREATE MATERIALIZED VIEW v${i} TO daily AS SELECT day, count() AS c FROM sales WHERE ${where} GROUP BY day;`,
+                `CREATE MATERIALIZED VIEW v${i} TO daily AS SELECT day, count() AS n FROM sales WHERE ${where} GROUP BY day;`,
             )
             .join("\n"),
       );

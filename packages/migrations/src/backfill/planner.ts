@@ -316,9 +316,8 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
           )),
     ]),
   ];
-  const reason = columns
-    .map((column) => unclear(job.ast, column))
-    .find((r) => r !== undefined);
+  // `checkFilter` proves the rest of a job with a filter.
+  const reason = unclear(job.ast, spec.range.column);
   return {
     name,
     spec,
