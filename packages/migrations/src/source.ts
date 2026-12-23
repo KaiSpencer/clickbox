@@ -3,11 +3,35 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { createHash } from "node:crypto";
+import { notUtf8 } from "@clickbox/core/data-file";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 
 import { InvalidMigration } from "./changes.ts";
 import { rebuildsIn, singleSteps } from "./model.ts";
 export { InvalidMigration };
+
+// The text that earlier versions ran has the same checksum.
+const ran =
+  " If this SQL has already run, follow https://clickbox.dev/docs/migrations/#files-that-are-not-utf-8 instead.";
+
+/** Read a file with SQL, which has to be UTF-8. Errors name it as `path`. */
+export const readSql = Effect.fn("MigrationSource.readSql")(function* (
+  file: string,
+  path = file,
+  canHaveRun = false,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const sql = yield* fs.readFileString(file);
+  // Any other byte is read as this character, which a file can also have.
+  if (!sql.includes("\uFFFD")) return sql;
+  const reason = notUtf8(yield* fs.readFile(file));
+  if (reason)
+    return yield* new InvalidMigration({
+      path,
+      reason: reason + (canHaveRun ? ran : ""),
+    });
+  return sql;
+});
 
 const list = Effect.fn("MigrationSource.list")(function* (
   path: string,
@@ -71,6 +95,7 @@ export const discover = Effect.fn("MigrationSource.discover")(function* (
 const parseSteps = Effect.fn("MigrationSource.parseSteps")(function* (
   root: string,
   groups: readonly (readonly string[])[],
+  anyBytes: boolean,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -79,10 +104,8 @@ const parseSteps = Effect.fn("MigrationSource.parseSteps")(function* (
     const entries = [];
     const contents = [];
     const dir = files[0]?.split("/")[0];
-    const gate =
-      dir && /^[0-9]{14}_/.test(dir)
-        ? path.join(root, dir, "requires.json")
-        : undefined;
+    const migration = !!dir && /^[0-9]{14}_/.test(dir);
+    const gate = migration ? path.join(root, dir, "requires.json") : undefined;
     let requires: string | undefined;
     if (gate && (yield* fs.exists(gate))) {
       const raw = yield* fs.readFileString(gate);
@@ -105,9 +128,10 @@ const parseSteps = Effect.fn("MigrationSource.parseSteps")(function* (
       contents.push({ path: dir + "/requires.json", sql: raw });
     }
     for (const relative of files) {
-      const sql = (yield* fs.readFileString(
-        path.join(root, relative),
-      )).replaceAll("\r\n", "\n");
+      const file = path.join(root, relative);
+      const sql = (yield* anyBytes
+        ? fs.readFileString(file)
+        : readSql(file, relative, migration)).replaceAll("\r\n", "\n");
       contents.push({ path: relative, sql });
       const statements = yield* migrationStatements(sql).pipe(
         Effect.mapError(
@@ -147,8 +171,10 @@ export type MigrationSteps = Effect.Success<ReturnType<typeof parseSteps>>;
 export const readSteps = Effect.fn("MigrationSource.readSteps")(function* (
   root: string,
   groups: readonly (readonly string[])[],
+  // Only to compare checksums. Otherwise a file has to be UTF-8.
+  anyBytes = false,
 ) {
-  const steps = yield* parseSteps(root, groups);
+  const steps = yield* parseSteps(root, groups, anyBytes);
   // Later a history can end in the middle of a migration, so check this here.
   const found = rebuildsIn(steps);
   const rebuilds = new Set<unknown>(found.map((r) => r.copy));

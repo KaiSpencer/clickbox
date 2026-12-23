@@ -213,6 +213,21 @@ The journal is a table called `clickbox.migrations` on the target, scoped to you
 
 A project with no `.clickbox.json` uses the original layout of numbered single-statement files and a `_clickbox_migrations` journal table in the target database.
 
+## Files that are not UTF-8
+
+Clickbox refuses an SQL file with a byte that is not UTF-8, and names the file and the position of the first one. Reading it as text would turn the byte into the character `�`, and ClickHouse would store that instead.
+
+- If the file is text in another encoding, such as Windows-1252 or UTF-16, save it as UTF-8.
+- If you want the byte itself in a string, write it as an escape: `'\xFF'`.
+
+Versions 0.1.0 to 0.8.0 did not refuse these files, so a migration or a backfill with such a byte can have run already. Then its checksum is recorded, and either change above would make `migrate apply` refuse it as edited. Save the text that ran instead. It has `�` where those bytes were, and the same checksum:
+
+```sh
+node -e "for (const f of process.argv.slice(1)) fs.writeFileSync(f, fs.readFileSync(f, 'utf8'))" migrations/20260101000000_events/migration.sql
+```
+
+Commit the file. `clickbox ci` accepts this change to a migration that is already on the base branch. The database has `�` too. If that is wrong, write the right value in `schema/` and [generate a migration](#generate-a-migration) that corrects it. Rows that already stored the character stay as they are.
+
 ## Next steps
 
 - [Backfills](backfills.md) fill a new materialized view with historical rows.

@@ -586,6 +586,30 @@ it.live(
   20_000,
 );
 
+it.live("a round names a byte that is not UTF-8", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fs.makeTempDirectoryScoped();
+    const migrations = join(root, "migrations");
+    const file = join(root, "schema/events.sql");
+    yield* fs.makeDirectory(join(root, "schema"));
+    const read = Effect.fn(function* (text: string) {
+      yield* fs.writeFile(file, Buffer.from(text, "latin1"));
+      const files = take(migrations);
+      const error = yield* desired(migrations).pipe(using(files), Effect.flip);
+      return { key: files.key, message: String(error) };
+    });
+    const one = yield* read("-- \xff\n" + table("id UInt64"));
+    expect(one.message).toContain(
+      file + ": The byte 0xFF at line 1, column 4 is not UTF-8.",
+    );
+    // Another such byte is another version of the files.
+    const two = yield* read("-- \xfe\n" + table("id UInt64"));
+    expect(two.message).toContain("0xFE at line 1, column 4");
+    expect(two.key).not.toBe(one.key);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live(
   "a reset writes nothing at all to another server",
   () =>

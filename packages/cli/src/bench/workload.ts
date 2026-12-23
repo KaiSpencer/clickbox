@@ -1,6 +1,7 @@
+import { readText } from "@clickbox/core/data-file";
 import { importConfig } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
-import { existsSync, globSync, readFileSync } from "node:fs";
+import { existsSync, globSync } from "node:fs";
 import { registerHooks } from "node:module";
 import { basename, dirname, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -32,7 +33,7 @@ export const workload = Effect.fn("Bench.workload")(function* (
     return {
       tests: [{ file: filter, name: basename(filter), params: parsed }],
       fixtures: fixture
-        ? [{ table, source: readFileSync(fixture, "utf8"), rows: 100000 }]
+        ? [{ table, source: readText(fixture), rows: 100000 }]
         : [],
     };
   }
@@ -135,9 +136,7 @@ export function snapshot(
     return name;
   }
   const read = (file: string) =>
-    commit
-      ? git("show", commit + ":" + path(file))
-      : readFileSync(file, "utf8");
+    commit ? git("show", commit + ":" + path(file)) : readText(file);
   const files = commit
     ? git(
         "ls-tree",

@@ -1,5 +1,6 @@
 import { contract, compare, inspect } from "@clickbox/analyzer/impact";
 import type { Contract } from "@clickbox/analyzer/impact";
+import { notUtf8 } from "@clickbox/core/data-file";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { inspectRead } from "@clickbox/analyzer/query";
 import { AnalysisEngine } from "@clickbox/core";
@@ -926,6 +927,19 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     });
 
+  for (const [file, sql] of files ?? []) {
+    // Only such a character can stand for a byte that is not UTF-8.
+    if (!sql.includes("\uFFFD")) continue;
+    const reason = notUtf8(readFileSync(resolve(target.root, file)));
+    if (reason)
+      report.problems.push({
+        kind: "query",
+        subject: file,
+        message: "is not valid.",
+        details: [reason],
+        ...(sql === oldFiles?.get(file) ? { existing: true } : {}),
+      });
+  }
   if (after && files) {
     report.queries.checked = after.contracts.size;
     for (const [file, { error }] of after.contracts) {

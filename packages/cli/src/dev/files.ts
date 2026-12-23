@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { readText } from "@clickbox/core/data-file";
+import { NotUtf8, readText } from "@clickbox/core/data-file";
 import { fault } from "@clickbox/migrations/changes";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -17,6 +17,8 @@ export type Files = {
   readonly directories: ReadonlyMap<string, readonly string[]>;
   /** By path. Something that exists but cannot be read has no text. */
   readonly contents: ReadonlyMap<string, string | undefined>;
+  /** Why some of those have no text. */
+  readonly reasons: ReadonlyMap<string, string>;
 };
 
 /** Not being able to tell counts as there, so that nothing looks deleted. */
@@ -35,6 +37,7 @@ function present(path: string) {
 export function take(migrations: string): Files {
   const directories = new Map<string, string[]>();
   const contents = new Map<string, string | undefined>();
+  const reasons = new Map<string, string>();
   for (const name of ["schema", "external"]) {
     const root = join(dirname(migrations), name);
     const definitions: string[] = [];
@@ -51,8 +54,9 @@ export function take(migrations: string): Files {
         try {
           if (wanted) contents.set(path, readText(path));
           else if (statSync(path).isDirectory()) walk(path, [...parents, real]);
-        } catch {
+        } catch (error) {
           contents.set(path, undefined);
+          if (error instanceof NotUtf8) reasons.set(path, String(error.cause));
         }
       }
     };
@@ -67,8 +71,9 @@ export function take(migrations: string): Files {
   const key = JSON.stringify([
     [...directories.keys()],
     [...contents].map(([path, text]) => [path, text ?? null]),
+    [...reasons],
   ]);
-  return { migrations, key, directories, contents };
+  return { migrations, key, directories, contents, reasons };
 }
 
 export const interval = "250 millis";
@@ -94,7 +99,10 @@ export const using =
     Effect.gen(function* () {
       for (const [path, text] of files.contents)
         if (text === undefined)
-          return yield* fault(path, "Clickbox cannot read this.");
+          return yield* fault(
+            path,
+            files.reasons.get(path) ?? "Clickbox cannot read this.",
+          );
       const disk = yield* FileSystem.FileSystem;
       const known = ["schema", "external"].map((name) =>
         join(dirname(files.migrations), name),

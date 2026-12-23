@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { readText } from "@clickbox/core/data-file";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { parseSql } from "@clickbox/core/parser";
 import { inspectQuery } from "@clickbox/analyzer/query";
@@ -105,7 +106,7 @@ export const init = (
           for (const stmt of yield* migrationStatements(file))
             yield* db.cmd("sandbox", stmt);
         for (const file of files) {
-          const sql = readFileSync(file, "utf8");
+          const sql = readText(file);
           const parsed = yield* Effect.result(parseSql(sql));
           if (parsed._tag === "Failure") continue;
           const tree = parsed.success;

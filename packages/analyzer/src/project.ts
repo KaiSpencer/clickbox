@@ -9,6 +9,7 @@ import { localAnalysis, desiredSteps } from "@clickbox/migrations/local";
 import {
   discover,
   externalSteps,
+  readSql,
   readSteps,
   InvalidMigration,
   type MigrationSteps,
@@ -160,14 +161,14 @@ const makeProjects = Effect.gen(function* () {
         ) {
           const path = resolve(dirname(config), process.env.CLICKBOX_SCHEMA);
           watchedFiles.push(path);
-          const fs = yield* FileSystem.FileSystem;
-          const source = yield* fs.readFileString(path).pipe(
-            Effect.mapError(
-              () =>
-                new InvalidMigration({
-                  path,
-                  reason: "Cannot read CLICKBOX_SCHEMA",
-                }),
+          const source = yield* readSql(path).pipe(
+            Effect.mapError((error) =>
+              error._tag === "InvalidMigration"
+                ? error
+                : new InvalidMigration({
+                    path,
+                    reason: "Cannot read CLICKBOX_SCHEMA",
+                  }),
             ),
           );
           return {

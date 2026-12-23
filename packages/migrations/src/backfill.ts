@@ -32,7 +32,7 @@ import {
   rebuildOf,
   rebuildsIn,
 } from "./model.ts";
-import { projectId, load, type MigrationSteps } from "./source.ts";
+import { projectId, load, readSql, type MigrationSteps } from "./source.ts";
 import {
   consistent,
   JournalName,
@@ -160,6 +160,15 @@ export const readJob = Effect.fn("Backfill.read")(function* (
     fs
       .readFileString(resolve(dir, file))
       .pipe(Effect.mapError(() => fault(name, "Missing " + file)));
+  const readQuery = (file: string) =>
+    readSql(resolve(dir, file), name + "/" + file, true).pipe(
+      Effect.mapError((error) =>
+        error._tag === "InvalidMigration"
+          ? error
+          : fault(name, "Missing " + file),
+      ),
+      Effect.map((sql) => sql.trim()),
+    );
   const raw = yield* read("backfill.json");
   const envelope = yield* Schema.decodeUnknownEffect(
     Schema.fromJsonString(
@@ -172,8 +181,8 @@ export const readJob = Effect.fn("Backfill.read")(function* (
     const definition = yield* loadDefinition(
       name,
       spec,
-      (yield* read("backfill.sql")).trim(),
-      (yield* read("verify.sql")).trim(),
+      yield* readQuery("backfill.sql"),
+      yield* readQuery("verify.sql"),
     );
     return { ...definition, checked };
   }
@@ -192,8 +201,8 @@ export const readJob = Effect.fn("Backfill.read")(function* (
       name,
       "Use distinct tables and a positive range of at most 10,000 batches.",
     );
-  const sql = (yield* read("backfill.sql")).trim();
-  const verify = (yield* read("verify.sql")).trim();
+  const sql = yield* readQuery("backfill.sql");
+  const verify = yield* readQuery("verify.sql");
   for (const query of [sql, verify]) {
     const parts = yield* migrationStatements(query).pipe(
       Effect.mapError(() => fault(name, "Invalid SQL.")),

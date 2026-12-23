@@ -2824,3 +2824,65 @@ ${view("FE")}`,
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("a branch can repair files that are not UTF-8", () =>
+  Effect.gen(function* () {
+    const { fs, project, git, commit, report } = yield* repository();
+    const query = "queries/note.sql";
+    const save = (text: string, encoding: "utf8" | "latin1") =>
+      Effect.all([
+        fs.writeFile(
+          join(project, first),
+          Buffer.from(
+            events.replace("String)", `String DEFAULT '${text}')`) + totals,
+            encoding,
+          ),
+        ),
+        fs.writeFile(
+          join(project, query),
+          Buffer.from("SELECT note FROM events -- " + text, encoding),
+        ),
+      ]);
+    // Comparing with a commit must not write through its links.
+    const elsewhere = join(yield* fs.makeTempDirectoryScoped(), "rows.sql");
+    yield* fs.writeFile(elsewhere, Buffer.of(0xff));
+    yield* fs.makeDirectory(join(project, "seed"));
+    yield* fs.symlink(elsewhere, join(project, "seed/rows.sql"));
+    // An earlier version accepted these.
+    yield* save("\xff", "latin1");
+    const base = yield* commit({});
+    yield* git("branch", "-f", "main");
+
+    yield* commit({ "README.md": "Hello" });
+    const refused = yield* report(1);
+    expect(refused.problems).toMatchObject([
+      {
+        kind: "migration",
+        details: [
+          expect.stringContaining("migration.sql: The byte 0xFF at line 1"),
+        ],
+      },
+      {
+        kind: "query",
+        subject: query,
+        existing: true,
+        details: [expect.stringContaining("0xFF at line 1, column 28")],
+      },
+    ]);
+
+    // The text that ran has the checksum that databases recorded.
+    yield* save("\uFFFD", "utf8");
+    yield* commit({});
+    const { problems, schema } = yield* report(0);
+    expect(problems).toEqual([]);
+    expect(schema).toEqual([]);
+    expect([...(yield* fs.readFile(elsewhere))]).toEqual([0xff]);
+
+    yield* git("reset", "-q", "--hard", base);
+    yield* save("\\xFF", "utf8");
+    yield* commit({});
+    expect(kinds((yield* report(1)).problems)).toEqual([
+      ["history", "20260101000000_initial"],
+    ]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

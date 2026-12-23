@@ -1,6 +1,8 @@
+import { isUtf8 } from "node:buffer";
 import {
   existsSync,
   globSync,
+  lstatSync,
   mkdirSync,
   readdirSync,
   readFileSync,
@@ -141,6 +143,16 @@ export function checkoutSql(
     ["checkout-index", "-q", "-z", "--stdin", "--prefix=" + files + "/"],
     wanted.join("\0"),
   );
+  // The branch can repair a file that is not UTF-8. Databases ran what earlier
+  // versions read in it, so compare with that. A link can lead to other files.
+  for (const file of wanted.map((name) => join(files, name)))
+    if (
+      file.endsWith(".sql") &&
+      lstatSync(file, { throwIfNoEntry: false })?.isFile()
+    ) {
+      const bytes = readFileSync(file);
+      if (!isUtf8(bytes)) writeFileSync(file, bytes.toString("utf8"));
+    }
   return {
     at: (file: string) => join(files, inside(file)),
     migrations: join(files, history),
@@ -159,7 +171,8 @@ export function checkoutSql(
   };
 }
 
-// What Clickbox reads of a project, by its path in there.
+// What Clickbox reads of a project, by its path in there. Every byte is one
+// character, so that a copy still has the ones that are not UTF-8.
 function projectFiles(migrations: string) {
   const files = new Map<string, string>();
   for (const [part, directory] of [
@@ -174,7 +187,7 @@ function projectFiles(migrations: string) {
     })) {
       const file = join(directory, name);
       if (/\.(sql|json)$/.test(name) && statSync(file).isFile())
-        files.set(join(part, name), readFileSync(file, "utf8"));
+        files.set(join(part, name), readFileSync(file, "latin1"));
     }
   }
   return files;
@@ -207,7 +220,7 @@ export function mergeProject(
   for (const [name, text] of own) {
     const file = join(directory, name);
     mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, text);
+    writeFileSync(file, text, "latin1");
   }
   return migrations;
 }

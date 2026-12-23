@@ -729,3 +729,27 @@ it.live("seed files are not queries", () =>
     expect(named.stderr).toContain("Expected an application SQL file");
   }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live("queries that are not UTF-8 are refused", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const root = yield* fixture;
+    const query = Buffer.from("SELECT id\nFROM events -- \xe9", "latin1");
+    yield* fs.writeFile(join(root, "queries/b.sql"), query);
+    const message = "CB1001 The byte 0xE9 at line 2, column 16 is not UTF-8.";
+    const check = yield* run(root, []);
+    expect(check.status).toBe(1);
+    expect(check.stderr + check.stdout).toContain(
+      "queries/b.sql error " + message,
+    );
+    // The error comes before the server is needed.
+    const explain = yield* capture(
+      process.execPath,
+      [cli, "explain", "queries/b.sql"],
+      root,
+      { CLICKBOX_URL: badUrl },
+    );
+    expect(explain.status).toBe(1);
+    expect(explain.stderr).toContain("queries/b.sql error " + message);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);

@@ -15,7 +15,7 @@ import { diagnostic } from "@clickbox/analyzer/diagnostics";
 import { fileNotes } from "@clickbox/analyzer/notes";
 import { createProber } from "@clickbox/analyzer/prober";
 import { Projects, openProject, engineFor } from "@clickbox/analyzer/project";
-import { InvalidMigration, load } from "@clickbox/migrations/source";
+import { InvalidMigration, load, readSql } from "@clickbox/migrations/source";
 import { platform, processResult } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -167,10 +167,15 @@ const run = Effect.fn("Check.run")(function* (
   const fs = yield* FileSystem.FileSystem;
   const files = new Map<string, string>();
   for (const path of paths) {
-    const source = yield* Effect.result(fs.readFileString(path));
+    const source = yield* Effect.result(readSql(path));
     const file = display(target.root, path);
     if (source._tag === "Failure")
-      report.add({ code: "CB3001", message: "Cannot read SQL file" }, file);
+      report.add(
+        source.failure._tag === "InvalidMigration"
+          ? { code: "CB1001", message: source.failure.reason }
+          : { code: "CB3001", message: "Cannot read SQL file" },
+        file,
+      );
     else files.set(file, source.success);
   }
   const candidate = yield* validate(target, files, mode, report, base);

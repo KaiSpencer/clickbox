@@ -79,21 +79,22 @@ it.effect.each(["v\\xFF", "v\uFFFD"])("refuses the range column %s", (name) =>
   Effect.gen(function* () {
     const ranged = (sql: string) =>
       sql.replaceAll(/\bid (>=|<)/g, `\`${name}\` $1`);
-    const read = (json: object) =>
-      readJob("schema", "job").pipe(
+    const read = (json: object) => {
+      const text = (path: string) =>
+        path.endsWith("backfill.json")
+          ? JSON.stringify(json)
+          : ranged(path.endsWith("verify.sql") ? verify : insert);
+      return readJob("schema", "job").pipe(
         Effect.provide(
           FileSystem.layerNoop({
-            readFileString: (path) =>
-              Effect.succeed(
-                path.endsWith("backfill.json")
-                  ? JSON.stringify(json)
-                  : ranged(path.endsWith("verify.sql") ? verify : insert),
-              ),
+            readFileString: (path) => Effect.succeed(text(path)),
+            readFile: (path) => Effect.succeed(Buffer.from(text(path))),
           }),
         ),
         Effect.flip,
         Effect.map(String),
       );
+    };
     const { version: _, range, strategy: __, ...old } = spec;
     expect(yield* read({ ...old, from: 0, to: 10 })).toContain(
       "Expected INSERT INTO destination",
