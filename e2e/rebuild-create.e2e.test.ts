@@ -307,9 +307,7 @@ serverTests("Rebuild create", (it) => {
       expect(yield* groups("events")).toBe(0);
       expect(yield* groups(old)).toBe(3);
       expect(yield* p.count("events")).toBe(30);
-      expect(yield* p.cmd(["rebuild", "status", "events"])).toMatchObject({
-        state: "finished",
-      });
+      yield* p.cmd(["rebuild", "status", "events"], /sees no changes to it/);
       yield* p.cmd(["migrate", "check"]);
       expect(yield* p.cmd(["schema", "diff"])).toMatchObject({ changes: [] });
     }),
@@ -342,41 +340,46 @@ serverTests("Rebuild create", (it) => {
     yield* p.cmd(["migrate", "apply"], /1 statements applied/);
     return p;
   });
+  const copied = Effect.fn(function* (
+    key: string,
+    order: string,
+    rows: number,
+    total: number,
+    after: Parameters<typeof zoned>[3] = (p) => reload(p.url, "events", "UTC"),
+  ) {
+    const p = yield* zoned(key, order, rows, after);
+    const before = yield* p.count("events");
+    expect(
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
+    ).toMatchObject({ state: "verified", total });
+    yield* p.apply;
+    expect(yield* p.count("events")).toBe(before);
+  });
   it.effect("copies rows whose partition key has another value now", () =>
     Effect.gen(function* () {
-      const copied = Effect.fn(function* (
-        key: string,
-        order: string,
-        rows: number,
-        total: number,
-        after: Parameters<typeof zoned>[3] = (p) =>
-          reload(p.url, "events", "UTC"),
-      ) {
-        const p = yield* zoned(key, order, rows, after);
-        const before = yield* p.count("events");
-        expect(
-          yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
-        ).toMatchObject({ state: "verified", total });
-        yield* p.apply;
-        expect(yield* p.count("events")).toBe(before);
-      });
       yield* copied("toYYYYMM(ts)", "id", 100_000, 1);
       yield* copied("(id % 2, toYYYYMM(ts))", "ts", 100_000, 1);
       // The table still has the time zone of the session that created it, and
       // the new one gets the time zone of the server.
       yield* copied("toYYYYMM(ts)", "id", 100_000, 1, () => Effect.void);
-      // Two ranges of the sorting key, but only of a column that is not in the
-      // partition key. Otherwise ClickHouse looks in the wrong partitions.
-      yield* copied("toYYYYMM(ts)", "id", 10_000_001, 2);
-      yield* copied("toYYYYMM(ts)", "ts", 10_000_001, 1);
-      // A merge can remove deleted rows at any time, so they do not count.
-      yield* copied("toYYYYMM(ts)", "id", 10_000_001, 1, (p) =>
-        Effect.andThen(
-          reload(p.url, "events", "UTC"),
-          p.command("DELETE FROM events WHERE id < 5"),
-        ),
-      );
     }),
+  );
+  // Two ranges of the sorting key, but only of a column that is not in the
+  // partition key. Otherwise ClickHouse looks in the wrong partitions.
+  it.effect("copies such rows in ranges of another column", () =>
+    copied("toYYYYMM(ts)", "id", 10_000_001, 2),
+  );
+  it.effect("copies such rows at once without another column", () =>
+    copied("toYYYYMM(ts)", "ts", 10_000_001, 1),
+  );
+  // A merge can remove deleted rows at any time, so they do not count.
+  it.effect("does not count deleted rows for the ranges", () =>
+    copied("toYYYYMM(ts)", "id", 10_000_001, 1, (p) =>
+      Effect.andThen(
+        reload(p.url, "events", "UTC"),
+        p.command("DELETE FROM events WHERE id < 5"),
+      ),
+    ),
   );
   it.effect("finds late rows of an earlier rebuild before the next one", () =>
     Effect.gen(function* () {

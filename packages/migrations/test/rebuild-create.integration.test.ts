@@ -115,6 +115,27 @@ live("keeps everything that the new layout does not change", () =>
   }),
 );
 
+live("keeps bytes that are not UTF-8", () =>
+  Effect.gen(function* () {
+    const layout = (type: string, key: string) =>
+      `CREATE TABLE events (id UInt32, v ${type}, e Enum8('\\xFF' = 1, '\\xFE' = 2), s String DEFAULT '\\xFF\uFFFD' COMMENT '\\xFE', PROJECTION \`p\\xFE\` (SELECT id, s ORDER BY s)) ENGINE = MergeTree PARTITION BY s = '\\xFF' ORDER BY ${key}`;
+    const p = yield* project(layout("UInt32", "id"), {
+      events: layout("UInt64", "(v, s, id)"),
+    });
+    const { sql } = yield* p.create();
+    for (const part of [
+      "`v` UInt64",
+      "'\\xFF' = 1, '\\xFE' = 2",
+      "DEFAULT '\\xFF\uFFFD' COMMENT '\\xFE'",
+      "PROJECTION `p\\xFE`",
+    ])
+      expect(sql[0]).toContain(part);
+    expect(sql[1]).toContain("(id, v, e, s)");
+    expect(yield* p.rest()).toEqual([]);
+    expect(yield* checkDesired(p.root, yield* load(p.root))).toBe(true);
+  }),
+);
+
 live("does not reuse the name of another table", () =>
   Effect.gen(function* () {
     const p = yield* project(
@@ -317,10 +338,15 @@ const refusals: Record<string, [string, string, RegExp]> = {
     table("id UInt32, a UInt8, j JSON", "ORDER BY (a, id)"),
     /Column j has type JSON/,
   ],
-  "bytes that ClickHouse does not show": [
+  "another byte that is not UTF-8": [
     table("id UInt32, a String DEFAULT '\\xFF'", "ORDER BY id"),
-    table("id UInt32, a String DEFAULT '\\xFF'", "ORDER BY (id, a)"),
-    /bytes that are not UTF-8/,
+    table("id UInt32, a String DEFAULT '\\xFE'", "ORDER BY (id, a)"),
+    /also changes column a\./,
+  ],
+  "a column name that no text can show": [
+    table("id UInt32, `v\\xFF` UInt8", "ORDER BY id"),
+    table("id UInt32, `v\\xFF` UInt8", "ORDER BY (id, `v\\xFF`)"),
+    /v\\xFF: Unsupported column identifier/,
   ],
   // The elements of the arrays must not count as declarations.
   "a codec before arrays with equal elements": [

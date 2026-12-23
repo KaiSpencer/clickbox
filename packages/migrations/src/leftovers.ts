@@ -1,6 +1,6 @@
 import { Database, type DatabaseShape } from "@clickbox/core";
 import { editorTokens, waitSettings } from "@clickbox/core/lexer";
-import { parseSql } from "@clickbox/core/parser";
+import { bytesOf, parseExact } from "@clickbox/core/exact";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -53,7 +53,7 @@ const alter = Schema.decodeUnknownEffect(
 );
 // As ClickHouse reads it, because a quoted name can contain escapes.
 const nameIn = Effect.fn("Leftovers.nameIn")(function* (sql: string) {
-  const { command_list } = yield* alter(yield* parseSql(sql));
+  const { command_list } = yield* alter(yield* parseExact(sql));
   const [command] = command_list.children;
   return "col_decl" in command
     ? command.col_decl.name
@@ -151,7 +151,7 @@ const undefinedColumns = `FROM system.parts_columns WHERE ${here} AND active AND
 
 const columnFiles = `SELECT
   (SELECT toUInt32(count()) ${undefinedColumns}
-    AND (column={name:String} OR startsWith(column,concat({name:String},'.')))) AS files,
+    AND (column=unhex({hex:String}) OR startsWith(column,concat(unhex({hex:String}),'.')))) AS files,
   ${visibleParts}, ${activeParts},
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND match(command,{pattern:String})) AS running`;
 // ClickHouse does not say which index the files of a part belong to. The parts
@@ -168,7 +168,7 @@ const indexSizes = {
 const bytes = Schema.Struct({ bytes: Schema.String });
 // After a restart, ClickHouse lists only the defined projections of a part. The
 // files of another one stay, and nothing but CHECK TABLE finds them.
-const projectionFiles = `SELECT toUInt32(countIf(has(projections,{name:String}))) AS files, toUInt32(count()) AS visible, ${activeParts},
+const projectionFiles = `SELECT toUInt32(countIf(has(projections,unhex({hex:String})))) AS files, toUInt32(count()) AS visible, ${activeParts},
   (SELECT toUInt32(count()) FROM system.mutations WHERE ${here} AND NOT is_done AND position(command,'DROP PROJECTION ')>0) AS running
   FROM system.parts WHERE ${here} AND active`;
 
@@ -323,14 +323,15 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
       `This account does not see the table. Grant SHOW TABLES on ${table}.`,
     );
   const quoted = '[`"]?' + literal(name) + '[`"]?';
+  const hex = bytesOf(name).toString("hex");
   const pattern = `(DROP COLUMN (IF EXISTS )?${quoted}([ ),]|$)|RENAME COLUMN (IF EXISTS )?${quoted} TO )`;
   const state = yield* Effect.result(
     consistent(
       kind === "index"
         ? indexState(table)
         : kind === "projection"
-          ? namedState(projectionFiles, { table, name })
-          : namedState(columnFiles, { table, name, pattern }),
+          ? namedState(projectionFiles, { table, hex })
+          : namedState(columnFiles, { table, hex, pattern }),
     ),
   );
   if (state._tag === "Failure") {

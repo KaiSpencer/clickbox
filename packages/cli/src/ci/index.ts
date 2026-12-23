@@ -1,4 +1,5 @@
 import { Projects } from "@clickbox/analyzer/project";
+import { readable } from "@clickbox/core/exact";
 import { platform } from "@clickbox/core/platform";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -136,7 +137,8 @@ const review = Effect.fn("CI.review")(function* (
     head: revision(target.root, "HEAD"),
   };
   let table: string | undefined;
-  const text = () => markdown(report, table);
+  const json = () => JSON.stringify(report, readable);
+  const text = () => markdown(JSON.parse(json()) as typeof report, table);
   if (benchmarks && (report.problems.length || status(report, []) === 2))
     report.unchecked.push({
       part: "Benchmarks",
@@ -169,7 +171,7 @@ const review = Effect.fn("CI.review")(function* (
         }),
       ),
     );
-  console.log(values.json ? JSON.stringify(report) : text());
+  console.log(values.json ? json() : text());
   if (process.env.GITHUB_ACTIONS === "true" && process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, text() + "\n");
   yield* post({ text: text(), create: !quiet(report), benchmarks, measured });

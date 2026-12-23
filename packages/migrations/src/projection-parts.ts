@@ -1,5 +1,10 @@
 import { Database } from "@clickbox/core";
-import { parseSql } from "@clickbox/core/parser";
+import {
+  bytesOf,
+  definitionText,
+  DefinitionText,
+  parseExact,
+} from "@clickbox/core/exact";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -33,7 +38,7 @@ const alter = Schema.is(
 // What a statement does, and to which projection. Parsed, because each server
 // version writes names and IF EXISTS in its own way.
 const read = Effect.fn("ProjectionParts.read")(function* (sql: string) {
-  const ast = yield* Effect.option(parseSql(sql));
+  const ast = yield* Effect.option(parseExact(sql));
   if (ast._tag === "None" || !alter(ast.value)) return undefined;
   const [command] = ast.value.command_list.children;
   const clears = command.clear_projection;
@@ -61,9 +66,12 @@ export const mutationsBefore = Effect.fn("ProjectionParts.before")(function* (
   const found = yield* db
     .rows(
       `SELECT
-        (SELECT toUInt32(count()) FROM system.projections WHERE ${here} AND name={name:String}) AS present,
+        (SELECT toUInt32(count()) FROM system.projections WHERE ${here} AND hex(name)={name:String}) AS present,
         (SELECT toString(max(${number})) FROM system.mutations WHERE ${here}) AS last`,
-      { table: step.target, name },
+      {
+        table: step.target,
+        name: bytesOf(name).toString("hex").toUpperCase(),
+      },
     )
     .pipe(
       Effect.flatMap(
@@ -89,7 +97,7 @@ const mutations = Schema.decodeUnknownEffect(
     Schema.Struct({
       n: Schema.String,
       id: Schema.String,
-      command: Schema.String,
+      command: DefinitionText,
       done: count,
       killed: count,
       left: count,
@@ -140,7 +148,7 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
     );
   const rows = yield* mutations(
     yield* db.rows(
-      `SELECT toString(${number}) AS n, mutation_id AS id, command, is_done AS done, is_killed AS killed, toString(parts_to_do) AS left, latest_fail_reason AS reason
+      `SELECT toString(${number}) AS n, mutation_id AS id, ${definitionText("command")} AS command, is_done AS done, is_killed AS killed, toString(parts_to_do) AS left, latest_fail_reason AS reason
       FROM system.mutations WHERE ${here} AND (NOT is_done OR ${number}>{last:UInt64}) ORDER BY ${number}`,
       { table: step.target, last },
     ),

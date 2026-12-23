@@ -1,3 +1,4 @@
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
@@ -34,7 +35,7 @@ export const viewRows = Schema.decodeUnknownEffect(
       local: Schema.String,
       name: Schema.String,
       engine: Schema.String,
-      sql: Schema.String,
+      sql: DefinitionText,
     }),
   ),
 );
@@ -70,7 +71,7 @@ const materializedViews = readable(
     const db = yield* Database;
     return yield* viewRows(
       yield* db.rows(
-        "SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE engine='MaterializedView' ORDER BY db,name",
+        `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE engine='MaterializedView' ORDER BY db,name`,
       ),
     );
   }),

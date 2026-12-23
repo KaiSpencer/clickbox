@@ -3,6 +3,7 @@ import { isView } from "./catalog.ts";
 import { withoutColumns } from "./definition.ts";
 import { drift, hash, openReplay, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -33,7 +34,7 @@ const metadata = Schema.decodeUnknownEffect(
       name: Schema.String,
       engine: Schema.String,
       uuid: Schema.String,
-      create_table_query: Schema.String,
+      create_table_query: DefinitionText,
     }),
   ),
 );
@@ -68,8 +69,8 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       return yield* denied;
   }
   const rows = yield* metadata(
-    yield* db.rows(`SELECT database, name, engine, toString(uuid) AS uuid, create_table_query
-    FROM system.tables WHERE database = currentDatabase()
+    yield* db.rows(`SELECT database, name, engine, toString(uuid) AS uuid, ${definitionText("t.create_table_query")} AS create_table_query
+    FROM system.tables AS t WHERE database = currentDatabase()
     AND database NOT IN ('system', 'information_schema', 'INFORMATION_SCHEMA')
     AND NOT (database = 'clickbox' AND name = 'migrations')
     AND name != '_clickbox_migrations' AND is_temporary = 0

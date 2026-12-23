@@ -1,13 +1,13 @@
 import { join } from "node:path";
 import { Database } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
-import { parseSql } from "@clickbox/core/parser";
+import { parseExact, unmarked } from "@clickbox/core/exact";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { safely } from "./backfill.ts";
 import { InvalidMigration } from "./changes.ts";
 import { isView } from "./catalog.ts";
-import { losesBytes, readSettings } from "./definition.ts";
+import { readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
 import { withKept } from "./generate.ts";
@@ -101,8 +101,8 @@ const compare = Effect.fn("Rebuild.compare")(function* (
     Effect.mapError(() => fault(from.name, "Cannot read this definition.")),
   );
   const [before, after] = yield* Effect.all([
-    parseSql(from.sql),
-    parseSql(to.sql),
+    parseExact(from.sql),
+    parseExact(to.sql),
   ]).pipe(
     Effect.mapError(() => fault(from.name, "Cannot read this definition.")),
   );
@@ -112,13 +112,14 @@ const compare = Effect.fn("Rebuild.compare")(function* (
   for (const name of new Set([...was.keys(), ...is.keys()])) {
     const [a, b] = [was.get(name), is.get(name)];
     if (a?.join(" ") === b?.join(" ")) continue;
-    const column = name.replace(/^column /, "");
-    const type = from.columns.find(([c]) => c === column)?.[1];
-    const next = types.get(column);
+    // The name as in the tree. The one above is written as SQL.
+    const [column, type] =
+      from.columns.find(([c]) => "column " + unmarked(c) === name) ?? [];
+    const next = column === undefined ? undefined : types.get(column);
     if (
       a &&
       b &&
-      name.startsWith("column ") &&
+      column !== undefined &&
       type !== undefined &&
       next !== undefined &&
       widening(type, next) &&
@@ -276,13 +277,6 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         table,
         `A rebuild supports only MergeTree tables for now, and this one ${from.engine === to.engine ? `uses ${from.engine}` : `changes from ${from.engine} to ${to.engine}`}.`,
       );
-    // The migration would contain other bytes than schema/, and no comparison
-    // could tell.
-    if (losesBytes(from.sql) || losesBytes(to.sql))
-      return yield* fault(
-        table,
-        "This definition contains bytes that are not UTF-8, for example in a DEFAULT. ClickHouse does not show them exactly, so Clickbox cannot copy the definition. Write them with unhex('…') in a migration of their own first.",
-      );
     const change = yield* compare(from, to);
     if (change.others.length)
       return yield* fault(
@@ -295,7 +289,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         "This change needs no rebuild. Run clickbox migrate generate <name>.",
       );
     const kinds = new Map(
-      declarations(yield* parseSql(to.sql)).map((c) => [
+      declarations(yield* parseExact(to.sql)).map((c) => [
         String(c.name),
         String(c.default_specifier ?? ""),
       ]),
@@ -307,7 +301,8 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       stored.map(([name, type]) => ({ name, type })),
     );
     if (unchecked) return yield* fault(table, unchecked);
-    const odd = stored.find(([c]) => /[`\\]/.test(c));
+    // Validation compares names as text, which cannot show every byte.
+    const odd = stored.find(([c]) => /[`\\]/.test(unmarked(c)));
     if (odd)
       return yield* fault(
         table + "." + odd[0],

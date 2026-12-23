@@ -276,7 +276,7 @@ Any change counts, even a comment or a new column that the job doesn't use.
 
 On a new database, all migrations run before a job that none of them waits for. If a later one changes the view, the old job stops there too. A migration that [waits for the job](#make-a-migration-wait-for-a-backfill) prevents this, because the job then runs before the later changes.
 
-Jobs that you wrote yourself, or created with an older version, have no `checked` and run without this comparison. The same goes for a job whose view or tables contain bytes that aren't UTF-8. `create` tells you when it leaves the field out, and `plan` says when a job has none.
+Jobs that you wrote yourself, or created with an older version, have no `checked` and run without this comparison. `plan` says when a job has none.
 
 Use the same version of Clickbox everywhere before you commit a new job. Version 0.8.0 and earlier refuse a job with `"version": 2` and `checked` as `Invalid version 2 backfill.json`. They run a job without a version, but ignore the field and compare nothing.
 

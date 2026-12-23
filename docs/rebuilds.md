@@ -202,7 +202,7 @@ It changes the sorting key, the primary key, the partition key, the sampling key
 
 - other engines, such as `ReplacingMergeTree`, and tables with a TTL
 - `Nested` columns, and stored columns of type `JSON`, `Object`, `Dynamic` or `AggregateFunction`
-- a definition with bytes that are not UTF-8, such as `DEFAULT '\xFF'`, because ClickHouse does not show them exactly
+- a column whose name contains a backtick, a backslash or bytes that are not UTF-8
 - any other change to the table in `schema/`. Make it in a migration of its own, before or after the rebuild.
 - a new column type while a view that Clickbox manages reads the table. Drop the view in a migration before the rebuild, and create it again in one after it.
 

@@ -113,6 +113,40 @@ serverTests("Projections of stored rows", (suite) => {
       }),
     );
 
+    it.effect("follows one of two names that look the same", () =>
+      Effect.gen(function* () {
+        const [name, other] = ["`p\\xFF`", "`p\uFFFD`"];
+        const p = yield* project(
+          [name, other].map((n) => ADD.replace(" p ", ` ${n} `)).join(";\n"),
+        );
+        const built = (hex: string) =>
+          p.rows(
+            `SELECT DISTINCT has(arrayMap(x -> hex(x), projections), '${hex}') AS built FROM system.parts WHERE database = currentDatabase() AND table = 't' AND active`,
+          );
+        yield* p.addMigration("build", BUILD.replace(/p$/, name!));
+        yield* p.stop;
+        yield* Effect.forkScoped(
+          Effect.gen(function* () {
+            yield* p.until(1);
+            yield* Effect.sleep("6 seconds");
+            yield* p.start;
+          }),
+        );
+        const { ok, text } = yield* p.apply([], 2000);
+        expect(text).toMatch(/Waiting for the server to finish it/);
+        expect(ok, text).toBe(true);
+        expect(yield* built("70FF")).toEqual([{ built: 1 }]);
+        expect(yield* built("70EFBFBD")).toEqual([{ built: 0 }]);
+        yield* p.addMigration(
+          "clear",
+          BUILD.replace(/p$/, other!) + ";\n" + CLEAR.replace(/p$/, name!),
+        );
+        expect((yield* p.apply()).ok).toBe(true);
+        expect(yield* built("70FF")).toEqual([{ built: 0 }]);
+        expect(yield* built("70EFBFBD")).toEqual([{ built: 1 }]);
+      }),
+    );
+
     for (const [action, sql] of [
       ["MATERIALIZE", BUILD],
       ["CLEAR", CLEAR],

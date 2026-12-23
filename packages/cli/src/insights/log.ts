@@ -1,5 +1,7 @@
 import { reader } from "@clickbox/core";
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import type { Order } from "./report.ts";
 
 /** What the runs of a query cost in the period before. */
@@ -262,6 +264,7 @@ export type TableInfo = {
   rows: number | null;
   ddl: string;
 };
+const decodeDefinition = Schema.decodeUnknownSync(DefinitionText);
 /**
  * A table of the current database, if the account can see it. A load balancer
  * can send this to another server than the one that `readLog` read, which can
@@ -276,7 +279,7 @@ export const readTable = Effect.fn("Insights.readTable")(function* (
     // The aggregates return a row without a table too.
     const [row] = (yield* read(
       `SELECT ${identity} AS server, any(engine) AS engine,
-  any(ifNull(toString(total_rows), '')) AS rows, any(create_table_query) AS ddl
+  any(ifNull(toString(total_rows), '')) AS rows, any(${definitionText("create_table_query")}) AS ddl
 FROM system.tables WHERE database = currentDatabase() AND name = ${quote(name)}`,
       {},
     ).pipe(
@@ -291,7 +294,8 @@ FROM system.tables WHERE database = currentDatabase() AND name = ${quote(name)}`
       ),
     )) as [{ server: string; engine: string; rows: string; ddl: string }];
     if (row.server !== serverId) continue;
-    const { engine, rows, ddl } = row;
+    const { engine, rows } = row;
+    const ddl = row.ddl && decodeDefinition(row.ddl);
     // A setting can make an aggregate null instead of empty. With SHOW TABLES
     // alone, ClickHouse 26.12 lists a table but leaves its definition out.
     if (!ddl) return undefined;
