@@ -208,6 +208,20 @@ export const partitionParts = (key: string) => {
   return key;
 };
 
+// Whether a copied row can go to another partition than the one that holds it. A
+// partition key such as toYYYYMM(ts) depends on the time zone of the server if ts
+// has none, and nothing moves the rows when that changes.
+const movesRows = Effect.fn("Rebuild.movesRows")(function* (source: Table) {
+  const key = source.partitionKey;
+  // No condition, because ClickHouse would answer it from the stored values.
+  // NULL counts as different, which is slower and never wrong.
+  const [row] = yield* read(
+    { moved: Schema.Literals([0, 1]) },
+    `SELECT toUInt8(max(ifNull(_partition_value != tuple(${partitionParts(key)}), 1))) AS moved FROM ${source.name} SETTINGS optimize_use_projections = 0, optimize_use_implicit_projections = 0`,
+  );
+  return row!.moved === 1;
+});
+
 // Conditions that cover every row exactly once, for the source and for the new
 // table. They depend only on what is stored, so a later run finds the same ones.
 const split = Effect.fn("Rebuild.split")(function* (
@@ -216,7 +230,8 @@ const split = Effect.fn("Rebuild.split")(function* (
   content: Effect.Success<ReturnType<typeof contentOf>>,
 ) {
   const key = source.partitionKey;
-  if (key) {
+  const moved = key !== "" && (yield* movesRows(source));
+  if (key && !moved) {
     const id =
       target.partitionKey === key
         ? "_partition_id"
@@ -230,6 +245,9 @@ const split = Effect.fn("Rebuild.split")(function* (
   const wanted = (content.rows + batchRows - 1n) / batchRows;
   const column = rangeColumn(source);
   if (wanted < 2n || !column) return all;
+  // ClickHouse skips whole partitions by the stored value of the key, so a
+  // condition on its columns would miss rows.
+  if (moved && key.includes(column.name.slice(1, -1))) return all;
   const [range] = yield* read(
     { low: Schema.String, high: Schema.String },
     `SELECT toString(min(${column.number})) AS low, toString(max(${column.number})) AS high FROM ${source.name}`,
@@ -273,14 +291,10 @@ const misfit = (r: Rebuild, source: Table, target: Table) => {
     : undefined;
 };
 
-// A cleanup that was stopped can leave files of an older index or projection.
-// The copy and its checks would then miss the same rows or see the same old
-// values.
-const readSettings =
-  "use_skip_indexes = 0, optimize_use_projections = 0, optimize_use_implicit_projections = 0";
 // These keep values and rows that ClickHouse would otherwise compute again,
 // refuse or leave out as duplicates.
-const copySettings = `insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0, ${readSettings}`;
+const copySettings =
+  "insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0";
 
 // Every value of a row, so that NULL and an empty value, or a value that moved to
 // the next column, count as different. The sum has room for 2^128 rows.
@@ -304,7 +318,7 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
       : `CAST(${quote(c.name)}, ${literal(c.type)})`;
   });
   const same = (range: { source: string; target: string }) =>
-    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok SETTINGS ${readSettings}`;
+    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok`;
   const batches = ranges.map((range) => ({
     sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS ${copySettings}`,
     verify: same(range),
@@ -555,6 +569,22 @@ export const checkSource = Effect.fn("Rebuild.checkSource")(function* (
   if (!allowed)
     return yield* refuse(
       `The server does not let this account use the settings of the copy. Allow it to set ${copySettings}.`,
+    );
+  // The new table would keep the time zone of this session until the server
+  // restarts, and put rows into other partitions than the source.
+  const zoned = source.columns.some(
+    (c) =>
+      /\bDateTime/.test(c.type) &&
+      !c.type.includes("'") &&
+      source.partitionKey.includes(c.name),
+  );
+  const [zone] = yield* read(
+    { session: Schema.String, server: Schema.String },
+    "SELECT timezone() AS session, serverTimezone() AS server",
+  );
+  if (zoned && zone!.session !== zone!.server)
+    return yield* refuse(
+      `The partitions of ${r.table} depend on the time zone. This account uses ${zone!.session}, and the server uses ${zone!.server}. Set session_timezone = '' for this account.`,
     );
   // `rebuild run` creates this table and writes to it.
   const jobs = backfillTable(yield* JournalName);

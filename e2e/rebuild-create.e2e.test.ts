@@ -5,6 +5,7 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { journalDdl } from "@clickbox/migrations/journal";
 import { projectId } from "@clickbox/migrations/source";
+import { reload } from "./backfill-jobs.ts";
 import { cli, run } from "./fixtures.ts";
 import { emptyProject, role, serverTests } from "./server.ts";
 
@@ -238,37 +239,82 @@ serverTests("Rebuild create", (it) => {
     }),
   );
 
-  // Files of an older index can be left under the same name. The copy and its
-  // check would both miss the rows that such an index hides.
-  it.effect("copies rows that a wrong index hides", () =>
+  // The value of the partition key depends on the time zone of the server, and
+  // rows stay in the partition that they were written to.
+  const zoned = Effect.fn(function* (key: string, order: string, rows: number) {
+    const layout = (by: string) =>
+      `CREATE TABLE events (id UInt64, b UInt64, ts DateTime) ENGINE=MergeTree PARTITION BY ${key} ORDER BY ${by}`;
+    const p = yield* project(
+      layout(order),
+      { events: layout(`(b, ${order})`) },
+      "",
+    );
+    yield* reload(p.url, "events", "America/New_York");
+    // The first hours of 2025 in UTC are still 2024 in New York.
+    yield* p.command(
+      `INSERT INTO events SELECT number, 0, toDateTime('2025-01-01 00:00:00', 'UTC') + number % 36000 FROM numbers(${rows})`,
+    );
+    yield* reload(p.url, "events", "UTC");
+    yield* p.cmd(["rebuild", "create", "events"]);
+    yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+    return p;
+  });
+  it.effect("copies rows whose partition key has another value now", () =>
     Effect.gen(function* () {
-      const layout = (key: string) =>
-        `CREATE TABLE events (id UInt64, b UInt64, INDEX x id TYPE minmax GRANULARITY 1) ENGINE=MergeTree ORDER BY ${key}`;
-      const p = yield* project(layout("id"), { events: layout("(id, b)") }, "");
-      const alter = (rest: string) => p.command("ALTER TABLE events " + rest);
-      yield* alter("DROP INDEX x SETTINGS mutations_sync=1");
-      yield* alter("ADD INDEX x b TYPE minmax GRANULARITY 1");
-      // A merge would write the files again.
-      yield* p.command("SYSTEM STOP MERGES events");
-      // Enough rows for two ranges of the sorting key.
-      yield* p.command(
-        "INSERT INTO events SELECT number, 0 FROM numbers(10000001)",
+      const run = ["rebuild", "run", "events", "--ingestion-paused"];
+      const copied = Effect.fn(function* (
+        key: string,
+        order: string,
+        rows: number,
+        total: number,
+      ) {
+        const p = yield* zoned(key, order, rows);
+        expect(yield* p.cmd(run)).toMatchObject({ state: "verified", total });
+        yield* p.apply;
+        expect(yield* p.count("events")).toBe(rows);
+      });
+      yield* copied("toYYYYMM(ts)", "id", 100_000, 1);
+      yield* copied("(id % 2, toYYYYMM(ts))", "ts", 100_000, 1);
+      // Two ranges of the sorting key, but only of a column that is not in the
+      // partition key. Otherwise ClickHouse looks in the wrong partitions.
+      yield* copied("toYYYYMM(ts)", "id", 10_000_001, 2);
+      yield* copied("toYYYYMM(ts)", "ts", 10_000_001, 1);
+    }),
+  );
+  it.effect("refuses a session with another time zone, before the pause", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        "CREATE TABLE events (id UInt64, ts DateTime) ENGINE=MergeTree PARTITION BY toYYYYMM(ts) ORDER BY id",
+        {
+          events:
+            "CREATE TABLE events (id UInt64, ts DateTime) ENGINE=MergeTree PARTITION BY toYYYYMM(ts) ORDER BY (ts, id)",
+        },
+        "INSERT INTO events SELECT number, toDateTime('2025-01-01 00:00:00', 'UTC') + number FROM numbers(36000)",
       );
-      yield* alter("DROP INDEX x SETTINGS alter_sync=0");
+      const user = yield* role(p.url, [
+        `ALL ON ${p.database}.*`,
+        "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
+        "SELECT ON system.*",
+      ]);
       yield* p.command(
-        "KILL MUTATION WHERE database=currentDatabase() AND table='events'",
+        `ALTER USER ${user.name} SETTINGS session_timezone = 'America/New_York'`,
       );
-      yield* alter("ADD INDEX x id TYPE minmax GRANULARITY 1");
-      const hidden =
-        "SELECT toUInt32(countIf(b = 0)) AS n FROM events WHERE id > 9000000";
-      expect(yield* p.rows(hidden)).toEqual([{ n: 0 }]);
+      const cmd = (args: string[], failure?: RegExp) =>
+        run(
+          [process.execPath, cli, ...args, p.migrations],
+          user.url,
+          failure,
+          p.cwd,
+        );
+      const zone = /account uses America\/New_York, and the server uses UTC/;
+      yield* cmd(["rebuild", "create", "events"], zone);
       yield* p.cmd(["rebuild", "create", "events"]);
+      yield* cmd(["migrate", "apply"], zone);
       yield* p.cmd(["migrate", "apply"], /1 statements applied/);
-      expect(
-        yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]),
-      ).toMatchObject({ state: "verified", total: 2 });
+      yield* cmd(["rebuild", "run", "events", "--ingestion-paused"], zone);
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
       yield* p.apply;
-      expect(yield* p.rows(hidden)).toEqual([{ n: 1000000 }]);
+      expect(yield* p.count("events")).toBe(36000);
     }),
   );
 
@@ -421,7 +467,7 @@ serverTests("Rebuild create", (it) => {
         `GRANT INSERT, CREATE TABLE ON clickbox.* TO ${reader.name}`,
       );
       yield* p.command(
-        `ALTER USER ${reader.name} SETTINGS use_skip_indexes = 1 CONST`,
+        `ALTER USER ${reader.name} SETTINGS insert_deduplicate = 1 CONST`,
       );
       yield* refused(/does not let this account use the settings/, reader.url);
       const user = yield* role(p.url, [

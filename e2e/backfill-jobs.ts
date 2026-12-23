@@ -1,6 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { join } from "node:path";
+import { createClient } from "@clickhouse/client";
 import { Effect } from "effect";
 import { cli, clickbox as inWorker } from "./fixtures.ts";
 import type { ProxyRequest } from "./proxy.ts";
@@ -16,6 +17,22 @@ export type Spec = {
   requires?: string;
 };
 
+// Loads a table again in a session with this time zone, which its DateTime
+// columns without one then use. A restarted server does the same with its own.
+export const reload = Effect.fn(function* (
+  url: string,
+  table: string,
+  zone: string,
+) {
+  const client = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      createClient({ url, clickhouse_settings: { session_timezone: zone } }),
+    ),
+    (c) => Effect.promise(() => c.close()),
+  );
+  for (const query of [`DETACH TABLE ${table} SYNC`, `ATTACH TABLE ${table}`])
+    yield* Effect.tryPromise(() => client.command({ query }));
+});
 export const range = (from: number, to: number) =>
   Array.from({ length: to - from }, (_, i) => from + i);
 export const never = () => new Promise<never>(() => {});

@@ -103,7 +103,7 @@ Pause all writes and wait for running inserts to end. Then start the copy:
 npx clickbox rebuild run events --ingestion-paused
 ```
 
-It copies one partition at a time and compares each one. A table without partitions is one batch, unless it has more than 10 million rows and its sorting key starts with a `Date`, a `DateTime` or an integer of up to 64 bits. Then it is split into ranges of that column. At the end, Clickbox compares the whole tables by their number of rows and a hash of all values.
+It copies one partition at a time and compares each one. If rows are not in the partition that the key gives them now, for example because the time zone of the server changed, it uses other batches, as for a table without partitions. A table without partitions is one batch, unless it has more than 10 million rows and its sorting key starts with a `Date`, a `DateTime` or an integer of up to 64 bits. Then it is split into ranges of that column. A copy with one batch cannot be paused halfway. At the end, Clickbox compares the whole tables by their number of rows and a hash of all values.
 
 In another terminal, `rebuild status` shows the progress, and `rebuild pause` stops the copy after the current batch:
 
@@ -204,6 +204,7 @@ With `CLICKBOX_URL`, it also stops for:
 - a backfill or another rebuild that has started and is not verified
 - a running mutation, or lightweight updates that are not merged yet
 - a migration whose outcome is unknown, or a history that differs from your files
+- an account with another `session_timezone` than the server, if the partition key uses a time without a zone
 - missing grants, settings that your account may not change, too little disk space, or a database that is not `Atomic`
 - a `DEFAULT` such as `now()` that older rows do not store
 
