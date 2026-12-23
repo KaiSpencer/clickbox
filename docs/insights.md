@@ -63,6 +63,51 @@ Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own lo
 
 **First seen** is the version's first run in the days that the command read, which can be later than its first run ever. A file's old name works too, and so does the name of a deleted file. If several files had an old name, you see all of them. The name of a file that exists always means that file, not one that had the name before.
 
+## See what is behind the untagged queries
+
+**Untagged** in the summary covers every query that belongs to no file. `--untagged` lists them, the most expensive first:
+
+```sh
+npx clickbox insights --untagged
+```
+
+```text
+db.example.com:8443, database app, last 7d, by total time
+
+Untagged query        Kind    Tables                               Runs  Failed    Total     p95   Rows      Read  Peak memory  Time per run vs previous 7d
+14119908976535689857  Select  orders, customers and 2 more          336       0  6m 12s   1.9 s  11.8B  88.1 GiB      1.4 GiB                         +22%
+9220443455821164072   Insert  numbers(), crm.contacts             1,508       3  1m 41s   95 ms   3.1M  96.4 MiB     22.7 MiB                         same
+```
+
+This needs three more columns. Without `--untagged`, the command does not read them:
+
+```sql
+GRANT SELECT(query_kind, tables, normalized_query_hash)
+  ON system.query_log TO insights;
+```
+
+- **Untagged query** is a hash that ClickHouse makes of the query without its values, `normalized_query_hash`. It stays the same when only a value changes. Still, one query can have several hashes, for example with `IN (1)` and `IN (1, 2, 3)`, or with `5` and `-5`.
+- **Tables** shows three names, and tables of other databases with the name of their database. The JSON output has up to 100 for each server, always with the database. A name with `()` is a table function. Temporary tables, the inner tables of views and `system.one` are left out.
+- Queries that failed before they ran often have no tables, and some have no kind.
+- The command's own queries are in the list too.
+- Each server returns its 10,000 most expensive queries. A note says when there were more. With `--cluster`, these queries are then not compared with the period before.
+
+The list has no SQL text. To see it, take the hash to an account that may read the `query` and `user` columns:
+
+```sql
+SELECT event_time, user, normalizeQuery(query) AS text
+FROM system.query_log
+WHERE event_date >= today() - 7
+  AND normalized_query_hash = 14119908976535689857
+ORDER BY event_time DESC
+LIMIT 1
+```
+
+> [!WARNING]
+> The result can hold customer data. `normalizeQuery` replaces values with `?`, but not names, such as an alias or a table that is named after a customer. With `query` itself, you see all values.
+
+If you used `--cluster`, the query may have run on another server. Read `clusterAllReplicas('default', system.query_log)` instead, with your cluster's name.
+
 ## Read every server of a cluster
 
 Each server keeps its own query log. Without an option, the command reads the one that answers. With `--cluster` it adds up the logs of all of them, including every replica:
@@ -94,6 +139,7 @@ GRANT READ ON REMOTE TO insights;
 | `--by <cost>` | Rank by `time` (total time, the default), `rows` (total rows read), `bytes` (total bytes read) or `memory` (highest peak of one run) |
 | `--limit <n>` | List this many queries. The default is 20. Has no effect when you name a file. |
 | `--cluster <name>` | Read the logs of [every server of a cluster](#read-every-server-of-a-cluster) |
+| `--untagged` | List the [queries that belong to no file](#see-what-is-behind-the-untagged-queries). Cannot be used with a file name. |
 | `-p`, `--project` | Use a specific `tsconfig.json` or the one in a directory |
 | `--json` | Print one [JSON document](cli.md#insights) to stdout |
 
@@ -104,7 +150,7 @@ GRANT READ ON REMOTE TO insights;
 - **Failed** counts runs that ended in an error, including those that ClickHouse refused to start. They are part of **Runs** and the totals.
 - **`(deleted)`** marks a file that is only in your Git history.
 - **`(not in your checkout's history)`** marks a query whose text Clickbox did not find, and shows its version instead of a file name. Pull, or check out the branch that you deploy from. The query can also belong to another project that uses the same database, or to a version that was never committed.
-- **Untagged** covers everything else in the same database: other applications, dashboards, migrations, queries without a SQL import, and SQL imports built before 0.8.0.
+- **Untagged** covers everything else in the same database: other applications, dashboards, migrations, queries without a SQL import, and SQL imports built before 0.8.0. [`--untagged`](#see-what-is-behind-the-untagged-queries) lists them.
 - Files with the same text share one line. So do files that had the same text in the past, for the runs of that version. The command names all of them, because the log does not show which one ran.
 
 The totals can be lower than what your application really did. The command says so when it can tell:
@@ -146,10 +192,12 @@ Without Git, or outside a repository, only the current versions have a name. Eve
 
 ## Load on the server
 
-One `SELECT` reads the log of each server, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before, and with `--cluster` up to two days more. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+One `SELECT` reads the log of each server, twice with `--untagged`, limited to 20 seconds, two threads and 1 GB of memory. It reads only the days in the period and the one before, and with `--cluster` up to two days more. If that is too much, a second `SELECT` reads the period alone. When the account does not accept a time limit, the first one may still be running then, and a note says so. ClickHouse settings, `log_level` and `compression_response` in the `CLICKBOX_URL` parameters are ignored.
+
+Small statements before or after it, which read only settings or check which columns the account can read, run without limits from the command.
 
 If the account does not accept these limits, ClickHouse refuses the statement before it runs. The command then reads which values the account allows from `system.settings` and tries again with limits that fit. An account with `readonly=1` accepts none, so only its own limits apply. The command tells you which of these limits were missing, and when the account's own limits could have cut the result short. Use `readonly=2` or a [settings profile](https://clickhouse.com/docs/operations/settings/settings-profiles) to keep the limits.
 
 ## Sharing the output
 
-The output has no SQL text, parameter values, account names or passwords. It does name the server's address and host, the database, the cluster and its servers if you use `--cluster`, and your files. File names can come from your Git history, including deleted files. Check them before you paste the output into a ticket or post it publicly.
+The output has no SQL text, parameter values, account names or passwords. With `--untagged`, it also names tables, including those of other databases. It always names the server's address and host, the database, the cluster and its servers if you use `--cluster`, and your files. File names can come from your Git history, including deleted files. Check them before you paste the output into a ticket or post it publicly.

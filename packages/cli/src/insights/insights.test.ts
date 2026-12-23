@@ -11,6 +11,7 @@ import {
   type Log,
   type Previous,
   type Server,
+  type Untagged,
   type Usage,
 } from "./log.ts";
 import type { History } from "./history.ts";
@@ -930,6 +931,89 @@ test.each([
   expect(text(result, { tagged: 0, now })).not.toMatch(
     /new version|vs previous/,
   );
+});
+
+test("still says that logging is off when another server samples", () => {
+  const off = { ...server, logQueries: false };
+  const notes = summarize(
+    pair({}, { servers: [off, { ...server, maySample: true }] }),
+    files,
+    options,
+  ).notes.join("\n");
+  expect(notes).toContain("Query logging is off for this account on a server");
+  expect(notes).toContain("may log only a sample");
+});
+
+test("lists untagged queries", () => {
+  const hash = "18446744073709551615";
+  const query = (values: Partial<Untagged>): Untagged => ({
+    ...usage(hash, { runs: 40, totalMs: 6000, previous: before(40, 4000) }),
+    kind: "Select",
+    tables: ["app.a", "app.b", "crm.c", "numbers()", "url()"],
+    ...values,
+  });
+  const read = (queries: Untagged[], cut = false) =>
+    summarize(
+      {
+        ...log([usage("", { runs: 60, totalMs: 9000 })]),
+        untagged: { queries, cut },
+      },
+      files,
+      { ...options, limit: 2 },
+    );
+  const found = read([
+    query({ hash: "1", totalMs: 1, tables: [], kind: null }),
+    query({ hash: "2", totalMs: 2, tables: ["app.x\ny"] }),
+    query({}),
+  ]);
+  expect(found.untagged).toMatchObject({
+    runs: 60,
+    omitted: 1,
+    queries: [
+      { hash, kind: "Select", runs: 40, previous: { runs: 40 }, change: 0.5 },
+      { hash: "2" },
+    ],
+  });
+  const shown = text(found, { tagged: 1000, now });
+  expect(shown).toMatch(
+    /^18446744073709551615 +Select +a, b, crm\.c and 2 more +40 .* \+50%$/m,
+  );
+  expect(shown).toMatch(/^2 +Select +x\?y +40 /m);
+  expect(shown).toContain("1 more query. Use --limit");
+  expect(shown).toContain("Untagged: 60 queries, 90% of the query time");
+  const many = Array.from({ length: 100 }, (_, i) => "app.t" + i);
+  expect(text(read([query({ tables: many })]), { tagged: 0, now })).toContain(
+    "t0, t1, t2 and at least 97 more",
+  );
+  expect(found.notes.join()).not.toContain("different untagged queries");
+  expect(read([query({})], true).notes.join()).toContain(
+    "more than 10,000 different untagged queries",
+  );
+  // One server knows all runs of the queries that it lists. Several do not.
+  expect(read([query({})], true).untagged?.queries?.[0]?.change).toBe(0.5);
+  const part = summarize(
+    pair(
+      {},
+      {
+        usage: [usage("", { runs: 60 })],
+        untagged: { queries: [query({})], cut: true },
+      },
+    ),
+    files,
+    options,
+  );
+  expect(part.untagged?.queries).toMatchObject([
+    { runs: 40, previous: null, change: null },
+  ]);
+  expect(part.notes.join()).toContain("and they are not compared");
+  const none = summarize(log([usage("a")]), files, options);
+  const empty = text(none, { tagged: 1000, now, listUntagged: true });
+  expect(empty).toContain("No untagged queries logged for this database.");
+  expect(empty).not.toContain("a.sql");
+  // Nothing extra without the option.
+  expect(
+    summarize(log([usage("")]), files, options).untagged,
+  ).not.toHaveProperty("queries");
 });
 
 test("does not let another server's clock hide a gap in a log", () => {

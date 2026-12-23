@@ -7,3 +7,5 @@ Add `clickbox insights`, which ranks your `.sql` files by what they cost in prod
 It adds up all versions of a file, also old ones that it finds in your local Git history, and compares the cost of one run with the period before. When a changed file first ran in production, it says so. Name a file, as in `clickbox insights queries/report.sql`, to see each version on its own.
 
 It reads the log of one server. `--cluster <name>` adds up the logs of every server of a cluster, and says so when one did not answer.
+
+`--untagged` lists the queries that belong to no file, with their kind, tables and cost, but without SQL text. It needs three more columns of `system.query_log`.
