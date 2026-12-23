@@ -419,7 +419,8 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
 
   // The same choice as `clickbox bench`.
   const desired = resolve(dirname(target.migrations), "schema");
-  const saved = existsSync(desired);
+  // A migrations directory named schema has no saved schema beside it.
+  const saved = desired !== resolve(target.migrations) && existsSync(desired);
   // Not "offline", which can read another schema from CLICKBOX_SCHEMA.
   const mode = saved ? "desired" : "history";
   const local = yield* Effect.gen(function* () {
@@ -464,7 +465,9 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   const alone =
     !saved ||
     (yield* load(target.migrations).pipe(
-      Effect.flatMap((history) => checkDesired(target.migrations, history)),
+      Effect.flatMap((history) =>
+        checkDesired(target.migrations, history, false),
+      ),
       Effect.scoped,
       Effect.provide(platform),
       orElse(false),

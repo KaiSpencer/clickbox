@@ -359,6 +359,8 @@ serverTests("clickbox insights", (it) => {
           expect(status, stdout + stderr).toBe(0);
           return JSON.parse(stdout).suggestion;
         };
+        const files = p.fs.readDirectory(p.dir, { recursive: true });
+        const untouched = yield* files;
         yield* log(10, 200_000);
         expect(suggest()).toMatchObject({
           result: "unknown",
@@ -374,6 +376,7 @@ serverTests("clickbox insights", (it) => {
           table: "users",
           message: expect.stringContaining("No benchmark runs this file"),
         });
+        expect(yield* files).toEqual(untouched);
 
         // Benchmarks are code of the project, which needs no database address.
         yield* p.fs.makeDirectory(join(p.dir, "benchmarks"));
@@ -428,7 +431,6 @@ export default [
         yield* p.file("schema/users.sql", users() + ";\n");
         const definition =
           "INDEX userEmail_bloom userEmail TYPE bloom_filter GRANULARITY 1";
-        const files = p.fs.readDirectory(p.dir, { recursive: true });
         const before = yield* files;
         const found = suggest();
         expect(found).toMatchObject({
