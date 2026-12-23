@@ -85,8 +85,9 @@ export function reduceBatches(
     const ack = effective.find((e) => e.phase === "succeeded");
     if (effective.length !== 2 || !ack) return blocked();
     const passed = checks.filter((e) => e.phase === "verified");
+    // Two runs can check a batch at the same time. That reads only, so both
+    // count. Every row has the digest of the job by now.
     if (
-      passed.length > 1 ||
       checks.some((e) => e.phase !== "failed" && e.phase !== "verified") ||
       new Set(checks.map((e) => e.attempt)).size !== checks.length
     )
@@ -108,8 +109,8 @@ export function reduceBatches(
   if (
     groups.size ||
     (final &&
-      (final.length !== 1 ||
-        final[0]?.phase !== "verified" ||
+      (final.some((e) => e.phase !== "verified") ||
+        new Set(final.map((e) => e.attempt)).size !== final.length ||
         details.some((b) => b.phase !== "verified")))
   )
     return blocked();
@@ -122,7 +123,7 @@ export function reduceBatches(
         e.path !== "reverified/" + e.digest ||
         !e.digest.startsWith(revision + ":" + identity + ":"),
     ) ||
-    new Set(again.map((e) => e.path)).size !== again.length
+    new Set(again.map((e) => e.attempt)).size !== again.length
   )
     return blocked();
   if (digest !== original) {

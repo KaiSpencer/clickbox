@@ -302,9 +302,9 @@ export function progress(
     groups.size !== completed + Number(!!verified) ||
     (verified &&
       (completed !== total ||
-        verified.length !== 1 ||
-        verified[0]?.digest !== digest ||
-        verified[0].phase !== "verified"))
+        // Two runs can finish the job at the same time.
+        new Set(verified.map((e) => e.attempt)).size !== verified.length ||
+        verified.some((e) => e.digest !== digest || e.phase !== "verified")))
   )
     return { completed, state: "blocked" } as const;
   return {

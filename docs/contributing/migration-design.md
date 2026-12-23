@@ -130,7 +130,7 @@ A backfill inserts by table name, so after a swap its rows would go to the wrong
 3. Before the first insert of the process, read the migration journal (`checkMigrations`). Stop if it has an attempt that was not there when the process began.
 4. Insert, then append `succeeded`.
 
-A swap appends its own `started`, then reads the migration journal (`soleAttempt`), then the whole backfill journal (`checkUnfinished`), and only then sends `EXCHANGE TABLES`. It continues only if every job in that journal is finished: one `verified` row, exactly one acknowledged attempt per batch, and nothing open.
+A swap appends its own `started`, then reads the migration journal (`soleAttempt`), then the whole backfill journal (`checkUnfinished`), and only then sends `EXCHANGE TABLES`. It continues only if every job in that journal is finished: a `verified` row, exactly one acknowledged attempt per batch, and nothing open.
 
 Take any insert and any swap that is sent, and compare the insert's `started` row with the swap's read of the backfill journal:
 
@@ -140,14 +140,16 @@ Take any insert and any swap that is sent, and compare the insert's `started` ro
 
 With several workers, step 3 runs for every batch until one has passed it. A batch that skips it therefore started its insert after a row of the job was there with no swap in sight. A later swap finds that row and the first two cases apply.
 
-Two runs of one job cannot both insert a batch either. Both append `started` before they read, so the later one sees the earlier one, unless that one is `failed` and sent nothing. Both can stop. The next run then continues, because neither attempt counts. Workers of one process never share a batch, so they do not stop each other.
+Two runs of one job with the same job files cannot both insert a batch either. Both append `started` before they read, so the later one sees the earlier one, unless that one is `failed` and sent nothing. Both can stop. The next run then continues, because neither attempt counts. Workers of one process never share a batch, so they do not stop each other.
+
+This compares batches by their path. If somebody deletes the job and creates it again with other ranges while an old run is stalled, the old run can write the same rows under the path of another batch. The job is then `blocked`, because its rows have two digests, but the rows are there twice. End every run of a job before you delete its files.
 
 The other rows of a job do not insert anything:
 
 | Row | Why it cannot hide an insert |
 | --- | --- |
-| `verified` | A run writes it after it has seen every batch acknowledged. If another attempt is open or acknowledged for any batch, the job is not finished, whatever this row says. |
-| `reverified` and a check of one batch | They only read. The job must still have its `verified` row and one attempt per batch. |
+| `verified` | A run writes it after it has seen every batch acknowledged. If another attempt is open or acknowledged for any batch, the job is not finished, whatever this row says. Two runs can both write it. They count if both have the digest of the job. |
+| `reverified` and a check of one batch | They only read, so two runs can both write one. The job must still have a `verified` row and one attempt per batch. |
 | `succeeded` from `backfill resolve` | It needs proof from the query log that this insert has ended. |
 | `failed` after an insert was sent | It needs an answer from the server that proves that nothing was written. |
 | Pause and resume requests | They are not part of the state of a job. |
