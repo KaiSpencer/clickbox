@@ -524,7 +524,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       `An index on ${name}.${r.column} made this query read fewer rows on your sample data.`,
       saved
         ? `To add it, put this line in the columns of ${name} in ${from(desired)}/. Then run \`npx clickbox migrate generate ${label} ${migrations}\`.\n  ${r.definition}`
-        : `To add it, run \`npx clickbox migrate create ${label} ${migrations}\` and put this in the new migration.sql.\n  ${r.migration}`,
+        : `To add it, run \`npx clickbox migrate create ${label} ${migrations}\` and put this in the file it creates.\n  ${r.migration}`,
       "The index covers only rows that are inserted or merged after that. Clickbox does not accept MATERIALIZE INDEX in a migration, because it reads the whole table. To index the stored rows too, run it yourself once the migration is applied. It does not change the table's definition, so it causes no drift.",
     ].join("\n\n"),
     table: name,

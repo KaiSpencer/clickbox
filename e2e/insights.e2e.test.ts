@@ -453,7 +453,7 @@ export default [
           result: "index",
           migration: found.migration,
           message: expect.stringMatching(
-            /migrate create users_useremail_index migrations`[^]*\n {2}ALTER TABLE users ADD INDEX/,
+            /migrate create users_useremail_index migrations` and put this in the file it creates\.\n {2}ALTER TABLE users ADD INDEX/,
           ),
         });
         yield* p.fs.rename(schema + "-off", schema);
