@@ -45,7 +45,7 @@ Without a `schema/` directory, a new local database gets `external/`, then all y
 | --- | --- |
 | New statements at the end that only add something, such as a column, a table, a view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. A `DROP … IF EXISTS` of a table, view or column that your migrations never created does not run, because it could be your own. |
 | A new statement that drops, renames or rewrites something, except `DROP INDEX`, or that changes a table setting | Nothing changes, and Clickbox offers a [reset](#reset-the-database). This holds even if the tables would look the same afterwards. |
-| Earlier statements are edited, removed or squashed | Clickbox compares the resulting tables, and applies the difference if it neither deletes nor rewrites rows. If an `INSERT`, or a statement from the row above, is added, changed or gone, it offers a reset. The same goes for any change to the tables and views before such a statement, because that can change what it does. |
+| Earlier statements are edited, removed or squashed | Clickbox compares the resulting tables, and applies the difference if it neither deletes nor rewrites rows nor changes a table setting. If an `INSERT`, or a statement from the row above, is added, changed or gone, it offers a reset. The same goes for any change to the tables and views before such a statement, because that can change what it does. |
 
 `clickbox dev` never deletes or rewrites local rows by itself, except in a reset. Rows from an `INSERT` in a migration follow the engine of the table, also when they arrive through a materialized view. A `ReplacingMergeTree` can therefore replace an existing local row, as it does for rows from your application.
 

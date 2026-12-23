@@ -240,7 +240,10 @@ const signature = (sql: string) =>
   upperKeywords(sql).pipe(
     Effect.flatMap(editorTokens),
     Effect.map((tokens) => {
-      const texts = tokens.map((token) => token.text);
+      // The parser marks no keywords in the rows of an INSERT.
+      const texts = tokens.map(({ text }) =>
+        /^(null|true|false)$/i.test(text) ? text.toUpperCase() : text,
+      );
       if (texts.at(-1) === ";") texts.pop();
       return JSON.stringify(texts);
     }),
@@ -302,14 +305,19 @@ const movesRows = Effect.fn("Schema.movesRows")(function* (
 }, Effect.scoped);
 
 /**
- * Whether each view with REFRESH waits for its schedule. ClickHouse does not
- * keep EMPTY, but without it the view already adds rows when it is created.
+ * Whether each view with REFRESH waits for its schedule, for every time that it
+ * is created. ClickHouse does not keep EMPTY, but without it the view already
+ * adds rows when it is created.
  */
 const waiting = Effect.fn("Schema.waiting")(function* (steps: MigrationSteps) {
   const found = new Map<string, { path: string; waits: boolean }>();
+  const times = new Map<string, number>();
   for (const { kind, target, path, sql } of steps) {
     const parts = kind === "view" ? yield* viewParts(sql) : undefined;
-    if (parts?.refresh) found.set(target, { path, waits: parts.empty });
+    if (!parts?.refresh) continue;
+    const time = times.get(target) ?? 0;
+    times.set(target, time + 1);
+    found.set(target + " " + time, { path, waits: parts.empty });
   }
   return found;
 });
@@ -341,16 +349,32 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       if (effects(old) === effects(next)) {
         const created = yield* waiting(yield* parsed(before));
         const changed = [...(yield* waiting(steps))].filter(
-          ([view, { waits }]) => waits !== (created.get(view)?.waits ?? waits),
+          ([key, { waits }]) => waits !== (created.get(key)?.waits ?? waits),
         );
-        if (!changed.length) return yield* inPlaceChanges(before, after);
-        return {
-          safe: false as const,
-          reasons: changed.map(
-            ([view, { path, waits }]) =>
-              `${file(path)}: ${view} ran here ${waits ? "as soon as it was created, but now it waits" : "only on its schedule, but now it runs as soon as it is created"}.`,
-          ),
-        };
+        if (changed.length)
+          return {
+            safe: false as const,
+            reasons: changed.map(
+              ([key, { path, waits }]) =>
+                `${file(path)}: ${key.split(" ")[0]} ran here ${waits ? "as soon as it was created, but now it waits" : "only on its schedule, but now it runs as soon as it is created"}.`,
+            ),
+          };
+        const plan = yield* inPlaceChanges(before, after);
+        if (!plan.safe) return plan;
+        // The same kinds need a reset here as in a new migration.
+        const risky: string[] = [];
+        for (const sql of plan.statements) {
+          const [step] = yield* parsed([{ path: "", sql }]);
+          if (
+            !(step!.kind === "alter" ? step!.actions : [step!]).every(
+              ({ kind }) => harmless.has(kind),
+            )
+          )
+            risky.push(
+              "This can change what happens to local rows: " + firstLine(sql),
+            );
+        }
+        return risky.length ? { safe: false as const, reasons: risky } : plan;
       }
       const only = (list: typeof old, other: typeof old, what: string) => {
         const left = keys(other);

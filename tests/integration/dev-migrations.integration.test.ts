@@ -210,6 +210,7 @@ it.live(
       const more = totals.replace("totals", "more");
       const append = (empty: string) =>
         `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR APPEND TO totals ${empty}AS SELECT id FROM events`;
+      const deduplicated = " SETTINGS non_replicated_deduplication_window = 10";
       const direct = "INSERT INTO v (id) VALUES (7)";
       const standard = "ALTER TABLE events MODIFY COLUMN a String DEFAULT 'x'";
       // One of two equal statements is gone.
@@ -241,6 +242,12 @@ it.live(
             append("empty ").replace("REFRESH EVERY", "refresh every"),
             insert.replace("INSERT INTO", "insert into"),
           ],
+          0,
+        ],
+        [
+          "literals in capitals",
+          [events, "INSERT INTO events VALUES (1, null), (true, 'a')"],
+          [events, "INSERT INTO events VALUES (1, NULL), (TRUE, 'a')"],
           0,
         ],
         [
@@ -345,6 +352,13 @@ it.live(
           [events, totals, insert, append("EMPTY ")],
           [events, totals, insert, append("")],
         ],
+        [
+          "view that ran at once and was created again",
+          [events, totals, append(""), "DROP VIEW r", append("EMPTY ")],
+          [events, totals, append("EMPTY "), "DROP VIEW r", append("EMPTY ")],
+        ],
+        ["setting added to a table", [events], [events + deduplicated]],
+        ["setting removed from a table", [events + deduplicated], [events]],
         [
           "view that now waits",
           [events, totals, append("")],
