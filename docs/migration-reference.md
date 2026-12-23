@@ -304,7 +304,7 @@ Before a statement renames or drops a table, it also looks for these objects tha
 - window views
 - tables with a TTL, constraint, projection or default that reads it, such as `CHECK id IN (SELECT id FROM events)`
 
-If Clickbox cannot tell whether one of these uses the table, a rename or drop continues. Changes to a column do not look for them, except where the server itself lists them as dependents, because most keep working. If one of them uses the column that you rename or drop, change it yourself.
+If Clickbox cannot tell whether one of these uses the table, a rename or drop continues. Examples are a computed name, such as `concat('ev', 'ents')`, a `cluster()`, and a `remote()` or dictionary `HOST` other than `localhost` or `127.0.0.1`, which can be another server. Changes to a column do not look for them, except where the server itself lists them as dependents, because most keep working. If one of them uses the column that you rename or drop, change it yourself.
 
 For `EXCHANGE TABLES` it looks at both tables, whether or not they look alike, and at every kind of object. This includes dictionaries, window views, `Alias` tables, tables made from a table function, such as `CREATE TABLE copy AS remote(…)`, and tables with a TTL, constraint, projection or default that reads one of the two, such as `CHECK id IN (SELECT id FROM events)`.
 

@@ -97,6 +97,14 @@ serverTests("dependents of a renamed or dropped table", (it) => {
         `TABLE x (events UInt32, CONSTRAINT k CHECK events IN (SELECT id FROM ${db}.source)) ENGINE=MergeTree ORDER BY events`,
         "TABLE x AS numbers(3)",
         dictionary(`TABLE 'source' DB '${db}'`),
+        // Another server can have a table with the same name.
+        dictionary(`HOST '192.0.2.1' PORT 9000 TABLE 'events' DB '${db}'`),
+        `TABLE x (id UInt32) AS remote('192.0.2.1:9000', '${db}', 'events')`,
+        // Computed names, which are not certain.
+        `TABLE x (id UInt32, y UInt8 DEFAULT hasColumnInTable('${db}', concat('sou', 'rce'), 'id')) ENGINE=MergeTree ORDER BY id`,
+        dictionary(
+          `QUERY 'SELECT id FROM merge(\\'${db}\\', \\'^sourc[[:alpha:]]$\\')'`,
+        ),
         "DICTIONARY x (id UInt64) PRIMARY KEY id SOURCE(HTTP(URL 'http://127.0.0.1/events' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
         "TABLE x (id UInt32) ENGINE=URL('http://127.0.0.1/events', 'TSV')",
       ]) {

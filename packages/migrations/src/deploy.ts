@@ -246,30 +246,38 @@ const pattern = (node: unknown) =>
 // because they count other characters differently.
 const plainPattern =
   /^(?:[\w\-.^$|*+?,)]|\{(?:0|[1-9]\d{0,2})(?:,(?:0|[1-9]\d{0,2})?)?\}|\((?:\?:|(?!\?))|\\[dDwW.$_-]|\[\^?-?(?:\w-\w|[\w.]|\\[dw])+-?\])*$/;
-// An expression that cannot be read is treated as a match.
-function matches(expression: string | undefined, value: string) {
+// Whether an object uses a table. "unclear" if its definition does not tell.
+type Use = boolean | "unclear";
+const either = (uses: readonly Use[]): Use =>
+  uses.includes(true) || (uses.includes("unclear") && "unclear");
+const both = (a: Use, b: Use): Use =>
+  a && b && (a === true && b === true ? true : "unclear");
+// An empty database name means the one the reader is connected to, wherever the
+// view is stored.
+const names = (name: string | undefined, database: string): Use =>
+  name ? name === database : "unclear";
+function matches(expression: string | undefined, value: string): Use {
   if (
     expression === undefined ||
     !plainPattern.test(expression) ||
     /[^ -~]/.test(value)
   )
-    return true;
+    return "unclear";
   try {
     return new RegExp(expression).test(value);
   } catch {
-    return true;
+    return "unclear";
   }
 }
 const qualified = (name: string, home: string) =>
   name.includes(".") ? name : home + "." + name;
-// An empty database name means the one the reader is connected to, wherever the
-// view is stored.
 const merges = (args: readonly unknown[], database: string, table: string) => {
   const name = text(args[0]);
-  return (
-    (name === undefined
+  return both(
+    name === undefined
       ? matches(pattern(args[0]), database)
-      : name === "" || name === database) && matches(text(args[1]), table)
+      : names(name, database),
+    matches(text(args[1]), table),
   );
 };
 // Whether a function reads a local table or its definition.
@@ -278,7 +286,7 @@ function functionReads(
   home: string,
   database: string,
   table: string,
-) {
+): Use {
   if (/^merge$/i.test(name))
     return args.length === 1
       ? home === database && matches(text(args[0]), table)
@@ -286,9 +294,9 @@ function functionReads(
   // The host, user and password are optional and come first.
   if (/^hasColumnInTable$/i.test(name)) {
     const [db, target] = args.slice(-3).map(text);
-    return (
-      [database, "", undefined].includes(db) &&
-      [table, undefined].includes(target)
+    return both(
+      names(db, database),
+      target === undefined ? "unclear" : target === table,
     );
   }
   if (!/^(remote|cluster|loop$|mergeTree)/i.test(name)) return false;
@@ -299,9 +307,9 @@ function functionReads(
   if (
     rest.length > 1 &&
     text(second) === undefined &&
-    [database, "", undefined].includes(text(first))
+    names(text(first), database)
   )
-    return true;
+    return "unclear";
   // The first argument of the others can also give the database and the table,
   // or be another table function, which has its own entry.
   if (
@@ -309,12 +317,13 @@ function functionReads(
     text(first) === undefined &&
     !(isFunction(first) && databaseOrTables.test(first.name))
   )
-    return true;
-  return rest.some(
-    (arg, i) =>
-      text(arg) === database + "." + table ||
-      (text(arg) === table &&
-        (i === 0 || [database, "", undefined].includes(text(rest[i - 1])))),
+    return "unclear";
+  return either(
+    rest.map((arg, i) =>
+      text(arg) === database + "." + table
+        ? true
+        : text(arg) === table && names(text(rest[i - 1]), database),
+    ),
   );
 }
 // Says why a view may fail or change once a table has the new columns.
@@ -327,45 +336,90 @@ export function additionBreaks(
 ) {
   const read = queryReads(ast);
   // The database name can contain dots, so compare whole names.
-  const names = (list: ReadonlySet<string>) =>
+  const named = (list: ReadonlySet<string>) =>
     [...list].some((n) => qualified(n, home) === database + "." + table);
   const functions = (list: ReadonlySet<TableFunction>) =>
     [...list].some((f) => functionReads(f, home, database, table));
-  if (names(read.tables) || functions(read.functions)) {
+  if (named(read.tables) || functions(read.functions)) {
     const clash = columns.find((c) => clashes(read, c));
     if (clash) return "reads " + table + " and already uses the name " + clash;
   }
-  return names(read.width) || functions(read.functionWidth)
+  return named(read.width) || functions(read.functionWidth)
     ? "needs " + table + " to keep its number of columns"
     : undefined;
 }
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
-export function reads(
+export const reads = (
   ast: unknown,
   home: string,
   database: string,
   table: string,
-) {
+) => readsTable(ast, home, database, table) !== false;
+function readsTable(
+  ast: unknown,
+  home: string,
+  database: string,
+  table: string,
+): Use {
   const name = database + "." + table;
   const read = queryReads(ast);
-  if (
-    [...read.tables, ...read.members].some(
-      (n) => qualified(n, home) === name,
-    ) ||
-    [...read.functions].some((f) => functionReads(f, home, database, table))
-  )
-    return true;
-  if (!proxy(ast)) return false;
+  const used = either([
+    ...[...read.tables].map((n) => qualified(n, home) === name),
+    // A plain name after IN can also be a column.
+    ...[...read.members].map((n) =>
+      n === name ? true : qualified(n, home) === name && "unclear",
+    ),
+    ...[...read.functions].map((f) => functionReads(f, home, database, table)),
+  ]);
+  if (used || !proxy(ast)) return used;
   const engine = ast.storage.engine.name;
   const args = ast.storage.engine.arguments.children;
   if (engine === "Merge") return merges(args, database, table);
   const [source, target] = engine === "Buffer" ? args : args.slice(1);
-  return (
-    (text(target) ?? table) === table &&
-    [database, "", undefined].includes(text(source))
+  return both(
+    names(text(source), database),
+    text(target) === undefined ? "unclear" : text(target) === table,
   );
 }
+// Whether an address certainly means this server.
+const ownAddress = (address: string | undefined) =>
+  /^(localhost|127\.0\.0\.1)(:(9000|9440))?$/i.test(address ?? "");
+const ownPort = Schema.is(
+  Schema.Struct({
+    value: Schema.Struct({ value: Schema.Literals([9000, 9440]) }),
+  }),
+);
+// Leaves out the functions that may read another server.
+function onThisServer(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(onThisServer);
+  if (!value || typeof value !== "object") return value;
+  if (isFunction(value) && tableFunction(value)) {
+    const args = value.arguments?.children ?? [];
+    if (
+      (/^(remote|cluster)/i.test(value.name) ||
+        (/^hasColumnInTable$/i.test(value.name) && args.length > 3)) &&
+      !ownAddress(text(args[0]))
+    )
+      return undefined;
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, onThisServer(item)]),
+  );
+}
+// The same as readsTable(), but a table of another server is not certain.
+const readsHere = (
+  ast: unknown,
+  home: string,
+  database: string,
+  table: string,
+): Use => {
+  const used = readsTable(ast, home, database, table);
+  return used === true &&
+    readsTable(onThisServer(ast), home, database, table) !== true
+    ? "unclear"
+    : used;
+};
 
 // The HTTP client puts query parameters in the URL. Keep large sets in
 // the SQL body. Hex literals cannot introduce SQL syntax, even for live names.
@@ -393,6 +447,10 @@ const liveViews = Schema.decodeUnknownEffect(
     }),
   ),
 );
+const identifier = (token: { text: string } | undefined) =>
+  (token?.text ?? "")
+    .replace(/^(["`])([^]*)\1$/, "$2")
+    .replace(/\\([^])/g, "$1");
 // Where a view writes, from CREATE MATERIALIZED VIEW db.v [TO db.t]. Without a
 // TO table, ClickHouse makes one with a name of its own.
 const liveDestination = Effect.fn("Migration.liveDestination")(function* (
@@ -406,10 +464,7 @@ const liveDestination = Effect.fn("Migration.liveDestination")(function* (
       ),
     ),
   );
-  const name = (i: number) =>
-    (tokens[i]?.text ?? "")
-      .replace(/^(["`])([^]*)\1$/, "$2")
-      .replace(/\\([^])/g, "$1");
+  const name = (i: number) => identifier(tokens[i]);
   const dotted = (i: number) => tokens[i + 1]?.text === ".";
   const end = dotted(3) ? 6 : 4;
   if (tokens[end]?.word && tokens[end].text === "TO")
@@ -605,8 +660,22 @@ const dictionary = Schema.is(
     }),
   }),
 );
-// Whether an object uses a table of the current database. "unclear" if its
-// definition does not tell.
+// The table after FROM, JOIN, TO or IN in a window view, which the parser does
+// not know. The server stores the database of each.
+const windowTables = (sql: string) =>
+  editorTokens(sql).pipe(
+    Effect.map((tokens) =>
+      tokens.flatMap((t, i) =>
+        t.word &&
+        /^(FROM|JOIN|TO|IN)$/i.test(t.text) &&
+        tokens[i + 2]?.text === "."
+          ? [identifier(tokens[i + 1]) + "." + identifier(tokens[i + 3])]
+          : [],
+      ),
+    ),
+    Effect.orElseSucceed((): string[] => []),
+  );
+// Whether an object uses a table of the current database.
 const usesTable = Effect.fnUntraced(function* (
   row: { db: string; local: string; engine: string; sql: string },
   table: string,
@@ -615,21 +684,29 @@ const usesTable = Effect.fnUntraced(function* (
   assumed: string,
 ) {
   const parsed = yield* Effect.option(parseSql(row.sql));
+  if (
+    row.engine === "WindowView" &&
+    (yield* windowTables(row.sql)).includes(row.local + "." + table)
+  )
+    return true;
   if (parsed._tag === "None")
     return separateEngine.test(row.engine) && !mentions(row.sql, table)
       ? false
       : "unclear";
   const ast = parsed.value;
   // Also a constraint, TTL, projection or default of a table.
-  if (reads(ast, row.db, row.local, table)) return true;
-  if (readsUnknown(ast)) return "unclear";
-  if (functionTable(ast))
-    return reads(
-      { type: "TableExpression", table_function: ast.as_table_function },
-      row.db,
-      row.local,
-      table,
-    );
+  const used = either([
+    readsHere(ast, row.db, row.local, table),
+    functionTable(ast) &&
+      readsHere(
+        { type: "TableExpression", table_function: ast.as_table_function },
+        row.db,
+        row.local,
+        table,
+      ),
+    readsUnknown(ast) && "unclear",
+  ]);
+  if (used || functionTable(ast)) return used;
   if (alias(ast)) {
     const args = ast.storage.engine.arguments.children.map(text);
     if (!args.length || args.includes(undefined)) return "unclear";
@@ -652,26 +729,38 @@ const usesTable = Effect.fnUntraced(function* (
     );
     // A named collection hides the rest.
     if (values.has("name")) return "unclear";
-    const uses = Effect.fnUntraced(function* (sql: string | undefined) {
-      const query = yield* Effect.option(parseSql(sql ?? ""));
-      if (query._tag === "None") return "unclear";
-      if (reads(query.value, assumed, row.local, table)) return true;
-      return readsUnknown(query.value) ? "unclear" : false;
-    });
-    for (const key of ["where", "invalidate_query"]) {
+    const uses: Use[] = [];
+    // A use in one of these is certain, whatever the others say.
+    for (const key of ["where", "invalidate_query", "query"]) {
       if (!values.has(key)) continue;
-      const sql = values.get(key);
-      const use = yield* uses(
-        key === "where" && sql ? `SELECT 1 WHERE (${sql})` : sql,
+      const sql = values.get(key) ?? "";
+      const query = yield* Effect.option(
+        parseSql(key === "where" ? `SELECT 1 WHERE (${sql})` : sql),
       );
-      if (use) return use;
+      uses.push(
+        query._tag === "None"
+          ? "unclear"
+          : either([
+              readsHere(query.value, assumed, row.local, table),
+              readsUnknown(query.value) && "unclear",
+            ]),
+      );
     }
-    if (values.has("query")) return yield* uses(values.get("query"));
-    const source = values.get("table");
-    return source === undefined
-      ? "unclear"
-      : qualified(source, values.get("db") || row.db) ===
-          row.local + "." + table;
+    if (!values.has("query")) {
+      const source = values.get("table");
+      uses.push(
+        source === undefined
+          ? "unclear"
+          : qualified(source, values.get("db") || row.db) ===
+              row.local + "." + table,
+      );
+    }
+    const use = either(uses);
+    const port = elements.children.find((e) => /^port$/i.test(e.first));
+    const here =
+      (!values.has("host") || ownAddress(values.get("host"))) &&
+      (!port || ownPort(port.second));
+    return use && !here ? "unclear" : use;
   }
   // reads() covers everything that a view reads, and the one table or pattern
   // that each of the other three names.
@@ -752,7 +841,7 @@ const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
           path,
           use === "unclear"
             ? `Cannot tell whether ${name} (${row.engine}) uses ${table}`
-            : `${name} uses ${table}, or can use it`,
+            : `${name} uses ${table}`,
           row.engine === "MaterializedView",
         );
     }
@@ -961,16 +1050,8 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   for (const row of others) {
     if (row.db === row.local && own.has(row.name)) continue;
-    // The parser does not know window views, but the server stores the database
-    // of each table in them.
-    const named = (table: string) =>
-      row.engine === "WindowView" &&
-      [...row.sql.matchAll(/(`[^`]+`|\w+)\.(\w+)/g)].some(
-        ([, db, name]) =>
-          db!.replaceAll("`", "") === row.local && name === table,
-      );
     for (const [target, path] of removed)
-      if (named(target) || (yield* usesTable(row, target, "")) === true)
+      if ((yield* usesTable(row, target, "")) === true)
         return yield* fault(
           path,
           `Live dependency from ${row.db}.${row.name} uses ${target}. Review and remove dependent objects first.`,
