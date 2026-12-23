@@ -27,6 +27,7 @@ import {
   replacedBy,
   replacedIn,
   viewParts,
+  withoutColumns,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
@@ -178,7 +179,8 @@ const send = Effect.fn("Schema.send")(function* (
           uuid,
           engine === "View" ? "View" : "MaterializedView",
         );
-      if (kind === "create" || kind === "view") return;
+      if (step.kind === "create" || step.kind === "view")
+        return yield* asPlanned(step, undefined);
       // Without UUIDs, only the engine can tell two tables apart.
       const [found] = yield* Schema.decodeUnknownEffect(engines)(
         yield* db.rows(
@@ -219,6 +221,40 @@ const send = Effect.fn("Schema.send")(function* (
       approved.set(step.to, uuid);
     }
   }
+});
+
+// The ordinary views that a definition without columns cannot reproduce. Go
+// through them in order, because a view can read another one by position.
+const neededColumns = Effect.fn("Schema.neededColumns")(function* (
+  desired: Snapshot,
+  replayAt: Effect.Success<ReturnType<typeof openReplay>>["at"],
+) {
+  const objects = yield* creationOrder(
+    desired.filter((t) => t.engine !== "MaterializedView"),
+    ordered,
+  );
+  const steps = yield* Effect.scoped(parseChanges(objects.map((t) => t.sql)));
+  const needed = new Set<string>();
+  const base: MigrationSteps[number][] = [];
+  for (const step of steps) {
+    if (step.kind !== "ordinaryView") {
+      base.push(step);
+      continue;
+    }
+    const inferred = { ...step, sql: yield* withoutColumns(step.sql.trim()) };
+    const columns = (state: Snapshot) =>
+      JSON.stringify(state.find((t) => t.name === step.target)?.columns);
+    const same = yield* replayAt([...base, inferred]).pipe(
+      Effect.map((state) => columns(state) === columns(desired)),
+      Effect.catchIf(
+        (error) => error instanceof InvalidMigration,
+        () => Effect.succeed(false),
+      ),
+    );
+    if (!same) needed.add(step.target);
+    base.push(same ? inferred : step);
+  }
+  return needed;
 });
 
 export const reconcile = Effect.fn("Schema.reconcile")(function* (
@@ -347,7 +383,16 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           "Existing unmanaged object. Adopt explicitly before changing it.",
         );
     // The live state may already match the desired definitions.
-    actual = yield* alignLive(db, desired, source, actual);
+    // Compare ordinary views as they are: drift gave them the recorded types.
+    actual = yield* alignLive(
+      db,
+      desired,
+      source,
+      actual.map(
+        (t) =>
+          (t.engine === "View" && live.find((l) => l.name === t.name)) || t,
+      ),
+    );
   }
   if (!push)
     for (const { name } of differences(expected, actual)) {
@@ -470,10 +515,15 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const verified = yield* attempt(declared).pipe(
     Effect.catchIf(
       (error) => !push && views.length > 0 && error instanceof InvalidMigration,
-      () => {
-        listed = new Set(views.filter((name) => !declared.has(name)));
-        return attempt(new Set(views));
-      },
+      () =>
+        Effect.gen(function* () {
+          // The columns of a live view are checked on the target in any case.
+          const needed = accept
+            ? new Set(views)
+            : yield* neededColumns(desired, replay.at);
+          listed = new Set([...needed].filter((name) => !declared.has(name)));
+          return yield* attempt(new Set([...declared, ...needed]));
+        }),
     ),
   );
   const changing = new Set(verified.changes.map((change) => change.target));

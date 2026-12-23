@@ -1106,22 +1106,29 @@ serverTests("ordinary views", (it) => {
     }),
   );
 
-  // With this setting, the function returns Date32, and Date in local replay.
+  // An account with a setting that makes toStartOfMonth return Date32 here, and
+  // Date in local replay.
+  const extended = Effect.fnUntraced(function* (
+    p: Effect.Success<typeof project>,
+  ) {
+    const user = yield* role(p.url, [
+      `SELECT, INSERT, CREATE, DROP, ALTER, SHOW ON ${p.database}.*`,
+      "SELECT, INSERT, CREATE TABLE ON " + p.journal,
+      "CREATE DATABASE ON clickbox.*",
+      "SELECT ON system.*",
+    ]);
+    yield* p.command(
+      `ALTER USER ${user.name} SETTINGS enable_extended_results_for_datetime_functions = 1`,
+    );
+    return user.url;
+  });
+
   it.effect.skipIf(!createUsers)(
     "uses the types that the target gives a view",
     () =>
       Effect.gen(function* () {
         const p = yield* project;
-        const user = yield* role(p.url, [
-          `SELECT, INSERT, CREATE, DROP, ALTER, SHOW ON ${p.database}.*`,
-          "SELECT, INSERT, CREATE TABLE ON " + p.journal,
-          "CREATE DATABASE ON clickbox.*",
-          "SELECT ON system.*",
-        ]);
-        yield* p.command(
-          `ALTER USER ${user.name} SETTINGS enable_extended_results_for_datetime_functions = 1`,
-        );
-        const at = p.at(user.url);
+        const at = p.at(yield* extended(p));
         const month = "SELECT toStartOfMonth(ts) AS x FROM t";
         yield* p.addMigration(
           "older",
@@ -1169,6 +1176,51 @@ serverTests("ordinary views", (it) => {
           ["schema", "accept"],
           /w: It has x as Date, but on the target its query returns Date32/,
         );
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "lists the columns only of the views that need it",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        const month = "SELECT toStartOfMonth(ts) AS x FROM t";
+        yield* p.addMigration(
+          "views",
+          `CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts;\nCREATE VIEW older AS SELECT * FROM t;\nALTER TABLE t ADD COLUMN n UInt8;\nCREATE VIEW v AS ${month}`,
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.command("DROP VIEW older");
+        yield* p.command("DROP VIEW v");
+        const { sql, confirmation } = yield* at(["schema", "restore"]);
+        expect(sql).toEqual([
+          "CREATE VIEW older (`ts` DateTime64(3)) AS SELECT * FROM t;",
+          `CREATE VIEW v AS ${month};`,
+        ]);
+        yield* at(["schema", "restore", "--confirm", confirmation]);
+        expect(yield* at(["schema", "diff"])).toEqual({ changes: [] });
+
+        // push sees a declared type, although the target infers another one.
+        yield* p.file(
+          "schema/events.sql",
+          "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id;",
+        );
+        yield* p.file(
+          "schema/t.sql",
+          "CREATE TABLE t (ts DateTime64(3), n UInt8) ENGINE=MergeTree ORDER BY ts;",
+        );
+        yield* p.file(
+          "schema/older.sql",
+          "CREATE VIEW older (ts DateTime64(3)) AS SELECT * FROM t;",
+        );
+        yield* p.file("schema/v.sql", `CREATE VIEW v AS ${month};`);
+        expect((yield* at(["schema", "push"])).sql).toEqual([]);
+        yield* p.file("schema/v.sql", `CREATE VIEW v (x Date) AS ${month};`);
+        expect((yield* at(["schema", "push"])).sql).toEqual([
+          "DROP VIEW v;",
+          `CREATE VIEW v (\`x\` Date) AS ${month};`,
+        ]);
       }),
   );
 
@@ -1269,6 +1321,25 @@ serverTests("ordinary views", (it) => {
         failure,
       );
       expect(slow.sent(/^\s*(DROP|CREATE( OR REPLACE)?) VIEW/)).toHaveLength(0);
+      expect(yield* p.ids("v")).toEqual([42]);
+    }),
+  );
+
+  it.effect("checks the name before it creates a materialized view", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration("view", sink);
+      yield* p.apply();
+      yield* p.command("DROP VIEW v");
+      const slow = yield* racing(
+        (url, args, failure) => p.at(url)(args, failure),
+        p.url,
+        grant,
+        Effect.forEach(table, (sql) => p.command(sql)),
+        [],
+        /v exists, but no migration created it.* This statement was not sent/,
+      );
+      expect(slow.sent(/^\s*CREATE MATERIALIZED VIEW/)).toHaveLength(0);
       expect(yield* p.ids("v")).toEqual([42]);
     }),
   );

@@ -151,9 +151,12 @@ export const nothingCreated = (
 // rows, IF NOT EXISTS keeps it, and DROP VIEW also deletes a materialized view
 // with its rows. Call this right before the statement, with the UUID of the view
 // that it may replace or drop, or none if nothing may have the name. A drop can
-// also be of a materialized view.
+// also be of a materialized view. Any other statement creates something new.
 export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
-  step: Extract<MigrationSteps[number], { kind: "ordinaryView" | "dropView" }>,
+  step: Extract<
+    MigrationSteps[number],
+    { kind: "ordinaryView" | "dropView" | "create" | "view" }
+  >,
   expected: string | undefined,
   engine: "View" | "MaterializedView" = "View",
 ) {
@@ -186,7 +189,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
       (none
         ? target + " exists, but no migration created it"
         : target + " is not the view that was planned") +
-        (!drops && step.replace
+        (step.kind === "ordinaryView" && step.replace
           ? ", and CREATE OR REPLACE VIEW would delete it."
           : ".") +
         " Review the change again.",
