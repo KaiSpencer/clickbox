@@ -790,6 +790,66 @@ it.live.each<readonly [string, string, string | undefined, string?]>([
     "Dictionary",
   ],
   [
+    "a table of a cluster with the name of this server",
+    "CREATE TABLE other.o AS cluster('localhost', 'app', 't')",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a user and password that look like the table",
+    "CREATE TABLE other.o AS remote('localhost', 'other', 'x', 'app', 't')",
+    "Cannot tell whether",
+    "Proxy",
+  ],
+  [
+    "a dictionary whose WHERE has the table after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'x' DB 'other' WHERE 'id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "other.o uses t",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose WHERE has a column after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'app' DB 'other' WHERE 'id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a column of an alias after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.x AS app WHERE id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a dictionary whose query has a column of a table after IN",
+    "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM other.app WHERE id IN app.t')) LAYOUT(FLAT()) LIFETIME(0)",
+    "Cannot tell whether",
+    "Dictionary",
+  ],
+  [
+    "a window view with an ARRAY JOIN of a column",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS app ARRAY JOIN app.t AS item, app.t AS other GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a window view with a column after IN",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS app WHERE id IN app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "Cannot tell whether",
+    "WindowView",
+  ],
+  [
+    "a window view of two tables",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS a, app.t GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
+    "a window view that joins the table",
+    "CREATE WINDOW VIEW other.o (c UInt64) ENGINE = Memory AS SELECT count() AS c FROM other.x AS a INNER JOIN app.t AS b ON a.id = b.id GROUP BY tumble(ts, toIntervalDay('1')) AS w",
+    "other.o uses t",
+    "WindowView",
+  ],
+  [
     // The database is the default one of a user, so only a swap stops.
     "a dictionary with a plain name in its query",
     "CREATE DICTIONARY other.o (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id FROM t')) LAYOUT(FLAT()) LIFETIME(0)",

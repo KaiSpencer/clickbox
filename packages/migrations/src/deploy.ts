@@ -38,6 +38,7 @@ import {
 } from "./model.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
+  aliases,
   clashes,
   declaredColumns,
   queryReads,
@@ -318,12 +319,14 @@ function functionReads(
     !(isFunction(first) && databaseOrTables.test(first.name))
   )
     return "unclear";
+  // The user and password can follow, and may look like a table.
   return either(
-    rest.map((arg, i) =>
-      text(arg) === database + "." + table
-        ? true
-        : text(arg) === table && names(text(rest[i - 1]), database),
-    ),
+    rest.map((arg, i) => {
+      const whole = text(arg) === database + "." + table;
+      const use =
+        whole || (text(arg) === table && names(text(rest[i - 1]), database));
+      return use && i > (whole ? 0 : 1) ? "unclear" : use;
+    }),
   );
 }
 // Says why a view may fail or change once a table has the new columns.
@@ -364,11 +367,18 @@ function readsTable(
 ): Use {
   const name = database + "." + table;
   const read = queryReads(ast);
+  const called = new Set([
+    ...aliases(ast),
+    ...[...read.tables].map((n) => n.split(".").at(-1)),
+  ]);
   const used = either([
     ...[...read.tables].map((n) => qualified(n, home) === name),
-    // A plain name after IN can also be a column.
+    // A name after IN can also be a column, and db.t is one if something in the
+    // query is called db. A tuple of that name is not noticed.
     ...[...read.members].map((n) =>
-      n === name ? true : qualified(n, home) === name && "unclear",
+      n === name && !called.has(database)
+        ? true
+        : qualified(n, home) === name && "unclear",
     ),
     ...[...read.functions].map((f) => functionReads(f, home, database, table)),
   ]);
@@ -397,9 +407,10 @@ function onThisServer(value: unknown): unknown {
   if (isFunction(value) && tableFunction(value)) {
     const args = value.arguments?.children ?? [];
     if (
-      (/^(remote|cluster)/i.test(value.name) ||
+      /^cluster/i.test(value.name) ||
+      ((/^remote/i.test(value.name) ||
         (/^hasColumnInTable$/i.test(value.name) && args.length > 3)) &&
-      !ownAddress(text(args[0]))
+        !ownAddress(text(args[0])))
     )
       return undefined;
   }
@@ -660,19 +671,26 @@ const dictionary = Schema.is(
     }),
   }),
 );
-// The table after FROM, JOIN, TO or IN in a window view, which the parser does
-// not know. The server stores the database of each.
+// The tables of a window view, which the parser does not know. The server
+// stores the database of each. After IN or ARRAY JOIN, it can be a column.
 const windowTables = (sql: string) =>
   editorTokens(sql).pipe(
-    Effect.map((tokens) =>
-      tokens.flatMap((t, i) =>
-        t.word &&
-        /^(FROM|JOIN|TO|IN)$/i.test(t.text) &&
-        tokens[i + 2]?.text === "."
+    Effect.map((tokens) => {
+      let list = false;
+      return tokens.flatMap((t, i) => {
+        const word = t.word ? t.text.toUpperCase() : t.text;
+        const starts =
+          /^(FROM|TO)$/.test(word) ||
+          (word === "JOIN" && tokens[i - 1]?.text.toUpperCase() !== "ARRAY");
+        if (starts) list = true;
+        // An alias does not end the list of tables, but another clause does.
+        else if (/^(JOIN|ON|USING|PREWHERE|WHERE|GROUP|SELECT|\()$/.test(word))
+          list = false;
+        return (starts || (list && word === ",")) && tokens[i + 2]?.text === "."
           ? [identifier(tokens[i + 1]) + "." + identifier(tokens[i + 3])]
-          : [],
-      ),
-    ),
+          : [];
+      });
+    }),
     Effect.orElseSucceed((): string[] => []),
   );
 // Whether an object uses a table of the current database.
@@ -735,7 +753,12 @@ const usesTable = Effect.fnUntraced(function* (
       if (!values.has(key)) continue;
       const sql = values.get(key) ?? "";
       const query = yield* Effect.option(
-        parseSql(key === "where" ? `SELECT 1 WHERE (${sql})` : sql),
+        parseSql(
+          // A condition can qualify a column with the name of its table.
+          key === "where"
+            ? `SELECT 1 FROM system.one AS \`${values.get("table")?.split(".").at(-1) ?? "t"}\` WHERE (${sql})`
+            : sql,
+        ),
       );
       uses.push(
         query._tag === "None"

@@ -75,6 +75,8 @@ serverTests("dependents of a renamed or dropped table", (it) => {
         dictionary(
           `TABLE 'source' DB '${db}' WHERE 'id IN (SELECT id FROM ${db}.events)'`,
         ),
+        // The server does not list this one.
+        dictionary(`TABLE 'source' DB '${db}' WHERE 'id IN ${db}.events'`),
       ]) {
         if (!(yield* create(sql))) continue;
         for (const change of changes) yield* plan(change, uses);
