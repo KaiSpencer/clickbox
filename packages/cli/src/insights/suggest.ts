@@ -95,7 +95,9 @@ export function onlyTable(tree: unknown) {
 
 export type Candidate = { column: string; type: "bloom_filter" | "minmax" };
 const simple =
-  /^(?:String|FixedString\(\d+\)|U?Int\d+|Float\d+|Date(?:32)?|DateTime(?:64)?(?:\(.*\))?|Enum\d*\(.*\)|UUID|IPv[46])$/s;
+  /^(?:String|FixedString\(\d+\)|U?Int\d+|Float\d+|Date|DateTime(?:64)?(?:\(.*\))?|Enum\d*\(.*\)|UUID|IPv[46])$/s;
+// ClickHouse has no bloom_filter for these.
+const ordered = /^(?:Date32|Decimal\(.*\))$/;
 const inner = (type: string): string => {
   const [, child] = /^(?:Nullable|LowCardinality)\((.*)\)$/s.exec(type) ?? [];
   return child === undefined ? type : inner(child);
@@ -134,7 +136,8 @@ export function candidates(
     if (declared === undefined || !/^[A-Za-z_]\w*$/.test(column)) continue;
     const element = /^Array\((.*)\)$/s.exec(declared)?.[1];
     if ((name === "has") !== (element !== undefined)) continue;
-    if (!simple.test(inner(element ?? declared))) continue;
+    const compared = inner(element ?? declared);
+    if (!simple.test(compared) && !(range && ordered.test(compared))) continue;
     const candidate: Candidate = {
       column,
       type: range ? "minmax" : "bloom_filter",
@@ -158,8 +161,19 @@ const layout = Effect.fn("Suggest.layout")(function* (ddl: string) {
     | undefined;
   // The rows of a granule, with the default of ClickHouse.
   const granularity = Number(setting?.value?.value ?? 8192);
+  const none = (part: unknown) => {
+    const { name, arguments: args } = (part ?? {}) as Node;
+    return !part || (name === "tuple" && !args?.children?.length);
+  };
   return {
     granularity,
+    /** Nothing in the table can help a filter. */
+    bare:
+      none(key) &&
+      none(storage?.["primary_key"]) &&
+      !storage?.["partition_by"] &&
+      !list?.indices &&
+      !list?.projections,
     names: [...nodes(list?.indices)]
       .filter((n) => n.type === "IndexDeclaration")
       .map((n) => String(n.name)),
@@ -429,7 +443,9 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
       "unknown",
       `The ${differs} of ${name} on the server ${differs.endsWith("s") ? "differ" : "differs"} from your project, so a trial would say nothing about the server. Deploy your migrations, or run \`npx clickbox schema diff ${migrations}\`.`,
     );
-  if (!local.unused)
+  const { names, bare } = yield* layout(ddl);
+  // The plan reader has no note about a table without a key.
+  if (!local.unused && !bare)
     return answer(
       "unknown",
       `For some values, a key or an index of ${name} may already help this query, so Clickbox does not look for another one.`,
@@ -442,7 +458,6 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     );
 
   const directory = saved ? desired : target.migrations;
-  const { names } = yield* layout(ddl);
   const tried = yield* Effect.gen(function* () {
     const own = resolve(target.root, options.directory ?? "benchmarks");
     if (!globSync("**/*.bench.ts", { cwd: own }).length)
@@ -450,7 +465,12 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     // Benchmarks are code of the project, and need no access to the server. The
     // address does not come back, because values can also be read later.
     delete process.env.CLICKBOX_URL;
-    const work = yield* workload(own);
+    const loaded = yield* workload(own);
+    // Read each value once, so that the output shows what the trial used.
+    const work = {
+      ...loaded,
+      tests: loaded.tests.map((t) => ({ ...t, params: { ...t.params } })),
+    };
     const tests = work.tests.filter((test) => same(test.file, file));
     if (!tests.length) return { missing: "benchmark" as const };
     const unchecked = tests.find((test) => test.results === "ignore");

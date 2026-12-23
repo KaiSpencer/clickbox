@@ -22,6 +22,8 @@ const types = new Map(
     at: "DateTime64(3, 'UTC')",
     tags: "Array(LowCardinality(String))",
     data: "JSON",
+    amount: "Nullable(Decimal(18, 2))",
+    day: "Date32",
     "odd name": "String",
   }).map(([name, type]) => [name, { type }]),
 );
@@ -33,6 +35,9 @@ it.effect.each<[string, string[]]>([
   ["has(tags, {t:String})", ["tags bloom_filter"]],
   ["at >= now() - 60 AND at < now()", ["at minmax"]],
   ["id = 1 AND id = 2 AND at > now()", ["id bloom_filter", "at minmax"]],
+  ["amount > 100 AND day < {d:Date32}", ["amount minmax", "day minmax"]],
+  // A bloom_filter does not take these types.
+  ["amount = 100 AND day = {d:Date32}", []],
   // Not every row has to pass these.
   ["email = 'a' OR id = 1", []],
   ["NOT email = 'a'", []],

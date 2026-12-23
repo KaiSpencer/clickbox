@@ -467,6 +467,49 @@ export default [{ name: "State", query, params: { state: "closed" } }];
         });
         yield* p.fs.remove(join(p.dir, "benchmarks/state.bench.ts"));
 
+        // A table without a key, and a value that is read more than once.
+        const byAmount =
+          "SELECT count() FROM orders WHERE amount > {least:Decimal(18, 2)}\n";
+        const orders =
+          "CREATE TABLE orders (id UInt64, amount Decimal(18, 2)) ENGINE = MergeTree ORDER BY tuple()";
+        yield* p.file("queries/orders.sql", byAmount);
+        yield* p.file("schema/orders.sql", orders + ";\n");
+        yield* p.command(orders);
+        yield* p.command(
+          "INSERT INTO orders SELECT number, number FROM numbers(200000)",
+        );
+        yield* p.file(
+          "benchmarks/orders.sql",
+          "SELECT number, number FROM numbers({offset:UInt64}, {size:UInt64})\n",
+        );
+        yield* p.file(
+          "benchmarks/orders.bench.ts",
+          `import query from "../queries/orders.sql";
+let least = 499_000;
+export default [
+  { table: "orders", source: "./orders.sql", rows: 500_000 },
+  { name: "Orders", query, params: { get least() { return String(least++); } } },
+];
+`,
+        );
+        yield* log(20, 200_000, byAmount);
+        const unkeyed = p.start(
+          ["queries/orders.sql", "--suggest", "--json"],
+          url,
+        );
+        expect(unkeyed.status, unkeyed.stdout + unkeyed.stderr).toBe(0);
+        const { suggestion } = JSON.parse(unkeyed.stdout);
+        expect(suggestion).toMatchObject({
+          result: "index",
+          index: "INDEX amount_minmax amount TYPE minmax GRANULARITY 1",
+        });
+        const [shown] = suggestion.trial.benchmarks.filter(
+          (b: { own: boolean }) => b.own,
+        );
+        expect(Number(shown.params.least)).toBeLessThan(499_010);
+        yield* p.fs.remove(join(p.dir, "benchmarks/orders.bench.ts"));
+        yield* p.fs.remove(join(p.dir, "schema/orders.sql"));
+
         // Without schema/, the statement goes into a new migration.
         // Another schema for the analysis does not change what is compared.
         yield* p.file("other.sql", users().replace("BY id", "BY userEmail"));
