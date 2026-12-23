@@ -130,11 +130,11 @@ Two cases are still made safe, because a mistake there loses or duplicates rows 
 A backfill inserts by table name, so after a swap its rows would go to the wrong table. Every insert follows these steps:
 
 1. Append `started` for the batch.
-2. Read this job's rows for the batch and for `verified` (`checkOtherRuns`). Stop if another run has an attempt for the batch, or if the job is verified.
+2. Read this job's rows for the batch, for `verified` and for `closed` (`checkOtherRuns`). Stop if another run has an attempt for the batch, or if the job is verified or closed. Only [the copy of a rebuild](#copies-that-were-given-up) can be closed.
 3. Before the first insert of the process, read the migration journal (`checkMigrations`). Stop if it has an attempt that was not there when the process began.
 4. Insert, then append `succeeded`.
 
-A swap appends its own `started`, then reads the migration journal (`soleAttempt`), then the whole backfill journal (`checkUnfinished`), and only then sends `EXCHANGE TABLES`. It continues only if every job in that journal is finished: a `verified` row, exactly one acknowledged attempt per batch, and nothing open.
+A swap appends its own `started`, then reads the migration journal (`soleAttempt`), then the whole backfill journal (`checkUnfinished`), and only then sends `EXCHANGE TABLES`. It continues only if every job in that journal is finished: a `verified` row, exactly one acknowledged attempt per batch, and nothing open. A copy that was given up needs a `closed` row and nothing open.
 
 Take any insert and any swap that is sent, and compare the insert's `started` row with the swap's read of the backfill journal:
 
@@ -165,6 +165,59 @@ The argument relies on three things:
 - **The journal shows the job.** A project with another ID has rows of its own that nobody else reads. A job without files in the checkout is left to the approval, so the user must know that it is not running.
 
 It covers only `EXCHANGE TABLES`. A rename or drop does not look for running backfills.
+
+### Rebuilds
+
+A rebuild gives a table another sorting or partition key. It is one migration with exactly four statements: create `t_new`, copy `t` into it, swap the names, and rename the old table. If the rebuild changes the type of a column, no managed view may read the table during the swap, because views keep the types that they were created with. Drop such a view in an earlier migration and create it again in a later one. The commands are not documented for users yet, because nothing generates the migration.
+
+`migrate apply` never sends the `INSERT … SELECT`. If the old table has rows, it stops there, and `clickbox rebuild run` copies them in batches. The user pauses writes from the start of the copy until the swap has succeeded.
+
+The copy is a job in the backfill journal with the name `rebuild:<migration>:<UUID of the new table>`. The names of backfills have no colon, so none can clash. The journal must record that UUID, so `migrate apply` creates no table for a rebuild in a journal without a `table_ids` column. Its batches use the same rows and the same checks as a version 2 backfill, so the argument above holds for it. The files of the job are its migration. If the migration has another name, the history no longer matches it, and no second copy starts.
+
+The last part of the digest describes what the old table stores: the highest block number of each partition and the last mutation. Any insert, mutation, lightweight update or dropped partition changes it, and a merge does not. Clickbox compares it on every run, before the job is verified, right before the swap and after it. The `verified` row also holds this description of the new table, read before the last comparison. The swap stops if it has changed. This finds most writes during a pause. It is not proof:
+
+- An insert that ends after the last check goes to the old table and is not copied. Clickbox reports it only if it was there when `migrate apply` looked right after the rename, or `migrate resolve` after it proved the rename. If the process ends between the rename and that look, nobody looks again.
+- A row policy hides rows from the copy and from its check. No copy starts with one. Before a copy is verified and again right before the swap, Clickbox compares the number of rows that it can read with the number that the table has, so it also finds a policy that came later. It looks on both sides of each comparison, and in the same way on both sides of each read of a journal. A policy that comes and goes twice within one such check stays unnoticed. Parts that a user may not see are found in the same way, by the number of rows. Mutations that a row policy on `system.mutations` hides are not found.
+- Dropping one part of several in a partition leaves the highest block number as it was. The swap also compares the number of rows, but a drop during the copy can go unnoticed.
+- The check for running inserts before the copy sees only the queries that the user may see, and only those that name the table. An insert from another database counts if it also names this database. An insert through a view is found once it has ended.
+
+#### Copies that were given up
+
+`clickbox rebuild restart` drops an unfinished copy and creates an empty table for the next one:
+
+1. Append `closed` to the job, then `started` for this restart (`<job>/restart`).
+2. Read both journals. Stop if another restart of this rebuild has no end, if a migration ran or started since this command began, if the swap is not pending, or if an insert of the job is open.
+3. Check that `t_new` still has the UUID in the job name and holds what the user approved. Rename it to `t_new_drop_<random>`, check the UUID again under that name, then drop it.
+4. Create the table again and record its UUID as an `identity` row of the `CREATE TABLE`.
+5. Append `succeeded` for this restart. If it stopped earlier and every statement had an answer from the server, append `failed`.
+
+The next copy has another UUID and is another job. `closed` is final, also when the command stops after it. A later `restart` continues from what it finds: the old table, the renamed one, no table, or an empty table with the definition from the migration.
+
+**A restart without an end stops everything.** Its rename, drop, create or `identity` row can still arrive, and nothing on the server can prove that it will not. So no other restart, copy or swap of this rebuild goes on. A run looks for such a restart again before each batch, because its table can be newer than what it read first. Two restarts that start together both append `started` before they read, so at least one of them stops. `rebuild resolve` records the end only after the user has confirmed that no such command runs any more. That confirmation can be wrong, which is why the steps above also check UUIDs.
+
+**No insert of the old copy can write to the new table.** `checkOtherRuns` also looks for `closed`. Take any insert of the old job and compare its `started` row with the read in step 2. If the row was there, the insert was either acknowledged, so it had ended, or it was open, and `restart` stopped before the drop. If the row came later, `closed` was there before it, so the insert was not sent. `rebuild resolve` settles an open insert only with proof from the query log that it has ended. The ID of an attempt holds a hash of its statement, so neither the success nor the error of another query with that ID proves anything. For a closed copy an error is proof enough, and it records `failed`. The table can then have a part of that batch, which does not matter, because nobody uses it again. A copy that is not closed cannot continue after such an error.
+
+Both arguments need complete journals. The settings of a ClickHouse user can cut a result short, hide rows or answer from a cache, all without an error. So every `rebuild` command, and every `migrate plan` and `migrate apply` with a pending swap or rebuild, sets safe values, or stops if the server does not allow that (`safely`). A row policy can hide only the `closed` rows, which nobody notices before there is one. So each batch of a copy also compares the number of rows it can read with the number that the table has. The two must be equal (`ExactJournals`), because new rows could otherwise make up for a hidden one.
+
+**No swap can use a table that is being dropped.** The swap of this migration needs a verified copy without a `closed` row. It appends its own `started` row before it reads the job. If it read the job before `closed` was there, its `started` row is older than `closed`, so step 2 sees it and stops. Otherwise it sees `closed` and is not sent. A whole restart and a new copy can also fit between the approval and the `started` row. So after that row, the swap compares the UUIDs of both tables with the approved ones again.
+
+A copy with only `failed` attempts sent nothing and does not count as unfinished. Otherwise it could stop every later swap: if the old table is emptied, the migration ends without a copy, and no command would finish that job.
+
+**Any other swap** counts a closed copy as finished only if no insert in it is open. `checkUnfinished` looks for open inserts itself, because the `closed` row alone does not show that they have ended.
+
+**A late statement cannot drop another table.** ClickHouse drops by name, and `DROP TABLE t UUID '…'` ignores the UUID. If `restart` stalled between its check and the drop, `t_new` could by then be the next copy, or a table with live rows after another migration. So it renames the table first. Each process uses a name of its own and sends that rename once, so only one table can ever get the name. The process drops it after it has seen the right UUID there. If it ends before the drop, the next `restart` finds the table by its UUID.
+
+A late rename can still move another table away from `t_new`. No rows are lost, and `restart` says how to rename it back.
+
+`t_new` must be created by the rebuild itself. With `IF NOT EXISTS` it could be a table that was there before, and `restart` would drop its rows. After a `CREATE TABLE` with an unknown outcome, `migrate resolve` finds a table with the right definition, which can also be somebody else's. It does not take that table if the query log shows that the server refused the statement, and never one that has rows. Without the log it can take an empty table of somebody else. Rows that arrive there later stop the copy, and `restart` shows them before it asks for approval. `migrate apply` and `restart` also record the UUID only of an empty table with that definition, because somebody can put another table in its place right after the `CREATE TABLE`. One query reads the UUID and the number of rows, and the UUID must be the one that came with the compared definition.
+
+#### Rebuilds and backfills together
+
+No backfill can use `t_new` until the migration of the rebuild is applied, because `restart` would drop its rows. No other table may have had the name before either, only the new table of an earlier rebuild. That table can still have the name if `migrate apply` stopped before its rename, so `t_new` is not read as the copy until the `CREATE TABLE` of this rebuild is applied. Otherwise a backfill that stalled before a rename could write to the new table, or read it as if it were its source.
+
+`rebuild run` does not start while another job is unfinished, because the swap would wait for it. It looks before it asks the user to pause writes, and again after that. For jobs without files in the checkout, it asks for an approval. A copy that has sent nothing, also one whose first batch was refused, does the same check on every run. A backfill that has sent nothing does not start while a copy is unfinished. A copy with only refused batches does not count as unfinished here. Any job that has sent a batch can continue. So they never wait for each other: a copy waits only before its first batch, and then no backfill waits for it.
+
+A backfill and a rebuild that start at the same moment can miss each other. That costs only time, because the swap still checks both. There is no further handshake for it.
 
 ## Design influences and future work
 

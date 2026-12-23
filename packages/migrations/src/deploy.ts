@@ -34,6 +34,7 @@ import {
 import {
   altersInPlace,
   classify,
+  rebuildsIn,
   type Reviewed,
   singleSteps,
 } from "./model.ts";
@@ -50,7 +51,7 @@ import { approval } from "./generate.ts";
 import { notCleaned } from "./leftovers.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { awaitsRepair, checkKeptViews } from "./target-views.ts";
-import { MigrationJournal, targetIdentity } from "./journal.ts";
+import { MigrationJournal, recordsTables, targetIdentity } from "./journal.ts";
 import {
   pinned,
   plan,
@@ -214,6 +215,43 @@ export const createdIdentity = Effect.fn("Migration.createdIdentity")(
     return uuid;
   },
 );
+// The UUID of the new table of a rebuild, or none if it is not empty. `restart`
+// can drop the table with this UUID, so it must not be one that somebody else
+// filled and gave this name. One query, so that both are about the same table.
+export const emptyIdentity = Effect.fn("Migration.emptyIdentity")(function* (
+  name: string,
+) {
+  const [found] = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ uuid: Schema.String })),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String} AND total_rows=0 AND uuid!='00000000-0000-0000-0000-000000000000'",
+      { name },
+    ),
+  );
+  return found?.uuid;
+});
+// The same after the CREATE of a rebuild, if this table also has the definition
+// from the migration. Without a UUID, it can be another table.
+export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
+  root: string,
+  steps: MigrationSteps,
+  path: string,
+) {
+  const index = steps.findIndex((s) => s.path === path);
+  const name = steps[index]!.target;
+  const { expected, actual, identities } = yield* drift(
+    steps.slice(0, index + 1),
+    root,
+  );
+  const uuid = yield* emptyIdentity(name);
+  const only = (tables: readonly (typeof actual)[number][]) =>
+    tables.filter((t) => t.name === name);
+  return !differences(only(expected), only(actual)).length &&
+    identities.get(name) === uuid
+    ? uuid
+    : undefined;
+});
 // What CREATE VIEW left under its name. IF NOT EXISTS also succeeds over a table
 // that somebody created after the last check, and later statements would then
 // take that table for the view and could delete it.
@@ -1375,6 +1413,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   pin = false,
   // Started backfills that this checkout has no files for.
   missingJobs: readonly string[] = [],
+  // The statements that can run now. The others wait for the copy of a rebuild
+  // and get an approval of their own, but whatever refuses them does so here.
+  now: MigrationSteps = pending,
 ) {
   for (const step of pending) {
     if (step.kind !== "view") continue;
@@ -1396,13 +1437,13 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
-  const sensitive = pending.some((s) => classify(s, reviewed).approval);
+  const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
     managed: readonly { name: string }[],
   ) {
     const identities = new Map<string, string>();
-    if (!sensitive && !(pin && pending.length))
+    if (!sensitive && !(pin && now.length))
       return { token: undefined, identities, sensitive };
     const target = yield* deploymentIdentity(
       project,
@@ -1424,7 +1465,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     return {
       token: approval(
         project ?? "legacy",
-        pending,
+        now,
         hash([target, managed, ...reviewedAs]),
       ),
       identities,
@@ -1611,6 +1652,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     proposed.expected,
     replay,
     reviewed.rewrites,
+    now.length,
   );
   return { ...(yield* approve(expected)), proposed, views };
 }, Effect.scoped);
@@ -1733,7 +1775,9 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
   const { rewrites, absent, idle } = yield* validateDeployment(steps);
-  if (absent.has(path)) {
+  // `migrate apply` never sends the copy of a rebuild either.
+  const copied = step.kind === "insert" && !!step.copy;
+  if (absent.has(path) || copied) {
     // It was never sent, so there is nothing to compare.
     const verified = {
       attempt,
@@ -1741,7 +1785,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       digest: step.digest,
       phase: "verified",
     } as const;
-    yield* provenAbsent(step);
+    if (!copied) yield* provenAbsent(step);
     yield* Effect.fromResult(plan(steps, [...events, verified]));
     yield* journal.append(verified);
     return { path, attempt };
@@ -1844,11 +1888,12 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       pinned: pinned(events, step.digest),
     };
   }
-  // Someone else can have created the same view. Where absence cannot be proved,
-  // nothing else could clear the attempt, so an equal view counts there.
+  const fresh = rebuildsIn(steps).some((r) => r.create === step);
+  // Someone else can have created the same view, or the new table of a rebuild,
+  // which restart may drop later. Where absence cannot be proved, nothing else
+  // could clear the attempt, so an equal one counts there.
   if (
-    step.kind === "ordinaryView" &&
-    !old &&
+    ((step.kind === "ordinaryView" && !old) || fresh) &&
     (yield* provesAbsence) &&
     (yield* createLogged(attempt, step.sql))
   )
@@ -1862,6 +1907,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       `${step.target} is still the view from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
     );
+  const compared = new Map<string, string>();
   const replay = yield* openReplay(root);
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
@@ -1874,7 +1920,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       !differences(before, after).length) ||
     differences(
       after,
-      yield* inspectAgainst(after, steps.slice(0, index + 1), names),
+      yield* inspectAgainst(after, steps.slice(0, index + 1), names, compared),
     ).length ||
     // The definition must belong to a view with another UUID.
     (old &&
@@ -1914,26 +1960,50 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     step.kind === "dropView" &&
     replacedBy(steps.slice(0, index)).get(step.target);
   if (replaced) yield* dropEnded(attempt, path);
-  yield* journal.append({
-    ...resolved,
-    ...(id && (step.kind === "create" || replaced)
-      ? {
-          table_ids: tableIds([
-            {
-              name: replaced || step.target,
-              uuid: yield* createdIdentity(replaced || step.target),
-            },
-          ]),
-        }
-      : {}),
-    ...(id && step.kind === "exchangeTables"
-      ? {
-          table_ids: tableIds([
-            { name: step.target, uuid: attempt.split(":")[2]! },
-            { name: step.to, uuid: attempt.split(":")[1]! },
-          ]),
-        }
-      : {}),
-  });
+  const kept = replaced || step.target;
+  const empty = fresh ? yield* emptyIdentity(kept) : undefined;
+  const uuid = fresh
+    ? empty === compared.get(kept)
+      ? empty
+      : undefined
+    : id && (step.kind === "create" || replaced)
+      ? yield* createdIdentity(kept)
+      : undefined;
+  const identified = !!id && fresh;
+  if (identified) {
+    yield* recordsTables(path);
+    if (!uuid)
+      return yield* fault(
+        path,
+        `${kept} is not empty or not as the migration defines it, so Clickbox cannot tell whether this migration created it. clickbox rebuild restart could drop it later with its rows. If it is somebody else's table, rename it. If its rows are not needed, empty it. Then resolve again. No history was recorded.`,
+      );
+  }
+  // No later statement runs before this one is resolved. So if it still is not,
+  // the UUID above is of the table that it left, and not of a newer one.
+  const now = plan(steps, yield* journal.read);
+  if (
+    !Result.isFailure(now) ||
+    !(now.failure instanceof UnresolvedAttempt) ||
+    now.failure.attempt !== attempt
+  )
+    return yield* fault(
+      path,
+      "Another command ended this attempt first. Nothing more was recorded. Check migrate status.",
+    );
+  yield* journal.append(
+    {
+      ...resolved,
+      ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
+      ...(id && step.kind === "exchangeTables"
+        ? {
+            table_ids: tableIds([
+              { name: step.target, uuid: attempt.split(":")[2]! },
+              { name: step.to, uuid: attempt.split(":")[1]! },
+            ]),
+          }
+        : {}),
+    },
+    identified,
+  );
   return { path, attempt };
 }, Effect.scoped);

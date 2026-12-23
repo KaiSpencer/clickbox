@@ -18,6 +18,8 @@ import {
   ExecutionUncertain,
 } from "@clickbox/migrations";
 import { reconcile, rebase } from "@clickbox/migrations/reconcile";
+import { checkResolved, runRebuild } from "@clickbox/migrations/rebuild";
+import { jobLabel, rebuildsIn } from "@clickbox/migrations/model";
 import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
@@ -76,9 +78,18 @@ const live = Effect.fn("CLI.migrate")(function* (
   const runner = yield* Migrator;
   if (action === "apply") {
     const paths = yield* runner.apply(root, confirm);
+    const swapped = rebuildsIn(yield* load(root)).filter((r) =>
+      paths.includes(r.rename.path),
+    );
     return {
       data: { applied: paths },
-      text: paths.length ? "Applied\n" + paths.join("\n") : "Up to date",
+      text: [
+        paths.length ? "Applied\n" + paths.join("\n") : "Up to date",
+        ...swapped.map(
+          (r) =>
+            `${r.table} has its new layout. Writes to it are safe again. The rebuild kept the old rows in ${r.old}.`,
+        ),
+      ].join("\n"),
     };
   }
   const report = yield* runner.report(root, action === "plan");
@@ -132,15 +143,16 @@ const live = Effect.fn("CLI.migrate")(function* (
   });
   if (report.blocker)
     lines.push(
-      "Waiting for backfill " +
-        report.blocker.job +
+      ("rebuild" in report.blocker
+        ? "Waiting for the copy of " + report.blocker.rebuild
+        : "Waiting for backfill " + report.blocker.job) +
         " at " +
         report.blocker.path +
         (report.blocker.reason ? "\n" + report.blocker.reason : ""),
     );
   for (const job of report.jobsWithoutFiles ?? [])
     lines.push(
-      `! Backfill ${job} has started and is not verified, or its history shows inserts that overlap or have no outcome, and backfills/${job} is not in this checkout. The swap can put a table in place that holds only a part of its rows, or rows twice, also through a view. Check both tables and that it is not running anywhere. The approval covers this.`,
+      `! ${jobLabel(job)} has started and is not verified, or its history shows inserts that overlap or have no outcome, and its files are not in this checkout. The swap can put a table in place that holds only a part of its rows, or rows twice, also through a view. Check both tables and that it is not running anywhere. The approval covers this.`,
     );
   if (report.confirmation)
     lines.push(
@@ -247,6 +259,10 @@ const execute = Effect.fn("CLI.execute")(function* (
     "backfill-reverify": ["ingestion-paused"],
     "backfill-run": ["ingestion-paused", "batches", "concurrency"],
     "backfill-resume": ["ingestion-paused", "batches", "concurrency"],
+    "rebuild-run": ["ingestion-paused", "batches", "confirm"],
+    "rebuild-resume": ["ingestion-paused", "batches", "confirm"],
+    "rebuild-resolve": ["batch", "confirm"],
+    "rebuild-restart": ["confirm"],
   };
   for (const flag of Object.keys(values))
     if (
@@ -265,8 +281,13 @@ const execute = Effect.fn("CLI.execute")(function* (
     "backfill-resume",
     "backfill-status",
   ].includes(action);
+  // Not in the usage yet, because `rebuild create` is still missing.
+  const rebuild = /^rebuild-(run|status|pause|resume|resolve|restart)$/.exec(
+    action,
+  )?.[1];
   const named =
     job ||
+    !!rebuild ||
     [
       "backfill-create",
       "create",
@@ -400,6 +421,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (
     !job &&
+    !rebuild &&
     ![
       "apply",
       "plan",
@@ -429,6 +451,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     action === "apply" ||
     (action === "adopt" && !!values.apply) ||
     /^backfill-(run|resume|reverify)$/.test(action) ||
+    /^rebuild-(run|resume|restart)$/.test(action) ||
     (/^schema-(accept|restore|push)$/.test(action) && !!values.confirm);
   // A command that writes makes the same check itself, and can refuse.
   const advise = Effect.gen(function* () {
@@ -436,6 +459,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     // These also read the history of the backfills that migrations wait for.
     const jobs =
       job ||
+      !!rebuild ||
       ((action === "plan" || action === "rebase") &&
         (yield* load(root)).some((step) => step.requires));
     yield* adviseReplicas({ project: !!id, jobs });
@@ -450,6 +474,42 @@ const execute = Effect.fn("CLI.execute")(function* (
   yield* Effect.addFinalizer((exit) =>
     Exit.hasInterrupts(exit) ? Fiber.interrupt(check) : Fiber.join(check),
   );
+  if (rebuild && name) {
+    const batch = (text: string | undefined) =>
+      text === undefined ? undefined : /^\d+$/.test(text) ? Number(text) : NaN;
+    const data = yield* runRebuild(root, name, rebuild, {
+      paused: !!values["ingestion-paused"],
+      confirm: values.confirm,
+      batches: batch(values.batches),
+      batch: batch(values.batch),
+      report:
+        !values.json && caller.progress
+          ? (line) => console.error(line)
+          : undefined,
+    }).pipe(
+      Effect.provide(
+        Database.connection(
+          true,
+          undefined,
+          rebuild === "restart"
+            ? "apply"
+            : ["run", "resume"].includes(rebuild)
+              ? "write"
+              : "read",
+        ),
+      ),
+    );
+    return {
+      data,
+      text: [
+        `${data.table} · ${data.state}${data.total ? ` · ${data.completed}/${data.total} batches` : ""}`,
+        data.reason,
+        data.next,
+      ]
+        .filter(Boolean)
+        .join("\n"),
+    };
+  }
   if (job && name) {
     const data = yield* runJob(
       root,
@@ -595,8 +655,8 @@ const execute = Effect.fn("CLI.execute")(function* (
           : []),
         ...(data.unfinished ?? []).map(
           (job) =>
-            "Finish backfill " +
-            job +
+            "Finish " +
+            jobLabel(job).replace(/^./, (c) => c.toLowerCase()) +
             " before you apply this migration. If the migration changes a table of the backfill, it can no longer resume.",
         ),
         data.confirmation
@@ -675,6 +735,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "resolve" && name) {
     const data = yield* resolveAttempt(root, name).pipe(
+      Effect.tap(({ path }) => checkResolved(root, path)),
       Effect.provide(Database.connection(true, undefined, "read")),
     );
     return {

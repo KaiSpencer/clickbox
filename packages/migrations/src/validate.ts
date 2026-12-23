@@ -421,6 +421,64 @@ function unmetSchedule(
 }
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
+const partitionOnly = (storage: object) => ({
+  partition_by: "partition_by" in storage ? storage.partition_by : undefined,
+});
+type Copied = {
+  readonly engine: string;
+  readonly columns: ReadonlyMap<string, ColumnState>;
+  readonly uses: readonly ColumnUse[];
+  readonly partition: ReadonlySet<string>;
+};
+// Why the rows of a table cannot be copied into the one that replaces it.
+function refusedCopy(
+  { columns, computed }: { columns: readonly string[]; computed: boolean },
+  from: Copied,
+  to: Copied,
+) {
+  if ([from, to].some((t) => t.engine !== "MergeTree"))
+    return "A rebuild supports only two MergeTree tables for now.";
+  if (
+    [from, to].some((t) =>
+      t.uses.some((u) => u.clause === tableTTL || u.clause === "TTL"),
+    )
+  )
+    return "A rebuild does not support a TTL for now.";
+  // ClickHouse stores its fields as columns of their own, which are not known
+  // here, so nothing could tell whether the copy has all of them.
+  const nested = [...from.columns, ...to.columns].find(
+    ([, { type }]) => type === "Nested",
+  );
+  if (nested)
+    return `A rebuild does not support Nested columns such as ${nested[0]} for now.`;
+  for (const [name, column] of from.columns) {
+    const other = to.columns.get(name);
+    if (
+      !other ||
+      other.kind !== column.kind ||
+      (other.type !== column.type && !widening(column.type, other.type))
+    )
+      return `A rebuild cannot change columns, except to a larger integer type. ${name} is different.`;
+    // The same number of another type can hash to another partition, and the
+    // copy compares the tables by the partitions of the old one.
+    if (other.type !== column.type && from.partition.has(name))
+      return `${name} is in the partition key of the old table, so a rebuild cannot change its type.`;
+  }
+  const added = [...to.columns.keys()].find((name) => !from.columns.has(name));
+  if (added) return `A rebuild cannot add a column. ${added} is new.`;
+  const stored = [...from.columns].filter(
+    ([, { kind }]) => kind !== "ALIAS" && kind !== "EPHEMERAL",
+  );
+  const named = new Set(columns);
+  const missing = stored.find(([name]) => !named.has(name))?.[0];
+  if (missing || named.size !== stored.length)
+    return `The copy must name every stored column${missing ? `, and ${missing} is missing` : ""}.`;
+  if (computed !== stored.some(([, { kind }]) => kind === "MATERIALIZED"))
+    return computed
+      ? "Leave out insert_allow_materialized_columns, because no column is MATERIALIZED."
+      : "Write SETTINGS insert_allow_materialized_columns = 1 before SELECT, so that the copy keeps the stored values of MATERIALIZED columns.";
+  return undefined;
+}
 // The state of each declared column, or why ClickHouse would store another
 // default than the one written.
 function declaredState(
@@ -633,6 +691,7 @@ const validate = Effect.fn("Migration.validate")(function* (
     {
       engine: string;
       keys: Set<string>;
+      partition: ReadonlySet<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
       // The settings that decide what happens to projections.
@@ -714,6 +773,17 @@ const validate = Effect.fn("Migration.validate")(function* (
       if (step.kind === "insert") {
         const table = tables.get(step.target);
         if (table) table.written = true;
+        if (step.copy) {
+          const from = tables.get(step.copy.from);
+          if (!from)
+            return "No table " + step.copy.from + " exists at this point.";
+          if (!table)
+            return "No table " + step.target + " exists at this point.";
+          // restart drops this table, so it can never be one that was there.
+          if (table.created !== migration(step.path))
+            return `The rebuild must create ${step.target} itself. Leave out IF NOT EXISTS.`;
+          return refusedCopy(step.copy, from, table) ?? true;
+        }
         return (
           step.literalSeed ||
           "INSERT needs an unqualified table and literal VALUES rows."
@@ -808,6 +878,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         tables.set(step.target, {
           engine: ast.storage.engine.name,
           keys: keyColumns(ast.storage),
+          partition: keyColumns(partitionOnly(ast.storage)),
           columns,
           uses,
           modes,

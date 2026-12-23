@@ -64,6 +64,56 @@ export const backfillTable = (journal: string) =>
   journal === "clickbox.migrations"
     ? "clickbox.backfills"
     : journal + "_backfills";
+// Rows that arrive during the check below can make up for a hidden one. Around a
+// rebuild or a swap, only equal numbers are good enough.
+export const ExactJournals = Context.Reference<boolean>(
+  "clickbox/ExactJournals",
+  { defaultValue: () => false },
+);
+// A row policy can hide rows of a journal without an error.
+export const checkVisible = Effect.fn("Journal.checkVisible")(function* (
+  journal: string,
+) {
+  const db = yield* Database;
+  // Compare the whole append-only journal, before filtering by project.
+  // A concurrent append can land between the count and total_rows. Recheck a
+  // mismatch against the first total: every row it covers existed before the
+  // second count started, so later appends cannot fail the recheck.
+  const exact = yield* ExactJournals;
+  let earlier: string | undefined;
+  for (let tries = 1; ; tries++) {
+    const [check] = yield* decodeVisibility(
+      yield* db.rows(
+        "WITH (SELECT count() FROM " +
+          journal +
+          ") AS visible SELECT toString(total_rows) AS total, toUInt8(ifNull(" +
+          (earlier === undefined
+            ? "total_rows = visible"
+            : "visible >= {earlier:UInt64}") +
+          ", 0)) AS result FROM system.tables WHERE database = " +
+          (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
+          " AND name = {table:String}" +
+          consistent,
+        {
+          db: journal.split(".")[0]!,
+          table: journal.split(".").at(-1)!,
+          ...(earlier === undefined ? {} : { earlier }),
+        },
+      ),
+    );
+    if (check?.result) break;
+    if (exact && check?.total && tries < 20) {
+      yield* Effect.sleep("50 millis");
+      continue;
+    }
+    if (exact || earlier !== undefined || !check?.total)
+      return yield* fault(
+        journal,
+        "Cannot verify complete journal visibility. Check SELECT grants, row policies and system.tables.total_rows before retrying.",
+      );
+    earlier = check.total;
+  }
+});
 function persistent(project?: string, jobs = false) {
   const name = Effect.map(JournalName, (value) =>
     jobs ? backfillTable(value) : project ? value : "_clickbox_migrations",
@@ -83,39 +133,7 @@ function persistent(project?: string, jobs = false) {
       yield* db.rows("EXISTS TABLE " + journal),
     );
     if (!table.result) return [];
-    // Compare the whole append-only journal, before filtering by project.
-    // A concurrent append can land between the count and total_rows. Recheck a
-    // mismatch against the first total: every row it covers existed before the
-    // second count started, so later appends cannot fail the recheck.
-    let earlier: string | undefined;
-    for (;;) {
-      const [check] = yield* decodeVisibility(
-        yield* db.rows(
-          "WITH (SELECT count() FROM " +
-            journal +
-            ") AS visible SELECT toString(total_rows) AS total, toUInt8(ifNull(" +
-            (earlier === undefined
-              ? "total_rows = visible"
-              : "visible >= {earlier:UInt64}") +
-            ", 0)) AS result FROM system.tables WHERE database = " +
-            (journal.includes(".") ? "{db:String}" : "currentDatabase()") +
-            " AND name = {table:String}" +
-            consistent,
-          {
-            db: journal.split(".")[0]!,
-            table: journal.split(".").at(-1)!,
-            ...(earlier === undefined ? {} : { earlier }),
-          },
-        ),
-      );
-      if (check?.result) break;
-      if (earlier !== undefined || !check?.total)
-        return yield* fault(
-          journal,
-          "Cannot verify complete journal visibility. Check SELECT grants, row policies and system.tables.total_rows before retrying.",
-        );
-      earlier = check.total;
-    }
+    yield* checkVisible(journal);
     // Cloud replicas may lag behind an acknowledged append. Read the latest.
     const timing =
       jobs &&
@@ -123,7 +141,7 @@ function persistent(project?: string, jobs = false) {
         "SELECT 1 FROM system.columns WHERE database={db:String} AND table={table:String} AND name='duration_ms'",
         { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
       )).length;
-    return yield* decodeEvents(
+    const events = yield* decodeEvents(
       yield* db.rows(
         "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
           (timing
@@ -138,6 +156,9 @@ function persistent(project?: string, jobs = false) {
         project ? { id: project } : {},
       ),
     );
+    // A policy that hid rows can be gone since, or have come since the first look.
+    if (yield* ExactJournals) yield* checkVisible(journal);
+    return events;
   });
 
   return {
@@ -163,7 +184,8 @@ function persistent(project?: string, jobs = false) {
       }
       yield* db.command(journalDdl(journal, project ? "project" : "legacy"));
     }).pipe(Effect.asVoid),
-    append: (event: Event) =>
+    // Journals from before the column `table_ids` do not get it, unless `identified`.
+    append: (event: Event, identified = false) =>
       Effect.gen(function* () {
         const db = yield* Database;
         const journal = yield* name;
@@ -173,7 +195,7 @@ function persistent(project?: string, jobs = false) {
           : base;
         // Keep writing older layouts without requiring ALTER privileges.
         if (duration_ms !== undefined || table_ids) {
-          if (!layout) {
+          if (!layout || (identified && !layout.has("table_ids"))) {
             const columns = yield* Schema.decodeUnknownEffect(
               Schema.Array(Schema.Struct({ name: Schema.String })),
             )(
@@ -194,7 +216,7 @@ function persistent(project?: string, jobs = false) {
           if (layout.has("duration_ms") && duration_ms !== undefined)
             row.duration_ms = duration_ms;
           if (layout.has("table_ids") && table_ids) row.table_ids = table_ids;
-          if (event.phase === "identity" && !row.table_ids)
+          if ((identified || event.phase === "identity") && !row.table_ids)
             return yield* fault(
               journal,
               "Missing table_ids column. Check the migration journal layout.",
@@ -224,6 +246,42 @@ export class MigrationJournal extends Context.Service<
   });
 }
 
+// `append` leaves table_ids out if the journal has no such column. A rebuild
+// cannot settle or restart its copy without them, so check it first.
+export const recordsTables = Effect.fn("Journal.recordsTables")(function* (
+  path: string,
+) {
+  const db = yield* Database;
+  const journal = yield* JournalName;
+  const columns = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT name FROM system.columns WHERE database={db:String} AND table={table:String}",
+      {
+        db: journal.split(".")[0]!,
+        table: journal.split(".").at(-1)!,
+      },
+    ),
+  );
+  if (columns.some((c) => c.name === "table_ids")) return;
+  // apply creates a journal that does not exist yet. One that shows no columns
+  // can still exist.
+  const exists = (sql: string) =>
+    Effect.map(
+      Effect.flatMap(db.rows(sql), decodeExists),
+      ([found]) => !!found.result,
+    );
+  if (
+    columns.length ||
+    ((yield* exists("EXISTS DATABASE " + journal.split(".")[0])) &&
+      (yield* exists("EXISTS TABLE " + journal)))
+  )
+    return yield* fault(
+      path,
+      `A rebuild needs the UUID of the new table in the journal. Run ALTER TABLE ${journal} ADD COLUMN IF NOT EXISTS table_ids String, make sure that this user can see the column in system.columns, then try again. Nothing was recorded or created.`,
+    );
+});
 export const jobJournal = (id: string) => persistent(id, true);
 
 const zero = "00000000-0000-0000-0000-000000000000";

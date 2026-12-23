@@ -1,14 +1,17 @@
+import { createHash } from "node:crypto";
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import {
   backfillTable,
+  checkVisible,
   consistent,
   type jobJournal,
   JournalName,
   MigrationJournal,
 } from "./journal.ts";
+import { jobKind, rebuildOf } from "./model.ts";
 import { Event, newAttempts, withoutRejections } from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
@@ -58,8 +61,8 @@ const unsent = Effect.fn("Attempt.unsent")(function* (
 
 const sameJob = Schema.decodeUnknownEffect(Schema.Array(Event));
 // Call this after the start of every batch is recorded and before its insert is
-// sent. Another run may have written the batch, or have finished the job, after
-// which a swap can have given the name of the destination to another table. The
+// sent. Another run may have written the batch, or have finished or closed the
+// job, after which the name of the destination can belong to another table. The
 // argument is in docs/contributing/migration-design.md.
 export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
   id: string,
@@ -68,17 +71,32 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
   event: Omit<Event, "phase">,
 ) {
   const db = yield* Database;
-  const verified = job + "/verified";
+  const rebuild = rebuildOf(job) !== undefined;
+  const table = backfillTable(yield* JournalName);
   // Only the rows that matter, by the sorting key: this runs for every batch.
-  const found = yield* db
+  const read = db
     .rows(
       "SELECT path, digest, attempt, phase FROM " +
-        backfillTable(yield* JournalName) +
-        " WHERE project={id:UUID} AND database_name=currentDatabase() AND path IN ({batch:String},{verified:String})" +
+        table +
+        " WHERE project={id:UUID} AND database_name=currentDatabase() AND path IN ({batch:String},{verified:String},{closed:String})" +
         consistent,
-      { id, batch: event.path, verified },
+      {
+        id,
+        batch: event.path,
+        verified: job + "/verified",
+        closed: job + "/closed",
+      },
     )
-    .pipe(Effect.flatMap(sameJob), Effect.result);
+    .pipe(Effect.flatMap(sameJob));
+  // A row policy that hides only `closed` hid nothing before that row was there.
+  // Then restart can have replaced the table. The policy can also come or go
+  // next to the read, so look on both sides of it.
+  const visible = rebuild ? checkVisible(table) : Effect.void;
+  const found = yield* visible.pipe(
+    Effect.andThen(read),
+    Effect.tap(() => visible),
+    Effect.result,
+  );
   if (
     found._tag === "Failure" ||
     // An answer without this attempt is too old to show the others.
@@ -87,15 +105,17 @@ export const checkOtherRuns = Effect.fn("Attempt.checkOtherRuns")(function* (
     return yield* unsent(
       journal,
       event,
-      "Cannot read the history of this backfill again.",
-      "Run the backfill again.",
+      `Cannot read the history of this ${jobKind(job)} again.`,
+      `Run the ${jobKind(job)} again.`,
     );
   if (withoutRejections(found.success).some((e) => e.attempt !== event.attempt))
     return yield* unsent(
       journal,
       event,
-      "Another run is or was working on this backfill.",
-      `Make sure that no other run is active, then check clickbox backfill status ${job}.`,
+      rebuild
+        ? "Another run is or was working on this copy, or clickbox rebuild restart has closed it."
+        : "Another run is or was working on this backfill.",
+      `Make sure that no other run is active, then check clickbox ${rebuild ? "rebuild status <table>" : "backfill status " + job}.`,
     );
 });
 
@@ -117,14 +137,14 @@ export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
       journal,
       event,
       "Cannot read the migration journal again.",
-      "Check migrate status, then run the backfill again.",
+      `Check migrate status, then run the ${jobKind(event.path)} again.`,
     );
   if (newAttempts(history.success, new Set(known.map((e) => e.attempt))))
     return yield* unsent(
       journal,
       event,
-      "A migration has run or started since this backfill began.",
-      "Check migrate status, then run the backfill again.",
+      `A migration has run or started since this ${jobKind(event.path)} began.`,
+      `Check migrate status, then run the ${jobKind(event.path)} again.`,
     );
 });
 
@@ -157,6 +177,14 @@ export const running = Effect.fn("Attempt.running")(function* (
   );
 });
 
+// The ID of an insert, with a part that shows in the query log which statement
+// had it. Anybody can use an ID again.
+const sqlHash = (sql: string) =>
+  createHash("sha256").update(sql).digest("hex").slice(0, 16);
+export const insertAttempt = (sql: string) =>
+  crypto.randomUUID() + ":" + sqlHash(sql);
+
+const loggedSql = "startsWith(lower(hex(SHA256(query))),{hash:String})";
 // A local log can prove a positive result. Absence, access errors, partial
 // execution, duplicate terminal records and replica lag prove nothing.
 export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
@@ -172,9 +200,10 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     return yield* fault(attempt, "INSERT is still running.");
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String}))) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String})) AND ${loggedSql}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
-      { attempt, target },
+      // The attempts of ordinary backfills and seeds have no hash.
+      { attempt, target, hash: attempt.split(":")[1] ?? "" },
     )
     .pipe(Effect.mapError(() => uncertain));
   if (
@@ -188,6 +217,22 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     )(rows)
   )
     return yield* uncertain;
+});
+
+// Proves that an INSERT has ended with an error. It can have written some rows.
+export const insertFailed = Effect.fn("Attempt.insertFailed")(function* (
+  attempt: string,
+) {
+  const db = yield* Database;
+  if (yield* running(attempt)) return false;
+  const rows = yield* db
+    .rows(
+      `SELECT type, toUInt8(current_database=currentDatabase() AND ${loggedSql}) AS matches
+    FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
+      { attempt, hash: attempt.split(":")[1] ?? "none" },
+    )
+    .pipe(Effect.catch(() => Effect.succeed([])));
+  return loggedException(rows);
 });
 
 // ClickHouse answered with an exception, so the request reached a verdict.

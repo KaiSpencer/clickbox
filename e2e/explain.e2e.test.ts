@@ -118,7 +118,7 @@ serverTests("clickbox explain", (it) => {
       expect(joined.match(/^events: /gm)).toHaveLength(2);
       expect(joined).toContain("lookup: a Memory table has no granules");
 
-      yield* p.command("SYSTEM FLUSH LOGS");
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
       const log = (yield* p.rows(
         `SELECT toUInt32(count()) AS queries, toUInt32(max(read_rows)) AS most FROM system.query_log WHERE type = 'QueryFinish' AND query LIKE 'EXPLAIN json%' AND has(databases, '${p.database}')`,
       )) as { queries: number; most: number }[];

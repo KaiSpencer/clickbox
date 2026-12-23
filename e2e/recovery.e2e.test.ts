@@ -335,7 +335,7 @@ serverTests("Migration recovery", (suite) => {
             .error,
         ).toMatch(/Cannot prove INSERT outcome/);
         expect(yield* p.phases(seed)).toEqual(["started"]);
-        yield* p.command("SYSTEM FLUSH LOGS");
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
         expect((yield* migrate("migrate", "resolve", attempt)).code).toBe(0);
         expect(yield* p.phases(seed)).toEqual(["started", "verified"]);
         expect((yield* migrate("migrate", "apply")).json.applied).toEqual([]);
@@ -572,7 +572,7 @@ serverTests("Migration recovery", (suite) => {
             "100",
           );
           expect(gateway.requests.map((r) => r.outcome)).not.toContain("cut");
-          yield* p.command("SYSTEM FLUSH LOGS");
+          yield* p.command("SYSTEM FLUSH LOGS query_log");
           const [log] = (yield* p.rows(
             "SELECT query_duration_ms AS ms FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND query LIKE '%sleepEachRow(0.25)%' AND query NOT LIKE '%system.query_log%'",
           )) as Array<{ ms: string }>;
