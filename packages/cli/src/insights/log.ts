@@ -356,14 +356,35 @@ const statement = (period: number, compare: boolean, database?: string) => {
   GROUP BY hash
 )) AS lines`;
 };
+// The columns of the statement on each server of a cluster.
+const fields = [
+  "name",
+  "id",
+  "version",
+  "now",
+  "older",
+  "start",
+  "logQueries",
+  "logProbability",
+  "logMinMs",
+  "logMinType",
+  "mayStopEarly",
+  "timeLimit",
+  "memoryLimit",
+  "threadLimit",
+  "lines",
+] as const;
 // A view, because reading the table itself through a cluster takes access to
 // all of its columns, also the ones with SQL text. Each server adds up its own.
-// ClickHouse sends rows as they come, so without ORDER BY a server that fails
-// after another has answered would cut the response off without its error code.
+// All servers end up in one row, because an account can be limited to that. It
+// also keeps ClickHouse from sending the first servers before another one
+// fails, which would cut the response off without an error code.
 const onCluster = (cluster: string, view: string) =>
-  `SELECT *, toString(getSetting('skip_unavailable_shards')) IN ('1', 'true') ? '1' : '0' AS skips
-FROM clusterAllReplicas(${quote(cluster)}, view(${view}))
-ORDER BY name`;
+  `SELECT arrayStringConcat(groupArray(toJSONString(map(
+    ${fields.map((name) => `'${name}', ifNull(toString(${name}), '')`).join(",\n    ")}
+  ))), '\\n') AS servers,
+  toString(getSetting('skip_unavailable_shards')) IN ('1', 'true') ? '1' : '0' AS skips
+FROM clusterAllReplicas(${quote(cluster)}, view(${view}))`;
 
 // A setting can make lines null instead of empty when nothing is logged.
 type Row = Record<
@@ -380,7 +401,6 @@ type Row = Record<
   database?: string;
   /** Only on a cluster. */
   id?: string;
-  skips?: string;
 };
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
@@ -394,12 +414,21 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
     let compared = true;
     let abandoned = false;
     let unanswered = false;
+    let skips = false;
     const once = Effect.suspend(() => {
       const sql = statement(period, compared, database);
-      return read(
-        cluster === undefined ? sql : onCluster(cluster, sql),
-        settings,
-      ).pipe(Effect.map((rows) => rows as Row[]));
+      if (cluster === undefined)
+        return read(sql, settings).pipe(Effect.map((rows) => rows as [Row]));
+      return read(onCluster(cluster, sql), settings).pipe(
+        Effect.map((rows) => {
+          const [row] = rows as [{ servers: string | null; skips: string }];
+          skips = row.skips === "1";
+          return (row.servers || "")
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => JSON.parse(line) as Row);
+        }),
+      );
     });
     // The other servers of a cluster are worth more than no answer.
     const attempt = once.pipe(
@@ -456,11 +485,7 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
     return {
       database: database ?? rows[0]!.database!,
       cluster,
-      incomplete: unanswered
-        ? "did not answer"
-        : rows[0]!.skips === "1"
-          ? "unknown"
-          : false,
+      incomplete: unanswered ? "did not answer" : skips ? "unknown" : false,
       servers: rows.map((row) => ({
         name: row.name,
         version: row.version,

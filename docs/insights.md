@@ -80,7 +80,7 @@ GRANT READ ON REMOTE TO insights;
 ```
 
 - **One server that does not answer** does not stop the others. The command then reads the log a second time without it, says that a server is missing, and shows no comparison and no new versions. An account with `readonly=1` cannot leave out a server, so it gets an error.
-- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server that logs only slow or failed queries. A note gives the reason.
+- **A server with a shorter log** than the period and the one before means no comparison and no new versions either. The same goes for a server where logging is off for this account, or limited to slow or failed queries. A note gives the reason.
 - **p95** is the highest of the servers, with a `≤` in front.
 - Each server counts once, even if the cluster lists it twice.
 - The [limits](#load-on-the-server) of 20 seconds, 1 GB and two threads apply to each server, not to all of them together.

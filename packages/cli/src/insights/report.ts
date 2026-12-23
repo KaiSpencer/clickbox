@@ -132,8 +132,6 @@ const weakest = (servers: Server[]) => ({
   now: Math.max(...servers.map((s) => s.now)),
   logStart: Math.max(...servers.map((s) => s.logStart)),
   logQueries: servers.every((s) => s.logQueries),
-  // Off everywhere is a choice for the account that runs this command.
-  someLogQueries: servers.some((s) => s.logQueries),
   logProbability: Math.min(...servers.map((s) => s.logProbability)),
   logMinMs: Math.max(...servers.map((s) => s.logMinMs)),
   onlyFailed: servers.some((s) => s.logMinType.startsWith("EXCEPTION")),
@@ -188,7 +186,7 @@ function newVersion(
     !compared ||
     // Or on a server that is missing.
     incomplete ||
-    server.logQueries !== server.someLogQueries ||
+    (cluster !== undefined && !server.logQueries) ||
     server.logStart > start ||
     // It can have run earlier on the server with the shortest log.
     (cluster !== undefined && server.logStart > start - seconds) ||
@@ -239,7 +237,7 @@ export function summarize(
   // Servers that log different parts cannot be added up into one cost.
   const uneven =
     !oneServer &&
-    (server.logQueries !== server.someLogQueries ||
+    (!server.logQueries ||
       server.logProbability < 1 ||
       server.logMinMs > 0 ||
       server.onlyFailed);

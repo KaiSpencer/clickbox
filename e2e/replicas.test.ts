@@ -422,6 +422,21 @@ it.effect("reads the query logs of a cluster", () =>
     expect(filtered.notes.join("\n")).toContain("at least 50 ms");
     yield* send(1, "ALTER USER insights SETTINGS NONE");
 
+    // Accounts that get one row, or part of a result, still get every server.
+    for (const settings of [
+      "limit = 1",
+      "max_result_rows = 1, result_overflow_mode = 'break', max_block_size = 1",
+      "aggregate_functions_null_for_empty = 1, readonly = 1",
+    ]) {
+      yield* send(0, "ALTER USER insights SETTINGS " + settings);
+      expect(yield* json("pair"), settings).toMatchObject({
+        compared: true,
+        servers: [{ name: "replica1" }, { name: "replica2" }],
+        queries: [{ runs: 60, previous: { runs: 60 } }],
+      });
+    }
+    yield* send(0, "ALTER USER insights SETTINGS NONE");
+
     // An error is not a server that is missing.
     expect(yield* failure("nowhere")).toContain("has no cluster nowhere");
     expect(yield* failure("no_secret")).toContain(

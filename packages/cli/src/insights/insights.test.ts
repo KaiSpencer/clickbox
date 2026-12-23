@@ -855,6 +855,12 @@ test.each([
     "Query logging is off for this account on a server of this cluster",
   ],
   [
+    "logs nothing, like the others",
+    pair({}, { servers: [1, 2].map(() => ({ ...server, logQueries: false })) }),
+    "because a server of this cluster does not log every query",
+    "Query logging is off for this account on a server of this cluster",
+  ],
+  [
     "can stop early",
     pair({ mayStopEarly: true }),
     "because part of the log can be missing",
