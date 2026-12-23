@@ -439,6 +439,12 @@ it.effect.each<
     false,
     [3, { requires: "job", digest: "x" }],
   ],
+  [
+    "after a backfill that several actions wait for",
+    [ADD, "ALTER TABLE t ADD COLUMN x UInt8, ADD COLUMN y UInt8", CLEAR],
+    false,
+    [3, { requires: "job", digest: "x" }],
+  ],
   ["both after a backfill", [ADD, CLEAR], true, [2, { requires: "job" }]],
   [
     "after a copy",
@@ -497,6 +503,13 @@ it.effect.each<
   [
     "another action",
     [{ n: "8", command: "(CLEAR PROJECTION p)", done: 1 }],
+    undefined,
+    undefined,
+    { is: "unknown" },
+  ],
+  [
+    "one partition",
+    [{ n: "8", command: "(MATERIALIZE PROJECTION p IN PARTITION 1)", done: 1 }],
     undefined,
     undefined,
     { is: "unknown" },
@@ -602,6 +615,9 @@ it.effect("asks for the size of the table that has the rows now", () =>
     });
     const star = ADD.replace("SELECT n", "SELECT *");
     expect(yield* sizes([T, ADD, BUILD], 2)).toEqual([["t", "0", "0"]]);
+    expect(yield* sizes([T, ADD, ADD.replace("N p", "N q"), BUILD], 2)).toEqual(
+      [["t", "0", "0"]],
+    );
     // Parts can still have an earlier projection with this name.
     expect(yield* sizes([T, ADD, BUILD], 1)).toEqual([["t", "1", "0"]]);
     expect(yield* sizes([T, star, BUILD], 2)).toEqual([["t", "0", "1"]]);

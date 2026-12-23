@@ -5,7 +5,8 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { terminal } from "./attempt.ts";
 import { effective } from "./catalog.ts";
-import type { Reviewed } from "./model.ts";
+import { nameIn } from "./leftovers.ts";
+import { idleKey, type Reviewed } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // MATERIALIZE PROJECTION and CLEAR PROJECTION change no definition, so nothing
@@ -20,6 +21,7 @@ const alter = Schema.is(
           command_type: Schema.String,
           clear_projection: Schema.Boolean,
           projection: Schema.Struct({ name: Schema.String }),
+          partition: Schema.optional(Schema.Unknown),
         }),
       ]),
     }),
@@ -31,6 +33,8 @@ const read = Effect.fn("ProjectionParts.read")(function* (sql: string) {
   if (ast._tag === "None" || !alter(ast.value)) return undefined;
   const [command] = ast.value.command_list.children;
   const { name } = command.projection;
+  // Clickbox never sends this, and it leaves the other partitions as they were.
+  if (command.partition) return undefined;
   if (command.command_type === "MATERIALIZE_PROJECTION")
     return { clears: false, name };
   return command.clear_projection ? { clears: true, name } : undefined;
@@ -237,7 +241,7 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
       current.set(step.to, table).set(target, to);
     }
     if (step.kind === "addProjection" || step.kind === "clearProjection")
-      replaced.add(table);
+      replaced.add(idleKey(table, yield* nameIn(step.sql)));
     const build = builds.get(path);
     if (
       step.kind !== "materializeProjection" ||
@@ -257,7 +261,7 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
         {
           table,
           name,
-          all: replaced.has(table) ? "1" : "0",
+          all: replaced.has(idleKey(table, name)) ? "1" : "0",
           star: columns ? "0" : "1",
           columns: JSON.stringify(columns ?? []),
         },

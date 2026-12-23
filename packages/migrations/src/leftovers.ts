@@ -52,7 +52,7 @@ const alter = Schema.decodeUnknownEffect(
   }),
 );
 // As ClickHouse reads it, because a quoted name can contain escapes.
-const nameIn = Effect.fn("Leftovers.nameIn")(function* (sql: string) {
+export const nameIn = Effect.fn("Leftovers.nameIn")(function* (sql: string) {
   const { command_list } = yield* alter(yield* parseSql(sql));
   const [command] = command_list.children;
   return "col_decl" in command

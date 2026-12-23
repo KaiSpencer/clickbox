@@ -252,7 +252,7 @@ If the connection drops, ClickHouse continues, and `apply` checks it every few s
 - **It is still running.** Clickbox records nothing. Try again later.
 - **It fails.** ClickHouse keeps trying, so the attempt stays blocked. The message has the reason, and the `KILL MUTATION` statement that stops it. Correct the cause and wait, or stop the mutation, and resolve again.
 - **It was killed, or ClickHouse refused the statement.** Clickbox records that it did not finish, and the next `migrate apply` sends it again. No rows have changed. This needs the exception in `system.query_log`, which is written a few seconds later. On ClickHouse Cloud, the mutation itself also shows it.
-- **The server has no record of the statement.** The attempt stays blocked. Run the statement yourself once and resolve again. It does no harm if the first request still arrives, because both statements can run twice.
+- **The server has no record of the statement.** The attempt stays blocked. First make sure that the request can no longer arrive: end the CLI process, and restart every proxy between it and ClickHouse. Then run the statement yourself once, for the whole table and not for one partition, and resolve again. A `CLEAR PROJECTION` that still arrives later deletes what a `MATERIALIZE PROJECTION` has built by then. Queries stay right, but are slower.
 
 If `apply` itself gets the answer that the mutation was killed, it records that at once, and the statement stays pending.
 

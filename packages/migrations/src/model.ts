@@ -31,8 +31,13 @@ export type SingleStep = Exclude<Written, { kind: "alter" }>;
 export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
   steps.flatMap((step): SingleStep[] => {
     if (step.kind !== "alter") return [step];
-    const { actions, path, digest } = step;
-    return actions.map((action) => ({ ...action, path, digest }));
+    const { actions, path, digest, requires } = step;
+    return actions.map((action) => ({
+      ...action,
+      path,
+      digest,
+      ...(requires && { requires }),
+    }));
   });
 
 // Statements with the same key are applied together. A generated migration has
