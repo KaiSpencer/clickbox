@@ -4,7 +4,14 @@ import { parseSql } from "@clickbox/core/parser";
 import { inspectQuery } from "@clickbox/analyzer/query";
 import { database } from "@clickbox/core/benchmark";
 import { migrationStatements } from "@clickbox/core/lexer";
+import {
+  DefinitionName,
+  DefinitionText,
+  definitionText,
+  unmarked,
+} from "@clickbox/core/exact";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { snapshot } from "./workload.ts";
 
 export const workflow = `name: Clickbox Bench
@@ -37,6 +44,9 @@ jobs:
           name: clickbox-bench
           path: bench.html
 `;
+const columnRows = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ name: DefinitionName, type: DefinitionText })),
+);
 function write(path: string, source: string) {
   mkdirSync(dirname(path), { recursive: true });
   if (existsSync(path)) return console.log("Keeping", path);
@@ -111,11 +121,17 @@ export const init = (
           if (params.some(([, type]) => sample(type) === undefined)) continue;
           const lines = [];
           for (const name of tables(tree)) {
-            const columns = yield* db.rows<{ name: string; type: string }>(
-              `SELECT name,type FROM system.columns WHERE database='sandbox' AND table={table:String} AND default_kind NOT IN ('MATERIALIZED','ALIAS','EPHEMERAL') ORDER BY position`,
-              { table: name },
+            const columns = yield* columnRows(
+              yield* db.rows(
+                `SELECT ${definitionText("c.name")} AS name,${definitionText("c.type")} AS type FROM system.columns AS c WHERE database='sandbox' AND table={table:String} AND default_kind NOT IN ('MATERIALIZED','ALIAS','EPHEMERAL') ORDER BY position`,
+                { table: name },
+              ),
             );
             if (!columns.length) continue;
+            if (columns.some((c) => unmarked(c.name) !== c.name))
+              throw Error(
+                `A column name of ${name} contains bytes that are not UTF-8, which a fixture cannot name. Add a .bench.ts workload manually.`,
+              );
             write(
               join(dir, name + ".sql"),
               "-- Replace sample distributions with representative values.\nSELECT\n  " +

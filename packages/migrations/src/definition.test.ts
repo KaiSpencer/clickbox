@@ -1,7 +1,13 @@
 import { Effect } from "effect";
 import { expect, it } from "@effect/vitest";
 import type { DatabaseShape } from "@clickbox/core";
-import { align, alignLive, replayed, type Snapshot } from "./catalog.ts";
+import {
+  align,
+  alignLive,
+  outdatedColumns,
+  replayed,
+  type Snapshot,
+} from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import {
   emptyView,
@@ -658,6 +664,57 @@ it.effect.each([
             ],
       );
     }),
+);
+
+it.effect("reads an inferred type exactly if DESCRIBE cannot show it", () =>
+  Effect.gen(function* () {
+    const type = (name: string) => `Enum8('${name}' = 1)`;
+    const compare = (stored: string, inferred: string | undefined) =>
+      alignLive(
+        {
+          rows: (sql: string) =>
+            sql.startsWith("DESCRIBE")
+              ? Effect.succeed([{ name: "s", type: type("\uFFFD") }])
+              : inferred === undefined
+                ? Effect.fail(new Error("refused"))
+                : Effect.succeed([{ type: `Array(Array(${type(inferred)}))` }]),
+        } as unknown as Pick<DatabaseShape, "rows">,
+        view("Float64"),
+        source(),
+        view(type(stored)),
+      );
+    const same = view("Float64");
+    expect(yield* compare("\\xFF", "\\xFF")).toEqual(same);
+    expect(yield* compare("\uFFFD", "\uFFFD")).toEqual(same);
+    for (const [stored, inferred] of [
+      ["\uFFFD", "\\xFF"],
+      ["\\xFF", "\uFFFD"],
+      ["\\xFF", "\\xFE"],
+    ] as const)
+      expect(yield* compare(stored, inferred)).toEqual(view(type(stored)));
+    expect(String(yield* Effect.flip(compare("\uFFFD", undefined)))).toContain(
+      "Cannot read the type of s",
+    );
+  }),
+);
+
+it.effect("compares the declared columns of a view by their bytes", () =>
+  Effect.gen(function* () {
+    const outdated = (declared: string, returned: string) =>
+      outdatedColumns(
+        {
+          rows: (sql: string) =>
+            Effect.succeed(
+              sql.startsWith("DESCRIBE")
+                ? [{ name: "a\uFFFD", type: "Enum8('\uFFFD' = 1)" }]
+                : [{ type: `Array(Array(Enum8('${returned}' = 1)))` }],
+            ),
+        } as unknown as Pick<DatabaseShape, "rows">,
+        `CREATE VIEW v (\`a\\xFF\` Enum8('${declared}' = 1)) AS SELECT * FROM s`,
+      );
+    expect(yield* outdated("\\xFF", "\\xFF")).toBeUndefined();
+    expect(yield* outdated("\\xFF", "\\xFE")).toContain("It has a");
+  }),
 );
 
 it.effect("keeps a view difference when the server cannot describe it", () =>

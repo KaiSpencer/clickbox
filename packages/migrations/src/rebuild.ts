@@ -1,3 +1,9 @@
+import {
+  DefinitionName,
+  DefinitionText,
+  definitionText,
+  unmarked,
+} from "@clickbox/core/exact";
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -59,7 +65,7 @@ const batchRows = 10_000_000n;
 const maxBatches = 1000n;
 
 const quote = (name: string) =>
-  "`" + name.replaceAll("\\", "\\\\").replaceAll("`", "\\`") + "`";
+  "`" + unmarked(name.replaceAll("\\", "\\\\").replaceAll("`", "\\`")) + "`";
 const literal = (text: string) =>
   "'" + text.replaceAll("\\", "\\\\").replaceAll("'", "\\'") + "'";
 const read = Effect.fn("Rebuild.read")(function* <
@@ -77,23 +83,23 @@ const inspect = Effect.fn("Rebuild.inspect")(function* (table: string) {
     {
       uuid: Schema.String,
       rows: Schema.NullOr(Schema.String),
-      partitionKey: Schema.String,
-      sortingKey: Schema.String,
+      partitionKey: DefinitionText,
+      sortingKey: DefinitionText,
       policy: Schema.String,
       views: Schema.Array(Schema.String),
     },
-    "SELECT toString(uuid) AS uuid, toString(total_rows) AS rows, partition_key AS partitionKey, sorting_key AS sortingKey, storage_policy AS policy, dependencies_table AS views FROM system.tables WHERE database=currentDatabase() AND name={table:String}",
+    `SELECT toString(uuid) AS uuid, toString(total_rows) AS rows, ${definitionText("partition_key")} AS partitionKey, ${definitionText("sorting_key")} AS sortingKey, storage_policy AS policy, dependencies_table AS views FROM system.tables WHERE database=currentDatabase() AND name={table:String}`,
     { table },
   );
   if (!found) return undefined;
   const columns = yield* read(
     {
-      name: Schema.String,
-      type: Schema.String,
+      name: DefinitionName,
+      type: DefinitionText,
       kind: Schema.String,
-      value: Schema.String,
+      value: DefinitionText,
     },
-    "SELECT name, type, default_kind AS kind, default_expression AS value FROM system.columns WHERE database=currentDatabase() AND table={table:String} ORDER BY position",
+    `SELECT ${definitionText("c.name")} AS name, ${definitionText("c.type")} AS type, default_kind AS kind, ${definitionText("default_expression")} AS value FROM system.columns AS c WHERE database=currentDatabase() AND table={table:String} ORDER BY position`,
     { table },
   );
   return {
@@ -290,12 +296,15 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
       ? quote(c.name)
       : `CAST(${quote(c.name)}, ${literal(c.type)})`;
   });
+  // A skip index can hold days from before the time zone changed. A batch and its
+  // check would then miss the same rows. Every row is read anyway.
+  const all = "use_skip_indexes = 0";
   const same = (range: { source: string; target: string }) =>
-    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok`;
+    `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok SETTINGS ${all}`;
   const batches = ranges.map((range) => ({
     // The settings keep values and rows that ClickHouse would otherwise compute
     // again, refuse or leave out as duplicates.
-    sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0`,
+    sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0, ${all}`,
     verify: same(range),
   }));
   return {

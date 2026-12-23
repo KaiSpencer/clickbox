@@ -68,6 +68,7 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
 // that the target cannot tell.
 const returns = Effect.fn("Schema.returns")(function* (
   view: View,
+  columns: Columns,
   later: Names,
   // A pending statement creates the view or changes what it reads.
   affected: boolean,
@@ -100,9 +101,12 @@ const returns = Effect.fn("Schema.returns")(function* (
     );
     return `${quoteIdentifier(name)} AS (SELECT ${values.join(", ")})`;
   });
-  return yield* returnedColumns(db, parts.select, standIns).pipe(
-    Effect.orElseSucceed(() => undefined),
-  );
+  return yield* returnedColumns(
+    db,
+    parts.select,
+    columns.map(([name]) => name),
+    standIns,
+  ).pipe(Effect.orElseSucceed(() => undefined));
 });
 
 const tablesIn = Effect.fn("Schema.tablesIn")(function* (
@@ -265,7 +269,7 @@ const checkUntil = Effect.fn("Schema.checkUntil")(function* (
       const local = state.find((t) => t.name === name)?.columns ?? [];
       const types = (yield* ordinaryParts(sql))?.columns.length
         ? new Map(local)
-        : new Map(yield* returns({ name, sql }, later, true));
+        : new Map(yield* returns({ name, sql }, local, later, true));
       const columns = local.flatMap(([column]) => {
         const type = types.get(column);
         return type === undefined ? [] : [[column, type] as const];
@@ -284,7 +288,7 @@ const checkUntil = Effect.fn("Schema.checkUntil")(function* (
     // What an earlier run left is known, and a later statement can repair it.
     if (!view || (next && !paths.has(path))) continue;
     const columns = frozen.get(name);
-    const now = yield* returns(view, later, paths.has(path));
+    const now = yield* returns(view, view.columns, later, paths.has(path));
     const outdated = columns && now && (yield* problem(columns, now));
     if (outdated && paths.has(path))
       return yield* fault(
@@ -331,9 +335,11 @@ const outdatedNow = Effect.fn("Schema.outdatedNow")(function* (
       columns.some(([column], i) => column !== view.columns[i]![0])
     )
       continue;
-    const now = yield* returnedColumns(db, wanted.select).pipe(
-      Effect.orElseSucceed(() => []),
-    );
+    const now = yield* returnedColumns(
+      db,
+      wanted.select,
+      columns.map(([column]) => column),
+    ).pipe(Effect.orElseSucceed(() => []));
     const outdated = yield* problem(columns, now);
     if (outdated) found.set(name, outdated);
   }

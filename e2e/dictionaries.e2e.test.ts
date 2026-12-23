@@ -274,14 +274,23 @@ serverTests("Dictionaries", (it) => {
   // Clickbox refuses QUERY, and every server shows it, so this needs no server
   // that is set to show passwords.
   const marker = "TOPSECRET";
-  it.effect("never shows a definition that it would refuse", () =>
+  // Also as hexadecimal, or with the characters that stand for a byte.
+  const shown = new RegExp(
+    `${marker}|${Buffer.from(marker).toString("hex")}|\\0|\\\\u0000|[\uDC80-\uDCFF]|\\\\udc`,
+    "i",
+  );
+  it.effect.each([
+    ["", marker],
+    // Clickbox reads such a definition as hexadecimal.
+    [" with bytes that are not UTF-8", marker + "\\\\xFF"],
+  ])("never shows a definition that it would refuse%s", ([, value]) =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.add("d", d);
       yield* p.apply();
       yield* p.command("DROP DICTIONARY d");
       yield* p.command(
-        dictionary(`CLICKHOUSE(QUERY 'SELECT id, ''${marker}'' FROM src')`),
+        dictionary(`CLICKHOUSE(QUERY 'SELECT id, ''${value}'' FROM src')`),
       );
       expect(
         JSON.stringify(
@@ -332,7 +341,7 @@ serverTests("Dictionaries", (it) => {
             ),
         );
         expect(output, args.join(" ")).toMatch(expected);
-        expect(output, args.join(" ")).not.toContain(marker);
+        expect(output, args.join(" ")).not.toMatch(shown);
       });
       for (const [args, expected] of commands) {
         yield* show(args, expected);
@@ -354,6 +363,21 @@ serverTests("Dictionaries", (it) => {
       expect(
         JSON.stringify(yield* p.rows(`SELECT * FROM ${p.journal}`)),
       ).not.toContain(marker);
+    }),
+  );
+
+  it.effect("tells bytes that are not UTF-8 apart", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const comment = (byte: string) => `${d} COMMENT 'caf\\x${byte}'`;
+      yield* p.add("d", comment("E9"));
+      yield* p.apply();
+      yield* p.clean;
+      yield* p.command("DROP DICTIONARY d");
+      yield* p.command(comment("E8"));
+      const { changes } = yield* p.run(["schema", "diff"]);
+      expect(changes).toHaveLength(1);
+      expect(JSON.stringify(changes)).toMatch(/xE9.*xE8/);
     }),
   );
 

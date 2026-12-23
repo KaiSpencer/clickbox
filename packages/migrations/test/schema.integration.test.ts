@@ -5,9 +5,15 @@ import { classifyMigration } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { dirname, join } from "node:path";
 import { generate } from "../src/generate.ts";
-import { validateBounds } from "../src/backfill.ts";
-import { reconstruct, reconstructChecked, definitions } from "../src/schema.ts";
-import { load } from "../src/source.ts";
+import { boundedKey } from "../src/backfill.ts";
+import {
+  definitions,
+  openReplay,
+  reconstruct,
+  reconstructChecked,
+} from "../src/schema.ts";
+import { createMigration, load } from "../src/source.ts";
+import { validateDeployment } from "../src/validate.ts";
 
 const fixture = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -66,6 +72,300 @@ it.live.each([
     expect(yield* load(root)).toHaveLength(1);
   }).pipe(Effect.provide(platform)),
 );
+// ClickHouse prints such a byte as it is, and text cannot hold it.
+it.live("generates and compares bytes that are not UTF-8", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const definitions = (byte: string, change: Record<string, string> = {}) => {
+      const at = (place: string) => "\\x" + (change[place] ?? byte);
+      return `CREATE TABLE events (id UInt32, d DateTime, c String DEFAULT '${at("default")}' COMMENT '${at("comment")}', e Enum8('${at("enum")}' = 1), x String TTL d + toIntervalDay(length('${at("ttl")}')), INDEX i (c = '${at("index")}') TYPE minmax GRANULARITY 1, PROJECTION p (SELECT id WHERE c = '${at("projection")}' ORDER BY id)) ENGINE = MergeTree ORDER BY id SETTINGS merge_workload = '${at("setting")}' COMMENT '${at("table")}';
+CREATE TABLE raw (id UInt32, c String) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE totals (id UInt32) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW v TO totals AS SELECT id FROM raw WHERE c = '${at("view")}';`;
+    };
+    yield* fs.writeFileString(file, definitions("FF"));
+    const { sql } = yield* generate(root, "first", {});
+    expect(sql.join().match(/\\xFF/g)).toHaveLength(9);
+    expect(sql.join()).not.toContain("\uFFFD");
+    expect((yield* generate(root, "same", {})).sql).toEqual([]);
+    const save = (change: Record<string, string>) =>
+      fs.writeFileString(file, definitions("FF", change));
+    for (const [place, statement] of [
+      ["default", "MODIFY COLUMN c String DEFAULT '\\xFE'"],
+      ["comment", "COMMENT COLUMN c '\\xFE'"],
+      ["ttl", "MODIFY COLUMN x TTL d + toIntervalDay(length('\\xFE'))"],
+      ["index", "ADD INDEX i (c = '\\xFE')"],
+      ["setting", "MODIFY SETTING merge_workload = '\\xFE'"],
+      ["table", "MODIFY COMMENT '\\xFE'"],
+      ["view", "WHERE c = '\\xFE'"],
+      ["projection", "ADD PROJECTION p (SELECT id WHERE c = '\\xFE'"],
+    ] as const) {
+      yield* save({ [place]: "FE" });
+      const changed = yield* generate(root, "next", {
+        preview: true,
+        preserve: true,
+      });
+      expect(changed.sql.join("\n"), place).toContain(statement);
+    }
+    // These cannot change in place, but the difference is seen.
+    for (const [place, reason] of [
+      ["enum", "events.e: Type changes"],
+    ] as const) {
+      yield* save({ [place]: "FE" });
+      expect(
+        String(yield* Effect.flip(generate(root, "next", {}))),
+        place,
+      ).toContain(reason);
+    }
+    // Version 0.8.0 wrote the wrong character. The next migration corrects it.
+    yield* fs.writeFileString(
+      file,
+      definitions("FF").replaceAll("\\xFF", "\uFFFD"),
+    );
+    yield* fs.remove(root, { recursive: true });
+    expect((yield* generate(root, "old", {})).sql.join()).toContain(
+      "DEFAULT '\uFFFD'",
+    );
+    yield* fs.writeFileString(
+      file,
+      definitions("FF")
+        .replaceAll("\\xFF", "\uFFFD")
+        .replace("\uFFFD", "\\xFF"),
+    );
+    expect((yield* generate(root, "corrected", {})).sql).toEqual([
+      "ALTER TABLE events MODIFY COLUMN c String DEFAULT '\\xFF';",
+    ]);
+  }).pipe(Effect.provide(platform)),
+);
+it.live("tells column names with such bytes apart", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const save = (comment: string) =>
+      fs.writeFileString(
+        file,
+        "CREATE TABLE s (`a\\xFF` UInt8, `a\\\\xFF` String, `a\uFFFD` Date, e Enum8('\\xFF' = 1)) ENGINE = MergeTree ORDER BY tuple();" +
+          "CREATE TABLE d (`a\\xFF` UInt8, `a\\\\xFF` String, e Enum8('\\xFF' = 1)) ENGINE = MergeTree ORDER BY tuple() COMMENT '" +
+          comment +
+          "';" +
+          "CREATE MATERIALIZED VIEW v TO d AS SELECT `a\\xFF`, `a\\\\xFF`, e FROM s;",
+      );
+    yield* save("one");
+    expect((yield* generate(root, "first", {})).sql).toHaveLength(3);
+    yield* save("two");
+    expect((yield* generate(root, "next", {})).sql).toEqual([
+      "ALTER TABLE d MODIFY COMMENT 'two';",
+    ]);
+    const before = yield* fs.readFileString(file);
+    yield* fs.writeFileString(
+      file,
+      "CREATE TABLE i (`i\\xFF` UInt8, b UInt8, INDEX `x\\xFF` b TYPE minmax) ENGINE = MergeTree ORDER BY tuple();" +
+        before,
+    );
+    yield* generate(root, "index", {});
+    yield* fs.writeFileString(
+      file,
+      "CREATE TABLE i (`i\\xFF` UInt8, n UInt8, b UInt8) ENGINE = MergeTree ORDER BY tuple();" +
+        before,
+    );
+    expect((yield* generate(root, "named", {})).sql).toEqual([
+      "ALTER TABLE i DROP INDEX `x\\xFF`;",
+      "ALTER TABLE i ADD COLUMN n UInt8 AFTER `i\\xFF`;",
+    ]);
+    yield* fs.writeFileString(
+      file,
+      "CREATE TABLE i (`i\\xFF` UInt8, n UInt8, `m\\xFF` UInt8, b UInt8, INDEX `y\\xFF` b TYPE minmax) ENGINE = MergeTree ORDER BY tuple();" +
+        before,
+    );
+    expect((yield* generate(root, "added", {})).sql).toEqual([
+      "ALTER TABLE i ADD COLUMN `m\\xFF` UInt8 AFTER n;",
+      "ALTER TABLE i ADD INDEX `y\\xFF` b TYPE minmax GRANULARITY 1;",
+    ]);
+    // The parser's tree shows these and the column above as one name.
+    for (const other of ["i\\xFE", "i\uFFFD"]) {
+      const path = yield* createMigration(
+        root,
+        "alike",
+        "ALTER TABLE i ADD COLUMN `" + other + "` UInt8;",
+      );
+      expect(
+        String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
+      ).toContain("Clickbox cannot tell these names apart.");
+      yield* fs.remove(dirname(path), { recursive: true });
+    }
+    // Only text shows the columns of a query, so these two look the same.
+    yield* fs.writeFileString(
+      file,
+      (yield* fs.readFileString(file)) +
+        "CREATE TABLE d2 (`b\\xFF` UInt8, `b�` UInt8) ENGINE = MergeTree ORDER BY tuple();" +
+        "CREATE MATERIALIZED VIEW v2 TO d2 AS SELECT `a\\xFF` AS `b\\xFF` FROM s;",
+    );
+    expect(String(yield* Effect.flip(generate(root, "both", {})))).toContain(
+      "differ only in bytes that are not UTF-8",
+    );
+  }).pipe(Effect.provide(platform)),
+);
+it.live("keeps such bytes in ordinary views", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const type = (byte: string) => `Enum8('\\x${byte}' = 1)`;
+    const tables = `CREATE TABLE s (id UInt8, \`a\\xFF\` String, e ${type("FF")}) ENGINE = MergeTree ORDER BY id;`;
+    const views = (byte: string) => [
+      `CREATE VIEW v AS SELECT \`a\\xFF\`, '\\x${byte}' AS \`b\\xFF\`, 'x' AS \`b\\xFE\` FROM s;`,
+      // It reads the columns of v by their order.
+      "CREATE VIEW w AS SELECT '' AS x, '' AS y, '' AS z UNION ALL SELECT * FROM v;",
+      "CREATE VIEW u AS SELECT e FROM s;",
+    ];
+    const save = (...sql: string[]) =>
+      fs.writeFileString(file, tables + sql.join(""));
+    yield* save(...views("FF"));
+    const { sql } = yield* generate(root, "first", {});
+    expect(sql.join()).toContain("'\\xFF' AS `b\\xFF`");
+    expect(sql.join()).not.toContain("\uFFFD");
+    expect((yield* generate(root, "same", {})).sql).toEqual([]);
+    yield* save(...views("FE"));
+    const next = yield* generate(root, "next", {});
+    expect(next.sql).toHaveLength(1);
+    expect(next.sql[0]).toMatch(/^CREATE OR REPLACE VIEW v .*'\\xFE' AS/);
+
+    const checked = Effect.gen(function* () {
+      const replay = yield* openReplay();
+      yield* replay.checked(yield* load(root));
+    }).pipe(Effect.scoped);
+    const refused = (sql: string) =>
+      Effect.gen(function* () {
+        const path = yield* createMigration(root, "refused", sql);
+        const error = yield* Effect.match(checked, {
+          onFailure: String,
+          onSuccess: () => "accepted",
+        });
+        yield* fs.remove(dirname(path), { recursive: true });
+        return error;
+      });
+    // Text shows the same types and names here.
+    expect(
+      yield* refused(`CREATE VIEW x (e ${type("FE")}) AS SELECT e FROM s;`),
+    ).toContain("View x has e as Enum8('\\xFE' = 1), but its query returns");
+    expect(
+      yield* refused(
+        "CREATE OR REPLACE VIEW v AS SELECT `a\\xFF`, 'x' AS `b\\xFE`, '' AS `b\\xFF` FROM s;",
+      ),
+    ).toContain("another order of columns");
+    // A new column of q takes the place of a name that the query of r gives.
+    const q = (column = "") =>
+      "CREATE VIEW q AS SELECT `a\\xFF`" + column + " FROM s;";
+    const r =
+      "CREATE VIEW r AS SELECT `a\\xFF`, 'z' AS `n\\xFF` FROM q WHERE `n\\xFF` = 'z';";
+    const wider = q(", 'n' AS `n\\xFF`");
+    yield* save(...views("FE"), q(), r);
+    yield* generate(root, "alias", {});
+    expect(
+      yield* refused(wider.replace("CREATE", "CREATE OR REPLACE")),
+    ).toContain("View r reads q");
+    yield* save(...views("FE"), wider, r);
+    const both = yield* generate(root, "wider", {});
+    expect(both.sql.join("\n")).toContain("CREATE OR REPLACE VIEW r");
+    yield* createMigration(
+      root,
+      "declared",
+      `CREATE VIEW x (e ${type("FF")}, \`a\\xFF\` String) AS SELECT e, \`a\\xFF\` FROM s;`,
+    );
+    yield* checked;
+  }).pipe(Effect.provide(platform)),
+);
+it.live("adds and drops projections whose names have such bytes", () =>
+  Effect.gen(function* () {
+    const { root, fs, file } = yield* fixture;
+    const save = (projections: string) =>
+      fs.writeFileString(
+        file,
+        `CREATE TABLE p (id UInt8${projections}) ENGINE = MergeTree ORDER BY id;`,
+      );
+    yield* save(", PROJECTION `p\\xFF` (SELECT id ORDER BY id)");
+    yield* generate(root, "first", {});
+    yield* save(
+      ", PROJECTION `p\\xFF` (SELECT id ORDER BY id), PROJECTION `q\\xFE` (SELECT id + 1 ORDER BY id)",
+    );
+    expect((yield* generate(root, "added", {})).sql).toEqual([
+      "ALTER TABLE p ADD PROJECTION `q\\xFE` (SELECT id + 1 ORDER BY id);",
+    ]);
+    // This one does exist, also after its table has another name.
+    const same = yield* createMigration(
+      root,
+      "same",
+      `CREATE TABLE r (id UInt8, PROJECTION \`p\uFFFD\` (SELECT id ORDER BY id)) ENGINE = MergeTree ORDER BY id;
+       RENAME TABLE r TO s;
+       ALTER TABLE s ADD PROJECTION IF NOT EXISTS \`p\uFFFD\` (SELECT id ORDER BY id);
+       ALTER TABLE p ADD PROJECTION IF NOT EXISTS \`p\\xFF\` (SELECT id ORDER BY id);`,
+    );
+    yield* Effect.flatMap(load(root), reconstruct);
+    yield* fs.remove(dirname(same), { recursive: true });
+    yield* save(", PROJECTION `p\\xFF` (SELECT id ORDER BY id)");
+    expect((yield* generate(root, "dropped", {})).sql).toEqual([
+      "ALTER TABLE p DROP PROJECTION `q\\xFE`;",
+    ]);
+  }).pipe(Effect.provide(platform)),
+);
+it.live.each(["INDEX", "PROJECTION"])(
+  "tells names of an %s that look the same apart",
+  (kind) =>
+    Effect.gen(function* () {
+      const { root, fs } = yield* fixture;
+      const body =
+        kind === "INDEX" ? "id TYPE minmax" : "(SELECT id ORDER BY id)";
+      const change = (action: string) => (name: string) =>
+        `ALTER TABLE i ${action.replace("IF", kind + " IF")} \`${name}\``;
+      const add = (name: string) =>
+        change("ADD IF NOT EXISTS")(name) + " " + body;
+      const drop = change("DROP IF EXISTS");
+      const table = `CREATE TABLE i (id UInt8, ${kind} \`x\\xFF\` ${body}, ${kind} \`x\uFFFD\` ${body}) ENGINE = MergeTree ORDER BY id`;
+      // Each statement, and whether it changes nothing and so is never sent.
+      const cases: (readonly (readonly [string, boolean])[])[] = [
+        [
+          [drop("x\\xFF"), false],
+          [drop("x\\xFF"), true],
+          [drop("x\uFFFD"), false],
+        ],
+        [
+          [drop("x\uFFFD"), false],
+          [add("x\\xFF"), true],
+          [drop("x\\xFF"), false],
+          [drop("x\\xFE"), true],
+        ],
+        [
+          [add("x\\xFE"), false],
+          [add("x\\xFE"), true],
+          [add("x\\xFF"), true],
+          [drop("x\\xFE"), false],
+          [add("x\\xFE"), false],
+        ],
+      ];
+      for (const statements of cases) {
+        const path = yield* createMigration(
+          root,
+          "names",
+          [table, ...statements.map(([sql]) => sql)].join(";\n") + ";",
+        );
+        const steps = yield* load(root);
+        yield* reconstruct(steps);
+        const { absent } = yield* validateDeployment(steps);
+        expect(
+          steps
+            .slice(1)
+            .map((s) => [s.sql.trim().replace(/;$/, ""), absent.has(s.path)]),
+        ).toEqual(statements);
+        yield* fs.remove(dirname(path), { recursive: true });
+      }
+      const path = yield* createMigration(
+        root,
+        "missing",
+        table + ";\n" + drop("x\\xFE").replace("IF EXISTS ", "") + ";",
+      );
+      expect(
+        String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
+      ).toContain("i.x\\xFE exists at this point.");
+      yield* fs.remove(dirname(path), { recursive: true });
+    }).pipe(Effect.provide(platform)),
+);
 it.live("refuses duplicate definitions even in a different file", () =>
   Effect.gen(function* () {
     const { schema, fs, sql } = yield* fixture;
@@ -90,7 +390,7 @@ it.effect.each([
   query.replace("src", "src JOIN other USING id"),
 ])("rejects unsafe batch shape %s", (sql) =>
   Effect.gen(function* () {
-    expect(validateBounds(yield* parseSql(sql), "src", "dst")).toBe(false);
+    expect(boundedKey(yield* parseSql(sql), "src", "dst")).toBeUndefined();
   }),
 );
 

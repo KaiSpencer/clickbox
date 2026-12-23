@@ -5,6 +5,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./parser": "./src/parser.ts",
+    "./exact": "./src/exact.ts",
     "./lexer": "./src/lexer.ts",
     "./dictionary": "./src/dictionary.ts",
     "./wasm": "./src/wasm.ts",

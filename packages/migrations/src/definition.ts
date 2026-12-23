@@ -4,6 +4,7 @@ import {
   type EditorToken,
 } from "@clickbox/core/lexer";
 import { readDictionary } from "@clickbox/core/dictionary";
+import { markedName, parseExact } from "@clickbox/core/exact";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { declaredSettings } from "./facts.ts";
@@ -74,13 +75,9 @@ export function storageSettings(tokens: readonly EditorToken[]) {
   return entries.length ? { start, end: i, entries } : undefined;
 }
 
-// Reading a definition from ClickHouse replaces bytes that are not UTF-8, so
-// '\xFF' and '\xFE' look the same.
-export const losesBytes = (sql: string) => sql.includes("\uFFFD");
 // Describe a definition for an exact comparison. The parser rounds integers
 // beyond 2^53, so read the statement again with those as strings. The first
 // reading tells a number from a string, and the second has all its digits.
-// Check losesBytes first.
 export const exactly = Effect.fn("Definition.exactly")(function* (
   sql: string,
   describe: (ast: unknown) => string,
@@ -95,8 +92,8 @@ export const exactly = Effect.fn("Definition.exactly")(function* (
     }
   exact += bytes.toString("utf8", end);
   return JSON.stringify([
-    describe(yield* parseSql(sql)),
-    describe(yield* parseSql(exact)),
+    describe(yield* parseExact(sql)),
+    describe(yield* parseExact(exact)),
   ]);
 });
 
@@ -375,7 +372,7 @@ function columnList(
         const [first, type] = [tokens[name], tokens[name + 1]];
         if (!first || !type || end <= name + 1) return undefined;
         columns.push({
-          name: first.text.replaceAll("`", ""),
+          name: markedName(first.text.replaceAll("`", "")),
           type: bytes.toString("utf8", type.begin, tokens[end - 1]!.end),
         });
         name = end + 1;

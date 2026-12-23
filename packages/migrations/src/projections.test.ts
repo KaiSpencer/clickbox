@@ -3,6 +3,7 @@ import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
 import { parseChanges } from "./generate.ts";
+import { unmarked } from "@clickbox/core/exact";
 import { additions, clearedLater, notCleaned, reused } from "./leftovers.ts";
 import { classify } from "./model.ts";
 import { olderServer } from "./older-server.ts";
@@ -23,6 +24,10 @@ const ADD = "ALTER TABLE t ADD PROJECTION p (SELECT n ORDER BY n)";
 const DROP = "ALTER TABLE t DROP PROJECTION p";
 const CLEAR = "ALTER TABLE t CLEAR PROJECTION p";
 const BUILD = "ALTER TABLE t MATERIALIZE PROJECTION p";
+// These look the same as text.
+const [X, Y] = ["`p\\xFF`", "`p\uFFFD`"].map(
+  (name) => (sql: string) => sql.replace(/PROJECTION p/, "PROJECTION " + name),
+) as [(sql: string) => string, (sql: string) => string];
 const NOTHING =
   /^Nothing to change, so Clickbox records the statement without running it\.$/;
 const ADD_Q = "ADD PROJECTION q (SELECT id ORDER BY id)";
@@ -175,6 +180,8 @@ it.effect.each<readonly [string[], boolean, RegExp]>([
     /throws away what MATERIALIZE PROJECTION in 2\/migration\.sql built.*Run MATERIALIZE PROJECTION again/,
   ],
   [[T, ADD, CLEAR, BUILD], true, /^(?!.*throws)/],
+  [[T, X(ADD), Y(ADD), X(BUILD), Y(CLEAR)], false, /^(?!.*throws)/],
+  [[T, X(ADD), Y(ADD), X(BUILD), X(CLEAR)], false, /throws away/],
   // The table takes its projections along.
   [
     [T, ADD, BUILD, "RENAME TABLE t TO u", CLEAR.replace("E t", "E u")],
@@ -414,27 +421,32 @@ it.effect("a projection does not hide a column with the same name", () =>
   }),
 );
 
-it.effect("looks for files only of a projection that was there", () =>
-  Effect.gen(function* () {
-    const both = "ALTER TABLE t DROP PROJECTION IF EXISTS p, DROP PROJECTION q";
-    const steps = yield* read([T, ADD.replace("N p", "N q"), both]);
-    const { idle } = yield* validateDeployment(steps);
-    const asked: unknown[] = [];
-    const reason = yield* notCleaned(steps[2]!, idle).pipe(
-      Effect.provideService(Database, {
-        ...server(() => []),
-        rows: (sql, parameters) =>
-          Effect.sync(() => {
-            if (sql.startsWith("SELECT engine"))
-              return [{ engine: "MergeTree", empty: 0 }];
-            asked.push(parameters?.name);
-            return [{ files: 0, running: 0, visible: 1, total: 1 }];
-          }),
-      }),
-    );
-    expect(reason).toBeUndefined();
-    expect(new Set(asked)).toEqual(new Set(["q"]));
-  }),
+it.effect.each([
+  ["p", "q", "71"],
+  ["`p\\xFF`", "`q\\xFF`", "71ff"],
+] as const)(
+  "looks for files only of a projection that was there: %s",
+  ([p, q, hex]) =>
+    Effect.gen(function* () {
+      const both = `ALTER TABLE t DROP PROJECTION IF EXISTS ${p}, DROP PROJECTION ${q}`;
+      const steps = yield* read([T, ADD.replace("N p", "N " + q), both]);
+      const { idle } = yield* validateDeployment(steps);
+      const asked: unknown[] = [];
+      const reason = yield* notCleaned(steps[2]!, idle).pipe(
+        Effect.provideService(Database, {
+          ...server(() => []),
+          rows: (sql, parameters) =>
+            Effect.sync(() => {
+              if (sql.startsWith("SELECT engine"))
+                return [{ engine: "MergeTree", empty: 0 }];
+              asked.push(parameters?.hex);
+              return [{ files: 0, running: 0, visible: 1, total: 1 }];
+            }),
+        }),
+      );
+      expect(reason).toBeUndefined();
+      expect(new Set(asked)).toEqual(new Set([hex]));
+    }),
 );
 
 it.effect("says that an older server cannot filter a projection", () =>
@@ -568,6 +580,42 @@ it.effect.each<
   }),
 );
 
+it.effect("a CLEAR settles no note for a name that only looks the same", () =>
+  Effect.gen(function* () {
+    const steps = together(
+      yield* read([
+        T,
+        X(ADD),
+        Y(ADD),
+        X(DROP),
+        Y(DROP),
+        X(ADD),
+        Y(ADD),
+        Y(CLEAR),
+      ]),
+      5,
+    );
+    const { absent, idle } = yield* validateDeployment(steps);
+    const pending = steps.slice(5);
+    const cleared = yield* clearedLater(pending, absent, idle);
+    expect(cleared.size).toBe(1);
+    const notes = yield* reused(
+      yield* additions(steps, absent, idle),
+      pending,
+      (path) => !pending.some((step) => step.path === path),
+      cleared,
+    ).pipe(
+      Effect.provideService(
+        Database,
+        server(() => [{ name: "t", empty: 0 }]),
+      ),
+    );
+    expect([...notes.values()].map((note) => unmarked(note))).toEqual([
+      expect.stringContaining("CLEAR PROJECTION `p\\xFF`"),
+    ]);
+  }),
+);
+
 // CLEAR waits for one server only, and others can still have old files.
 it.effect.each<readonly [string, object[], boolean, number]>([
   ["a table with one copy", [{ name: "t", empty: 0 }], true, 0],
@@ -612,8 +660,8 @@ it.effect("says that CLEAR can change how queries behave", () =>
 it.effect("tells a finished CLEAR from a finished MATERIALIZE", () =>
   Effect.gen(function* () {
     const step = (yield* read([T, ADD, CLEAR]))[2]!;
-    const state = (command: string) =>
-      partsState(step, "a:m7:b").pipe(
+    const state = (command: string, of = step) =>
+      partsState(of, "a:m7:b").pipe(
         Effect.map((found) => found.is),
         Effect.provideService(
           Database,
@@ -637,6 +685,11 @@ it.effect("tells a finished CLEAR from a finished MATERIALIZE", () =>
     expect(yield* state("(CLEAR PROJECTION p)")).toBe("done");
     expect(yield* state("(MATERIALIZE PROJECTION p)")).toBe("unknown");
     expect(yield* state("(DROP PROJECTION p)")).toBe("unknown");
+    // The server prints the byte itself, so it is read as hex.
+    const exact = (yield* read([T, X(ADD), X(CLEAR)]))[2]!;
+    const hex = Buffer.from("(CLEAR PROJECTION `p\xff`)", "latin1");
+    expect(yield* state("\0" + hex.toString("hex"), exact)).toBe("done");
+    expect(yield* state(Y("(CLEAR PROJECTION p)"), exact)).toBe("unknown");
   }),
 );
 
