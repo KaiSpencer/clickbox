@@ -19,8 +19,22 @@ export type Detail = Batch & {
 export const writePath = (index: number) => "v2/insert/" + index;
 export const checkPath = (index: number) => "v2/check/" + index;
 // The time zone in which a job without one of its own counts its days.
-const zonePrefix = "v2/zone/";
+export const zonePrefix = "v2/zone/";
 export const zonePath = (zone: string) => zonePrefix + zone;
+
+// The inserts of a job that nobody has recorded the end of.
+export const openWrites = (records: readonly Event[]) =>
+  [
+    ...Map.groupBy(
+      records.filter((e) => e.path.startsWith("v2/insert/")),
+      (e) => e.attempt,
+    ).values(),
+  ].flatMap((group) =>
+    // Two commands can both have recorded the same end.
+    group.some((e) => e.phase === "succeeded" || e.phase === "failed")
+      ? []
+      : [group[0]!],
+  );
 
 // Journal rows are unordered. Require one unambiguous attempt per interval,
 // even for intervals beyond the first gap. Never repair malformed history.
@@ -48,8 +62,10 @@ export function reduceBatches(
     reason = "Inconsistent journal. Inspect batch attempts before retrying.",
   ) => result("blocked", reason);
   const base = events.filter((e) => !e.path.startsWith("reverified/"));
-  const original = base[0]?.digest ?? digest;
-  if (base.some((e) => e.digest !== original)) return blocked();
+  // Rejected batches wrote nothing, so they do not tie the job to a schema.
+  const sent = withoutRejections(base);
+  const original = sent[0]?.digest ?? digest;
+  if (sent.some((e) => e.digest !== original)) return blocked();
   const [revision, identity] = digest.split(":");
   if (revision !== original.split(":")[0])
     return blocked(
@@ -103,8 +119,9 @@ export function reduceBatches(
     const ack = effective.find((e) => e.phase === "succeeded");
     if (effective.length !== 2 || !ack) return blocked();
     const passed = checks.filter((e) => e.phase === "verified");
+    // Two runs can check a batch at the same time. That reads only, so both
+    // count. Every row has the digest of the job by now.
     if (
-      passed.length > 1 ||
       checks.some((e) => e.phase !== "failed" && e.phase !== "verified") ||
       new Set(checks.map((e) => e.attempt)).size !== checks.length
     )
@@ -117,13 +134,17 @@ export function reduceBatches(
     if (ack.duration_ms !== undefined && passed[0]?.duration_ms !== undefined)
       b.durationMs = Number(ack.duration_ms) + Number(passed[0].duration_ms);
   }
+  // A job that sent nothing can be created again with fewer batches or in the
+  // other format. Its rejected batches then belong to none of these.
+  for (const [path, rows] of groups)
+    if (!withoutRejections(rows).length) groups.delete(path);
   const final = groups.get("verified");
   groups.delete("verified");
   if (
     groups.size ||
     (final &&
-      (final.length !== 1 ||
-        final[0]?.phase !== "verified" ||
+      (final.some((e) => e.phase !== "verified") ||
+        new Set(final.map((e) => e.attempt)).size !== final.length ||
         details.some((b) => b.phase !== "verified")))
   )
     return blocked();
@@ -136,7 +157,7 @@ export function reduceBatches(
         e.path !== "reverified/" + e.digest ||
         !e.digest.startsWith(revision + ":" + identity + ":"),
     ) ||
-    new Set(again.map((e) => e.path)).size !== again.length
+    new Set(again.map((e) => e.attempt)).size !== again.length
   )
     return blocked();
   if (digest !== original) {
@@ -155,21 +176,6 @@ export function reduceBatches(
       true,
     );
   return result(events.length ? "paused" : "pending");
-}
-
-// Jobs that have started and were never verified. A schema change to their tables
-// strands them. That includes a job whose only batch was rejected, because its
-// history already records the schema.
-export function unfinished(events: readonly Event[]) {
-  const verified = new Set(
-    events.filter((e) => e.phase === "verified").map((e) => e.path),
-  );
-  const names = events.flatMap((e) =>
-    e.path.includes("/") ? e.path.split("/")[0]! : [],
-  );
-  return [...new Set(names)]
-    .filter((name) => !verified.has(name + "/verified"))
-    .sort();
 }
 
 // Use observed parallelism because a resume can lower the worker ceiling. Do

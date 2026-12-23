@@ -3,7 +3,7 @@ import * as Schema from "effect/Schema";
 import type { DatabaseShape } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
-import { singleSteps } from "./model.ts";
+import { exchange, singleSteps } from "./model.ts";
 import {
   alteredSettings,
   declaredColumns,
@@ -15,11 +15,13 @@ import {
   keepSettings,
   definedViews,
   namesStateVersion,
+  ordinaryParts,
   sameDefinition,
   sameType,
   sameViewQuery,
   settingNames,
   viewParts,
+  withGlobalWith,
   withSecurity,
   withoutInjected,
   type Rendering,
@@ -33,6 +35,9 @@ const table = Schema.Struct({
   columns: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
 });
 export const tables = Schema.Array(table);
+// Replacing a view gives it another UUID, so that is no identity.
+export const isView = (engine: string | undefined) =>
+  engine === "MaterializedView" || engine === "View";
 export type Snapshot = typeof tables.Type;
 const rowsSchema = Schema.Array(
   Schema.Struct({
@@ -79,8 +84,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         "Missing definition. Verify metadata privileges.",
       );
     const { sql, engine } = yield* portable(row.sql, row.database, row.engine);
-    if (row.uuid && engine !== "MaterializedView")
-      identities?.set(row.name, row.uuid);
+    if (row.uuid && !isView(engine)) identities?.set(row.name, row.uuid);
     result.push({
       name: row.name,
       engine,
@@ -129,6 +133,8 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
       declared.delete(step.target);
       if (names) declared.set(step.to, names);
     }
+    if (step.kind === "exchangeTables")
+      exchange(declared, step.target, step.to);
   }
   return yield* Effect.forEach(snapshot, (t) =>
     (security.has(t.name)
@@ -166,6 +172,7 @@ const addsNothing = Effect.fn("Schema.addsNothing")(function* (
     tables.delete(step.target);
     tables.set(step.to, table);
   }
+  if (step.kind === "exchangeTables") exchange(tables, step.target, step.to);
   // An exact name goes first. Otherwise this drops the fields of a Nested column.
   if (step.kind === "dropColumn" && !table?.delete(step.column))
     for (const name of table ?? [])
@@ -200,8 +207,18 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
     if (step.kind === "dropTable") names.delete(step.target);
     if (step.kind === "renameTable" && names.delete(step.target))
       names.add(step.to);
+    if (
+      step.kind === "exchangeTables" &&
+      names.has(step.target) !== names.has(step.to)
+    )
+      for (const name of [step.target, step.to])
+        if (!names.delete(name)) names.add(name);
     // Only these declare types, which a version can belong to.
-    if (!["create", "addColumn", "view", "modifyQuery"].includes(step.kind))
+    if (
+      !["create", "addColumn", "view", "ordinaryView", "modifyQuery"].includes(
+        step.kind,
+      )
+    )
       continue;
     if (yield* namesStateVersion(step.sql)) names.add(step.target);
   }
@@ -258,7 +275,7 @@ export const align = Effect.fn("Schema.align")(function* (
   );
 });
 
-// Without a declared column list, a TO view stores the types its own server
+// Without a declared column list, a view stores the types its own server
 // inferred. These can differ from local replay for the same query. Accept
 // them only if the server still infers exactly the stored list. A list that
 // the migration declares must match as written.
@@ -269,9 +286,12 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
   actual: Snapshot,
 ) {
   const inferredList = new Set<string>();
+  const partsOf = (engine: string, sql: string) =>
+    engine === "View" ? ordinaryParts(sql) : viewParts(sql);
   for (const step of yield* definedViews(steps))
-    if (step.kind === "view") {
-      if ((yield* viewParts(step.sql))?.columns.length === 0)
+    if (step.kind === "view" || step.kind === "ordinaryView") {
+      const engine = step.kind === "view" ? "MaterializedView" : "View";
+      if ((yield* partsOf(engine, step.sql))?.columns.length === 0)
         inferredList.add(step.target);
       else inferredList.delete(step.target);
     }
@@ -282,12 +302,12 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         !other ||
         other.sql === view.sql ||
         !inferredList.has(view.name) ||
-        view.engine !== "MaterializedView" ||
+        !isView(view.engine) ||
         other.engine !== view.engine
       )
         return view;
-      const wanted = yield* viewParts(other.sql);
-      const live = yield* viewParts(view.sql);
+      const wanted = yield* partsOf(other.engine, other.sql);
+      const live = yield* partsOf(view.engine, view.sql);
       // The query must match first, so only replayed SQL is ever described.
       if (
         !wanted ||
@@ -298,25 +318,73 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
         wanted.columns.some((c, i) => c.name !== live.columns[i]!.name)
       )
         return view;
-      const inferred = yield* db
-        .rows("DESCRIBE TABLE (" + live.select + ")")
-        .pipe(
-          Effect.flatMap(Schema.decodeUnknownEffect(described)),
-          Effect.orElseSucceed(() => []),
-        );
-      if (inferred.length !== live.columns.length) return view;
-      for (const [i, column] of live.columns.entries())
+      const inferred = yield* returnedColumns(db, live.select).pipe(
+        Effect.orElseSucceed(() => []),
+      );
+      const ordinary = view.engine === "View";
+      if (!ordinary && inferred.length !== live.columns.length) return view;
+      for (const [i, column] of live.columns.entries()) {
+        // The query of an ordinary view that is older than a column of its table
+        // returns more columns than the view.
+        const now = ordinary
+          ? inferred.find(([name]) => name === column.name)
+          : inferred[i];
         if (
-          inferred[i]!.name !== column.name ||
-          !(yield* sameType(inferred[i]!.type, column.type, exact))
+          now?.[0] !== column.name ||
+          !(yield* sameType(now[1], column.type, exact))
         )
           return view;
+      }
       return { ...view, sql: other.sql, columns: other.columns };
     }),
   );
 });
+// Why the columns in this definition of an ordinary view are outdated on the
+// target. Local replay cannot tell, because a setting of the target can give the
+// query other types. Pass only SQL that was replayed.
+export const outdatedColumns = Effect.fn("Schema.outdatedColumns")(function* (
+  db: Pick<DatabaseShape, "rows">,
+  sql: string,
+) {
+  const view = yield* ordinaryParts(sql);
+  if (!view?.columns.length) return undefined;
+  return yield* outdatedColumn(
+    view.columns.map((c) => [c.name, c.type]),
+    yield* returnedColumns(db, view.select),
+  );
+});
+// The columns that a view with this query gets on the target. It runs nothing.
+// The WITH items stand in for objects. CREATE VIEW lets nested queries see the
+// WITH clause, also if the user or the query has switched that off.
+export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
+  db: Pick<DatabaseShape, "rows">,
+  select: string,
+  standIns: readonly string[] = [],
+) {
+  const items = standIns.length ? `WITH ${standIns.join(", ")} ` : "";
+  const query = yield* withGlobalWith(select);
+  const rows = yield* db
+    .rows(
+      `DESCRIBE TABLE (${items}SELECT * FROM (${query}\n) SETTINGS enable_global_with_statement = 1)`,
+    )
+    .pipe(Effect.flatMap(Schema.decodeUnknownEffect(described)));
+  return rows.map((c) => [c.name, c.type] as const);
+});
+// Compares the columns that a view keeps with those that its query returns.
+export const outdatedColumn = Effect.fn("Schema.outdatedColumn")(function* (
+  kept: Snapshot[number]["columns"],
+  returns: Snapshot[number]["columns"],
+) {
+  const now = new Map(returns);
+  for (const [name, type] of kept) {
+    const returned = now.get(name);
+    if (returned === undefined || !(yield* sameType(returned, type, exact)))
+      return `It has ${name} as ${type}, but on the target its query returns ${returned ?? "no such column"}. ClickHouse converts the values without an error, so they can be wrong.`;
+  }
+  return undefined;
+});
 // Both sides come from one server here, or from a query without types.
-const exact: Rendering = { replayed: "first", versions: "declared" };
+export const exact: Rendering = { replayed: "first", versions: "declared" };
 const described = Schema.Array(
   Schema.Struct({ name: Schema.String, type: Schema.String }),
 );

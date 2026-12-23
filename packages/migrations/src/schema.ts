@@ -14,15 +14,23 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
+import { exchange } from "./model.ts";
+import { creationOrder } from "./order.ts";
 import {
+  checkExchange,
   checkNewQuery,
+  checkOrdinaryViews,
   checkViewWrites,
+  recordSources,
+  type SourceColumns,
   uncertainQueries,
+  viewChecks,
 } from "./view-writes.ts";
 import {
   align,
   alignLive,
   differences,
+  isView,
   readSchema,
   replayed,
   replayReason,
@@ -96,7 +104,7 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   const steps = yield* readSteps(directory, [files]);
   const seen = new Set<string>();
   for (const s of steps) {
-    if (s.kind !== "create" && s.kind !== "view")
+    if (s.kind !== "create" && s.kind !== "view" && s.kind !== "ordinaryView")
       return yield* fault(
         s.path,
         "Desired schema files may contain only CREATE statements.",
@@ -105,9 +113,16 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
       return yield* fault(s.path, "Duplicate definition for " + s.target);
     seen.add(s.target);
   }
-  return steps.sort(
-    (a, b) => Number(a.kind === "view") - Number(b.kind === "view"),
-  );
+  return yield* creationOrder(steps, (s) => ({
+    name: s.target,
+    sql: s.sql,
+    kind:
+      s.kind === "view"
+        ? "materialized view"
+        : s.kind === "ordinaryView"
+          ? "view"
+          : "table",
+  }));
 });
 
 // Contracts are never written by migrations. Validate the whole history
@@ -120,7 +135,8 @@ export const checkOwnership = Effect.fn("Schema.checkOwnership")(function* (
   for (const step of steps)
     if (
       contracts.has(step.target) ||
-      (step.kind === "renameTable" && contracts.has(step.to)) ||
+      ((step.kind === "renameTable" || step.kind === "exchangeTables") &&
+        contracts.has(step.to)) ||
       (step.kind === "view" && contracts.has(step.destination))
     )
       return yield* fault(step.target, "Cannot write to an external table.");
@@ -216,6 +232,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     version: unknown;
     contracts: Snapshot;
     done: MigrationSteps;
+    sources: SourceColumns;
     state?: Snapshot;
   };
   let engine: Engine | undefined;
@@ -239,7 +256,14 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       Effect.provideContext(services),
       Effect.onError(() => Scope.close(scope, Exit.void)),
     );
-    return (engine = { scope, services, version, contracts, done: [] });
+    return (engine = {
+      scope,
+      services,
+      version,
+      contracts,
+      done: [],
+      sources: new Map(),
+    });
   });
   const run = Effect.fn("Schema.reconstruct")(function* (
     steps: MigrationSteps,
@@ -262,12 +286,15 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     // An empty history has no schema. Contracts still have to replay.
     if (!replay.length && !external.length) return [];
     let current: Engine = engine ?? (yield* start());
+    const frozen = viewChecks(steps, [...created, ...unapplied]);
     const queries = new Set(
-      unapplied.filter((s) => s.kind === "modifyQuery").map((s) => s.path),
+      unapplied
+        .filter((s) => s.kind === "modifyQuery" || s.kind === "exchangeTables")
+        .map((s) => s.path),
     );
     const continues =
       current.done.length <= replay.length &&
-      !current.done.some((s) => queries.has(s.path)) &&
+      !current.done.some((s) => queries.has(s.path) || frozen.has(s.path)) &&
       current.done.every((s, i) => s.sql.trim() === replay[i]!.sql.trim());
     if (
       !views.length &&
@@ -289,6 +316,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               ...(queries.size
                 ? [{ unapplied: ddl.map((s) => queries.has(s.path)) }]
                 : []),
+              ...(frozen.size
+                ? [{ frozen: ddl.map((s) => frozen.has(s.path)) }]
+                : []),
             ]),
           )
         : undefined;
@@ -298,11 +328,28 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       if (cached) return cached;
     }
     if (!continues) current = yield* start();
-    const rest = replayBatches(replay.slice(current.done.length));
+    const rest = replayBatches(replay.slice(current.done.length), frozen);
     // A failed statement leaves an engine that matches no history.
     engine = undefined;
+    const outdated = (path: string) =>
+      checkOrdinaryViews(steps, path, edges, current.sources);
     const state = yield* Effect.gen(function* () {
       for (const step of rest) {
+        if (step.kind === "exchangeTables") {
+          yield* checkExchange(
+            step,
+            queries.has(step.path)
+              ? defined.slice(
+                  0,
+                  defined.findIndex((s) => s.path === step.path),
+                )
+              : [],
+            edges,
+            replayStep(step),
+          );
+          if (frozen.has(step.path)) yield* outdated(step.path);
+          continue;
+        }
         yield* checkNewQuery(
           step.kind === "modifyQuery"
             ? defined.find((s) => s.path === step.path)
@@ -310,6 +357,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
           queries.has(step.path) ? edges : undefined,
           replayStep(step),
         );
+        yield* recordSources(step, edges, current.sources);
+        if (frozen.has(step.path)) yield* outdated(step.path);
       }
       yield* checkViewWrites(views, edges);
       return (yield* replayed(yield* inspectSchema(), [
@@ -371,8 +420,8 @@ export const reconstruct = Effect.fn("Schema.reconstructOnce")(function* (
 }, Effect.scoped);
 // The same, for a schema that is about to be used.
 export const reconstructChecked = Effect.fn("Schema.reconstructChecked")(
-  function* (steps: MigrationSteps, root: string) {
-    const replay = yield* openReplay(root);
+  function* (steps: MigrationSteps, root: string, useCache = true) {
+    const replay = yield* openReplay(root, useCache);
     return yield* replay.checked(steps);
   },
   Effect.scoped,
@@ -383,9 +432,7 @@ export function tableIds(
 ) {
   return JSON.stringify(
     tables
-      .filter(
-        (t) => t.engine !== "MaterializedView" && !/^0[-0]+$/.test(t.uuid),
-      )
+      .filter((t) => !isView(t.engine) && !/^0[-0]+$/.test(t.uuid))
       .map((t) => [t.name, t.uuid]),
   );
 }
@@ -430,6 +477,7 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
         ids.delete(step.target);
         if (uuid && step.kind === "renameTable") ids.set(step.to, uuid);
       }
+      if (step.kind === "exchangeTables") exchange(ids, step.target, step.to);
       if (step.kind === "dropView") replaced.delete(step.target);
       if (step.kind === "view" && step.replaces) {
         replaced.set(step.target, step.destination);
@@ -522,5 +570,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     actual,
     replacements,
     changes: [...differences(expected, actual), ...replacements],
+    // The UUIDs of the tables that were compared.
+    identities: live,
   };
 });

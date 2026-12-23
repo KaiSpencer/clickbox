@@ -1,115 +1,23 @@
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Effect, FileSystem } from "effect";
-import { dirname, join, resolve } from "node:path";
-import type { Report } from "../../packages/cli/src/ci/report.ts";
+import { Effect } from "effect";
+import { dirname, join } from "node:path";
+import {
+  cli,
+  first,
+  second,
+  projectId,
+  events,
+  totals,
+  repository,
+  mapper,
+  job,
+  unknownRun,
+  kinds,
+} from "./ci-fixture.ts";
 import { Database } from "../../packages/core/src/index.ts";
 import { capture } from "./process.ts";
 import { requestCounter } from "./request-counter.ts";
-
-const cli = resolve("packages/cli/dist/index.js");
-const first = "migrations/20260101000000_initial/migration.sql";
-const second = "migrations/20260102000000_second/migration.sql";
-const projectId = '{"id":"11111111-1111-4111-8111-111111111111"}';
-const events =
-  "CREATE TABLE events (id UInt32, day Date, size UInt32, note String) ENGINE = MergeTree ORDER BY id;";
-const totals =
-  "CREATE TABLE totals (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;";
-
-// A repository whose main branch has one migration and two queries.
-const repository = Effect.fn(function* (
-  files: Record<string, string> = {
-    [first]: events + "\n" + totals,
-    "queries/read.sql": "SELECT id, size FROM events",
-    "queries/note.sql": "SELECT note FROM events",
-  },
-  directory = "",
-) {
-  const fs = yield* FileSystem.FileSystem;
-  const root = yield* fs.makeTempDirectoryScoped({ prefix: "clickbox-ci-" });
-  const project = join(root, directory);
-  const git = Effect.fn(function* (...args: string[]) {
-    const config = [
-      "user.name=Clickbox",
-      "user.email=test@example.invalid",
-      "commit.gpgsign=false",
-      "core.hooksPath=/dev/null",
-    ].flatMap((value) => ["-c", value]);
-    const result = yield* capture("git", [...config, ...args], root);
-    if (result.status !== 0) throw Error(result.stderr);
-    return result.stdout.trim();
-  });
-  const write = Effect.fn(function* (changes: Record<string, string>) {
-    for (const [path, text] of Object.entries(changes)) {
-      const file = join(project, path);
-      yield* fs.makeDirectory(dirname(file), { recursive: true });
-      yield* fs.writeFileString(file, text);
-    }
-  });
-  const commit = Effect.fn(function* (changes: Record<string, string>) {
-    yield* write(changes);
-    yield* git("add", "-A");
-    yield* git("commit", "-q", "--allow-empty", "-m", "Change");
-    return yield* git("rev-parse", "HEAD");
-  });
-  const run = Effect.fn(function* (
-    args: string[],
-    env: NodeJS.ProcessEnv = {},
-  ) {
-    return yield* capture(process.execPath, [cli, "ci", ...args], project, {
-      // An address that nothing answers proves that no server is needed.
-      CLICKBOX_URL: "http://default:secret@127.0.0.1:1",
-      GITHUB_ACTIONS: "false",
-      ...env,
-    });
-  });
-  const report = Effect.fn(function* (exit: number, ...args: string[]) {
-    const result = yield* run(["--base", "main", "--json", ...args]);
-    expect(result.status, result.stdout + result.stderr).toBe(exit);
-    expect(result.stdout + result.stderr).not.toContain("secret");
-    return JSON.parse(result.stdout) as Report;
-  });
-  yield* git("init", "-q", "-b", "main");
-  const base = yield* commit({
-    "migrations/.clickbox.json": projectId,
-    ".gitignore": ".clickbox/\n",
-    ...files,
-  });
-  yield* git("checkout", "-q", "-b", "feature");
-  return { fs, root, project, git, write, commit, run, report, base };
-});
-const mapper = (options: object, rest: object = {}) =>
-  JSON.stringify({
-    contentMappers: [{ package: "clickbox-cli", options }],
-    ...rest,
-  });
-const job = (
-  name: string,
-  source: string,
-  requires = "20260102000000_change",
-  column = "id",
-) => ({
-  [`backfills/${name}/backfill.json`]: JSON.stringify({
-    version: 2,
-    source,
-    destination: "totals",
-    requires,
-    range: { column, type: "UInt64", from: 0, to: 10 },
-    strategy: "range",
-    batchSize: 5,
-  }),
-  [`backfills/${name}/backfill.sql`]: `INSERT INTO totals (day, n) SELECT day, count() FROM ${source}
-WHERE ${column} >= {from:UInt64} AND ${column} < {to:UInt64} GROUP BY day`,
-  [`backfills/${name}/verify.sql`]: "SELECT {from:UInt64} < {to:UInt64} AS ok",
-});
-const unknownRun = {
-  part: "Backfill job history",
-  reason:
-    "Whether it has already run, or still can, depends on the database. Run clickbox backfill status history against it.",
-  failed: false,
-};
-const kinds = (findings: Report["reviews"]) =>
-  findings.map((f) => [f.kind, f.subject]);
 
 it.live("only reports a missing backfill where rows are left behind", () =>
   Effect.gen(function* () {
@@ -616,6 +524,279 @@ ${copy("last", "final_rows")}`,
       ["backfill", "last"],
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live("follows tables that a migration swaps", () =>
+  Effect.gen(function* () {
+    const daily =
+      "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";
+    const like = (name: string, sql: string, key: string) =>
+      sql.replace(/TABLE \w+/, "TABLE " + name).replace(/;$/, key + ";");
+    const third = "migrations/20260103000000_swap/";
+    const wait = (name: string) => ({
+      [third + "requires.json"]: JSON.stringify({ backfill: name }),
+    });
+    const copy = {
+      "backfills/copy/backfill.json": JSON.stringify({
+        version: 2,
+        source: "events",
+        destination: "rebuilt",
+        requires: "20260102000000_second",
+        range: { column: "id", type: "UInt64", from: 0, to: 10 },
+        strategy: "range",
+        batchSize: 5,
+      }),
+      "backfills/copy/backfill.sql":
+        "INSERT INTO rebuilt (id, day, size, note) SELECT id, day, size, note FROM events WHERE id >= {from:UInt64} AND id < {to:UInt64}",
+      "backfills/copy/verify.sql":
+        "SELECT count() >= 0 AND {from:UInt64} < {to:UInt64} AS ok FROM rebuilt",
+    };
+    const swap = "EXCHANGE TABLES events AND rebuilt;\n";
+    const recreate =
+      "DROP VIEW daily;\n" + swap + "RENAME TABLE rebuilt TO old;\n" + daily;
+    const rebuilt = like("rebuilt", events, "").replace(
+      "ORDER BY",
+      "PARTITION BY id % 4 ORDER BY",
+    );
+    const other = like("other", totals, "");
+    const intoOther = Object.fromEntries(
+      Object.entries(job("history", "events", "20260102000000_second")).map(
+        ([path, text]) => [path, text.replace("totals", "other")],
+      ),
+    );
+    const missing = [["backfill", "daily"]];
+    // What the base branch has, what the branch adds, the missing backfills and
+    // the problems.
+    const cases: [
+      base: Record<string, string>,
+      branch: Record<string, string>,
+      backfills: string[][],
+      problem?: string,
+    ][] = [
+      // The job copied every row that the view had already passed on.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]: recreate,
+        },
+        [],
+      ],
+      // Nothing says where the rows of the new table come from.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        { [second]: rebuilt, [third + "migration.sql"]: recreate },
+        // The new table is empty, so the view misses nothing.
+        [],
+      ],
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        { [third + "migration.sql"]: recreate },
+        missing,
+      ],
+      // The view follows the name, so it never passed on the rows either.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        { [third + "migration.sql"]: swap + "DROP VIEW daily;\n" + daily },
+        missing,
+      ],
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]: swap + "DROP VIEW daily;\n" + daily,
+        },
+        [],
+      ],
+      // It has passed on the rows that are now under the other name.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        {
+          [third + "migration.sql"]:
+            swap +
+            "RENAME TABLE rebuilt TO old;\nDROP VIEW daily;\n" +
+            daily.replace("FROM events", "FROM old"),
+        },
+        [],
+      ],
+      // A second swap puts the first table back.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        {
+          [third + "migration.sql"]: swap + swap + "DROP VIEW daily;\n" + daily,
+        },
+        [],
+      ],
+      // The new view of that name starts over.
+      [
+        { [first]: [events, rebuilt, totals, daily].join("\n") },
+        {
+          [third + "migration.sql"]:
+            swap +
+            "DROP VIEW daily;\n" +
+            daily +
+            "\n" +
+            "DROP VIEW daily;\n" +
+            daily,
+        },
+        missing,
+      ],
+      // The job no longer accounts for every row of the new table.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]:
+            "INSERT INTO rebuilt VALUES (11, '2026-01-01', 1, '');\n" +
+            recreate,
+        },
+        missing,
+      ],
+      // A new destination has the older rows only if a job copied them.
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: other,
+          "backfills/copy/backfill.json": copy["backfills/copy/backfill.json"]
+            .replace("events", "totals")
+            .replace("rebuilt", "other")
+            .replace('"id"', '"n"'),
+          "backfills/copy/backfill.sql":
+            "INSERT INTO other (day, n) SELECT day, n FROM totals WHERE n >= {from:UInt64} AND n < {to:UInt64}",
+          "backfills/copy/verify.sql":
+            "SELECT count() >= 0 AND {from:UInt64} < {to:UInt64} AS ok FROM other",
+          ...wait("copy"),
+          [third + "migration.sql"]:
+            "DROP VIEW daily;\nEXCHANGE TABLES totals AND other;\n" + daily,
+        },
+        [],
+      ],
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: other,
+          ...intoOther,
+          ...wait("history"),
+          [third + "migration.sql"]:
+            "DROP VIEW daily;\nEXCHANGE TABLES totals AND other;\n" + daily,
+        },
+        [],
+      ],
+      [
+        { [first]: [events, totals, daily].join("\n") },
+        {
+          [second]: other,
+          [third + "migration.sql"]:
+            "DROP VIEW daily;\nEXCHANGE TABLES totals AND other;\n" + daily,
+        },
+        missing,
+      ],
+      // The job read the table that had the name before.
+      [
+        { [first]: [events, rebuilt, totals].join("\n") },
+        {
+          ...job("history", "events", "20260101000000_initial"),
+          ...wait("history"),
+          [third + "migration.sql"]: swap + daily,
+        },
+        missing,
+      ],
+      // Only the table that now has the other name holds rows.
+      [
+        { [first]: [events, totals].join("\n") },
+        {
+          [second]: rebuilt,
+          [third + "migration.sql"]:
+            swap + daily.replace("FROM events", "FROM rebuilt"),
+        },
+        missing,
+      ],
+      // A job needs an empty destination, whatever its name was.
+      [
+        { [first]: [events, totals, other].join("\n") },
+        {
+          [second]:
+            "INSERT INTO other VALUES ('2026-01-01', 1);\nEXCHANGE TABLES totals AND other;",
+          ...job("history", "events", "20260102000000_second"),
+          ...wait("history"),
+          [third + "migration.sql"]: daily,
+        },
+        missing,
+        "writes to totals before this job can run",
+      ],
+      [
+        { [first]: [events, totals, other].join("\n") },
+        {
+          [second]:
+            "INSERT INTO totals VALUES ('2026-01-01', 1);\nEXCHANGE TABLES totals AND other;",
+          ...job("history", "events", "20260102000000_second"),
+          ...wait("history"),
+          [third + "migration.sql"]: daily,
+        },
+        [],
+      ],
+      // A run from before the swap does not count after it.
+      [
+        {
+          [first]: [events, rebuilt, totals].join("\n"),
+          ...job("history", "events", "20260101000000_initial"),
+        },
+        {
+          [second]: "ALTER TABLE rebuilt DROP COLUMN day;\n" + swap,
+          ...wait("history"),
+          [third + "migration.sql"]: "ALTER TABLE totals ADD COLUMN x UInt8;",
+        },
+        [],
+        "backfill.sql",
+      ],
+      // A later migration cannot wait for a job whose table was swapped.
+      [
+        { [first]: [events, totals].join("\n") },
+        {
+          [second]: rebuilt,
+          ...copy,
+          ...wait("copy"),
+          [third + "migration.sql"]: swap,
+          "migrations/20260104000000_late/requires.json": '{"backfill":"copy"}',
+          "migrations/20260104000000_late/migration.sql":
+            "ALTER TABLE totals ADD COLUMN x UInt8;",
+        },
+        [],
+        "removes or replaces a table of that job first",
+      ],
+    ];
+    const results = yield* Effect.forEach(
+      cases,
+      ([base, branch, , problem]) =>
+        Effect.gen(function* () {
+          const { commit, report } = yield* repository(base);
+          yield* commit(branch);
+          return yield* report(problem ? 1 : 0);
+        }),
+      { concurrency: 3 },
+    );
+    for (const [i, { problems, reviews, unchecked }] of results.entries()) {
+      const [, , backfills, problem] = cases[i]!;
+      const seen = JSON.stringify({ problems, reviews, unchecked }, null, 1);
+      expect(
+        kinds(reviews.filter((r) => r.kind === "backfill")),
+        i + seen,
+      ).toEqual(backfills);
+      expect(problems.length > 0, i + seen).toBe(!!problem);
+      if (problem)
+        expect(JSON.stringify(problems), i + seen).toContain(problem);
+      expect(
+        unchecked.filter((u) => u.failed),
+        i + seen,
+      ).toEqual([]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live("checks the history when the base commit has unreadable SQL", () =>
@@ -1277,6 +1458,11 @@ it.live.each(["version 2", "unversioned"] as const)(
           `SELECT (SELECT count() FROM ${remote}) > 0 AND ${bounds} AS ok`,
         ],
         ["verify.sql", `SELECT ${bounds} AS ok, CAST(1, ${type}) AS other`],
+        // This depends on the bounds, which are made up here.
+        [
+          "verify.sql",
+          "SELECT quantile(2 / ({to:UInt64} - {from:UInt64}))(size) >= 0 AS ok FROM events",
+        ],
         // Functions can also be passed by name.
         [
           "verify.sql",
@@ -1340,38 +1526,39 @@ it.live.each(["version 2", "unversioned"] as const)(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.live("fully checks the jobs that backfill create writes", () =>
-  Effect.gen(function* () {
-    const { fs, commit, report, project } = yield* repository({
-      [first]: `CREATE TABLE events (id UInt32, day Date, at DateTime('UTC')) ENGINE = MergeTree ORDER BY id;
+const numbers = ["--from", "0", "--to", "10", "--batch-size", "5"];
+const dates = ["--from", "2026-01-01", "--to", "2026-02-01"];
+const times = [
+  "--from",
+  "2026-01-01T00:00:00Z",
+  "--to",
+  "2026-01-02T00:00:00Z",
+];
+// The first is written without a version.
+it.live.each([
+  ["plain", "ids", ...numbers],
+  ["ranged", "ids", ...numbers, "--strategy", "range"],
+  ["dates", "days", ...dates, "--batch-size", "7"],
+  ["times", "times", ...times, "--batch-size", "1", "--unit", "hour"],
+] as const)(
+  "fully checks the jobs that backfill create writes: %s",
+  ([name, table, ...options]) =>
+    Effect.gen(function* () {
+      const { fs, commit, report, project } = yield* repository({
+        [first]: `CREATE TABLE events (id UInt32, day Date, at DateTime('UTC')) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE ids (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id;
 CREATE TABLE days (day Date, n UInt64) ENGINE = MergeTree ORDER BY day;
 CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at;`,
-    });
-    const views = { ids: "id", days: "day", times: "at" };
-    yield* commit({
-      [second]: Object.entries(views)
-        .map(
-          ([table, key]) =>
-            `CREATE MATERIALIZED VIEW ${table}_mv TO ${table} AS SELECT ${key}, count() AS n FROM events GROUP BY ${key};`,
-        )
-        .join("\n"),
-    });
-    const dates = ["--from", "2026-01-01", "--to", "2026-02-01"];
-    const times = [
-      "--from",
-      "2026-01-01T00:00:00Z",
-      "--to",
-      "2026-01-02T00:00:00Z",
-    ];
-    const numbers = ["--from", "0", "--to", "10", "--batch-size", "5"];
-    // The first is written without a version.
-    for (const [name, table, ...options] of [
-      ["plain", "ids", ...numbers],
-      ["ranged", "ids", ...numbers, "--strategy", "range"],
-      ["dates", "days", ...dates, "--batch-size", "7"],
-      ["times", "times", ...times, "--batch-size", "1", "--unit", "hour"],
-    ] as const) {
+      });
+      const views = { ids: "id", days: "day", times: "at" };
+      yield* commit({
+        [second]: Object.entries(views)
+          .map(
+            ([table, key]) =>
+              `CREATE MATERIALIZED VIEW ${table}_mv TO ${table} AS SELECT ${key}, count() AS n FROM events GROUP BY ${key};`,
+          )
+          .join("\n"),
+      });
       const view = table + "_mv";
       const made = yield* capture(
         process.execPath,
@@ -1402,9 +1589,7 @@ CREATE TABLE times (at DateTime('UTC'), n UInt64) ENGINE = MergeTree ORDER BY at
         expect(kinds(bad.reviews)).toContainEqual(["backfill", view]);
         yield* commit({ [path]: sql });
       }
-      yield* fs.remove(join(project, directory), { recursive: true });
-    }
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live("says when a parallel backfill has to run in sequence", () =>

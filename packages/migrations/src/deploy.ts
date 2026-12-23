@@ -1,4 +1,10 @@
-import { createRejected, granted, insertOutcome } from "./attempt.ts";
+import {
+  createLogged,
+  createRejected,
+  exchangeRejected,
+  granted,
+  insertOutcome,
+} from "./attempt.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Schema from "effect/Schema";
@@ -27,22 +33,34 @@ import {
 } from "./live-views.ts";
 import {
   altersInPlace,
+  changesParts,
   classify,
+  rebuildsIn,
   type Reviewed,
   singleSteps,
 } from "./model.ts";
+import { keepsFailing, partsState } from "./projection-parts.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
   declaredColumns,
+  membership,
   queryReads,
   trigger,
   type TableFunction,
 } from "./facts.ts";
 import { approval } from "./generate.ts";
+import { notCleaned } from "./leftovers.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
-import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { pinned, plan, UnresolvedAttempt, type Event } from "./plan.ts";
+import { awaitsRepair, checkKeptViews } from "./target-views.ts";
+import { MigrationJournal, recordsTables, targetIdentity } from "./journal.ts";
+import {
+  pinned,
+  plan,
+  UnresolvedAttempt,
+  withoutRejections,
+  type Event,
+} from "./plan.ts";
 import * as Result from "effect/Result";
 
 // The stored UUID, all zeros in a database without table UUIDs.
@@ -61,10 +79,15 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
     ? row.uuid
     : undefined;
 });
+// Other statements that are never sent only name indexes and projections. The comparison
+// with the recorded schema covers those.
+const dropsObject = ({ kind }: MigrationSteps[number]) =>
+  kind === "dropTable" || kind === "dropView" || kind === "dropColumn";
 // Without this grant an existing table or column looks absent.
 const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
   step: MigrationSteps[number],
 ) {
+  if (!dropsObject(step)) return;
   const db = yield* Database;
   const grant =
     (step.kind === "dropColumn" ? "SHOW COLUMNS" : "SHOW TABLES") +
@@ -82,6 +105,7 @@ const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
 export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
   step: MigrationSteps[number],
 ) {
+  if (!dropsObject(step)) return;
   yield* canSeeDrop(step);
   const db = yield* Database;
   const column = step.kind === "dropColumn" ? step.column : undefined;
@@ -91,11 +115,95 @@ export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
       : "SELECT 1 FROM system.columns WHERE database=currentDatabase() AND table={table:String} AND (name={column:String} OR startsWith(name,concat({column:String},'.'))) LIMIT 1",
     { table: step.target, ...(column !== undefined && { column }) },
   );
-  if (found.length)
+  if (
+    found.length ||
+    (column === undefined && (yield* tableExists(step.target)))
+  )
     return yield* fault(
       step.path,
       (column === undefined ? step.target : step.target + "." + column) +
         " exists, but no migration created it. This statement did not run. Review ownership before applying.",
+    );
+});
+// Also for a view. A row policy can hide either from system.tables, but not from
+// this. ClickHouse refuses it without SHOW TABLES.
+const tableExists = Effect.fn("Migration.tableExists")(function* (
+  name: string,
+) {
+  const db = yield* Database;
+  const [{ result }] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
+  )(yield* db.rows("EXISTS TABLE " + name));
+  return result === 1;
+});
+// On other engines DDL runs across replicas. createAbsent has the same rule.
+const provesAbsence = Effect.gen(function* () {
+  const rows = yield* (yield* Database).rows(
+    "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+  );
+  return Schema.is(
+    Schema.Tuple([
+      Schema.Struct({ engine: Schema.Literals(["Atomic", "Ordinary"]) }),
+    ]),
+  )(rows);
+});
+// Whether a refused CREATE VIEW left nothing behind.
+export const nothingCreated = (
+  step: MigrationSteps[number],
+  replaced: string | undefined,
+) =>
+  step.kind !== "ordinaryView" || replaced
+    ? Effect.succeed(true)
+    : tableExists(step.target).pipe(
+        Effect.map((exists) => !exists),
+        Effect.orElseSucceed(() => false),
+      );
+// CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
+// rows, IF NOT EXISTS keeps it, and DROP VIEW also deletes a materialized view
+// with its rows. Call this right before the statement, with the UUID of the view
+// that it may replace or drop, or none if nothing may have the name. A drop can
+// also be of a materialized view. Any other statement creates something new.
+export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
+  step: Extract<
+    MigrationSteps[number],
+    { kind: "ordinaryView" | "dropView" | "create" | "view" }
+  >,
+  expected: string | undefined,
+  engine: "View" | "MaterializedView" = "View",
+) {
+  const db = yield* Database;
+  const { target } = step;
+  const grant = "SHOW TABLES ON " + target;
+  if (!granted(yield* db.rows("CHECK GRANT " + grant)))
+    return yield* fault(
+      step.path,
+      `Cannot check what already has the name ${target}. Missing grant ${grant}.`,
+    );
+  const found = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={target:String}",
+      { target },
+    ),
+  );
+  const drops = step.kind === "dropView";
+  const none = !drops && expected === undefined;
+  if (
+    none
+      ? found.length || (yield* tableExists(target))
+      : found[0]?.engine !== engine ||
+        (expected !== undefined && found[0].uuid !== expected)
+  )
+    return yield* fault(
+      step.path,
+      (none
+        ? target + " exists, but no migration created it"
+        : target + " is not the view that was planned") +
+        (step.kind === "ordinaryView" && step.replace
+          ? ", and CREATE OR REPLACE VIEW would delete it."
+          : ".") +
+        " Review the change again.",
     );
 });
 export const createdIdentity = Effect.fn("Migration.createdIdentity")(
@@ -106,9 +214,69 @@ export const createdIdentity = Effect.fn("Migration.createdIdentity")(
         name,
         "Cannot read the newly created table identity.",
       );
-    return tableIds([{ name, uuid }]);
+    return uuid;
   },
 );
+// The UUID of the new table of a rebuild, or none if it is not empty. `restart`
+// can drop the table with this UUID, so it must not be one that somebody else
+// filled and gave this name. One query, so that both are about the same table.
+export const emptyIdentity = Effect.fn("Migration.emptyIdentity")(function* (
+  name: string,
+) {
+  const [found] = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ uuid: Schema.String })),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String} AND total_rows=0 AND uuid!='00000000-0000-0000-0000-000000000000'",
+      { name },
+    ),
+  );
+  return found?.uuid;
+});
+// The same after the CREATE of a rebuild, if this table also has the definition
+// from the migration. Without a UUID, it can be another table.
+export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
+  root: string,
+  steps: MigrationSteps,
+  path: string,
+) {
+  const index = steps.findIndex((s) => s.path === path);
+  const name = steps[index]!.target;
+  const { expected, actual, identities } = yield* drift(
+    steps.slice(0, index + 1),
+    root,
+  );
+  const uuid = yield* emptyIdentity(name);
+  const only = (tables: readonly (typeof actual)[number][]) =>
+    tables.filter((t) => t.name === name);
+  return !differences(only(expected), only(actual)).length &&
+    identities.get(name) === uuid
+    ? uuid
+    : undefined;
+});
+// What CREATE VIEW left under its name. IF NOT EXISTS also succeeds over a table
+// that somebody created after the last check, and later statements would then
+// take that table for the view and could delete it.
+export const viewIdentity = Effect.fn("Migration.viewIdentity")(function* (
+  path: string,
+  name: string,
+) {
+  const db = yield* Database;
+  const [found] = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
+  )(
+    yield* db.rows(
+      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String}",
+      { name },
+    ),
+  );
+  if (found?.engine !== "View")
+    return yield* fault(
+      path,
+      `${name} is not an ordinary view after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
+    );
+  return found.uuid;
+});
 export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
   name: string,
 ) {
@@ -215,6 +383,11 @@ const text = (node: unknown) =>
         !("arguments" in node)
       ? node.name
       : undefined;
+const isFunction = Schema.is(
+  Schema.Struct({ type: Schema.Literal("Function"), name: Schema.String }),
+);
+const databaseOrTables =
+  /^(currentDatabase|merge|view|numbers|loop|remote(Secure)?|cluster(AllReplicas)?|mergeTree\w+)$/i;
 const pattern = (node: unknown) =>
   Schema.is(
     Schema.Struct({
@@ -230,51 +403,86 @@ const pattern = (node: unknown) =>
 // because they count other characters differently.
 const plainPattern =
   /^(?:[\w\-.^$|*+?,)]|\{(?:0|[1-9]\d{0,2})(?:,(?:0|[1-9]\d{0,2})?)?\}|\((?:\?:|(?!\?))|\\[dDwW.$_-]|\[\^?-?(?:\w-\w|[\w.]|\\[dw])+-?\])*$/;
-// An expression that cannot be read is treated as a match.
-function matches(expression: string | undefined, value: string) {
+// Whether an object uses a table. "unclear" if its definition does not tell.
+type Use = boolean | "unclear";
+const either = (uses: readonly Use[]): Use =>
+  uses.includes(true) || (uses.includes("unclear") && "unclear");
+const both = (a: Use, b: Use): Use =>
+  a && b && (a === true && b === true ? true : "unclear");
+// An empty database name means the one the reader is connected to, wherever the
+// view is stored.
+const names = (name: string | undefined, database: string): Use =>
+  name ? name === database : "unclear";
+function matches(expression: string | undefined, value: string): Use {
   if (
     expression === undefined ||
     !plainPattern.test(expression) ||
     /[^ -~]/.test(value)
   )
-    return true;
+    return "unclear";
   try {
     return new RegExp(expression).test(value);
   } catch {
-    return true;
+    return "unclear";
   }
 }
 const qualified = (name: string, home: string) =>
   name.includes(".") ? name : home + "." + name;
-// An empty database name means the one the reader is connected to, wherever the
-// view is stored.
 const merges = (args: readonly unknown[], database: string, table: string) => {
   const name = text(args[0]);
-  return (
-    (name === undefined
+  return both(
+    name === undefined
       ? matches(pattern(args[0]), database)
-      : name === "" || name === database) && matches(text(args[1]), table)
+      : names(name, database),
+    matches(text(args[1]), table),
   );
 };
-// Whether a function in FROM reads a local table.
+// Whether a function reads a local table or its definition.
 function functionReads(
   { name, arguments: args }: TableFunction,
   home: string,
   database: string,
   table: string,
-) {
+): Use {
   if (/^merge$/i.test(name))
     return args.length === 1
       ? home === database && matches(text(args[0]), table)
       : merges(args, database, table);
+  // The host, user and password are optional and come first.
+  if (/^hasColumnInTable$/i.test(name)) {
+    const [db, target] = args.slice(-3).map(text);
+    return both(
+      names(db, database),
+      target === undefined ? "unclear" : target === table,
+    );
+  }
   if (!/^(remote|cluster|loop$|mergeTree)/i.test(name)) return false;
   // These start with an address or a cluster name.
   const rest = /^(remote|cluster)/i.test(name) ? args.slice(1) : args;
-  return rest.some(
-    (arg, i) =>
-      text(arg) === database + "." + table ||
-      (text(arg) === table &&
-        (i === 0 || [database, "", undefined].includes(text(rest[i - 1])))),
+  // An expression or an alias can give the table, such as concat('ev', 'ents').
+  const [first, second] = rest;
+  if (
+    rest.length > 1 &&
+    text(second) === undefined &&
+    names(text(first), database)
+  )
+    return "unclear";
+  // The first argument of the others can also give the database and the table,
+  // or be another table function, which has its own entry.
+  if (
+    !/^mergeTree/i.test(name) &&
+    text(first) === undefined &&
+    !(isFunction(first) && databaseOrTables.test(first.name))
+  )
+    return "unclear";
+  // The user and password can follow, and may look like a table.
+  return either(
+    rest.map((arg, i) => {
+      const whole = text(arg) === database + "." + table;
+      const use =
+        whole || (text(arg) === table && names(text(rest[i - 1]), database));
+      return use && i > (whole ? 0 : 1) ? "unclear" : use;
+    }),
   );
 }
 // Says why a view may fail or change once a table has the new columns.
@@ -287,45 +495,134 @@ export function additionBreaks(
 ) {
   const read = queryReads(ast);
   // The database name can contain dots, so compare whole names.
-  const names = (list: ReadonlySet<string>) =>
+  const named = (list: ReadonlySet<string>) =>
     [...list].some((n) => qualified(n, home) === database + "." + table);
   const functions = (list: ReadonlySet<TableFunction>) =>
     [...list].some((f) => functionReads(f, home, database, table));
-  if (names(read.tables) || functions(read.functions)) {
+  if (named(read.tables) || functions(read.functions)) {
     const clash = columns.find((c) => clashes(read, c));
     if (clash) return "reads " + table + " and already uses the name " + clash;
   }
-  return names(read.width) || functions(read.functionWidth)
+  return named(read.width) || functions(read.functionWidth)
     ? "needs " + table + " to keep its number of columns"
     : undefined;
 }
+const identifierNode = Schema.is(
+  Schema.Struct({
+    type: Schema.Literals(["Identifier", "TableIdentifier"]),
+    name: Schema.String,
+  }),
+);
+const isSelect = Schema.is(
+  Schema.Struct({ type: Schema.Literal("SelectQuery") }),
+);
+const aliased = Schema.is(Schema.Struct({ alias: Schema.String }));
+// Whether a query calls something by a name, leaving out the queries in it.
+const calls = (value: unknown, name: string): boolean =>
+  !!value &&
+  typeof value === "object" &&
+  !isSelect(value) &&
+  ((aliased(value) && value.alias === name) ||
+    (identifierNode(value) &&
+      value.type === "TableIdentifier" &&
+      value.name.split(".").at(-1) === name) ||
+    Object.values(value).some((item) => calls(item, name)));
+// Whether IN db.t can only mean a table. It is a column if the query, or one
+// around it, calls something db. A tuple of that name is not noticed.
+const inTable = (value: unknown, database: string, table: string): boolean => {
+  if (!value || typeof value !== "object") return false;
+  if (
+    isSelect(value) &&
+    Object.values(value).some((item) => calls(item, database))
+  )
+    return false;
+  if (isFunction(value) && membership.test(value.name)) {
+    const right = tableFunction(value) && value.arguments?.children?.[1];
+    if (identifierNode(right) && right.name === database + "." + table)
+      return true;
+  }
+  return Object.values(value).some((item) => inTable(item, database, table));
+};
 // ClickHouse records no edge for a view, Buffer, Distributed or Merge table.
 // Read the sources from each definition, by name in the object's database.
-export function reads(
+export const reads = (
   ast: unknown,
   home: string,
   database: string,
   table: string,
-) {
+) => readsTable(ast, home, database, table) !== false;
+function readsTable(
+  ast: unknown,
+  home: string,
+  database: string,
+  table: string,
+): Use {
   const name = database + "." + table;
   const read = queryReads(ast);
-  if (
-    [...read.tables, ...read.members].some(
-      (n) => qualified(n, home) === name,
-    ) ||
-    [...read.functions].some((f) => functionReads(f, home, database, table))
-  )
-    return true;
-  if (!proxy(ast)) return false;
+  const used = either([
+    ...[...read.tables].map((n) => qualified(n, home) === name),
+    // A name after IN can also be a column.
+    ...[...read.members].map(
+      (n) =>
+        qualified(n, home) === name &&
+        (inTable(ast, database, table) || "unclear"),
+    ),
+    ...[...read.functions].map((f) => functionReads(f, home, database, table)),
+  ]);
+  if (used || !proxy(ast)) return used;
   const engine = ast.storage.engine.name;
   const args = ast.storage.engine.arguments.children;
   if (engine === "Merge") return merges(args, database, table);
   const [source, target] = engine === "Buffer" ? args : args.slice(1);
-  return (
-    (text(target) ?? table) === table &&
-    [database, "", undefined].includes(text(source))
+  return both(
+    names(text(source), database),
+    text(target) === undefined ? "unclear" : text(target) === table,
   );
 }
+// Whether an address certainly means this server.
+const ownAddress = (address: string | undefined) =>
+  /^(localhost|127\.0\.0\.1)(:(9000|9440))?$/i.test(address ?? "");
+const ownPort = Schema.is(
+  Schema.Struct({
+    value: Schema.Struct({ value: Schema.Literals([9000, 9440]) }),
+  }),
+);
+// Leaves out what may not be the table: a function that may read another
+// server, and `db.t` quoted as one name, which can be a column or a table with a
+// dot in its name. The parser gives db.t two parts.
+function certain(value: unknown, name: string): unknown {
+  if (Array.isArray(value)) return value.map((item) => certain(item, name));
+  if (!value || typeof value !== "object") return value;
+  if (identifierNode(value) && value.name === name && !("name_parts" in value))
+    return undefined;
+  if (isFunction(value) && tableFunction(value)) {
+    const args = value.arguments?.children ?? [];
+    if (
+      /^cluster/i.test(value.name) ||
+      ((/^remote/i.test(value.name) ||
+        (/^hasColumnInTable$/i.test(value.name) && args.length > 3)) &&
+        !ownAddress(text(args[0])))
+    )
+      return undefined;
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, item]) => [key, certain(item, name)]),
+  );
+}
+// The same as readsTable(), but true only for a certain use.
+const readsHere = (
+  ast: unknown,
+  home: string,
+  database: string,
+  table: string,
+): Use => {
+  const used = readsTable(ast, home, database, table);
+  return used === true &&
+    readsTable(certain(ast, database + "." + table), home, database, table) !==
+      true
+    ? "unclear"
+    : used;
+};
 
 // The HTTP client puts query parameters in the URL. Keep large sets in
 // the SQL body. Hex literals cannot introduce SQL syntax, even for live names.
@@ -353,6 +650,10 @@ const liveViews = Schema.decodeUnknownEffect(
     }),
   ),
 );
+const identifier = (token: { text: string } | undefined) =>
+  (token?.text ?? "")
+    .replace(/^(["`])([^]*)\1$/, "$2")
+    .replace(/\\([^])/g, "$1");
 // Where a view writes, from CREATE MATERIALIZED VIEW db.v [TO db.t]. Without a
 // TO table, ClickHouse makes one with a name of its own.
 const liveDestination = Effect.fn("Migration.liveDestination")(function* (
@@ -366,10 +667,7 @@ const liveDestination = Effect.fn("Migration.liveDestination")(function* (
       ),
     ),
   );
-  const name = (i: number) =>
-    (tokens[i]?.text ?? "")
-      .replace(/^(["`])([^]*)\1$/, "$2")
-      .replace(/\\([^])/g, "$1");
+  const name = (i: number) => identifier(tokens[i]);
   const dotted = (i: number) => tokens[i + 1]?.text === ".";
   const end = dotted(3) ? 6 : 4;
   if (tokens[end]?.word && tokens[end].text === "TO")
@@ -489,16 +787,310 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
   }
 });
 
+// Engines that keep their own rows or read another system. Only an expression
+// in their definition can use a table, as in a TTL or a constraint.
+const separate = String.raw`^(\w*MergeTree|Memory|Log|TinyLog|StripeLog|Null|Set|Join|EmbeddedRocksDB|KeeperMap|GenerateRandom|Kafka|RabbitMQ|NATS|FileLog|File|URL|S3|S3Queue|GCS|OSS|COSN|HDFS|AzureBlobStorage|AzureQueue|Iceberg\w*|DeltaLake\w*|Hudi|PostgreSQL|MySQL|MongoDB|Redis|SQLite)$`;
+const separateEngine = new RegExp(separate);
+// What such an expression contains, to skip the definitions without one. The
+// server itself lists a table after IN. An empty definition is hidden.
+const expressions = "(?i)^$|select|hasColumnInTable";
+const sqlPattern = (value: string) =>
+  "'" + value.replaceAll("\\", "\\\\") + "'";
+const alias = Schema.is(
+  Schema.Struct({
+    storage: Schema.Struct({
+      engine: Schema.Struct({
+        name: Schema.Literal("Alias"),
+        arguments: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
+      }),
+    }),
+  }),
+);
+// Table functions that reads() understands, and those that cannot name a table of
+// this server. They make rows, or read files, another system or a dictionary,
+// which has a definition of its own.
+const knownFunction =
+  /^(merge|view|loop|remote(Secure)?|cluster(AllReplicas)?|mergeTree(Index|Projection|TextIndex|CodecBlockCounts|AnalyzeIndexes)|values|SQLStandardValues|null|numbers(_mt)?|zeros(_mt)?|primes|generate_?series|generateRandom|fuzzJSON|fuzzQuery|format|input|dictionary|executable|filesystem|(file|url|s3|hdfs|azureBlobStorage)(Cluster)?|gcs|oss|cosn|(deltaLake|hudi|iceberg|paimon)\w*|hive|mysql|postgresql|mongodb|redis|sqlite|odbc|jdbc|bigquery|ytsaurus|arrowflight)$/i;
+const equality = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("Function"),
+    name: Schema.Literal("equals"),
+  }),
+);
+const tableFunction = Schema.is(
+  Schema.Struct({
+    name: Schema.String,
+    arguments: Schema.optional(
+      Schema.Struct({
+        children: Schema.optional(Schema.Array(Schema.Unknown)),
+      }),
+    ),
+  }),
+);
+// Whether a definition has a table function whose tables nobody can tell.
+function readsUnknown(value: unknown): boolean {
+  if (!value || typeof value !== "object") return false;
+  return Object.entries(value).some(([key, item]) => {
+    if (
+      (key === "table_function" || key === "as_table_function") &&
+      tableFunction(item)
+    ) {
+      const args = item.arguments?.children ?? [];
+      // A view with parameters looks like v(a = 1). It is checked by itself.
+      const view = args.length > 0 && args.every((a: unknown) => equality(a));
+      if (!knownFunction.test(item.name) && !view) return true;
+    }
+    return readsUnknown(item);
+  });
+}
+// Dictionary sources that read another system.
+const otherSource =
+  /^(cassandra|executable|executable_pool|file|http|jdbc|mongodb|mysql|null|odbc|postgresql|redis|yamlregexptree|ytsaurus)$/i;
+const functionTable = Schema.is(
+  Schema.Struct({ as_table_function: Schema.Unknown }),
+);
+const dictionary = Schema.is(
+  Schema.Struct({
+    dictionary: Schema.Struct({
+      source: Schema.Struct({
+        name: Schema.String,
+        elements: Schema.Struct({
+          children: Schema.Array(
+            Schema.Struct({ first: Schema.String, second: Schema.Unknown }),
+          ),
+        }),
+      }),
+    }),
+  }),
+);
+// The tables of a window view, which the parser does not know. The server
+// stores the database of each. After IN or ARRAY JOIN, it can be a column.
+const windowTables = (sql: string) =>
+  editorTokens(sql).pipe(
+    Effect.map((tokens) => {
+      let list = false;
+      const outer: boolean[] = [];
+      return tokens.flatMap((t, i) => {
+        const word = t.word ? t.text.toUpperCase() : t.text;
+        const starts =
+          /^(FROM|TO)$/.test(word) ||
+          (word === "JOIN" && tokens[i - 1]?.text.toUpperCase() !== "ARRAY");
+        if (word === "(") outer.push(list);
+        if (word === ")") list = outer.pop() ?? false;
+        if (starts) list = true;
+        // An alias does not end the list of tables, but another clause does.
+        else if (/^(JOIN|ON|USING|PREWHERE|WHERE|GROUP|SELECT|\()$/.test(word))
+          list = false;
+        return (starts || (list && word === ",")) && tokens[i + 2]?.text === "."
+          ? [identifier(tokens[i + 1]) + "." + identifier(tokens[i + 3])]
+          : [];
+      });
+    }),
+    Effect.orElseSucceed((): string[] => []),
+  );
+const dictionaryTable = Schema.is(
+  Schema.Struct({
+    storage: Schema.Struct({
+      engine: Schema.Struct({ name: Schema.Literal("Dictionary") }),
+    }),
+  }),
+);
+// Whether an object uses a table of the current database.
+const usesTable = Effect.fnUntraced(function* (
+  row: { db: string; local: string; engine: string; sql: string },
+  table: string,
+  // The database of a plain name in the query or condition of a dictionary. It
+  // is the default one of a user, which the definition does not tell.
+  assumed: string,
+) {
+  const parsed = yield* Effect.option(parseSql(row.sql));
+  if (
+    row.engine === "WindowView" &&
+    (yield* windowTables(row.sql)).includes(row.local + "." + table)
+  )
+    return true;
+  if (parsed._tag === "None")
+    return separateEngine.test(row.engine) && !mentions(row.sql, table)
+      ? false
+      : "unclear";
+  const ast = parsed.value;
+  // Also a constraint, TTL, projection or default of a table.
+  const used = either([
+    readsHere(ast, row.db, row.local, table),
+    functionTable(ast) &&
+      readsHere(
+        { type: "TableExpression", table_function: ast.as_table_function },
+        row.db,
+        row.local,
+        table,
+      ),
+    readsUnknown(ast) && "unclear",
+  ]);
+  if (used || functionTable(ast)) return used;
+  if (alias(ast)) {
+    const args = ast.storage.engine.arguments.children.map(text);
+    if (!args.length || args.includes(undefined)) return "unclear";
+    // However the server reads the name, no table has a dot in this project.
+    if (args.at(-1)!.split(".").at(-1) !== table) return false;
+    // The server splits a single argument at its dot, and stores Alias(db.t) as
+    // Alias('db.t'). With two, each is a whole name.
+    const names = args.length === 1 ? args[0]!.split(".") : args;
+    if (names.length > 2 || !names.every(Boolean)) return "unclear";
+    const [name, db = row.db] = names.toReversed();
+    return name === table && db === row.local;
+  }
+  if (row.engine === "Dictionary") {
+    // A table with this engine reads a dictionary, which has its own definition.
+    if (!dictionary(ast)) return dictionaryTable(ast) ? false : "unclear";
+    const { name, elements } = ast.dictionary.source;
+    if (name.toLowerCase() !== "clickhouse")
+      return otherSource.test(name) ? false : "unclear";
+    const values = new Map(
+      elements.children.map((e) => [e.first.toLowerCase(), text(e.second)]),
+    );
+    // A named collection hides the rest.
+    if (values.has("name")) return "unclear";
+    const uses: Use[] = [];
+    // A use in one of these is certain, whatever the others say.
+    for (const key of ["where", "invalidate_query", "query"]) {
+      if (!values.has(key)) continue;
+      const sql = values.get(key) ?? "";
+      const query = yield* Effect.option(
+        parseSql(
+          // A condition can qualify a column with the name of its table.
+          key === "where"
+            ? `SELECT 1 FROM (SELECT 1) AS \`${values.get("table")?.split(".").at(-1) ?? "t"}\` WHERE (${sql})`
+            : // The server puts a condition on the keys here.
+              sql.replaceAll("{condition}", "(1 = 1)"),
+        ),
+      );
+      uses.push(
+        query._tag === "None"
+          ? "unclear"
+          : either([
+              readsHere(query.value, assumed, row.local, table),
+              readsUnknown(query.value) && "unclear",
+            ]),
+      );
+    }
+    if (!values.has("query")) {
+      const source = values.get("table");
+      uses.push(
+        source === undefined
+          ? "unclear"
+          : qualified(source, values.get("db") || row.db) ===
+              row.local + "." + table,
+      );
+    }
+    const use = either(uses);
+    const port = elements.children.find((e) => /^port$/i.test(e.first));
+    const here =
+      (!values.has("host") || ownAddress(values.get("host"))) &&
+      (!port || ownPort(port.second));
+    return use && !here ? "unclear" : use;
+  }
+  // reads() covers everything that a view reads, and the one table or pattern
+  // that each of the other three names.
+  if (row.engine === "View" || proxy(ast)) return false;
+  // Nothing but an expression, which reads() covers too.
+  if (separateEngine.test(row.engine)) return false;
+  if (row.engine !== "MaterializedView" || !destinationView(ast))
+    return "unclear";
+  const written = (ast.targets?.targets ?? []).filter((t) => t.kind === "To");
+  if (written.some((to) => !to.table_name && !to.inner_engine))
+    return "unclear";
+  return written.some(
+    (to) =>
+      to.table_name === table && (to.table_database || row.db) === row.local,
+  );
+});
+const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,create_table_query AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
+// Everything that uses a table follows its name, so a swap gives it another
+// table. Clickbox checks that only for the views that it manages.
+const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
+  pending: MigrationSteps,
+  managed: readonly { name: string }[],
+) {
+  const swapped = new Map(
+    pending.flatMap((s) =>
+      s.kind === "exchangeTables"
+        ? [s.target, s.to].map((name) => [name, s.path] as const)
+        : [],
+    ),
+  );
+  if (!swapped.size) return;
+  const own = new Set(managed.map((t) => t.name));
+  const db = yield* Database;
+  const refuse = (path: string, reason: string, view: boolean) =>
+    fault(
+      path,
+      `${reason}. Clickbox does not manage that object. Drop it before the swap and create it again afterwards` +
+        (view ? ", or adopt it if Clickbox supports its definition." : "."),
+    );
+  const objects = yield* readable(
+    Effect.flatMap(db.rows(definitions + " ORDER BY db,name"), viewRows),
+  );
+  // The server lists some of them itself. An alias called name would hide the
+  // column that the filter needs.
+  const dependents = yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({
+        table: Schema.String,
+        db: Schema.String,
+        dependent: Schema.String,
+        local: Schema.String,
+      }),
+    ),
+  )(
+    yield* db.rows(
+      `SELECT name AS table, arrayJoin(arrayDistinct(arrayConcat(arrayZip(dependencies_database,dependencies_table),arrayZip(loading_dependent_database,loading_dependent_table)))) AS dep, dep.1 AS db, dep.2 AS dependent, currentDatabase() AS local FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(swapped.keys())}`,
+    ),
+  );
+  for (const { table, db, dependent, local } of dependents)
+    if (db !== local || !own.has(dependent))
+      return yield* refuse(
+        swapped.get(table) ?? table,
+        `${db}.${dependent} uses ${table}`,
+        objects.some(
+          (o) =>
+            o.db === db &&
+            o.name === dependent &&
+            o.engine === "MaterializedView",
+        ),
+      );
+  for (const row of objects) {
+    if (row.db === row.local && own.has(row.name)) continue;
+    const name = row.db + "." + row.name;
+    for (const [table, path] of swapped) {
+      const use = yield* usesTable(row, table, row.local);
+      if (use)
+        return yield* refuse(
+          path,
+          use === "unclear"
+            ? `Cannot tell whether ${name} (${row.engine}) uses ${table}`
+            : `${name} uses ${table}`,
+          row.engine === "MaterializedView",
+        );
+    }
+  }
+});
+
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   written: MigrationSteps,
   managed: readonly { name: string; engine: string; sql?: string }[],
 ) {
   const pending = singleSteps(written);
   yield* checkReplacingViews(pending, managed);
+  yield* checkSwaps(pending, managed);
   yield* liveCycles(pending, managed);
   const db = yield* Database;
   // ClickHouse tracks MV source edges but omits explicit TO destinations.
   // Managed views were checked column-by-column by validateReplay.
+  const own = new Set(managed.map((t) => t.name));
+  // The ordinary views that these steps drop or replace.
+  const ordinary = new Set(
+    managed.filter((t) => t.engine === "View").map((t) => t.name),
+  );
   const checked = new Set(
     managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
   );
@@ -513,7 +1105,9 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         "modifyColumn",
         "dropColumn",
         "renameColumn",
-      ].includes(step.kind)
+      ].includes(step.kind) ||
+      ((step.kind === "dropView" || step.kind === "ordinaryView") &&
+        ordinary.has(step.target))
     )
       targets.set(step.target, step.path);
   // Some queries fail once a table has another column, or read that column
@@ -570,6 +1164,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   const wide = [...unmanaged];
   for (const row of readers) {
+    if (row.db === row.local && own.has(row.name)) continue;
     const ast = yield* Effect.option(parseSql(row.sql));
     const name = row.db + "." + row.name;
     if (row.engine === "View") {
@@ -668,6 +1263,37 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             target +
             ". Review and remove dependent objects first.",
         );
+  // Neither the server nor the checks above find an Alias, a table made from a
+  // table function, or a subquery in a constraint, projection or dictionary. They
+  // keep working when a column changes, unless they use it, but break without
+  // the table. Unlike a swap, stop only for a certain use.
+  const removed = [...targets].filter(([target]) =>
+    pending.some(
+      (s) =>
+        s.target === target &&
+        (s.kind === "renameTable" ||
+          s.kind === "dropTable" ||
+          // The steps that drop or replace an ordinary view.
+          ordinary.has(target)),
+    ),
+  );
+  if (!removed.length) return;
+  const others = yield* Effect.flatMap(
+    db.rows(
+      definitions +
+        " AND engine NOT IN ('MaterializedView','View','Buffer','Distributed','Merge') AND notEmpty(create_table_query) ORDER BY db,name",
+    ),
+    viewRows,
+  );
+  for (const row of others) {
+    if (row.db === row.local && own.has(row.name)) continue;
+    for (const [target, path] of removed)
+      if ((yield* usesTable(row, target, "")) === true)
+        return yield* fault(
+          path,
+          `Live dependency from ${row.db}.${row.name} uses ${target}. Review and remove dependent objects first.`,
+        );
+  }
 });
 
 export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
@@ -715,7 +1341,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   if (!pending.some((s) => s.kind === "view")) return;
   const managed = new Set<string>();
   for (const step of applied) {
-    if (step.kind === "create" || step.kind === "view")
+    if (/^(create|view|ordinaryView)$/.test(step.kind))
       managed.add(step.target);
     if (step.kind === "dropView" || step.kind === "dropTable")
       managed.delete(step.target);
@@ -743,7 +1369,9 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
 export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   pending: MigrationSteps,
 ) {
-  const step = pending.find((s) => s.kind === "view" && s.replaces);
+  const step = pending.find(
+    (s) => (s.kind === "view" && s.replaces) || s.kind === "exchangeTables",
+  );
   if (!step) return;
   const db = yield* Database;
   const rows = yield* db.rows(
@@ -756,7 +1384,9 @@ export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   )
     return yield* fault(
       step.path,
-      "Views that replace their table are only supported in Atomic databases, so not on ClickHouse Cloud. Use APPEND, or a database with the Atomic engine.",
+      step.kind === "exchangeTables"
+        ? "EXCHANGE TABLES is only supported in Atomic databases, so not on ClickHouse Cloud."
+        : "Views that replace their table are only supported in Atomic databases, so not on ClickHouse Cloud. Use APPEND, or a database with the Atomic engine.",
     );
 });
 
@@ -783,6 +1413,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   events: readonly Event[] = [],
   // Issue a token even if the plan does not need one, so that it can be pinned.
   pin = false,
+  // Started backfills that this checkout has no files for.
+  missingJobs: readonly string[] = [],
+  // The statements that can run now. The others wait for the copy of a rebuild
+  // and get an approval of their own, but whatever refuses them does so here.
+  now: MigrationSteps = pending,
 ) {
   for (const step of pending) {
     if (step.kind !== "view") continue;
@@ -804,13 +1439,13 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
-  const sensitive = pending.some((s) => classify(s, reviewed).approval);
+  const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
     managed: readonly { name: string }[],
   ) {
     const identities = new Map<string, string>();
-    if (!sensitive && !(pin && pending.length))
+    if (!sensitive && !(pin && now.length))
       return { token: undefined, identities, sensitive };
     const target = yield* deploymentIdentity(
       project,
@@ -825,11 +1460,14 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       )
         identities.set(row.name, row.uuid);
     // A token shown without the warning must never approve a sensitive plan.
-    const reviewedAs = sensitive ? [] : ["not sensitive"];
+    const reviewedAs = [
+      ...(sensitive ? [] : ["not sensitive"]),
+      ...(missingJobs.length ? [{ missingJobs }] : []),
+    ];
     return {
       token: approval(
         project ?? "legacy",
-        pending,
+        now,
         hash([target, managed, ...reviewedAs]),
       ),
       identities,
@@ -840,6 +1478,8 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !project &&
     !sensitive &&
     !pending.some((s) => s.kind === "view" && s.replaces) &&
+    // A new column can break one of these, and only a replay finds that.
+    !steps.some((s) => s.kind === "ordinaryView") &&
     // Everything else needs a replay to find what ClickHouse refuses, and a
     // live table can have another engine, where a setting deletes rows.
     pending.every((s) =>
@@ -855,7 +1495,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     )
       yield* (yield* openReplay(root)).checked(steps, pending);
     if (!pin || !pending.length)
-      return { ...(yield* approve([])), proposed: undefined };
+      return {
+        ...(yield* approve([])),
+        proposed: undefined,
+        views: undefined,
+      };
     // This path has no drift check, and pending statements can use a table that
     // no migration created. The token therefore includes live definitions.
     const { external } = yield* openReplay(root);
@@ -871,19 +1515,33 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         `SELECT name, create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND ${nameFilter(names)} ORDER BY name`,
       ),
     );
-    return { ...(yield* approve(live)), proposed: undefined };
+    return {
+      ...(yield* approve(live)),
+      proposed: undefined,
+      views: undefined,
+    };
   }
   // One engine replays the applied history, then continues with the pending
   // statements. It closes before any of them reaches the target.
   const replay = yield* openReplay(root);
   const current = yield* expectedFrom(replay, applied);
-  const { changes, expected } = yield* drift(
+  const { changes: found, expected } = yield* drift(
     applied,
     root,
     [],
     events,
     current,
   );
+  const repairs = found.length
+    ? yield* awaitsRepair(
+        applied,
+        pending,
+        expected,
+        reviewed.rewrites,
+        new Set(found.map((c) => c.name)),
+      )
+    : new Set<string>();
+  const changes = found.filter((c) => !repairs.has(c.name));
   if (changes.length) {
     const cause = (yield* explained(changes)).find((c) => c.view);
     return yield* fault(
@@ -895,12 +1553,51 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     );
   }
   const names = new Set(expected.map((o) => o.name));
+  // It may replace a view that is created in the same run.
+  const replacing = pending.find((s) => s.kind === "ordinaryView" && s.replace);
+  if (replacing) {
+    const [database] = yield* Schema.decodeUnknownEffect(
+      Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
+    )(
+      yield* (yield* Database).rows(
+        "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+      ),
+    );
+    if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
+      return yield* fault(
+        replacing.path,
+        `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
+      );
+  }
   // Renames and changes in place prove identity by UUID. Refuse before the
   // first statement, not after part of the migration has run.
   for (const target of new Set(
-    pending.filter((s) => altersInPlace(s.kind)).map((s) => s.target),
+    pending
+      // Replacing a view changes its UUID, and that proves the outcome.
+      .filter(
+        (s) =>
+          altersInPlace(s.kind) || (s.kind === "ordinaryView" && s.replace),
+      )
+      .flatMap((s) =>
+        s.kind === "exchangeTables" ? [s.target, s.to] : [s.target],
+      ),
   ))
     if (names.has(target)) yield* tableIdentity(target);
+  // The token leaves out tables that an applied view replaces, because each
+  // refresh gives them another UUID. A swap must not run without that check.
+  const moving = new Set(replacedBy(applied).values());
+  for (const step of pending) {
+    if (step.kind === "renameTable" && moving.delete(step.target))
+      moving.add(step.to);
+    if (step.kind === "dropTable") moving.delete(step.target);
+    if (step.kind !== "exchangeTables") continue;
+    const table = [step.target, step.to].find((name) => moving.has(name));
+    if (table)
+      return yield* fault(
+        step.path,
+        `A view on the target replaces ${table} on every refresh, so an approval cannot cover that table yet. Apply the migration that drops the view first, without this swap. Then plan the swap.`,
+      );
+  }
   // Compare ownership against the initial live snapshot. A pending DROP VIEW
   // removes the name from the simulated state before its replacement CREATE.
   const unmanaged = new Set(
@@ -908,7 +1605,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   );
   for (const step of pending) {
     if (reviewed.absent.has(step.path)) yield* canSeeDrop(step);
-    if (step.kind === "create" || step.kind === "view") {
+    if (
+      step.kind === "create" ||
+      step.kind === "view" ||
+      step.kind === "ordinaryView"
+    ) {
       if (unmanaged.has(step.target))
         return yield* occupied(step.path, step.target);
       names.add(step.target);
@@ -946,7 +1647,16 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     expected,
   );
   yield* checkReplacedTables(pending, expected);
-  return { ...(yield* approve(expected)), proposed };
+  const views = yield* checkKeptViews(
+    steps,
+    pending,
+    expected,
+    proposed.expected,
+    replay,
+    reviewed.rewrites,
+    now.length,
+  );
+  return { ...(yield* approve(expected)), proposed, views };
 }, Effect.scoped);
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
@@ -1003,6 +1713,32 @@ const dropEnded = Effect.fn("Migration.dropEnded")(function* (
     );
 });
 
+// The UUIDs prove nothing while the swap can still finish.
+const exchangeEnded = Effect.fn("Migration.exchangeEnded")(function* (
+  attempt: string,
+  path: string,
+) {
+  const db = yield* Database;
+  const rows = yield* db
+    .rows(
+      "SELECT toUInt32(count()) AS n FROM system.processes WHERE query_id={attempt:String}",
+      { attempt },
+    )
+    .pipe(
+      Effect.mapError(() =>
+        fault(
+          path,
+          "Cannot check whether EXCHANGE TABLES is still running. Grant SELECT on system.processes. No history was recorded.",
+        ),
+      ),
+    );
+  if (!Schema.is(Schema.Tuple([Schema.Struct({ n: Schema.Literal(0) })]))(rows))
+    return yield* fault(
+      path,
+      "EXCHANGE TABLES is still running. Try again later, and do not run it yourself. No history was recorded.",
+    );
+});
+
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   root: string,
   attempt: string,
@@ -1014,6 +1750,23 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   );
   const events = yield* journal.read;
   const result = plan(steps, events);
+  if (Result.isFailure(result) && result.failure instanceof UnresolvedAttempt) {
+    const { path } = result.failure;
+    const attempts = new Set(
+      withoutRejections(events)
+        .filter((e) => e.path === path && e.phase !== "identity")
+        .map((e) => e.attempt),
+    );
+    // Each could have swapped the tables, so their names prove nothing.
+    if (
+      attempts.size > 1 &&
+      steps.find((s) => s.path === path)?.kind === "exchangeTables"
+    )
+      return yield* fault(
+        path,
+        `This swap has more than one attempt that Clickbox cannot rule out: ${[...attempts].sort().join(" and ")}. If both ran, the second one undid the first, so the tables do not show what happened. Keep writes paused and do not run EXCHANGE TABLES yourself. See the recovery guide. No history was recorded.`,
+      );
+  }
   if (
     !Result.isFailure(result) ||
     !(result.failure instanceof UnresolvedAttempt) ||
@@ -1023,8 +1776,10 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  const { rewrites, absent } = yield* validateDeployment(steps);
-  if (absent.has(path)) {
+  const { rewrites, absent, idle } = yield* validateDeployment(steps);
+  // `migrate apply` never sends the copy of a rebuild either.
+  const copied = step.kind === "insert" && !!step.copy;
+  if (absent.has(path) || copied) {
     // It was never sent, so there is nothing to compare.
     const verified = {
       attempt,
@@ -1032,10 +1787,47 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       digest: step.digest,
       phase: "verified",
     } as const;
-    yield* provenAbsent(step);
+    if (!copied) yield* provenAbsent(step);
     yield* Effect.fromResult(plan(steps, [...events, verified]));
     yield* journal.append(verified);
     return { path, attempt };
+  }
+  const event = { attempt, path, digest: step.digest };
+  const resolved = { ...event, phase: "verified" } as const;
+  if (step.kind === "exchangeTables") {
+    const [a, b] = attempt.split(":").slice(1);
+    // Look for the statement first. If it ends in between, the UUIDs show it.
+    yield* exchangeEnded(attempt, path);
+    const now = [
+      yield* tableIdentity(step.target),
+      yield* tableIdentity(step.to),
+    ];
+    if (a && b && now[0] === a && now[1] === b) {
+      if (!(yield* exchangeRejected(attempt, step, [a, b])))
+        return yield* fault(
+          path,
+          `The tables are not swapped and the statement is not running, but ClickHouse has no record that it refused it, so the request may still arrive. Do not run EXCHANGE TABLES yourself while that is possible, because a second swap undoes the first. The recovery guide says how to rule it out. Before the swap, ${step.target} had UUID ${a} and ${step.to} had ${b}. No history was recorded.`,
+        );
+      const rejected = { ...event, phase: "failed" } as const;
+      yield* Effect.fromResult(plan(steps, [...events, rejected]));
+      yield* journal.append(rejected);
+      return {
+        path,
+        attempt,
+        rejected: true,
+        swap: true,
+        pinned: pinned(events, step.digest),
+      };
+    }
+    if (!a || !b || now[0] !== b || now[1] !== a)
+      return yield* fault(
+        path,
+        "Cannot prove the swap, because " +
+          step.target +
+          " or " +
+          step.to +
+          " is now another table. No history was recorded.",
+      );
   }
   if (
     step.kind === "renameTable" &&
@@ -1044,6 +1836,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     return yield* fault(path, "Cannot prove rename identity.");
   if (
     step.kind !== "renameTable" &&
+    step.kind !== "exchangeTables" &&
     altersInPlace(step.kind) &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
   )
@@ -1070,16 +1863,56 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
         step.target +
         " to finish, then inspect system.mutations before resolving.",
     );
-  const event = { attempt, path, digest: step.digest };
-  const resolved = { ...event, phase: "verified" } as const;
   yield* Effect.fromResult(plan(steps, [...events, resolved]));
+  if (changesParts(step.kind)) {
+    const state = yield* partsState(step, attempt).pipe(
+      Effect.mapError((error) =>
+        fault(
+          path,
+          `Cannot read the mutations of ${step.target}. Grant SELECT on system.mutations. ${error.message} No history was recorded.`,
+        ),
+      ),
+    );
+    if (state.is === "running")
+      return yield* fault(
+        path,
+        `ClickHouse is still working on this statement${state.left ? `, with ${state.left} parts left` : ""}. Resolve it again when system.mutations shows it as done. No history was recorded.`,
+      );
+    if (state.is === "failed")
+      return yield* fault(
+        path,
+        keepsFailing(step, state) + " No history was recorded.",
+      );
+    if (state.is === "unknown")
+      return yield* fault(
+        path,
+        "The server has no record of this statement. If it can no longer arrive, run it yourself once, with SETTINGS mutations_sync = 1, and resolve again. It is safe to run twice. No history was recorded.",
+      );
+    if (state.is === "done") {
+      yield* journal.append(resolved);
+      return { path, attempt };
+    }
+    const stopped = { ...event, phase: "failed" } as const;
+    yield* Effect.fromResult(plan(steps, [...events, stopped]));
+    yield* journal.append(stopped);
+    return { path, attempt, rejected: true, stopped: true };
+  }
   if (step.kind === "insert") {
     yield* insertOutcome(attempt, step.target);
     yield* journal.append(resolved);
     return { path, attempt };
   }
-  const created = step.kind === "create" || step.kind === "view";
-  if (created && (yield* createRejected(attempt, step.target, step.sql))) {
+  const created =
+    step.kind === "create" ||
+    step.kind === "view" ||
+    step.kind === "ordinaryView";
+  // The UUID of the view that CREATE OR REPLACE VIEW was sent to replace.
+  const old = step.kind === "ordinaryView" ? attempt.split(":")[1] : undefined;
+  if (
+    created &&
+    (yield* createRejected(attempt, step.target, step.sql, old)) &&
+    (yield* nothingCreated(step, old))
+  ) {
     const rejected = { ...event, phase: "failed" } as const;
     yield* Effect.fromResult(plan(steps, [...events, rejected]));
     yield* journal.append(rejected);
@@ -1090,26 +1923,71 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       pinned: pinned(events, step.digest),
     };
   }
+  const fresh = rebuildsIn(steps).some((r) => r.create === step);
+  // Someone else can have created the same view, or the new table of a rebuild,
+  // which restart may drop later. Where absence cannot be proved, nothing else
+  // could clear the attempt, so an equal one counts there.
+  if (
+    ((step.kind === "ordinaryView" && !old) || fresh) &&
+    (yield* provesAbsence) &&
+    (yield* createLogged(attempt, step.sql))
+  )
+    return yield* fault(
+      path,
+      `ClickHouse refused this statement, so it did not create ${step.target}. The attempt can be cleared once ${step.target} is absent. Find out who created it before you rename or drop it, then resolve again. No history was recorded.`,
+    );
+  const present = old ? yield* tableUuid(step.target) : undefined;
+  if (old && present === old)
+    return yield* fault(
+      path,
+      `${step.target} is still the view from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
+    );
+  const compared = new Map<string, string>();
   const replay = yield* openReplay(root);
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
   if (
-    !differences(before, after).length ||
+    // Two tables with the same definition can swap, and a view can be replaced
+    // by an equal one. The UUIDs prove it.
+    (step.kind !== "exchangeTables" &&
+      !old &&
+      !differences(before, after).length) ||
     differences(
       after,
-      yield* inspectAgainst(after, steps.slice(0, index + 1), names),
-    ).length
+      yield* inspectAgainst(after, steps.slice(0, index + 1), names, compared),
+    ).length ||
+    // The definition must belong to a view with another UUID.
+    (old &&
+      (!present ||
+        /^0[-0]+$/.test(present) ||
+        (yield* tableUuid(step.target)) !== present))
   )
     return yield* fault(
       path,
       "Cannot prove the intended change is present." +
-        (created
+        (step.kind === "ordinaryView" && step.replace
+          ? " The request may still arrive and would then delete whatever has this name. See the recovery guide before you run it yourself."
+          : "") +
+        (created && !old
           ? " A rejected CREATE can be cleared once " +
             step.target +
             " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."
           : "") +
         " No history was recorded.",
+    );
+  // The definition changes first, and the files go later.
+  const uncleaned = yield* notCleaned(step, idle);
+  if (uncleaned)
+    return yield* fault(path, uncleaned + " No history was recorded.");
+  if (
+    (step.kind === "dropView" || step.kind === "dropTable") &&
+    before.some((t) => t.name === step.target) &&
+    (yield* tableExists(step.target))
+  )
+    return yield* fault(
+      path,
+      `${step.target} still exists, although system.tables does not list it for this account. No history was recorded.`,
     );
   // The view disappears before the server has stopped its refresh, which can
   // still swap in another table. The statement ends after that.
@@ -1117,11 +1995,50 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     step.kind === "dropView" &&
     replacedBy(steps.slice(0, index)).get(step.target);
   if (replaced) yield* dropEnded(attempt, path);
-  yield* journal.append({
-    ...resolved,
-    ...(id && (step.kind === "create" || replaced)
-      ? { table_ids: yield* createdIdentity(replaced || step.target) }
-      : {}),
-  });
+  const kept = replaced || step.target;
+  const empty = fresh ? yield* emptyIdentity(kept) : undefined;
+  const uuid = fresh
+    ? empty === compared.get(kept)
+      ? empty
+      : undefined
+    : id && (step.kind === "create" || replaced)
+      ? yield* createdIdentity(kept)
+      : undefined;
+  const identified = !!id && fresh;
+  if (identified) {
+    yield* recordsTables(path);
+    if (!uuid)
+      return yield* fault(
+        path,
+        `${kept} is not empty or not as the migration defines it, so Clickbox cannot tell whether this migration created it. clickbox rebuild restart could drop it later with its rows. If it is somebody else's table, rename it. If its rows are not needed, empty it. Then resolve again. No history was recorded.`,
+      );
+  }
+  // No later statement runs before this one is resolved. So if it still is not,
+  // the UUID above is of the table that it left, and not of a newer one.
+  const now = plan(steps, yield* journal.read);
+  if (
+    !Result.isFailure(now) ||
+    !(now.failure instanceof UnresolvedAttempt) ||
+    now.failure.attempt !== attempt
+  )
+    return yield* fault(
+      path,
+      "Another command ended this attempt first. Nothing more was recorded. Check migrate status.",
+    );
+  yield* journal.append(
+    {
+      ...resolved,
+      ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
+      ...(id && step.kind === "exchangeTables"
+        ? {
+            table_ids: tableIds([
+              { name: step.target, uuid: attempt.split(":")[2]! },
+              { name: step.to, uuid: attempt.split(":")[1]! },
+            ]),
+          }
+        : {}),
+    },
+    identified,
+  );
   return { path, attempt };
 }, Effect.scoped);

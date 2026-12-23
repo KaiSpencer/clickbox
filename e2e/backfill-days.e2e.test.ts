@@ -209,7 +209,7 @@ serverTests("Days of a backfill", (it) => {
     return { ...f, zone };
   });
   const changed =
-    /daily already has rows of this job, but they are not verified\. The time zone of sales\.ts was UTC when this job started and is now Asia\/Tokyo.*set it back and re(sume|verify)\. Otherwise empty daily and create a new job under another name/;
+    /daily (?:already has rows of this job, but they are not verified|was not changed)\. The time zone of sales\.ts was UTC when this job started and is now Asia\/Tokyo.*set it back and re(sume|verify)\. Otherwise create a new job with a new destination table/;
   const days = [
     { day: "2025-01-01", n: 1 },
     { day: "2025-01-02", n: 1 },
@@ -365,7 +365,7 @@ serverTests("Days of a backfill", (it) => {
               )) as [{ n: number }];
               return exit._tag === "Success"
                 ? row.n
-                : /Nothing was copied\. ClickHouse skips some rows of s\d+ when it filters by toDate\(ts\)/.test(
+                : /Nothing was copied\. ClickHouse skips some rows of s\d+ when it filters by ts/.test(
                       String(exit.cause),
                     )
                   ? "stopped with " + row.n
@@ -430,7 +430,7 @@ serverTests("Days of a backfill", (it) => {
       yield* command("OPTIMIZE TABLE sales FINAL");
       yield* reload(url, "sales", "UTC");
       const skips =
-        /daily already has rows of this job, but they are not verified\. ClickHouse skips some rows of sales .*Empty daily, copy sales into a new table and create a new job for that under another name/;
+        /daily already has rows of this job, but they are not verified\. ClickHouse skips some rows of sales .*An index of sales holds wrong values.*, then resume/;
       yield* job("resume", undefined, skips);
       yield* job("resume", undefined, skips);
       expect(yield* stored).toEqual([]);

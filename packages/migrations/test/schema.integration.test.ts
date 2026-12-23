@@ -5,7 +5,7 @@ import { classifyMigration } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { dirname, join } from "node:path";
 import { generate } from "../src/generate.ts";
-import { validateBounds } from "../src/backfill.ts";
+import { boundedKey } from "../src/backfill.ts";
 import { reconstruct, reconstructChecked, definitions } from "../src/schema.ts";
 import { load } from "../src/source.ts";
 
@@ -90,7 +90,7 @@ it.effect.each([
   query.replace("src", "src JOIN other USING id"),
 ])("rejects unsafe batch shape %s", (sql) =>
   Effect.gen(function* () {
-    expect(validateBounds(yield* parseSql(sql), "src", "dst")).toBe(false);
+    expect(boundedKey(yield* parseSql(sql), "src", "dst")).toBeUndefined();
   }),
 );
 

@@ -1,7 +1,13 @@
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { insertOutcome, startAttempt, stoppedBy } from "../attempt.ts";
+import {
+  checkMigrations,
+  checkOtherRuns,
+  insertOutcome,
+  startAttempt,
+  stoppedBy,
+} from "../attempt.ts";
 import {
   consistent,
   JournalName,
@@ -13,8 +19,14 @@ import type { MigrationSteps } from "../source.ts";
 import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
-import { daysOf, params, type Checked } from "./ranges.ts";
-import { alreadyCopied, checkVisible, columnZone } from "./visible.ts";
+import { params, type Checked } from "./ranges.ts";
+import {
+  checkFinal,
+  checkFindsAll,
+  columnZone,
+  rowsOf,
+  stateOf,
+} from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
@@ -234,10 +246,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             spec,
             comparesDefinitions: !!context.checked,
             // A run reads this column of the whole table.
-            readsAll:
-              daysOf(spec.range) !== undefined
-                ? `${spec.source}.${spec.range.column}`
-                : undefined,
+            readsAll: `${spec.source}.${spec.range.column}`,
           }
         : {}),
     };
@@ -283,7 +292,6 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
           expected,
           applied,
           !unwritten,
-          records.length > 0,
         )
       : undefined;
   if (
@@ -297,6 +305,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       "Use an empty isolated destination to avoid double counting.",
     );
   yield* journal.prepare;
+  yield* checkFinal(
+    name,
+    rowsOf(job),
+    action === "reverify" ? action : unwritten ? "start" : "resume",
+  );
+  const next = action === "reverify" ? action : "resume";
   // Days begin at another time if the time zone of the column changes. The check
   // would then compare other rows than the ones that were copied, and can pass
   // although a day at the edge of the job lost some.
@@ -309,13 +323,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     if (now !== zone)
       return yield* fault(
         name,
-        `${nothingCopied() ? "" : alreadyCopied(spec.destination) + " "}The time zone of ${source}.${range.column} was ${zone} when this job started and is now ${now}, so days would begin at another time. If the server's time zone changed, set it back and ${action === "reverify" ? "reverify" : "resume"}. Otherwise empty ${spec.destination} and create a new job under another name.`,
+        `${stateOf(spec.destination, nothingCopied() ? "start" : next)} The time zone of ${source}.${range.column} was ${zone} when this job started and is now ${now}, so days would begin at another time. If the server's time zone changed, set it back and ${next}. Otherwise create a new job with a new destination table.`,
       );
   });
-  if (unwritten) {
+  // A job whose filter is unclear must not copy more batches either.
+  if (unwritten || job.unclear) {
     // The comparison would give a wrong reason in another time zone.
     yield* sameZone;
-    yield* checkVisible(job, false);
+    yield* checkFindsAll(name, rowsOf(job), unwritten ? "start" : next);
     // If this fails, no batch has started. The next run reads the journal.
     if (zone !== undefined && recorded === undefined)
       yield* save(zonePath(zone), "accepted");
@@ -342,6 +357,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     return row.n > pauses;
   });
   let stopped = false;
+  let checked = false;
   const started = performance.now();
   const processBatch = Effect.fn("Backfill.processBatch")(function* (
     b: Detail,
@@ -359,11 +375,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       b.attempt = attempt;
       b.phase = "inserting";
       const start = performance.now();
-      yield* startAttempt(journal, {
-        path: name + "/" + path,
-        digest,
-        attempt,
-      });
+      const event = { path: name + "/" + path, digest, attempt };
+      yield* startAttempt(journal, event);
+      yield* checkOtherRuns(id, name, journal, event);
+      if (!checked)
+        yield* checkMigrations(id, context.migrationEvents, journal, event);
+      checked = true;
       const grant = yield* db.command(job.sql, attempt, bindings).pipe(
         Effect.as(undefined),
         Effect.catch((error) => {
@@ -468,11 +485,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   };
   if (stopped || status.completed < total) return result;
   if (yield* pauseRequested) return { ...result, pauseRequested: true };
-  // An index can be built again during a pause, with the days of another time
+  // An index can be built again during a pause, with the values of another time
   // zone. Compare before the final check: as long as the time zone stays, rows
   // that ClickHouse finds now are also found by that check.
   yield* sameZone;
-  yield* checkVisible(job, true);
+  yield* checkFindsAll(name, rowsOf(job), next);
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,

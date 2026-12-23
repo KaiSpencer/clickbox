@@ -125,7 +125,10 @@ export function summary(r: Report, options: Options) {
 }
 export type Summary = ReturnType<typeof summary>;
 const safe = (s: string) =>
-  s.replace(/[^\p{L}\p{N} .·_/-]/gu, " ").slice(0, 90);
+  s.replace(/[^\p{L}\p{N} .,:;'"()%+=*·_/-]/gu, " ").slice(0, 90);
+// GitHub turns addresses, commits and references such as ABC-12 into links even
+// without markup, but not in code.
+const code = (s: string) => "`" + safe(s) + "`";
 export function markdown(r: Report, items: Summary) {
   const cases = items.slice(0, -1),
     load = items.at(-1)!;
@@ -155,7 +158,7 @@ export function markdown(r: Report, items: Summary) {
   for (const c of ordered.slice(0, 60)) {
     const [, a, b, d] = c.metrics[0]!;
     lines.push(
-      `| ${icons[c.status] ?? "✓"} ${safe(c.title)} | ${a === "—" ? a : a + " ms"} | ${b} ms | ${d} | ${c.metrics[1]![3]} | ${c.status} |`,
+      `| ${icons[c.status] ?? "✓"} ${code(c.title)} | ${a === "—" ? a : a + " ms"} | ${b} ms | ${d} | ${c.metrics[1]![3]} | ${c.status} |`,
     );
   }
   if (cases.length > 60)
@@ -166,13 +169,15 @@ export function markdown(r: Report, items: Summary) {
   ]) {
     lines.push(
       "",
-      `<details><summary>${safe(c.title)} · ${c.status}</summary>`,
+      `<details><summary>${c === load ? c.title : "<code>" + safe(c.title) + "</code>"} · ${c.status}</summary>`,
       "",
       "| Metric | Base | Current | Change |",
       "|:--|--:|--:|--:|",
-      ...c.metrics
-        .slice(0, 25)
-        .map(([k, ...v]) => "| " + [safe(k), ...v].join(" | ") + " |"),
+      ...c.metrics.slice(0, 25).map(
+        ([k, ...v]) =>
+          // Only the load has names in this column.
+          "| " + [c === load ? code(k) : k, ...v].join(" | ") + " |",
+      ),
       "",
       "</details>",
     );

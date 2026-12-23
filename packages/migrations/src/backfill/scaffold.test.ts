@@ -832,6 +832,19 @@ describe("checkStored", () => {
       ).toEqual(["a", "b", "g"]);
     }),
   );
+  it.effect("follows swaps of the source", () =>
+    Effect.gen(function* () {
+      const swapped = `
+        CREATE TABLE events (a UInt8, b UInt8) ENGINE = MergeTree ORDER BY a;
+        CREATE TABLE rebuilt (a UInt8, c UInt8) ENGINE = MergeTree ORDER BY a;
+        ALTER TABLE rebuilt ADD COLUMN b UInt8 DEFAULT rand();
+        EXCHANGE TABLES events AND rebuilt;`;
+      expect(yield* original(swapped)).toEqual(["a", "c"]);
+      expect(
+        yield* original(swapped + "EXCHANGE TABLES rebuilt AND events;"),
+      ).toEqual(["a", "b"]);
+    }),
+  );
   it.effect("drops the columns under a dropped name", () =>
     Effect.gen(function* () {
       expect(

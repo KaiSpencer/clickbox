@@ -137,9 +137,8 @@ npx clickbox backfill create daily_orders --view daily_orders_mv \
 
 For a new table, name the time zone in the column's type or in the key. Without one, the days depend on the configuration of the server and on who created the table. The `session_timezone` of later sessions has no effect.
 
-- **Before the first batch,** Clickbox checks that ClickHouse finds every row by its day. A table with `toDate(ts)` in its partition key, sorting key or an index keeps the days from when the rows were written. If the time zone changed since, ClickHouse skips some of these rows, and the job stops before it copies anything. Copy the rows into a new table and create the job for that. The check reads `ts` of the whole table, which can take a while for a very large table. If a limit stops it, the job stops too.
-- **During the job,** the time zone of the column must stay the same. Otherwise a day could be split between two batches, and rows could be lost. If neither the type nor the key names a time zone, Clickbox records the one in use when the job starts, compares it with every batch and stops if it differs. If the server's time zone changed, set it back and `resume`. Otherwise empty the destination and create a new job under another name.
-- **Before the final check,** Clickbox reads `ts` of the whole table again, because merges can store other days while the server runs in another time zone. If ClickHouse now skips rows, some may be missing from the destination. Empty it, copy the source into a new table and create a new job for that under another name.
+- **Before the job,** a changed time zone can make ClickHouse skip rows, because a table keeps the days from when they were written. The job then stops. See [If ClickHouse skips rows](#if-clickhouse-skips-rows).
+- **During the job,** the time zone of the column must stay the same. Otherwise a day could be split between two batches, and rows could be lost. If neither the type nor the key names a time zone, Clickbox records the one in use when the job starts, compares it with every batch and stops if it differs. If the server's time zone changed, set it back and `resume`. Otherwise create a new job with a [new destination](#fill-a-new-destination).
 - **After the job,** a changed time zone still changes the days that the view writes, so later rows no longer match the copied ones.
 - **With several replicas,** all of them must have the same time zone. Clickbox can't check this, because it doesn't know which replica ran a batch.
 
@@ -220,6 +219,8 @@ Parallel jobs have two extra rules, which Clickbox checks before it starts.
 - The job copies matching columns including the range column, or groups by that column and writes its count.
 - The destination is a `Memory` or `MergeTree` table that no other view reads from.
 
+Use `--concurrency` for this, not several `run` commands. If two runs of one job overlap, each one checks before every insert that no other run has written that batch or finished the job, and stops if so. Version 0.8.0 and earlier do not check this and can write rows twice.
+
 ## Follow progress
 
 `status` shows each batch with its range, state and attempt ID. Add `--json` for counts per state, estimates and timings.
@@ -248,11 +249,15 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The account lacks permission on the destination | Grant what the error names, then run the job again. |
 | The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
 | The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
+| The error says that a migration has run or started since the backfill began | The batch was not sent. Wait for the migration, then run the job again. If the migration changed or swapped one of the job's tables, first check that the job still copies what you want. It starts from the beginning if it has copied nothing yet. |
+| The error says that another run is or was working on the backfill | The batch was not sent, so no rows are written twice. Make sure that no other run is active, then check `status`. If the job is not verified, run it again. Two runs that only check the same batches do no harm, because a check only reads. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | A batch is slow although the source has a projection for its query | Jobs don't use projections, because one can hold days from before the time zone changed. |
 | ClickHouse stopped a batch at a limit, such as `max_rows_to_group_by` | The batch is uncertain, because some rows can already be written. Check the destination for rows of that batch. Then raise the limit, or create another job with smaller batches for an empty destination. |
 | The view or a table changed after `create` | See [If a definition changes](#if-a-definition-changes). |
-| The time zone of the column changed, or ClickHouse skips rows that were stored under another one | See [Days of a `DateTime`](#days-of-a-datetime). |
+| The time zone of the column changed during a job | See [Days of a `DateTime`](#days-of-a-datetime). |
+| A limit or a lost connection stopped the read that checks that ClickHouse finds every row | Raise the limit that the error names, then `resume`. Nothing wrong was found. See [If ClickHouse skips rows](#if-clickhouse-skips-rows). |
+| ClickHouse skips some rows of the source | See [If ClickHouse skips rows](#if-clickhouse-skips-rows). |
 | The job files or tables changed | Restore them. Clickbox won't continue a job whose inputs changed. |
 
 Clickbox never repeats an insert that may have worked, because that could duplicate rows. Instead, `resolve` looks for proof in the server's query log.
@@ -301,7 +306,7 @@ npx clickbox migrate apply
 
 Any change counts, even a comment or a new column that the job doesn't use.
 
-- **Before the first batch,** delete the job's directory and create the job again. Use another name if you already tried to run it. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
+- **Before the first batch,** delete the job's directory and create the job again. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows.
 - **After a batch,** restore the view that the job was created for and `resume`. Otherwise inspect the destination and start over with an empty table and a new job. Don't remove `checked` to get past the error: some rows would then follow the old query and some the new one. Don't edit the definitions in it either, because Clickbox can only compare what they say.
 
 On a new database, all migrations run before a job that none of them waits for. If a later one changes the view, the old job stops there too. A migration that [waits for the job](#make-a-migration-wait-for-a-backfill) prevents this, because the job then runs before the later changes.
@@ -309,6 +314,221 @@ On a new database, all migrations run before a job that none of them waits for. 
 Jobs that you wrote yourself, or created with an older version, have no `checked` and run without this comparison. The same goes for a job whose view or tables contain bytes that aren't UTF-8. `create` tells you when it leaves the field out, and `plan` says when a job has none.
 
 Use the same version of Clickbox everywhere before you commit a new job. Version 0.8.0 and earlier refuse a job with `"version": 2` and `checked` as `Invalid version 2 backfill.json`. They run a job without a version, but ignore the field and compare nothing.
+
+## If ClickHouse skips rows
+
+ClickHouse can skip rows that a query should find, without an error. There are two known causes:
+
+- **The time zone changed after rows were written.** ClickHouse stores the results of expressions in a partition key, a sorting key or a skip index, such as the month in `PARTITION BY toYYYYMM(ts)`. It computes them in the time zone of the column when a row is written. If that changes later, it can skip some of these rows, even when a query filters by `ts` itself.
+- **The files of a dropped index are still there.** If the cleanup was stopped and a new index has the same name, ClickHouse reads the old files for it. See [A stopped cleanup](recovery.md#a-stopped-cleanup).
+
+A backfill and its check would then miss the same rows. So `run`, `resume` and `reverify` count the rows of the job with and without the filter, before the first batch and before the final check. If the counts differ, the job stops.
+
+The error says which of these applies:
+
+- **An index holds wrong values,** from a stopped cleanup or from before a new time zone. Rewrite the table as described in [A stopped cleanup](recovery.md#a-stopped-cleanup), which also builds its indexes again. Then run the job again or `resume`. If the final check fails after that, some batches missed rows. Then [fill a new destination](#fill-a-new-destination).
+- **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. [Copy the source](#copy-the-source) for the backfill. `clickbox rebuild` can't do this if the source is partitioned by a time: its check of a batch looks for the rows under their old partition and stops.
+
+**If `reverify` stops,** don't empty the destination. The job was verified earlier, so the table can have newer rows. [Compare it with the source](#check-a-job-from-version-080-or-earlier), and [fill a new destination](#fill-a-new-destination) if rows are missing.
+
+### Queries that Clickbox can't check
+
+For this comparison, Clickbox must be sure that only the range decides which rows the job reads. It stops if something else in the query could change that. It also stops for `DISTINCT`, `FINAL` and window functions: ClickHouse can run them for each partition alone, and after a time zone change the rows of one day or key can lie in two partitions. The destination could then get rows twice, or wrong values. Jobs from `backfill create` never do this. In a job that you wrote yourself, these stop if the source is `events` and the range column is `id`:
+
+| In `backfill.sql` | Example | Instead |
+| --- | --- | --- |
+| Another column or an expression with that name | `SELECT user_id AS id` or `SELECT id + 1 AS id` | Use another alias, or none. `INSERT INTO copies (id)` doesn't need one. |
+| The column with its table, under that name | `SELECT events.id AS id` | `SELECT id` |
+| `REPLACE` | `SELECT * REPLACE (user_id AS id)` | List the columns |
+| The same in a subquery | `id IN (SELECT user_id AS id FROM users)` | Use another alias, or none |
+| A name in `WITH`, or of a table | `WITH 5 AS id` or `FROM events AS id` | Use another name |
+| An alias from a parameter | `SELECT user_id AS {name:Identifier}` | Write the name |
+| `DISTINCT` | `SELECT DISTINCT toDate(ts)` | `GROUP BY toDate(ts)`. `count(DISTINCT x)` is fine. |
+| `FINAL` | `SELECT id, name FROM events FINAL` | See [tables that need `FINAL`](#tables-that-need-final) |
+| A window function | `count() OVER (PARTITION BY toDate(ts))` | Calculate it when you query the destination |
+| A second filter, also in a subquery: `PREWHERE`, `HAVING`, `QUALIFY`, `SAMPLE`, `LIMIT` or `JOIN` | `PREWHERE paid = 1` | Copy the rows that you need into another table, and use that as the source. Or filter when you query the destination. |
+| A `WHERE` in a subquery | `id IN (SELECT id FROM users WHERE …)` | The same |
+| `UNION`, `INTERSECT` or `EXCEPT` in a subquery | `id IN (SELECT … UNION ALL SELECT …)` | Copy the rows that you need into another table |
+| Any `WITH` that names a query | `WITH u AS (SELECT …)` | Write it as a subquery |
+| `APPLY` | `SELECT COLUMNS('x') APPLY(toString)` | List the columns |
+| A list of column names for a table | `FROM events AS e(id, name)` | Leave out the list |
+
+`SELECT id`, `SELECT id AS id`, `SELECT *`, `SELECT id AS event_id`, `WITH 5 AS n`, `GROUP BY` and `ORDER BY` are fine. A job that an older version started stops too, before its next batch.
+
+The table in `FROM` must be the source alone. A join or `ARRAY JOIN` next to it is refused in every job.
+
+If SQL reads the name of the range column as a value, such as `null` or `true`, put it in backticks. Otherwise the job is refused.
+
+### Tables that need `FINAL`
+
+A backfill can't use `FINAL`. If the source is a `ReplacingMergeTree`, this query copies only the newest version of each row:
+
+```sql
+INSERT INTO latest_events (id, name, amount, version)
+SELECT id, untuple(argMax(tuple(name, amount, version), version))
+FROM events
+WHERE id >= {from:UInt64} AND id < {to:UInt64}
+GROUP BY id
+```
+
+**It is only right if all of this is true:**
+
+- The engine is `ReplacingMergeTree(version)`, with a version column and without an `is_deleted` column.
+- The sorting key of the source has only plain columns, and `GROUP BY` lists all of them.
+- The range column of the job is one of them. Otherwise an old version of a row can be in the range although the newest one is not.
+- All other columns that you copy are in the one `tuple`. A separate `argMax(name, version)` skips `NULL` and brings back an older name.
+- No two rows with the same key have the same highest version. `FINAL` takes the row that was inserted last, but this query can take the other one.
+
+**Otherwise Clickbox can't do this backfill.** That includes every other engine that needs `FINAL`, such as `CollapsingMergeTree`.
+
+**If the setting `final` is on** for your ClickHouse user or in `CLICKBOX_URL`, jobs stop as well, also those from `backfill create`. A backfill reads every stored row, as a live view does. If that is what you want, add `clickhouse_setting_final=0` to `CLICKBOX_URL`.
+
+### What the check costs
+
+Every job does this, also one that was already running when you upgraded the CLI. So each job reads its range column of the whole table twice, which can take a while for a very large table.
+
+A limit such as `max_rows_to_read` or `max_execution_time` can stop this read, and then the job stops too. That does not mean that rows are missing. The job only can't be `verified` without the comparison.
+
+1. Raise the limit that the error names, in the settings profile or for your ClickHouse user. If the server lets you change it, you can also add it to `CLICKBOX_URL` for this command, for example `?clickhouse_setting_max_rows_to_read=0` for no limit.
+2. If nothing was copied yet, run the same command again. Otherwise `resume`. Finished batches are not copied twice.
+
+If the connection was lost or timed out during the comparison, only the second step is needed. The comparison writes nothing, so no batch becomes uncertain.
+
+### Check a job from version 0.8.0 or earlier
+
+These versions did not count the rows, so a job could finish as `verified` although rows are missing. Check a job if all of this is true:
+
+- **The time zone may have changed after rows were written:** the one of the server, or the one of the session that created the table.
+- **The job splits its rows by a `DateTime` without a time zone** (versions 0.6.0 to 0.8.0), or by an integer that the source turns into a time, as in `PARTITION BY toYYYYMM(toDateTime(id))` (all versions up to 0.8.0).
+- **The source has such an expression** in its partition key, sorting key or a skip index.
+
+Also check a job in these rarer cases (all versions up to 0.8.0):
+
+- **The default of its range column changed** before the job ran, and that column was added to a table that already had rows. ClickHouse 26.8 and later can then remember an old answer for the filter of the job.
+- **The source had an index or a projection whose cleanup was stopped,** and a new one with the same name was added.
+- **You wrote the job yourself, and it groups by an expression such as `toDate(ts)`.** After a new time zone, a projection or the sorting key can then give rows an old day.
+- **You wrote the job yourself, and it uses `FINAL`, `DISTINCT` or a window function.** After a new time zone, the destination can have rows twice or wrong values. The query below doesn't show this. [Fill a new destination](#fill-a-new-destination) with a query that Clickbox accepts, and compare the two tables. See [the table above](#queries-that-clickbox-cant-check), and for `FINAL` [this section](#tables-that-need-final).
+
+Compare the destination with the source, and read both without a `WHERE`. For a view with `SELECT ts, count() AS n FROM events GROUP BY ts` and a job for January 2025, run this query with your own tables and range:
+
+```sql
+SELECT
+  ts,
+  sum(expected) AS in_source,
+  sum(copied) AS in_destination
+FROM (
+  SELECT
+    ts,
+    countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS expected,
+    0 AS copied,
+    countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS source_rows,
+    0 AS destination_rows
+  FROM events
+  GROUP BY ts
+  UNION ALL
+  SELECT
+    ts,
+    0 AS expected,
+    sumIf(n, ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS copied,
+    0 AS source_rows,
+    countIf(ts >= toDateTime('2025-01-01 00:00:00', 'UTC') AND ts < toDateTime('2025-02-01 00:00:00', 'UTC')) AS destination_rows
+  FROM event_counts
+  GROUP BY ts
+)
+GROUP BY ts
+HAVING in_source != in_destination OR (sum(source_rows) > 0) != (sum(destination_rows) > 0)
+ORDER BY in_destination > in_source DESC, ts
+LIMIT 100
+SETTINGS
+  use_skip_indexes = 0, optimize_use_projections = 0, optimize_use_implicit_projections = 0,
+  optimize_aggregation_in_order = 0, allow_aggregate_partitions_independently = 0,
+  use_query_condition_cache = 0, use_query_cache = 0, skip_unavailable_shards = 0,
+  apply_deleted_mask = 1, apply_patch_parts = 1, limit = 0, offset = 0,
+  additional_table_filters = {}, additional_result_filter = '',
+  read_overflow_mode = 'throw', read_overflow_mode_leaf = 'throw',
+  timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw',
+  group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
+  result_overflow_mode = 'throw', set_overflow_mode = 'throw',
+  join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
+  distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
+  final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
+  optimize_using_constraints = 0
+```
+
+The settings make sure that a limit of your profile causes an error instead of a wrong answer.
+
+No rows means that nothing is missing. **Change it so that it counts what your view counts.** If the view has conditions, in a `WHERE` for example, add them to both `countIf` of the source. For a `sum` of a column that is not `Nullable`, use `sumIf(amount, …)` for `expected` only, and keep `countIf` for the row counts. They find a group that is missing although its sum is 0. A `SummingMergeTree` removes such groups itself, so there they are no mistake. If the view has more keys, add them next to `ts`. This query can't check anything else, such as the sum of a `Nullable` column, `min` or `uniqState`. For those, [fill a new destination](#fill-a-new-destination) and compare the two tables.
+
+The result only counts if both tables still hold what the job copied. Rows that expired, were deleted or were replaced in one of the tables since then also show up as differences. So do rows that reached the source but not the view.
+
+**Don't use the row counts of the source for this.** A count with and without `WHERE` can be equal today although the job missed rows, for example after a merge or once the time zone was set back.
+
+### Copy the source
+
+If the rows of the source were stored under another time zone, a backfill can read a copy instead. Your application and all views stay with the source, so nothing else changes.
+
+1. Add a table for the copy to your schema, such as `events_copy`. Use a plain `MergeTree`, and give it only the columns that the query of the job reads, without `MATERIALIZED`, `ALIAS` or `TTL`.
+2. Pause writes to the source, wait for running inserts, and keep writes paused until the new job is `verified`.
+3. Copy all rows, without a `WHERE`. If this fails or its connection drops, some of its rows can still arrive later. Then never use this table, or another one with its name. Begin again with a table under a new name.
+
+   ```sql
+   INSERT INTO events_copy (ts, id)
+   SELECT ts, id FROM events
+   SETTINGS
+     use_skip_indexes = 0, optimize_use_projections = 0, optimize_use_implicit_projections = 0,
+     optimize_aggregation_in_order = 0, allow_aggregate_partitions_independently = 0,
+     use_query_condition_cache = 0, use_query_cache = 0, skip_unavailable_shards = 0,
+     apply_deleted_mask = 1, apply_patch_parts = 1, limit = 0, offset = 0,
+     additional_table_filters = {}, additional_result_filter = '',
+     read_overflow_mode = 'throw', read_overflow_mode_leaf = 'throw',
+     timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw',
+     group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
+     result_overflow_mode = 'throw', set_overflow_mode = 'throw',
+     join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
+     distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
+     final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
+     optimize_using_constraints = 0
+   ```
+
+4. Check the copy. Go on only if this returns `ok = 1`:
+
+   ```sql
+   SELECT
+     (SELECT (count(), sum(cityHash64((ts, id)))) FROM events)
+     = (SELECT (count(), sum(cityHash64((ts, id)))) FROM events_copy) AS ok
+   SETTINGS
+     use_skip_indexes = 0, optimize_use_projections = 0, optimize_use_implicit_projections = 0,
+     optimize_aggregation_in_order = 0, allow_aggregate_partitions_independently = 0,
+     use_query_condition_cache = 0, use_query_cache = 0, skip_unavailable_shards = 0,
+     apply_deleted_mask = 1, apply_patch_parts = 1, limit = 0, offset = 0,
+     additional_table_filters = {}, additional_result_filter = '',
+     read_overflow_mode = 'throw', read_overflow_mode_leaf = 'throw',
+     timeout_overflow_mode = 'throw', timeout_overflow_mode_leaf = 'throw',
+     group_by_overflow_mode = 'throw', sort_overflow_mode = 'throw',
+     result_overflow_mode = 'throw', set_overflow_mode = 'throw',
+     join_overflow_mode = 'throw', transfer_overflow_mode = 'throw',
+     distinct_overflow_mode = 'throw', select_sequential_consistency = 1,
+     final = 0, ignore_cold_parts_seconds = 0, parallel_replicas_count = 0,
+     optimize_using_constraints = 0
+   ```
+
+5. Copy the folder of the stopped job, such as `backfills/events_mv/`, to a new name. In its three files, replace the source with `events_copy`, and remove `checked` from `backfill.json`. If the stopped job has already copied rows, also use a [new destination](#fill-a-new-destination). Then run the new job.
+
+Drop the copy once the job is `verified`.
+
+### Fill a new destination
+
+This repairs a destination with missing rows, for every view and engine. It leaves the old destination as it is, so nothing there is lost or counted twice. Don't insert only the missing rows by hand: a retry, a replica that is behind or a view behind the destination can then count rows twice.
+
+1. Pause writes to the source, and wait for running inserts.
+2. Add a new table with the definition of the destination to your schema, and a view of the same source that writes the same query to it. The old view stays, so both tables get new rows.
+3. If other views read the old destination, they missed the same rows. Add new tables and views for them too, behind the new destination, before you fill it.
+4. [Create a job](#fill-a-materialized-view) for the new view and run it. If you had to copy the source, use the job for the copy instead, with the new destination in its three files. The range must cover all rows of the source, not only those of the stopped job.
+5. Resume writes, compare the new tables with the old ones, and switch your queries.
+
+A migration that waits for a stopped job stays blocked, so let it wait for the new job.
+
+Rows that expired or were deleted in the source won't be in the new destination. Neither will rows that something other than the view wrote to the old one. So keep the old tables and their views until you are sure that you don't need them. Until then you can drop the new ones at any time and begin again under other names.
 
 ## Write a job yourself
 

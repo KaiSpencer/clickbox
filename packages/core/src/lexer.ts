@@ -202,7 +202,9 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     return yield* Effect.fail(
       "MODIFY REFRESH supports no SETTINGS after APPEND. Write the settings of the schedule before it",
     );
+  const copy = tableCopy(tokens);
   if (
+    !copy &&
     words[0] !== "CREATE" &&
     words.some(
       (word, i) =>
@@ -239,6 +241,19 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     validName(4)
   )
     return { kind: "renameTable", target: names[2]!, to: names[4]! } as const;
+  if (
+    tokens.length === 5 &&
+    words[0] === "EXCHANGE" &&
+    words[1] === "TABLES" &&
+    words[3] === "AND" &&
+    validName(2) &&
+    validName(4)
+  )
+    return {
+      kind: "exchangeTables",
+      target: names[2]!,
+      to: names[4]!,
+    } as const;
   if (words[0] === "DROP" && (words[1] === "TABLE" || words[1] === "VIEW")) {
     const { name: target, ...options } = dropped(2) ?? {};
     if (target && words[1] === "TABLE")
@@ -350,6 +365,8 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
       kind: "insert",
       target: tokens[2]?.text ?? "",
       literalSeed: literalSeed(tokens),
+      // Of a table that a rebuild replaces.
+      ...(copy ? { copy } : {}),
     } as const;
   if (words[0] === "CREATE" && words[1] === "TABLE")
     return {
@@ -367,6 +384,17 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
     const target = tokens[2]?.text ?? "";
     if (words[3] === "ADD") return { kind: "addIndex", target } as const;
     if (words[3] === "DROP") return { kind: "dropIndex", target } as const;
+  }
+  if (
+    words[0] === "ALTER" &&
+    words[1] === "TABLE" &&
+    words[4] === "PROJECTION"
+  ) {
+    const target = tokens[2]?.text ?? "";
+    if (words[3] === "ADD") return { kind: "addProjection", target } as const;
+    if (words[3] === "DROP") return { kind: "dropProjection", target } as const;
+    if (words[3] === "MATERIALIZE")
+      return { kind: "materializeProjection", target } as const;
   }
   if (words[0] === "ALTER" && words[1] === "TABLE" && words[4] === "SETTING") {
     const target = tokens[2]?.text ?? "";
@@ -391,6 +419,15 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
         // Without APPEND, every refresh replaces the TO table.
         ...(refresh && words[to - 1] !== "APPEND" ? { replaces: refresh } : {}),
       } as const;
+  }
+  const replace = words.slice(0, 4).join(" ") === "CREATE OR REPLACE VIEW";
+  if (replace || (words[0] === "CREATE" && words[1] === "VIEW")) {
+    const name = replace ? 4 : words[2] === "IF" && words[3] === "NOT" ? 5 : 2;
+    return {
+      kind: "ordinaryView",
+      target: names[name] ?? "",
+      ...(replace ? { replace } : {}),
+    } as const;
   }
   return yield* Effect.fail(refusedStatement(words, names));
 });
@@ -431,7 +468,7 @@ const alterObjects = new Set([
 ]);
 function refusedStatement(words: readonly string[], names: readonly string[]) {
   const expected =
-    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
+    "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE VIEW, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
   const refuse = (what: string) => what + " is not supported. " + expected;
   const [verb = "", object = ""] = words;
   if (!verb) return expected;
@@ -461,6 +498,8 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
   }
   if (verb === "RENAME" && object === "TABLE")
     return "RENAME TABLE supports one unqualified table without options";
+  if (verb === "EXCHANGE" && object === "TABLES")
+    return "EXCHANGE TABLES supports two unqualified tables without options";
   if (verb === "DROP" && (object === "TABLE" || object === "VIEW"))
     return (
       "DROP " +
@@ -523,6 +562,46 @@ function literalSeed(tokens: readonly Token[]) {
     if (count !== width || !take(TokenType.ClosingRoundBracket)) return false;
   } while (take(TokenType.Comma));
   return i === data.length;
+}
+
+// The copy of a rebuild: INSERT INTO t (a, b) SELECT a, b FROM s. The setting is
+// the only one allowed, and MATERIALIZED columns need it.
+function tableCopy(tokens: readonly Token[]) {
+  const text = (i: number) => tokens[i]?.text ?? "";
+  const words = (at: number, sql: string) =>
+    sql.split(" ").every((word, i) => text(at + i).toUpperCase() === word);
+  const list = (start: number) => {
+    const columns: string[] = [];
+    let end = start;
+    do {
+      const { type, text: name = "" } = tokens[end] ?? {};
+      if (type !== TokenType.BareWord && !/^[`"]/.test(name)) return undefined;
+      columns.push(name.replace(/^([`"])([^]*)\1$/, "$2"));
+      end += 2;
+    } while (text(end - 1) === ",");
+    return { columns, end: end - 1 };
+  };
+  if (!words(0, "INSERT INTO") || text(3) !== "(") return undefined;
+  const into = list(4);
+  if (!into || text(into.end) !== ")") return undefined;
+  const computed = words(
+    into.end + 1,
+    "SETTINGS INSERT_ALLOW_MATERIALIZED_COLUMNS = 1",
+  );
+  const select = into.end + 1 + (computed ? 4 : 0);
+  if (!words(select, "SELECT")) return undefined;
+  const from = list(select + 1);
+  const name = /^[a-z_]\w*$/i;
+  if (
+    !from ||
+    !words(from.end, "FROM") ||
+    tokens.length !== from.end + 2 ||
+    !name.test(text(2)) ||
+    !name.test(text(from.end + 1)) ||
+    from.columns.join("\n") !== into.columns.join("\n")
+  )
+    return undefined;
+  return { from: text(from.end + 1), columns: into.columns, computed };
 }
 
 // Preserve UTF-8 byte offsets for TypeScript's content mapper.

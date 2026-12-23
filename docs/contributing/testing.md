@@ -13,7 +13,7 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run test:site:browser` | Desktop and mobile playground scenarios | Built site and Playwright Chromium |
 | `nub run test:e2e` | Cross-engine parity and public workflows through the official HTTP client | Disposable ClickHouse Server |
 | `nub run test:release` | Upgrade from the latest npm release to the packed CLI | Disposable ClickHouse Server and the npm registry |
-| `nub run test:replicas` | A `Replicated` database on two servers | Docker with Compose |
+| `nub run test:replicas` | A `Replicated` database and the query logs of a cluster, on two servers | Docker with Compose |
 | `nub run test:upgrade` | Upgrade minimum to reference under a live project | Docker with Compose |
 | `nub run check` | All five checks below | npm or a warm cache |
 | `nub run check:types` | Workspace TypeScript types | None |
@@ -146,6 +146,8 @@ Using [Effect](../../e2e/consumer.ts)? Make the same call with `yield* db.execut
 ## Reproducing CI
 
 Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference release, the server upgrade and package smoke tests. The minimum release runs [nightly](../../SERVER-COMPATIBILITY.md) and [before a release is staged](releasing.md#staging-and-approval). To run it on a branch, use `gh workflow run canary.yml --ref <branch> -f version=<minimum>`. E2E runs as two shards, and `--shard=1/2` reproduces one of them. The upgrade has its own job because it needs its own containers and nothing from the E2E run. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
+
+The `CI` job passes if every other job passed or was not needed. It is the only check that the `Require CI on main` ruleset requires. `node scripts/merge-ready.mjs <number>` also checks the runs on the minimum and newest release, and whether `main` has changed the same files.
 
 To reproduce a failed step, use Node 24 with `CLICKBOX_URL` and `CLICKBOX_E2E_URL` unset. Run `nub install --frozen-lockfile`, then run the command shown in the failed step. CI uses Ubuntu ARM64 because the Linux x64 chDB binary exceeds Nub 0.11.4’s 512 MiB extraction limit.
 

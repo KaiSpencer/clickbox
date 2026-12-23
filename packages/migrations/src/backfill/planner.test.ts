@@ -1,7 +1,9 @@
+import { parseSql } from "@clickbox/core/parser";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { stoppedBy } from "../attempt.ts";
+import { unclear } from "./visible.ts";
 import { readJob } from "../backfill.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
 import { predicate, type Spec } from "./ranges.ts";
@@ -260,6 +262,132 @@ it("names the limit that stopped a batch", () => {
   expect(stopped("MEMORY_LIMIT_EXCEEDED", "secret")).toBe(
     " ClickHouse stopped it with MEMORY_LIMIT_EXCEEDED.",
   );
+  // Messages of ClickHouse that do not name the setting.
+  for (const [reason, message, setting] of [
+    [
+      "TOO_MANY_ROWS",
+      "Limit for rows or bytes to read exceeded, max rows: 15.00, current rows: 16.00: While executing Numbers.",
+      "max_rows_to_read",
+    ],
+    [
+      "TOO_MANY_BYTES",
+      "Limit for rows or bytes to read exceeded, max bytes: 1.00 B, current bytes: 511.01 KiB",
+      "max_bytes_to_read",
+    ],
+    [
+      "TIMEOUT_EXCEEDED",
+      "Timeout exceeded: elapsed 1000.187 ms, maximum: 1000.000 ms.",
+      "max_execution_time",
+    ],
+    [
+      "MEMORY_LIMIT_EXCEEDED",
+      "Query memory limit exceeded: would use 13.72 MiB",
+      "max_memory_usage",
+    ],
+  ] as const)
+    expect(stopped(reason, message)).toBe(
+      ` ClickHouse stopped it with ${reason}, because of the setting ${setting}.`,
+    );
   expect(stopped("ACCESS_DENIED", "secret")).toBe("");
   expect(stopped(undefined, "socket hang up")).toBe("");
 });
+
+it.effect("knows when the rows of a job surely depend only on its range", () =>
+  Effect.gen(function* () {
+    const filter = "WHERE k >= {from:UInt64} AND k < {to:UInt64}";
+    for (const [query, certain] of [
+      ["SELECT k FROM s", true],
+      ["SELECT * FROM s", true],
+      ["SELECT k, other AS o, count() AS n FROM s", true],
+      ["SELECT k AS k, s.k AS o FROM s", true],
+      // A column can be named `s.k`, or `s` can be a tuple.
+      ["SELECT s.k AS k FROM s", false],
+      // These can replace the source or rename its columns.
+      ["WITH s(k) AS (SELECT other FROM s) SELECT k FROM s", false],
+      ["WITH s AS (SELECT * FROM o) SELECT k FROM s", false],
+      ["SELECT COLUMNS('^x$') APPLY(toUInt64, 'k') FROM s", false],
+      ["SELECT real AS {name:Identifier} FROM s", false],
+      ["SELECT k, count(DISTINCT x) AS n FROM s", true],
+      ["SELECT k, tag FROM s ARRAY JOIN tags AS tag", true],
+      // A second filter can skip other rows than the range.
+      ["SELECT k FROM s PREWHERE paid", false],
+      ["SELECT k FROM s SAMPLE 1/2", false],
+      ["SELECT k, x IN (SELECT x FROM s WHERE x > 1) AS o FROM s", false],
+      ["SELECT k, x IN (SELECT x FROM s JOIN o ON x > y) AS z FROM s", false],
+      ["SELECT k FROM s AS s(k)", false],
+      ["SELECT k FROM s AS s(other, k)", false],
+      ["SELECT k AS day, max(k) AS last FROM s", true],
+      ["SELECT toDate(k) AS d, arrayMap(k -> k + 1, [1]) AS a FROM s", true],
+      ["WITH 5 AS n SELECT k + n FROM s", true],
+      ["SELECT k, k IN (SELECT k FROM s) AS o FROM s", true],
+      ["SELECT other AS k FROM s", false],
+      ["SELECT s.other AS k FROM s", false],
+      ["SELECT x.k AS k FROM s", false],
+      ["SELECT max(other AS k) FROM s", false],
+      ["SELECT other + 1 AS k FROM s", false],
+      ["WITH other AS k SELECT 1 FROM s", false],
+      ["WITH k AS (SELECT 1) SELECT 1 FROM s", false],
+      ["SELECT * REPLACE (other AS k) FROM s", false],
+      ["SELECT k, k IN (SELECT other AS k FROM s) FROM s", false],
+      ["SELECT (SELECT max(other) FROM s) AS k FROM s", false],
+      ["SELECT k FROM s AS k", false],
+    ] as const) {
+      const ast = yield* parseSql(`INSERT INTO d ${query} ${filter}`);
+      expect([query, unclear(ast, "k") === undefined]).toEqual([
+        query,
+        certain,
+      ]);
+    }
+    for (const [clause, certain] of [
+      ["GROUP BY k", true],
+      ["GROUP BY ALL", true],
+      ["ORDER BY k", true],
+      ["GROUP BY k HAVING k > 1", false],
+      ["QUALIFY k > 1", false],
+      ["LIMIT 1", false],
+      ["LIMIT 1 BY k", false],
+    ] as const)
+      expect([
+        clause,
+        unclear(
+          yield* parseSql(`INSERT INTO d SELECT k FROM s ${filter} ${clause}`),
+          "k",
+        ) === undefined,
+      ]).toEqual([clause, certain]);
+    const nested = (query: string) => `SELECT k, x IN (${query}) AS o FROM s`;
+    for (const [query, message] of [
+      ["SELECT DISTINCT k FROM s", /uses DISTINCT\..* Use GROUP BY instead\.$/],
+      ["SELECT k FROM s FINAL", /uses FINAL\. A backfill can't use it/],
+      ["SELECT count() OVER (PARTITION BY k) FROM s", /uses a window function/],
+      ["SELECT 1 + row_number() OVER () FROM s", /uses a window function/],
+      [nested("SELECT DISTINCT x FROM s"), /uses DISTINCT/],
+      [nested("SELECT x FROM s FINAL"), /uses FINAL/],
+      [nested("SELECT count() OVER () FROM s"), /uses a window function/],
+      [
+        nested("SELECT x FROM s UNION DISTINCT SELECT x FROM s"),
+        /uses UNION, INTERSECT or EXCEPT in /,
+      ],
+      [
+        nested("SELECT x FROM s UNION ALL SELECT x FROM s"),
+        /uses UNION, INTERSECT or EXCEPT in /,
+      ],
+      [
+        nested("SELECT x FROM s EXCEPT DISTINCT SELECT x FROM s"),
+        /uses UNION, INTERSECT or EXCEPT in /,
+      ],
+    ] as const)
+      expect(
+        unclear(yield* parseSql(`INSERT INTO d ${query} ${filter}`), "k"),
+      ).toMatch(message);
+    // Names that functions, parameters and tables have too.
+    for (const key of ["count", "from", "s"])
+      expect(
+        unclear(
+          yield* parseSql(
+            `INSERT INTO d SELECT \`${key}\`, count() AS n FROM s WHERE \`${key}\` >= {from:UInt64} GROUP BY \`${key}\``,
+          ),
+          key,
+        ),
+      ).toBeUndefined();
+  }),
+);

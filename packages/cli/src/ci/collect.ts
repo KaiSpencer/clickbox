@@ -6,9 +6,14 @@ import { AnalysisEngine } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import { checkJob, checkPlan, readJob } from "@clickbox/migrations/backfill";
+import {
+  checkJob,
+  checkPlan,
+  readJob,
+  swappedBefore,
+} from "@clickbox/migrations/backfill";
 import type { Snapshot } from "@clickbox/migrations/local";
-import { classify } from "@clickbox/migrations/model";
+import { classify, exchange } from "@clickbox/migrations/model";
 import { review } from "@clickbox/migrations/review";
 import {
   adoptionSteps,
@@ -139,25 +144,99 @@ const only = (
   other: ReadonlyMap<string, Contract>,
 ) => new Map([...contracts].filter(([file]) => other.has(file)));
 
-const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
-  const at = error.span && range(sql, error.span).start;
-  return (at ? at.line + ":" + at.column + " " : "") + error.message;
+// The report can be public, so it holds no values from queries. ClickHouse puts
+// them in types, as in Enum8('a' = 1), and can compute the text of a type. Show
+// one only if all of it is known. Decimals and times keep their arguments.
+const knownType =
+  /^(U?Int(8|16|32|64|128|256)|BFloat16|Float(32|64)|Decimal|Bool|String|UUID|IPv[46]|Date(32)?|DateTime(64)?|Interval(Nanosecond|Microsecond|Millisecond|Second|Minute|Hour|Day|Week|Month|Quarter|Year)|Nothing|Nullable|LowCardinality|Array|Map|Tuple)$/;
+const describeType = ({ sql, ts }: { sql: string; ts: string }) => {
+  const text = sql
+    .replace(/\bDecimal\(\s*\d+\s*,\s*\d+\s*\)/g, "Decimal")
+    .replace(
+      /\b(DateTime(?:64)?)\(\s*(\d|'[\w/+-]+'|\d\s*,\s*'[\w/+-]+')\s*\)/g,
+      (_, name: string) => name,
+    );
+  const words = text.split(/[(),\s]+/).filter(Boolean);
+  // A space without a comma follows the name of a field.
+  return words.every((word) => knownType.test(word)) && !/\w\s+\w/.test(text)
+    ? sql + " (" + ts + ")"
+    : words[0] + "(…)";
 };
 
-function fieldChanges(before: Contract, after: Contract) {
+const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
+  const at = error.span && range(sql, error.span).start;
+  // Only ClickHouse's name for an error is safe to show. The rest can quote the
+  // SQL, or name the values that cause the error.
+  const [reason] = /^[A-Z][A-Z\d_]+\b/.exec(error.message) ?? [];
+  const text =
+    error.code === "CB1001"
+      ? "Syntax error"
+      : error.code === "CB1002" || !reason
+        ? "Clickbox does not support this query. Run clickbox check for details."
+        : reason === error.message
+          ? reason
+          : reason +
+            " for some parameter values. Run clickbox check for details.";
+  return (at ? at.line + ":" + at.column + " " : "") + text;
+};
+
+// The columns and aliases that a query names, and its tables. Its syntax tree
+// tells them apart from keywords and values.
+type Names = { columns: Set<string>; tables: Set<string> };
+function addNames(tree: unknown, names: Names) {
+  if (!tree || typeof tree !== "object") return;
+  const { type, name, alias, name_parts } = tree as Record<string, unknown>;
+  if (typeof alias === "string") names.columns.add(alias);
+  if (type === "Identifier" && typeof name === "string") {
+    names.columns.add(name);
+    // ClickHouse leaves out the table of n.number.
+    if (Array.isArray(name_parts))
+      for (let i = 1; i < name_parts.length; i++)
+        names.columns.add(name_parts.slice(i).join("."));
+  }
+  for (const child of Object.values(tree)) {
+    if (type === "TableExpression" && child && typeof child === "object")
+      for (const table of [child.alias, child.name])
+        if (typeof table === "string") names.tables.add(table);
+    addNames(child, names);
+  }
+}
+// A join puts the name of its table before a column.
+const isKnown = (name: string, { columns, tables }: Names) =>
+  columns.has(name) ||
+  [...tables].some(
+    (t) => name.startsWith(t + ".") && columns.has(name.slice(t.length + 1)),
+  );
+
+function fieldChanges(before: Contract, after: Contract, names: Names) {
   const lines: string[] = [];
   for (const [key, label] of [
     ["params", "parameter"],
     ["row", "column"],
   ] as const) {
+    // A parameter can decide the columns that are calculated from it.
+    if (key === "row" && (before.dynamic || after.dynamic)) {
+      if (before.dynamic !== after.dynamic)
+        lines.push(
+          "Its columns " +
+            (after.dynamic ? "now" : "no longer") +
+            " use a parameter, so they were not compared.",
+        );
+      continue;
+    }
     const left = before[key] ?? [];
     const right = after[key] ?? [];
     for (const name of new Set([...left, ...right].map((f) => f.name))) {
       const a = left.find((f) => f.name === name);
       const b = right.find((f) => f.name === name);
       if (a?.sql === b?.sql) continue;
-      const type = (f: typeof a) => (f ? f.sql + " (" + f.ts + ")" : "absent");
-      lines.push(label + " " + name + " " + type(a) + " → " + type(b));
+      const type = (f: typeof a) => (f ? describeType(f) : "absent");
+      // Without an alias, ClickHouse names a column after its SQL, and some
+      // functions take names from a string. Number the ones that are not known.
+      const at = (b ? right.indexOf(b) : left.indexOf(a!)) + 1;
+      const known = key === "params" || isKnown(name, names);
+      const shown = known ? name : at;
+      lines.push(label + " " + shown + " " + type(a) + " → " + type(b));
     }
   }
   return lines.length ? lines : ["The order of its columns changed."];
@@ -253,6 +332,22 @@ const insertParts = Effect.fn("CI.insertParts")(function* (sql: string) {
   };
 });
 
+// Whether an aggregate function has a parameter that is not a plain value, as
+// in quantile(1 / {to:UInt64})(size).
+function calculated(node: unknown): boolean {
+  if (!node || typeof node !== "object") return false;
+  if ("parameters" in node) {
+    const { parameters } = node as { parameters?: { children?: unknown[] } };
+    if (
+      parameters?.children?.some(
+        (p) => (p as { type?: unknown }).type !== "Literal",
+      )
+    )
+      return true;
+  }
+  return Object.values(node).some(calculated);
+}
+
 // Checks the SQL of a job on empty tables, without running its INSERT.
 const describeJob = Effect.fn("CI.describeJob")(function* (
   { destination, definition }: Job,
@@ -282,11 +377,13 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
     const allowed = yield* Effect.result(
       Effect.try(() => inspectRead(parsed.success, {}, db.disabledFunctions)),
     );
-    if (allowed._tag === "Success") return { file, query };
+    if (allowed._tag === "Success")
+      return { file, query, tree: parsed.success };
     unknown.push(file);
     return undefined;
   });
-  const describe = ({ file, query }: { file: string; query: string }) =>
+  type Guarded = { file: string; query: string; tree: unknown };
+  const describe = ({ file, query, tree }: Guarded) =>
     db
       .rows(
         "DESCRIBE TABLE (\n" + query + "\n)",
@@ -297,7 +394,12 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
       .pipe(
         Effect.flatMap(described),
         Effect.catch((error) => {
-          if ("reason" in error && error.reason)
+          if (
+            "reason" in error &&
+            error.reason &&
+            // These bounds are not those of the job.
+            !(error.reason === "PARAMETER_OUT_OF_BOUND" && calculated(tree))
+          )
             return invalid(file + " is not valid: " + error.reason);
           unknown.push(file);
           return Effect.succeed(undefined);
@@ -389,7 +491,7 @@ function covers(
     return (
       got?.arrived.has(job.source) ||
       (s.kind === "dropTable" && tables.includes(s.target)) ||
-      (s.kind === "renameTable" &&
+      ((s.kind === "renameTable" || s.kind === "exchangeTables") &&
         (tables.includes(s.target) || tables.includes(s.to)))
     );
   });
@@ -415,6 +517,11 @@ function withRows(
   // Views that a pending statement dropped. Writers wait while migrations
   // deploy, so a replacement misses nothing unless a migration adds rows.
   let dropped: ViewEdges[] = [];
+  // A view whose table a pending statement swapped, with the names that the
+  // tables have now whose rows it passed on.
+  const passed = new Map<string, ViewEdges>();
+  // Jobs that ran, while both of their tables still hold the same rows.
+  let copies: Job[] = [];
   // Views pass inserted rows on, also to other views.
   let live = false;
   const fill = (table: string, seen: Set<string>) => {
@@ -431,6 +538,7 @@ function withRows(
       const job = finished.get(step);
       const copied = new Set<string>();
       if (job && filled.has(job.source)) fill(job.destination, copied);
+      if (job) copies.push(job);
       // The job ran before this statement, which can be the replacement.
       dropped = dropped.filter((edge) => !copied.has(edge.source));
       const before = new Set(filled);
@@ -457,9 +565,10 @@ function withRows(
         if (view.refresh && pending.has(step)) fill(view.destination, arrived);
       }
       if (step.kind === "dropView") {
-        const edge = active.get(step.target);
+        const edge = passed.get(step.target) ?? active.get(step.target);
         if (edge && !edge.refresh && pending.has(step)) dropped.push(edge);
         active.delete(step.target);
+        passed.delete(step.target);
         // A table can get its name.
         if (pending.has(step)) filled.delete(step.target);
       }
@@ -480,11 +589,49 @@ function withRows(
           source: now(edge.source),
           destination: now(edge.destination),
         });
-        for (const [name, edge] of active) active.set(name, follow(edge));
+        for (const edges of [active, passed])
+          for (const [name, edge] of edges) edges.set(name, follow(edge));
         dropped = dropped.map(follow);
         if (pending.has(step) && filled.delete(step.target))
           filled.add(step.to);
       }
+      if (step.kind === "exchangeTables") {
+        const { target, to } = step;
+        const other = (table: string) =>
+          table === target ? to : table === to ? target : table;
+        const isCopy = (from: string, into: string) =>
+          copies.some((j) => j.source === from && j.destination === into);
+        // Views follow the names. The table that gets the name has other rows,
+        // unless a job copied them there.
+        const move = (edge: ViewEdges) => {
+          const { source, destination } = edge;
+          const [from, into] = [other(source), other(destination)];
+          return {
+            ...edge,
+            source: isCopy(source, from) ? source : from,
+            destination:
+              isCopy(destination, into) || isCopy(source, into)
+                ? destination
+                : into,
+          };
+        };
+        dropped = dropped.map(move);
+        if (pending.has(step))
+          for (const [name, edge] of active)
+            passed.set(name, move(passed.get(name) ?? edge));
+        if (pending.has(step) && filled.has(target) !== filled.has(to))
+          for (const table of [target, to])
+            if (!filled.delete(table)) filled.add(table);
+      }
+      copies = copies.filter(
+        ({ source, destination }) =>
+          ![source, destination].some(
+            (table) =>
+              arrived.has(table) ||
+              (/^(dropTable|renameTable|exchangeTables)$/.test(step.kind) &&
+                (step.target === table || ("to" in step && step.to === table))),
+          ),
+      );
       dropped = dropped.filter(
         ({ source, destination }) =>
           !arrived.has(source) &&
@@ -559,6 +706,8 @@ function writers(steps: MigrationSteps, views: ReadonlyMap<string, ViewEdges>) {
           destination: now(edge.destination),
         });
     }
+    // Views follow the names.
+    if (step.kind === "exchangeTables") exchange(written, step.target, step.to);
   }
   return [...before, written];
 }
@@ -599,6 +748,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     reviews: [],
     schema: null,
     queries: { checked: 0, added: 0, removed: 0, changed: 0 },
+    benchmarks: null,
     unchecked: [],
   };
   // One failing part must not hide what the others found.
@@ -803,7 +953,13 @@ export const collect = Effect.fn("CI.collect")(function* (
       name,
       status,
     }));
-    report.queries.changed = impact.summary.changed;
+    // An indeterminate query calculates columns from its parameters.
+    const changed = impact.contracts.filter(
+      (c) =>
+        c.status === "changed" ||
+        (c.status === "indeterminate" && !isDeepStrictEqual(c.before, c.after)),
+    );
+    report.queries.changed = changed.length;
     if (files && oldFiles) {
       report.queries.added = [...files.keys()].filter(
         (file) => !oldFiles.has(file),
@@ -812,14 +968,20 @@ export const collect = Effect.fn("CI.collect")(function* (
         (file) => !files.has(file),
       ).length;
     }
-    for (const c of impact.contracts)
-      if (c.status === "changed")
-        report.reviews.push({
-          kind: "contract",
-          subject: c.file,
-          message: "has different types. Check the code that calls it.",
-          details: fieldChanges(c.before, c.after),
-        });
+    const columns = [...previous.tables, ...after.tables].flatMap((t) =>
+      t.columns.map(([name]) => name),
+    );
+    for (const c of changed) {
+      const names = { columns: new Set(columns), tables: new Set<string>() };
+      for (const side of [oldFiles, files])
+        addNames(yield* parseSql(side!.get(c.file)!), names);
+      report.reviews.push({
+        kind: "contract",
+        subject: c.file,
+        message: "has different types. Check the code that calls it.",
+        details: fieldChanges(c.before, c.after, names),
+      });
+    }
     for (const view of impact.views) {
       const review = view.after?.review.filter(
         (line) => !view.before?.review.includes(line),
@@ -1076,7 +1238,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     const managed = new Set<string>();
     for (const step of steps) {
       if (pending.includes(step)) continue;
-      if (step.kind === "create" || step.kind === "view")
+      if (/^(create|view|ordinaryView)$/.test(step.kind))
         managed.add(step.target);
       if (
         step.kind === "dropTable" ||
@@ -1110,6 +1272,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       const name =
         step.kind === "create" ||
         step.kind === "view" ||
+        step.kind === "ordinaryView" ||
         step.kind === "dropTable" ||
         step.kind === "dropView"
           ? step.target
@@ -1237,7 +1400,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     const firstWait = (name: string) =>
       pending.find((s) => s.requires === name);
     // Deploying verifies a job again when its tables changed since it last did.
+    // It cannot do that once the same migration has swapped one of them.
     const changed = (job: Job, from: Step, to: Step) =>
+      !swappedBefore(steps, to, job) &&
       steps
         .slice(steps.indexOf(from), steps.indexOf(to))
         .some(
@@ -1339,7 +1504,7 @@ export const collect = Effect.fn("CI.collect")(function* (
           .some(
             (s) =>
               (s.kind === "dropTable" && tables.includes(s.target)) ||
-              (s.kind === "renameTable" &&
+              ((s.kind === "renameTable" || s.kind === "exchangeTables") &&
                 (tables.includes(s.target) || tables.includes(s.to))),
           )
       )
