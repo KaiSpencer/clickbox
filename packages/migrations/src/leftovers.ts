@@ -247,9 +247,7 @@ export const leftover = Effect.fn("Leftovers.leftover")(function* (
     return `Cannot check whether ClickHouse has deleted the files of ${object}. ${error.message}`;
   }
   if (!state.success)
-    return yield* unchecked(
-      `The parts of ${table} changed during every check. Try again while there are fewer inserts.`,
-    );
+    return `Cannot check whether ${table} has files of an earlier index, because its parts changed during every check. Try again while there are fewer inserts.`;
   const { files, running } = state.success;
   if (running)
     return `ClickHouse is still deleting the files of ${kind === "index" ? `a dropped index of ${table}` : object}. Until it has finished, ${kind === "index" ? "a new index can hide rows" : "a new column with this name can get the old values"}. Wait until system.mutations has no unfinished mutation for ${table}, then try again. If a mutation fails, latest_fail_reason says why.`;

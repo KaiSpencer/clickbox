@@ -91,7 +91,7 @@ For each of them, find out whether it was dropped or renamed, also by hand. `sys
 
 **A dropped column or index.** Run `OPTIMIZE TABLE t FINAL`. It rewrites the whole table without the old files, so it can take a while and needs free disk space. On engines such as `ReplacingMergeTree` it also merges rows. Then run the Clickbox command again.
 
-**A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once, pause writes, and copy the rows. In this example, `a` was renamed to `d`. If the query above found more renamed columns, add each of them and use the same expression for each in the same copy, because the last step deletes everything that you did not copy:
+**A renamed column.** The stored values are still under the old name, and queries on the new name return defaults. The next merge deletes the values, so do not run `OPTIMIZE TABLE`. Stop merges at once, pause writes, make a backup, and copy the rows. Use an account that sees every row. A row policy hides rows without an error, also when you compare the counts, and the last step would delete them. In this example, `a` was renamed to `d`. If the query above found more renamed columns, add each of them and use the same expression for each in the same copy, because the last step deletes everything that you did not copy:
 
 ```sql
 SYSTEM STOP MERGES t;

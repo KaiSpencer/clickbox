@@ -87,7 +87,7 @@ it.effect("a drop that is never sent removes nothing", () =>
 
 // Another index of the table has 1000 bytes in the first part, and 200 in each
 // part that an insert adds. The files that are left have 100.
-const inserting = (inserts: number) => {
+const inserting = (inserts: number, known = true) => {
   let parts = 1;
   const db = Layer.succeed(Database)({
     rows: (sql: string) =>
@@ -107,13 +107,16 @@ const inserting = (inserts: number) => {
     command: () => Effect.die("Unexpected write"),
     append: () => Effect.die("Unexpected write"),
   });
-  return notReady("t", [{ kind: "index", name: "x", known: true }]).pipe(
+  return notReady("t", [{ kind: "index", name: "x", known }]).pipe(
     Effect.provide(db),
   );
 };
 it.live("finds index files while inserts change the sizes", () =>
   Effect.gen(function* () {
     expect(yield* inserting(3)).toMatch(/Run OPTIMIZE TABLE t FINAL/);
-    expect(yield* inserting(Infinity)).toMatch(/changed during every check/);
+    for (const known of [true, false])
+      expect(yield* inserting(Infinity, known)).toMatch(
+        /changed during every check/,
+      );
   }),
 );
