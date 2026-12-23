@@ -152,11 +152,41 @@ Clickbox changes nothing. It does not add the index to the server, write a migra
 
 Keep these limits in mind:
 
-- **Your sample data decides the result.** An index depends on how the values are spread over the sorting key, and on which value the benchmark asks for. The output names the sample files and the values. On the server, the same index can do better or worse. For other values, a key or an index that the table has can already do the work, so give your benchmark typical ones.
+- **Your sample data decides the result.** An index depends on how the values are spread over the sorting key, and on which value the benchmark asks for. The output names the sample files and the values. On the server, the same index can do better or worse, which you can [check there](#check-the-index-on-your-server). For other values, a key or an index that the table has can already do the work, so give your benchmark typical ones.
 - **Half of the table** is a threshold that Clickbox chose, not one from ClickHouse, and a table with fewer than ten granules (81,920 rows, unless you set `index_granularity`) never gets a suggestion.
 - The size of the table is from today and the runs are from the whole period. For a table that grows fast, the share comes out too low.
 - If the keys, indexes, projections, `index_granularity`, columns or column types of the table on the server differ from your project, Clickbox does not try anything.
 - Other queries, inserts and storage can get worse, and a query whose result depends on the order of the rows can return different ones. The trial shows this for all your benchmarks, not only those of this file. Insert speed varies between runs, so treat small differences with care.
+
+### Check the index on your server
+
+From version 26.8, ClickHouse can estimate what an index would skip in your real data, without adding it. Clickbox does not do this for you, because it reads your table. Run these statements in one `clickhouse-client` session, with your table, your query and typical values:
+
+```sql
+SET max_execution_time = 10, max_rows_to_read = 100000000,
+    max_bytes_to_read = 10000000000, max_threads = 2, readonly = 1;
+
+CREATE HYPOTHETICAL INDEX email_bloom ON users (email)
+TYPE bloom_filter GRANULARITY 1;
+
+EXPLAIN WHATIF
+SELECT count() FROM users WHERE email = 'u123@example.com';
+```
+
+[`CREATE HYPOTHETICAL INDEX`](https://clickhouse.com/docs/reference/statements/hypothetical-index) stores nothing in the table. The index exists only in this session. The account needs `SELECT` and `SHOW COLUMNS` on the table.
+
+> [!WARNING]
+> [`EXPLAIN WHATIF`](https://clickhouse.com/docs/reference/statements/explain#explain-whatif) reads the indexed column, up to all of it. ClickHouse also writes the statement to its query log, with your values.
+
+**Read the answer.** `skip_ratio` is the share of granules that the index would skip, at best. It counts only next to `source: empirical`, which means that ClickHouse measured it. With any other source it can say `100.0%` without a measurement, for example because `max_rows_to_read` is too low. The answer says nothing about time, inserts, storage or other queries.
+
+**Stop it.** If the client disconnects, ClickHouse can go on until the time limit. To stop it earlier, run this in another session of the same account, with the query id that `clickhouse-client` printed when the run started. It needs `SELECT` on `system.processes`, which also lists the ids of running queries:
+
+```sql
+KILL QUERY WHERE query_id = '<query id>' SYNC;
+```
+
+If the run has already ended, ClickHouse returns nothing or `NOTHING_TO_KILL`.
 
 ## Read every server of a cluster
 
