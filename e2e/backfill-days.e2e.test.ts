@@ -634,6 +634,31 @@ serverTests("Days of a backfill", (it) => {
     }),
   );
 
+  it.effect("splits by the time or by its day, as --range-column says", () =>
+    Effect.gen(function* () {
+      const { file, exec } = yield* fixture;
+      yield* file(
+        "schema/sales.sql",
+        `CREATE TABLE sales (ts DateTime) ENGINE = MergeTree ORDER BY ts;
+         CREATE TABLE both (ts DateTime, day Date, n UInt64) ENGINE = MergeTree ORDER BY ts;
+         CREATE MATERIALIZED VIEW both_mv TO both AS SELECT ts, toDate(ts) AS day, count() AS n FROM sales GROUP BY ts, day;`,
+      );
+      yield* exec(["migrate", "generate", "sales"]);
+      yield* exec(["migrate", "apply"]);
+      const create = (name: string, time: string, more: string) =>
+        `backfill create ${name} --view both_mv --from 2025-01-01${time} --to 2025-01-03${time} --strategy range --batch-size 1 ${more}`
+          .trim()
+          .split(" ");
+      yield* exec(create("neither", "", ""), /--range-column ts or day/);
+      const byDay = yield* exec(create("days", "", "--range-column day"));
+      expect(byDay.sql).toContain("toDate(ts) >= {from:Date}");
+      const byTime = yield* exec(
+        create("times", "T00:00:00Z", "--range-column ts --unit day"),
+      );
+      expect(byTime.sql).toContain("ts >= toDateTime({from:UInt32}, 'UTC')");
+    }),
+  );
+
   // A column without a time zone must follow the server, whoever inserts. If
   // the session decided, a view and a job could disagree about a day.
   it.effect.skipIf(!createUsers)(
