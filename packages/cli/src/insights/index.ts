@@ -18,7 +18,14 @@ import {
 import { warning } from "../server-version.ts";
 import { history } from "./history.ts";
 import { LogError, readLog, readTable } from "./log.ts";
-import { isOrder, period, suggestion, summarize, text } from "./report.ts";
+import {
+  isOrder,
+  parameter,
+  period,
+  suggestion,
+  summarize,
+  text,
+} from "./report.ts";
 
 const usage =
   "Usage: clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory] [--limit <n>] [--cluster <name>] [--untagged] [--suggest] [-p, --project <directory|tsconfig>] [--json]\n\nRanks the project's SQL files by what they cost on the server in CLICKBOX_URL, from its query log. Name one file to see each of its versions. Add --suggest to try a skip index for it, which runs your benchmarks and needs Docker. With --untagged, lists the queries that belong to no file instead. Reads one server, or all servers of a cluster with --cluster. A period is a number of hours or days, such as 12h or 7d. Changes nothing on the server.";
@@ -165,10 +172,7 @@ const run = Effect.fn("Insights.run")(function* (args: string[]) {
         readTable(table, log.serverId).pipe(Effect.provideContext(context)),
     });
   }
-  if (json)
-    return JSON.stringify(insights, (_, value: unknown) =>
-      typeof value === "bigint" ? String(value) : value,
-    );
+  if (json) return JSON.stringify(insights, parameter);
   const tagged = log.usage.reduce((ms, u) => ms + (u.hash ? u.totalMs : 0), 0);
   const shown = text(insights, {
     tagged,

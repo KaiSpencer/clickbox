@@ -95,7 +95,7 @@ export function onlyTable(tree: unknown) {
 
 export type Candidate = { column: string; type: "bloom_filter" | "minmax" };
 const simple =
-  /^(?:String|FixedString\(\d+\)|U?Int\d+|Float\d+|Date|DateTime(?:64)?(?:\(.*\))?|Enum\d*\(.*\)|UUID|IPv[46])$/s;
+  /^(?:String|Bool|FixedString\(\d+\)|U?Int\d+|Float\d+|Date|DateTime(?:64)?(?:\(.*\))?|Enum\d*\(.*\)|UUID|IPv[46])$/s;
 // ClickHouse has no bloom_filter for these.
 const ordered = /^(?:Date32|Decimal\(.*\))$/;
 const inner = (type: string): string => {
@@ -326,7 +326,8 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   });
   // Commands can run in another directory than the project's, so name it.
   const from = (path: string) => {
-    const shown = display(process.cwd(), path);
+    // A name such as -history would be an option.
+    const shown = display(process.cwd(), path).replace(/^-/, "./-");
     return /^[\w./-]+$/.test(shown)
       ? shown
       : "'" + shown.replaceAll("'", "'\\''") + "'";

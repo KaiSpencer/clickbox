@@ -772,6 +772,13 @@ export function text(
   return [...lines, insights.notes.join("\n\n")].join("\n");
 }
 
+/** For JSON, which has no bigint and leaves out what a Map holds. */
+export const parameter = (_: string, value: unknown) =>
+  typeof value === "bigint"
+    ? String(value)
+    : value instanceof Map
+      ? [...value]
+      : value;
 /** Values of a benchmark come from the project, and are shown as they are. */
 const parameters = (values: Record<string, unknown>) =>
   Object.entries(values)
@@ -780,11 +787,7 @@ const parameters = (values: Record<string, unknown>) =>
         name +
         " = " +
         // Without a value, such as undefined, this is not a string.
-        String(
-          JSON.stringify(value, (_, part: unknown) =>
-            typeof part === "bigint" ? String(part) : part,
-          ),
-        ).replace(/\p{C}/gu, "?"),
+        String(JSON.stringify(value, parameter)).replace(/\p{C}/gu, "?"),
     )
     .join(", ");
 export function suggestion({ message, trial }: Suggestion) {

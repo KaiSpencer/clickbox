@@ -24,6 +24,7 @@ const types = new Map(
     data: "JSON",
     amount: "Nullable(Decimal(18, 2))",
     day: "Date32",
+    active: "Bool",
     "odd name": "String",
   }).map(([name, type]) => [name, { type }]),
 );
@@ -36,6 +37,7 @@ it.effect.each<[string, string[]]>([
   ["at >= now() - 60 AND at < now()", ["at minmax"]],
   ["id = 1 AND id = 2 AND at > now()", ["id bloom_filter", "at minmax"]],
   ["amount > 100 AND day < {d:Date32}", ["amount minmax", "day minmax"]],
+  ["active = {a:Bool}", ["active bloom_filter"]],
   // A bloom_filter does not take these types.
   ["amount = 100 AND day = {d:Date32}", []],
   // Not every row has to pass these.
@@ -242,7 +244,7 @@ const judged = (values: {
     ],
   };
   const tests = [
-    { name: "Own", file, params: { id: 1n } },
+    { name: "Own", file, params: { id: 1n, tags: new Map([["a", 2n]]) } },
     { name: "Other", file: resolve("queries/b.sql"), params: {} },
   ];
   return judge(
@@ -300,7 +302,9 @@ test("shows what got worse next to the gain", () => {
     },
   };
   const text = suggestion(shown);
-  expect(text).toMatch(/^Own +id = "1" +120 → 4 +1,000,000 → 1,000 /m);
+  expect(text).toMatch(
+    /^Own +id = "1", tags = \[\["a","2"\]\] +120 → 4 +1,000,000 → 1,000 /m,
+  );
   expect(text).toMatch(
     /^Other \(another query\) +index not used .* ms +ms, returns different rows$/m,
   );
