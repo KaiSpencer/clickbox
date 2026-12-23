@@ -241,11 +241,11 @@ If `reads` has an entry without a `table`, it can belong to any table in the que
 ## insights
 
 ```text Usage
-clickbox insights [--since <period>] [--by time|rows|bytes|memory] [--limit <n>]
-                  [-p, --project <directory|tsconfig>] [--json]
+clickbox insights [query.sql] [--since <period>] [--by time|rows|bytes|memory]
+                  [--limit <n>] [-p, --project <directory|tsconfig>] [--json]
 ```
 
-Needs `clickbox-cli` 0.9.0 or later. Ranks the project's SQL files by their cost in the query log of the server in `CLICKBOX_URL`. See [production query costs](insights.md) for the options, the access it needs and how to read the result.
+Needs `clickbox-cli` 0.9.0 or later. Ranks the project's SQL files by their cost in the query log of the server in `CLICKBOX_URL`, or shows each version of one file. See [production query costs](insights.md) for the options, the access it needs and how to read the result.
 
 | Exit code | Meaning |
 | --- | --- |
@@ -259,10 +259,17 @@ With `--json`, a failure prints `error` with a [diagnostic code](#diagnostic-cod
 | `server` | `host` from `CLICKBOX_URL`, the server's own `name`, `database` and `version` |
 | `since`, `by` | The options used |
 | `limits` | `time`, `memory` and `threads`. Each is true when at most 20 seconds, 1 GB or two threads were allowed, by the command or by the account's own settings. |
-| `queries` | One entry for each file version, highest cost first, with `files`, `hash`, `runs`, `failed`, `totalMs`, `p95Ms`, `readRows`, `readBytes` and `peakMemory` (bytes) |
-| `queries[].files` | Paths of the files with that text. Empty when no file in the working tree has it. |
-| `omitted` | How many versions `--limit` left out |
-| `untagged` | The same totals for all queries without a tag, or null |
+| `compared` | Whether the log could be compared with the period before. If not, `notes` says why. |
+| `queries` | One entry for each file, highest cost first. All its versions together: `runs`, `failed`, `refused` (the part of `failed` that never started), `totalMs`, `readRows`, `readBytes` and `peakMemory` (bytes). |
+| `queries[].files` | Paths of the files that these versions can belong to. Several when files share or shared a text, and none when the text is unknown. |
+| `queries[].deleted` | The part of `files` that is only in the Git history |
+| `queries[].p95MsUpperBound` | The highest p95 of the versions. The p95 of all runs is not higher, apart from ClickHouse's estimate. |
+| `queries[].previous` | `runs`, `totalMs`, `readRows`, `readBytes` and `peakMemory` in the period before, or null without a comparison |
+| `queries[].change` | Change of the cost of one run, in the unit of `by`. `0.1` is 10% more. Null without a comparison, with fewer than 20 runs in either period, or when the cost went up from 0. |
+| `queries[].newVersionSince` | When a new version first ran, or null. See [changes over time](insights.md#changes-over-time). |
+| `queries[].versions` | Always present, the latest `firstSeen` first. Each has `hash`, `current` (a file in the working tree has this text, or the file you named does), `firstSeen`, `p95Ms`, `previous` and the same totals. A version that only ran in the period before has no `runs`. |
+| `omitted` | How many entries `--limit` left out |
+| `untagged` | The same totals and `p95Ms` for all queries without a tag, or null |
 | `unused` | Files without a run in the period |
 | `notes` | Sentences on why the totals can be too low, what to do when nothing matches, and other remarks. The text output ends with the same ones. |
 

@@ -30,13 +30,18 @@ export const server = E.gen(function* () {
 });
 export const database = E.gen(function* () {
   const client = yield* server;
-  const cmd = (database: string, query: string, query_params = {}) =>
+  const cmd = (
+    database: string,
+    query: string,
+    query_params = {},
+    settings: Record<string, string> = {},
+  ) =>
     E.tryPromise((abort_signal) =>
       client.command({
         query,
         query_params,
         abort_signal,
-        clickhouse_settings: { database },
+        clickhouse_settings: { ...settings, database },
       }),
     );
   const rows = <T>(query: string, query_params = {}) =>

@@ -1,8 +1,7 @@
-import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "vitest";
-import { createProject, dev, requests, sql } from "./dev-project.ts";
+import { createProject, dev, requests, spawn, sql } from "./dev-project.ts";
 import { cli } from "./fixtures.ts";
 
 const columns = "(id UInt64, name String) ENGINE = MergeTree ORDER BY id";
@@ -16,6 +15,7 @@ test("loads every kind of seed file for a new database only", async () => {
     e: "CREATE TABLE packed " + columns,
     f: "CREATE TABLE totals (n UInt64) ENGINE = SummingMergeTree ORDER BY tuple()",
     h: "CREATE TABLE words (v String) ENGINE = MergeTree ORDER BY v",
+    j: "CREATE TABLE inline (v String) ENGINE = MergeTree ORDER BY v",
     i: "CREATE TABLE raw (v String) ENGINE = MergeTree ORDER BY v",
     g: "CREATE MATERIALIZED VIEW counts TO totals AS SELECT count() AS n FROM generated",
   });
@@ -34,6 +34,7 @@ test("loads every kind of seed file for a new database only", async () => {
   await seed("lines.jsonl", '{"id":1,"name":"a"}\n{"id":2,"name":"b"}\n');
   // Neither the first row of text nor what looks like a parameter is special.
   await seed("words.csv", "v\nhello\n");
+  await seed("inline.sql", "INSERT INTO inline FORMAT CSV\nv\nhello\n");
   await seed(
     "raw.sql",
     "INSERT INTO raw FORMAT TSV\n{offset:UInt64}, {size:UInt64}\n",
@@ -48,16 +49,17 @@ test("loads every kind of seed file for a new database only", async () => {
       "SELECT name FROM comma WHERE id = 1",
       "SELECT v FROM words ORDER BY v",
       "SELECT v FROM raw",
+      "SELECT v FROM inline ORDER BY v",
       "INSERT INTO lines VALUES (3, 'mine')",
     ),
   );
   expect(first, first.stderr).toMatchObject({
     code: 0,
     stdout:
-      "1000\t1000\n2\t2\n3\t3\n2\t2\n1000\na,b\nhello\nv\n{offset:UInt64}, {size:UInt64}\n",
+      "1000\t1000\n2\t2\n3\t3\n2\t2\n1000\na,b\nhello\nv\n{offset:UInt64}, {size:UInt64}\nhello\nv\n",
   });
   expect(first.stderr).toContain(
-    "Created 9 objects · seeded written (2 rows), comma (3 rows), generated (1,000 rows), lines (2 rows), raw (1 row), words (2 rows)",
+    "Created 10 objects · seeded written (2 rows), comma (3 rows), generated (1,000 rows), inline (2 rows), lines (2 rows), raw (1 row), words (2 rows)",
   );
 
   // A later run keeps what is there. Take a Parquet file from the server.

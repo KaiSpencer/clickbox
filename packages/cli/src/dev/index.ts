@@ -293,7 +293,9 @@ const url = Effect.gen(function* () {
   );
   if (!usable)
     return yield* Effect.fail(
-      Error("The development database is not ready. Its objects are missing."),
+      Error(
+        "The development database is not ready yet. It is still being created, or it needs a reset. The output of clickbox dev says which.",
+      ),
     );
   found.url.pathname = "/" + database;
   console.log(found.url.href);

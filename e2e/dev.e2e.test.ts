@@ -1,4 +1,3 @@
-import { spawn } from "node:child_process";
 import { readFile, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
@@ -22,6 +21,7 @@ import {
   requests,
   sql,
   until,
+  spawn,
 } from "./dev-project.ts";
 import { cli } from "./fixtures.ts";
 

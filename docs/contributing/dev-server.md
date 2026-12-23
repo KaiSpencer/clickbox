@@ -47,7 +47,7 @@ A change to `dev.version` or `migrations` in `clickbox.config.ts` needs a restar
 [seeds.ts](../../packages/cli/src/dev/seeds.ts) finds the files, and [fixtures.ts](../../packages/cli/src/fixtures.ts) turns each into inserts. Benchmarks use the same code.
 
 - **Only for a new database:** seeds load as the last part of a creation or a reset. Loading them into an existing database could repeat rows.
-- **A mistake must cost nothing:** names, tables and SQL files are read before the first write of a reset. Data files are only opened when they load, because they can be large.
+- **A mistake must cost nothing:** names, tables and SQL files are read before the first write of a reset. Data files are only opened when they load, because they can be large. An `INSERT` into another table than the file name says is refused too. If its target is a function or a parameter, it runs as it is.
 - **A failure leaves an incomplete database:** some rows may be there, so only a reset continues. The history says `applied` after the last insert, so `dev url` prints nothing before that.
 - **A saved seed file never deletes rows:** the loop watches names, sizes and times in `seed/`, says when seeds load and offers a reset. `--reset-on-change` does not cover it, because no schema change needs the reset.
 - **The marker is checked before each insert,** as before every other statement. A seed query can still name another server itself, for example with `remote()`. Seed files are trusted code, like the definitions.
