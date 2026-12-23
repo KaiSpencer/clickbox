@@ -133,9 +133,9 @@ Clickbox answers in three steps, and stops as soon as it can tell that an index 
 
 1. **The log** has to show at least 20 runs of the file's current version, which read at least half of the table on average.
 2. **The query** has to read one `MergeTree` table and compare a column with a value: with `=`, `IN` or `has()`, or with a range such as `>=`. Your schema has to show that no key or index of the table helps it already.
-3. **A trial** runs your [benchmarks](benchmarks.md) with and without the index, in a temporary ClickHouse server on your machine. Clickbox suggests the index only if the query plan shows that it skipped data, the query read at least 25% and 8,192 rows less, and it did not get slower. It tries up to three indexes, one at a time.
+3. **A trial** runs your [benchmarks](benchmarks.md) with and without the index, in a temporary ClickHouse server on your machine. Clickbox suggests the index only if the query plan shows that it skipped data, the query returned the same rows, it read clearly fewer rows (the [threshold](benchmarks.md) of `clickbox bench`, 25% by default), and its median time did not go up. It tries up to three indexes, one at a time.
 
-You need Docker, a benchmark that runs the file, and at least 81,920 rows of sample data for the table. The account needs one more grant, which shows the definitions and sizes of tables but not their rows:
+You need Docker, a benchmark that runs the file and compares its results, and at least 81,920 rows of sample data for the table. The account needs one more grant, which shows the definitions and sizes of tables but not their rows:
 
 ```sql
 GRANT SHOW TABLES ON app.* TO insights;

@@ -134,6 +134,12 @@ const judged = (values: {
   changed?: boolean;
   other?: Sample[];
 }) => {
+  const fixture = (table: string) => ({
+    table,
+    source: "",
+    rows: 100_000,
+    file: table + ".csv",
+  });
   const one = (name: string, after: Sample[], candidate: string) => ({
     name,
     added: false,
@@ -150,7 +156,10 @@ const judged = (values: {
     head: "b",
     runs: 4,
     warmup: 1,
-    loads: [{ table: "users", count: 9, baseline: [2], candidate: [1] }],
+    loads: [
+      { table: "users", count: 9, baseline: [2], candidate: [1] },
+      { table: "countries", count: 250, baseline: [], candidate: [] },
+    ],
     sizes: { baseline: 1, candidate: 2 },
     cases: [
       {
@@ -168,7 +177,14 @@ const judged = (values: {
     { name: "Own", file, params: { id: 1n } },
     { name: "Other", file: resolve("queries/b.sql"), params: {} },
   ];
-  return judge(report, { tests, fixtures: [] }, file, "users", "i", {});
+  return judge(
+    report,
+    { tests, fixtures: [fixture("users"), fixture("countries")] },
+    file,
+    "users",
+    "i",
+    {},
+  );
 };
 test("suggests an index only when the plan and the rows agree", () => {
   expect(judged({}).helps).toBe(true);
@@ -180,6 +196,9 @@ test("suggests an index only when the plan and the rows agree", () => {
   // The index is used, for less than a quarter of the rows.
   expect(judged({ after: samples(900_000, 90) }).helps).toBe(false);
   expect(judged({ after: samples(1000, 200) }).helps).toBe(false);
+  // Slower, but below the threshold of `clickbox bench`.
+  expect(judged({ after: samples(1000, 120) }).helps).toBe(false);
+  expect(judged({ after: samples(1000, 100) }).helps).toBe(true);
   expect(judged({ changed: true })).toMatchObject({
     helps: false,
     changed: true,
@@ -187,7 +206,13 @@ test("suggests an index only when the plan and the rows agree", () => {
 });
 
 test("shows what got worse next to the gain", () => {
-  const { benchmarks, inserts, storage, helps } = judged({
+  const {
+    benchmarks,
+    inserts,
+    storage,
+    helps,
+    samples: loaded,
+  } = judged({
     other: samples(1_000_000, 200),
   });
   expect(helps).toBe(true);
@@ -199,7 +224,7 @@ test("shows what got worse next to the gain", () => {
     migration: "ALTER",
     trial: {
       version: "26.8",
-      samples: [{ table: "users", file: "users.sql", rows: 9 }],
+      samples: loaded,
       benchmarks,
       inserts,
       storage,
@@ -209,5 +234,5 @@ test("shows what got worse next to the gain", () => {
   expect(text).toMatch(/^Own +id = "1" +120 → 4 +1,000,000 → 1,000 /m);
   expect(text).toMatch(/^Other \(another query\) +index not used .* ms$/m);
   expect(text).toContain("Inserts: 2 → 1 rows a second. Storage: 1 B → 2 B.");
-  expect(text).toContain("users.sql (9 rows)");
+  expect(text).toContain("users.csv (9 rows), countries.csv (250 rows)");
 });

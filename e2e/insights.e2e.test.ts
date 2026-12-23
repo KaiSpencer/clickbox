@@ -371,14 +371,16 @@ serverTests("clickbox insights", (it) => {
 
         // Benchmarks are code of the project, which needs no database address.
         yield* p.fs.makeDirectory(join(p.dir, "benchmarks"));
-        const sample = (rows: number) =>
+        const sample = (rows: number, options = "") =>
           p.file(
             "benchmarks/users.bench.ts",
             `import query from "../queries/user.sql";
 if (process.env.CLICKBOX_URL) throw new Error("address");
 export default [
   { table: "users", source: "./users.sql", rows: ${rows} },
-  { name: "User", query, params: { email: "u123@example.com" } },
+  { name: "User", query${options}, params: {
+    get email() { return process.env.CLICKBOX_URL ?? "u123@example.com"; },
+  } },
 ];
 `,
           );
@@ -391,6 +393,11 @@ export default [
           result: "unknown",
           index: null,
           message: expect.stringContaining("sample data has 1,000 rows"),
+        });
+        yield* sample(500_000, ', results: "ignore"');
+        expect(suggest()).toMatchObject({
+          result: "unknown",
+          message: expect.stringContaining('"User" has `results: "ignore"`'),
         });
         yield* sample(500_000);
         const definition =

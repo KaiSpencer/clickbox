@@ -228,9 +228,16 @@ export function judge(
   return {
     helps:
       helped.length > 0 &&
-      own.every((b) => !b.changed && !b.worse.includes("ms")),
+      // Any slowdown counts, also one below the threshold of `clickbox bench`.
+      own.every((b) => !b.changed && b.ms.after <= b.ms.before),
     changed: own.some((b) => b.changed),
     sampled: load?.count ?? 0,
+    // A file can have fewer rows than the benchmark asks for.
+    samples: work.fixtures.map((f, i) => ({
+      table: f.table,
+      file: f.file ?? "",
+      rows: report.loads[i]!.count,
+    })),
     benchmarks,
     inserts:
       load?.baseline.length && load.candidate.length
@@ -390,21 +397,14 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
     const own = resolve(target.root, options.directory ?? "benchmarks");
     if (!globSync("**/*.bench.ts", { cwd: own }).length)
       return { missing: "benchmark" as const };
-    // Benchmarks are code of the project, and need no access to the server.
-    const work = yield* Effect.acquireUseRelease(
-      Effect.sync(() => {
-        const url = process.env.CLICKBOX_URL;
-        delete process.env.CLICKBOX_URL;
-        return url;
-      }),
-      () => workload(own),
-      (url) =>
-        Effect.sync(() => {
-          if (url !== undefined) process.env.CLICKBOX_URL = url;
-        }),
-    );
-    if (!work.tests.some((test) => same(test.file, file)))
-      return { missing: "benchmark" as const };
+    // Benchmarks are code of the project, and need no access to the server. The
+    // address does not come back, because values can also be read later.
+    delete process.env.CLICKBOX_URL;
+    const work = yield* workload(own);
+    const tests = work.tests.filter((test) => same(test.file, file));
+    if (!tests.length) return { missing: "benchmark" as const };
+    const unchecked = tests.find((test) => test.results === "ignore");
+    if (unchecked) return { unchecked: unchecked.name };
     if (!work.fixtures.some((f) => f.table === name))
       return { missing: "sample data" as const };
     console.error(
@@ -435,7 +435,7 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
         migration,
       });
     }
-    return { work, results };
+    return { results };
   }).pipe(orElse(undefined));
   if (!tried)
     return answer(
@@ -449,7 +449,12 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
         ? "No benchmark runs this file, so Clickbox cannot try an index. Add one with typical values: https://clickbox.dev/docs/benchmarks/"
         : `Your benchmarks have no sample data for ${name}, so Clickbox cannot try an index. Add a fixture: https://clickbox.dev/docs/benchmarks/`,
     );
-  const { work, results } = tried;
+  if ("unchecked" in tried)
+    return answer(
+      "unknown",
+      `The benchmark "${tried.unchecked}" has \`results: "ignore"\`, so Clickbox cannot check that the query returns the same rows with an index.`,
+    );
+  const { results } = tried;
   const rows = (r: (typeof results)[number]) =>
     r.benchmarks.reduce((sum, b) => sum + (b.own ? b.rows.after : 0), 0);
   const [best] = results.toSorted(
@@ -458,10 +463,9 @@ export const suggest = Effect.fn("Insights.suggest")(function* ({
   const r = best!;
   const shown = {
     version: r.version,
-    samples: work.fixtures.map((f) => ({
-      table: f.table,
-      file: f.file ? display(target.root, f.file) : "",
-      rows: f.table === name ? r.sampled : f.rows,
+    samples: r.samples.map((s) => ({
+      ...s,
+      file: s.file && display(target.root, s.file),
     })),
     benchmarks: r.benchmarks,
     inserts: r.inserts,
