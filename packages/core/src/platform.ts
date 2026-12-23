@@ -41,7 +41,10 @@ export const processResult = <T>(wait: () => Promise<T>) =>
 export const githubRequest = (path: string, method = "GET", body?: string) =>
   Effect.tryPromise((signal) =>
     fetch(
-      "https://api.github.com/repos/" + process.env.GITHUB_REPOSITORY + path,
+      (process.env.GITHUB_API_URL ?? "https://api.github.com") +
+        "/repos/" +
+        process.env.GITHUB_REPOSITORY +
+        path,
       {
         signal,
         method,

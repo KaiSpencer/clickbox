@@ -7,7 +7,7 @@ import { migrationStatements } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import { snapshot } from "./workload.ts";
 
-const workflow = `name: Clickbox Bench
+export const workflow = `name: Clickbox Bench
 on: pull_request
 permissions:
   contents: read
