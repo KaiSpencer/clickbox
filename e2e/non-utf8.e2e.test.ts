@@ -311,4 +311,222 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
       }),
     120_000,
   );
+
+  it.effect("keep LowCardinality in the types that a view returns", () =>
+    Effect.gen(function* () {
+      const { exec, file, addMigration } = yield* emptyProject;
+      const low = "LowCardinality(String)";
+      const columns = [
+        `\`a�\` ${low}`,
+        `\`a\\xFF\` LowCardinality(Nullable(String))`,
+        `\`b\\xFE\` ${low}`,
+        `m Map(${low}, Enum8('�' = 1, 'it\\'s\\xFF)' = 2))`,
+        `t Tuple(\`x\\xFF\` ${low}, \`y �\` Tuple(z Array(${low})))`,
+      ];
+      const table = `CREATE TABLE s (id UInt8, ${columns.join(", ")}) ENGINE = MergeTree ORDER BY id`;
+      const names = "`a�`, `a\\xFF`, `b\\xFE`, m, t";
+      yield* file(
+        "schema/all.sql",
+        [
+          table,
+          `CREATE VIEW v AS SELECT id, ${names} FROM s`,
+          `CREATE VIEW w (${columns.join(", ")}) AS SELECT ${names} FROM v`,
+        ].join(";\n"),
+      );
+      yield* exec(["migrate", "generate", "initial"]);
+      expect(JSON.stringify(yield* exec(["migrate", "plan"]))).not.toContain(
+        "cannot tell",
+      );
+      yield* exec(["migrate", "apply"]);
+      expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+      // Without LowCardinality it is another type.
+      yield* addMigration(
+        "wrong",
+        "CREATE VIEW x (`b\\xFE` String) AS SELECT `b\\xFE` FROM s",
+      );
+      yield* exec(
+        ["migrate", "plan"],
+        /has b\\\\xFE as String, but its query returns LowCardinality/,
+      );
+    }),
+  );
+
+  it.effect("tell the columns of a backfill apart", () =>
+    Effect.gen(function* () {
+      const { exec, addMigration, command, rows, fs, dir } =
+        yield* emptyProject;
+      yield* addMigration(
+        "initial",
+        `CREATE TABLE src (id UInt32, \`v\\xFF\` UInt32, \`v�\` UInt32) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE dst (id UInt32, \`n\\xFE\` UInt64, m UInt32) ENGINE = MergeTree ORDER BY id`,
+      );
+      yield* exec(["migrate", "apply"]);
+      yield* command("INSERT INTO src VALUES (1, 5, 1000), (1, 6, 2000)");
+      yield* addMigration(
+        "view",
+        "CREATE MATERIALIZED VIEW mv TO dst AS SELECT id, sum(`v\\xFF`) AS `n\\xFE`, max(`v�`) AS m FROM src GROUP BY id",
+      );
+      yield* exec(["migrate", "apply"]);
+      yield* exec(
+        "backfill create job --view mv --from 0 --to 10 --batch-size 10".split(
+          " ",
+        ),
+      );
+      const sql = yield* fs.readFileString(
+        join(dir, "backfills/job/backfill.sql"),
+      );
+      expect(sql).toContain("(id, `n\\xFE`, m)");
+      expect(sql).toContain("sum(`v\\xFF`)");
+      expect(
+        yield* exec(["backfill", "run", "job", "--ingestion-paused"]),
+      ).toMatchObject({ state: "verified" });
+      expect(
+        yield* rows("SELECT toUInt32(`n\\xFE`) AS sum, m AS max FROM dst"),
+      ).toEqual([{ sum: 11, max: 2000 }]);
+    }),
+  );
+
+  it.effect("are shown as \\xFF in messages", () =>
+    Effect.gen(function* () {
+      const { exec, file, addMigration, command } = yield* emptyProject;
+      const save = (columns: string) =>
+        file(
+          "schema/events.sql",
+          `CREATE TABLE events (id UInt8${columns}) ENGINE = MergeTree ORDER BY id`,
+        );
+      const projection = "PROJECTION `p\\xFF` (SELECT id ORDER BY id)";
+      yield* save(", `a\\xFF` String, " + projection);
+      yield* exec(["migrate", "generate", "initial"]);
+      yield* exec(["migrate", "apply"]);
+      yield* command("INSERT INTO events (id) VALUES (1)");
+      yield* save(", " + projection);
+      yield* exec(["migrate", "generate", "drop"], /events\.a\\\\xFF/);
+      yield* save(", `a\\xFF` String");
+      yield* exec(["migrate", "generate", "without"]);
+      yield* exec(["migrate", "apply"]);
+      yield* addMigration("again", `ALTER TABLE events ADD ${projection}`);
+      const plan = JSON.stringify(yield* exec(["migrate", "plan"]));
+      expect(plan).toContain("MATERIALIZE PROJECTION `p\\\\xFF`");
+      expect(plan).toContain("CLEAR PROJECTION `p\\\\xFF`");
+      expect(plan).not.toMatch(/\\udc|[\uDC80-\uDCFF]/i);
+    }),
+  );
+
+  // Each state is what version 0.8.0 left. It recorded another character than
+  // the server had, or created it. The steps are those in the changelog.
+  const repair = Effect.gen(function* () {
+    const p = yield* emptyProject;
+    const save = (clause: string) =>
+      p.file(
+        "schema/events.sql",
+        `CREATE TABLE events (id UInt8, c String ${clause}) ENGINE = MergeTree ORDER BY id`,
+      );
+    const start = Effect.fnUntraced(function* (clause: string) {
+      yield* save(clause);
+      yield* p.exec(["migrate", "generate", "initial"]);
+      yield* p.exec(["migrate", "apply"]);
+    });
+    const clean = Effect.gen(function* () {
+      expect(yield* p.exec(["schema", "diff"])).toEqual({ changes: [] });
+      expect(yield* p.exec(["migrate", "generate", "fix_bytes"])).toMatchObject(
+        { path: null },
+      );
+      expect(yield* p.exec(["migrate", "status"])).toMatchObject({
+        pending: 0,
+      });
+    });
+    const written = Effect.map(
+      p.rows(
+        "SELECT hex(create_table_query) AS sql FROM system.tables WHERE database = currentDatabase() AND name = 'events'",
+      ),
+      (found) => (found as { sql: string }[])[0]!.sql,
+    );
+    return { ...p, save, start, clean, written };
+  });
+  it.effect("are repaired in a table that a migration created", () =>
+    Effect.gen(function* () {
+      const p = yield* repair;
+      yield* p.start("DEFAULT '�'");
+      yield* p.save("DEFAULT '\\xFF'");
+      expect(yield* p.exec(["schema", "diff"])).toEqual({ changes: [] });
+      yield* p.exec(["migrate", "generate", "fix_bytes"]);
+      yield* p.exec([
+        "migrate",
+        "apply",
+        "--confirm",
+        (yield* p.exec(["migrate", "plan"])).confirmation,
+      ]);
+      expect(yield* p.written).toContain("27FF27");
+      yield* p.clean;
+    }),
+  );
+  it.effect("are repaired in a table that was adopted", () =>
+    Effect.gen(function* () {
+      const p = yield* repair;
+      yield* p.start("DEFAULT '�'");
+      yield* p.command(
+        "ALTER TABLE events MODIFY COLUMN c String DEFAULT '\\xFF'",
+      );
+      const before = yield* p.written;
+      yield* p.save("DEFAULT '\\xFF'");
+      yield* p.exec(
+        ["schema", "diff"],
+        /"before":"[^"]*DEFAULT '�'.*"after":"[^"]*DEFAULT '\\\\xFF'/,
+      );
+      const { confirmation } = yield* p.exec(["schema", "accept"]);
+      yield* p.exec(["schema", "accept", "--confirm", confirmation]);
+      expect(yield* p.written).toBe(before);
+      yield* p.clean;
+    }),
+  );
+  it.effect("are repaired by a new baseline where accept refuses", () =>
+    Effect.gen(function* () {
+      const p = yield* repair;
+      yield* p.start(", CONSTRAINT k CHECK c != '�'");
+      yield* p.command("ALTER TABLE events DROP CONSTRAINT k");
+      yield* p.command(
+        "ALTER TABLE events ADD CONSTRAINT k CHECK c != '\\xFF'",
+      );
+      const before = yield* p.written;
+      yield* p.exec(["schema", "accept"], /cannot change these clauses/);
+      for (const name of ["schema", "migrations"])
+        yield* p.fs.rename(join(p.dir, name), join(p.dir, "old-" + name));
+      const journal = p.journal + "_exact";
+      yield* p.fs.writeFileString(
+        join(p.dir, "clickbox.config.ts"),
+        `export default { journal: ${JSON.stringify(journal)} };\n`,
+      );
+      yield* Effect.addFinalizer(() =>
+        p.command(`DROP TABLE IF EXISTS ${journal}`).pipe(Effect.ignore),
+      );
+      yield* p.exec(["migrate", "adopt"]);
+      yield* p.exec(["migrate", "adopt", "--apply"]);
+      expect(yield* p.written).toBe(before);
+      yield* p.clean;
+    }),
+  );
+  it.effect("are repaired in external/ by another pull", () =>
+    Effect.gen(function* () {
+      const { exec, command, fs, dir, addMigration } = yield* emptyProject;
+      yield* command(
+        "CREATE TABLE outside (id UInt8, c String DEFAULT '\\xFF') ENGINE = MergeTree ORDER BY id",
+      );
+      yield* exec(["migrate", "init"]);
+      const pull = ["schema", "pull", "--external", "--table", "outside"];
+      yield* exec(pull);
+      const [name] = yield* fs.readDirectory(join(dir, "external"));
+      const path = join(dir, "external", name!);
+      const right = yield* fs.readFileString(path);
+      expect(right).toContain("'\\xFF'");
+      yield* fs.writeFileString(path, right.replace("\\xFF", "�"));
+      yield* addMigration("view", "CREATE VIEW v AS SELECT c FROM outside");
+      yield* exec(["migrate", "plan"], /outside/);
+      const preview = String(yield* Effect.flip(exec(pull)));
+      const [confirm] = /--confirm \w+/.exec(preview)!;
+      yield* exec([...pull, ...confirm.split(" ")]);
+      expect(yield* fs.readFileString(path)).toBe(right);
+      yield* exec(["migrate", "apply"]);
+      expect(yield* exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
 });

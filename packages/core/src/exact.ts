@@ -154,21 +154,37 @@ export const looksLike = (a: string, b: string) => {
 const typeRow = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ type: DefinitionText })]),
 );
+const quotes = /'(?:[^'\\]|\\[^])*'|`(?:[^`\\]|\\[^])*`/g;
+// Everything but the quoted text and the LowCardinality that arrays remove.
+const outline = (type: string) =>
+  type.replace(quotes, "''").replace(/LowCardinality\(|\)|\s/g, "");
 /**
- * The type of a column of a query. DESCRIBE cannot be part of a query, so only
- * text shows the types that it returns. Use this if one contains "\uFFFD". It
- * reads no rows. The arrays keep a type as it is, except for a LowCardinality
- * around it, and ClickHouse has none with such bytes.
+ * The exact type of a column of a query, from the one that DESCRIBE shows.
+ * DESCRIBE cannot be part of a query, so it shows bytes that are not UTF-8 as
+ * "\uFFFD". A query for the name of the type shows them, but the arrays that keep
+ * it from reading a constant remove every LowCardinality. So take only the
+ * quoted text from there. It reads no rows. Gives nothing if the two types do
+ * not fit together, as for another column.
  */
 export const exactType = Effect.fn("SQL.exactType")(function* (
   db: Pick<DatabaseShape, "rows">,
   query: string,
   column: string,
+  described: string,
 ) {
   const [{ type }] = yield* typeRow(
     yield* db.rows(
       `SELECT ${definitionText(`toTypeName(groupArray([${column}]))`)} AS type FROM (SELECT * FROM (${query}) LIMIT 0)`,
     ),
   );
-  return type.replace(/^Array\(Array\(([^]*)\)\)$/, "$1");
+  const found = type.replace(/^Array\(Array\(([^]*)\)\)$/, "$1");
+  const texts = found.match(quotes) ?? [];
+  const shown = described.match(quotes) ?? [];
+  if (
+    outline(found) !== outline(described) ||
+    !shown.every((text, i) => looksLike(text, markedName(texts[i]!)))
+  )
+    return undefined;
+  let next = 0;
+  return described.replace(quotes, () => texts[next++]!);
 });

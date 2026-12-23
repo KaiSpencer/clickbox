@@ -1,4 +1,4 @@
-import { parseSql } from "@clickbox/core/parser";
+import { parseExact, unmarked } from "@clickbox/core/exact";
 import { isDeepStrictEqual } from "node:util";
 import { resolve } from "node:path";
 import * as Effect from "effect/Effect";
@@ -100,7 +100,12 @@ const value = /^(null|true|false|nan|inf(inity)?)$/i;
 // A line break must be escaped, because indenting the query would change it.
 const ticks = (name: string) =>
   "`" +
-  name.replaceAll("\\", "\\\\").replaceAll("`", "\\`").replaceAll("\n", "\\n") +
+  unmarked(
+    name
+      .replaceAll("\\", "\\\\")
+      .replaceAll("`", "\\`")
+      .replaceAll("\n", "\\n"),
+  ) +
   "`";
 // Without quotes, a name such as true or infinity is a value, and one such as
 // from can start a clause. Ask the parser, because a check that compares a
@@ -112,7 +117,7 @@ export const quoter = Effect.fn("Backfill.quoter")(function* (
   for (const name of new Set(names)) {
     if (!/^[A-Za-z_]\w*$/.test(name) || value.test(name)) continue;
     const use = (n: string) =>
-      parseSql(
+      parseExact(
         `SELECT ${n}, sum(${n}) FROM t WHERE ${n} >= {from:UInt64} AND ${n} < {to:UInt64} GROUP BY ${n}, ${n} HAVING sum(${n}) != 0`,
       );
     const trees = yield* Effect.option(
@@ -197,7 +202,7 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     fault(view, "Cannot create a backfill for this view. " + reason);
   const shape =
     "Use a query with only SELECT, FROM one table and GROUP BY columns. Write the job yourself for anything else.";
-  const ast = yield* parseSql(sql).pipe(Effect.mapError(() => refuse(shape)));
+  const ast = yield* parseExact(sql).pipe(Effect.mapError(() => refuse(shape)));
   if (!selectQuery(ast)) return yield* refuse(shape);
   const query = ast.list_of_selects.children[0];
   const types = new Map(source.columns.map(([name, type]) => [name, type]));
@@ -296,7 +301,7 @@ export const readView = Effect.fn("Backfill.readView")(function* (
       `${clash.name} is also a key of ${source.name}, so the alias is ambiguous.`,
     );
   // Compare the whole tree, so that no other clause goes unnoticed.
-  const expected = yield* parseSql(
+  const expected = yield* parseExact(
     `SELECT ${written.join(", ")} FROM ${ticks(source.name)} GROUP BY ${groups.map(ticks).join(", ")}`,
   ).pipe(Effect.mapError(() => refuse(shape)));
   if (!isDeepStrictEqual(ast, expected)) return yield* refuse(shape);
@@ -509,7 +514,7 @@ export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
       )
     )
       continue;
-    const ast = yield* Effect.option(parseSql(step.sql));
+    const ast = yield* Effect.option(parseExact(step.sql));
     if (step.kind === "create") {
       const columns =
         ast._tag === "Some" && columnList(ast.value)
@@ -575,7 +580,7 @@ export const checkStored = Effect.fn("Backfill.checkStored")(function* (
 ) {
   const refuse = (reason: string) =>
     fault(view, "Cannot create a backfill for this view. " + reason);
-  const table = yield* parseSql(source.sql).pipe(
+  const table = yield* parseExact(source.sql).pipe(
     Effect.mapError(() => refuse(`Cannot read ${source.name}.`)),
   );
   if (!columnList(table)) return yield* refuse(`Cannot read ${source.name}.`);
@@ -687,7 +692,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
                 : "ClickHouse can change a value that does not fit without an error."),
         );
     }
-    const table = yield* parseSql(destination.sql).pipe(
+    const table = yield* parseExact(destination.sql).pipe(
       Effect.mapError(() => refuse(`Cannot read ${destination.name}.`)),
     );
     if (!columnList(table))
@@ -1037,7 +1042,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     Effect.gen(function* () {
       if (!/^\w+$/.test(alias) || value.test(alias)) return false;
       const use = (n: string) =>
-        parseSql(
+        parseExact(
           `SELECT k, count() AS ${n} FROM t GROUP BY k EXCEPT ALL SELECT k, ${n} FROM t WHERE k < 1`,
         );
       const trees = yield* Effect.option(

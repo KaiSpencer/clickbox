@@ -382,6 +382,11 @@ const oneLine = (type: string) =>
     (_, quoted?: string, before?: string) =>
       quoted ?? (before === "," ? ", " : "("),
   );
+const unreadable = (name: string) =>
+  fault(
+    name,
+    `Cannot read the type of ${name}, which contains the character \uFFFD or bytes that are not UTF-8. Declare the columns of the view in its definition.`,
+  );
 // The columns that a view with this query gets on the target. It runs nothing.
 // The WITH items stand in for objects. CREATE VIEW lets nested queries see the
 // WITH clause, also if the user or the query has switched that off. DESCRIBE does
@@ -410,23 +415,29 @@ export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
     const alike = names.filter((known) => looksLike(known, name));
     // The view does not have this column, so its name and type do not matter.
     if (!alike.length) returned.push([name, type]);
+    let other = false;
+    let read = false;
     for (const known of alike) {
       if (returned.some(([other]) => other === known)) continue;
       const quoted = "`" + unmarked(known.replace(/[\\`]/g, "\\$&")) + "`";
-      const found = yield* exactType(db, source, quoted).pipe(
+      const found = yield* exactType(db, source, quoted, type).pipe(
         Effect.catch((error) =>
           "reason" in error && error.reason === "UNKNOWN_IDENTIFIER"
-            ? Effect.succeed(undefined)
-            : fault(
-                name,
-                `Cannot read the type of ${name}, which contains the character \uFFFD or bytes that are not UTF-8. Declare the columns of the view in its definition.`,
-              ),
+            ? Effect.succeed(null)
+            : unreadable(name),
         ),
       );
-      if (found === undefined) continue;
+      if (found === null) continue;
+      // Another returned column can have a name that looks the same.
+      if (found === undefined) {
+        other = true;
+        continue;
+      }
       returned.push([known, found]);
+      read = true;
       break;
     }
+    if (other && !read) return yield* unreadable(name);
   }
   return returned;
 });

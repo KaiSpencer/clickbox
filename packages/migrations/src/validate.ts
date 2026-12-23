@@ -701,6 +701,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       partition: ReadonlySet<string>;
       columns: Map<string, ColumnState>;
       uses: readonly ColumnUse[];
+      // The names of its projections, with every byte.
+      projections: Set<string>;
       // The settings that decide what happens to projections.
       modes: Map<string, string>;
       // The migration that certainly created it, so any rows are from there.
@@ -888,6 +890,9 @@ const validate = Effect.fn("Migration.validate")(function* (
           partition: keyColumns(partitionOnly(ast.storage)),
           columns,
           uses,
+          projections: new Set(
+            projectionsOf(columnUses(yield* parseExact(step.sql))),
+          ),
           modes,
           ...(!ast.if_not_exists && { created: migration(step.path) }),
         });
@@ -987,6 +992,14 @@ const validate = Effect.fn("Migration.validate")(function* (
         const [command] = ast.command_list.children;
         const adds = command.command_type === "ADD_PROJECTION";
         const { name } = adds ? command.projection_decl : command.projection;
+        const written = yield* parseExact(step.sql);
+        if (!alterProjection(written)) return refused;
+        const [same] = written.command_list.children;
+        const exact = (
+          same.command_type === "ADD_PROJECTION"
+            ? same.projection_decl
+            : same.projection
+        ).name;
         const present = projectionsOf(table.uses);
         if (!bare.has(step.path)) bare.set(step.path, !present.length);
         const missing = (projection: string) =>
@@ -996,16 +1009,18 @@ const validate = Effect.fn("Migration.validate")(function* (
             "A projection needs a MergeTree table. " + target + " uses Memory."
           );
         if (present.includes(name) === adds) {
-          // Text cannot tell whether this is the same name.
-          const unclear = adds && name.includes("\uFFFD");
+          // Another name that only looks the same.
+          const unclear = adds && !table.projections.has(exact);
           if (unclear || !(adds ? command.if_not_exists : command.if_exists))
             return adds
-              ? `Projection ${target}.${name} already exists at this point${alike(name)}`
-              : missing(name);
+              ? `Projection ${target}.${exact} already exists at this point${alike(name)}`
+              : missing(exact);
           idle.add(idleKey(step.path, name));
           noop.add(step);
           return true;
         }
+        if (adds) table.projections.add(exact);
+        else table.projections.delete(exact);
         if (!adds) {
           note(step.path, "Queries may be slower without the projection.");
           table.uses = table.uses.filter(
@@ -1024,7 +1039,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           return `ClickHouse refuses projections on a ${table.engine} table while ${mergeMode} is 'throw', which is the default. ${choose}`;
         note(
           step.path,
-          `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(name)} afterwards. It reads the whole table.`,
+          `The projection covers only rows that are inserted from now on. To build it for the others too, run ALTER TABLE ${target} MATERIALIZE PROJECTION ${quotedName(exact)} afterwards. It reads the whole table.`,
         );
         adding.add(step.path);
         if (bare.get(step.path) && refusesDelete(table.modes))

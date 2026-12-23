@@ -44,6 +44,23 @@ it.live("applies what keeps every row", () =>
   }),
 );
 
+it.live("applies changed bytes that are not UTF-8", () =>
+  Effect.gen(function* () {
+    const byte = (hex: string) =>
+      events(`id UInt64, name String DEFAULT '\\x${hex}'`);
+    expect(yield* plan([byte("FF")], [byte("FE")])).toMatchObject({
+      safe: true,
+      statements: [
+        "ALTER TABLE events MODIFY COLUMN name String DEFAULT '\\xFE';",
+      ],
+    });
+    expect(yield* plan([byte("FF")], [byte("FF")])).toMatchObject({
+      safe: true,
+      statements: [],
+    });
+  }),
+);
+
 it.live("a new view runs as written and says what it misses", () =>
   Effect.gen(function* () {
     expect(

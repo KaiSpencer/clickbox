@@ -9,6 +9,7 @@ import {
   Database,
   DatabaseError,
 } from "@clickbox/core";
+import { unmarked } from "@clickbox/core/exact";
 import { platform, question } from "@clickbox/core/platform";
 import {
   correction,
@@ -817,6 +818,9 @@ function diagnostic(error: unknown) {
   return "Cannot read or write migrations. Check the directory, journal and permissions.";
 }
 
+// A name in a definition can have bytes that no text can hold.
+const readable = (_: string, value: unknown) =>
+  typeof value === "string" ? unmarked(value) : value;
 // Succeeds with the exit code. The caller decides what to do with it.
 export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
   const { cwd } = yield* Caller;
@@ -841,14 +845,17 @@ export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
     ),
   );
   if (result._tag === "Failure") {
-    const error = diagnostic(result.failure);
+    const error = unmarked(diagnostic(result.failure));
     if (json)
       yield* Console.log(
         JSON.stringify({
           error,
           ...(result.failure instanceof InvalidMigration &&
           result.failure.reason.startsWith("rebuild_required:")
-            ? { code: "rebuild_required", target: result.failure.path }
+            ? {
+                code: "rebuild_required",
+                target: unmarked(result.failure.path),
+              }
             : {}),
         }),
       );
@@ -856,7 +863,9 @@ export const migrate = Effect.fn("CLI.command")(function* (args: string[]) {
     return 1;
   }
   yield* Console.log(
-    json ? JSON.stringify(result.success.data) : result.success.text,
+    json
+      ? JSON.stringify(result.success.data, readable)
+      : unmarked(result.success.text),
   );
   return "exitCode" in result.success ? (result.success.exitCode ?? 0) : 0;
 });

@@ -297,6 +297,17 @@ it.live("adds and drops projections whose names have such bytes", () =>
       String(yield* Effect.flip(Effect.flatMap(load(root), reconstruct))),
     ).toContain("Clickbox cannot tell these names apart.");
     yield* fs.remove(dirname(path), { recursive: true });
+    // This one does exist, also after its table has another name.
+    const same = yield* createMigration(
+      root,
+      "same",
+      `CREATE TABLE r (id UInt8, PROJECTION \`p\uFFFD\` (SELECT id ORDER BY id)) ENGINE = MergeTree ORDER BY id;
+       RENAME TABLE r TO s;
+       ALTER TABLE s ADD PROJECTION IF NOT EXISTS \`p\uFFFD\` (SELECT id ORDER BY id);
+       ALTER TABLE p ADD PROJECTION IF NOT EXISTS \`p\\xFF\` (SELECT id ORDER BY id);`,
+    );
+    yield* Effect.flatMap(load(root), reconstruct);
+    yield* fs.remove(dirname(same), { recursive: true });
     yield* save(", PROJECTION `p\\xFF` (SELECT id ORDER BY id)");
     expect((yield* generate(root, "dropped", {})).sql).toEqual([
       "ALTER TABLE p DROP PROJECTION `q\\xFE`;",

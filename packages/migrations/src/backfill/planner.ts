@@ -1,5 +1,5 @@
 import { Database } from "@clickbox/core";
-import { parseSql } from "@clickbox/core/parser";
+import { parseExact } from "@clickbox/core/exact";
 import { migrationStatements } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -68,7 +68,7 @@ export function partitionOf(ast: unknown, spec: Spec): Partition | undefined {
     return key.name;
 }
 const parse = (sql: string, name: string) =>
-  parseSql(sql).pipe(
+  parseExact(sql).pipe(
     Effect.mapError(() =>
       fault(name, "Cannot parse bounded SQL or table definition."),
     ),

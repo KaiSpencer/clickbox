@@ -1,3 +1,4 @@
+import { unmarked } from "@clickbox/core/exact";
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import { storageSettings } from "./definition.ts";
 import type { Reads } from "./facts.ts";
@@ -499,7 +500,9 @@ export type Reviewed = {
 };
 // A name for a statement that somebody can copy.
 export const quotedName = (name: string) =>
-  /^[a-z_]\w*$/i.test(name) ? name : "`" + name.replace(/[`\\]/g, "\\$&") + "`";
+  /^[a-z_]\w*$/i.test(name)
+    ? name
+    : "`" + unmarked(name.replace(/[`\\]/g, "\\$&")) + "`";
 export const idleKey = (path: string, name: string) => path + " " + name;
 
 type Classified = Omit<ReturnType<typeof classifySingle>, "kind"> & {
