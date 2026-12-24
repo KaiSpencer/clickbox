@@ -1600,7 +1600,9 @@ const resolve = Effect.fn("Rebuild.resolve")(function* (
         fault(
           error.path,
           error.reason +
-            (/^Cannot prove/.test(error.reason) ? orRestart(r, records) : ""),
+            (error.reason.startsWith("Cannot prove")
+              ? orRestart(r, records)
+              : ""),
         ),
       ),
     );
