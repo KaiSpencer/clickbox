@@ -302,4 +302,4 @@ ClickHouse queues the rows and writes them with other queued requests that use t
 
 [Single-row inserts](#insert-one-row) have no such option.
 
-**A table can queue inserts by itself.** With the table setting `async_insert = 1`, ClickHouse can queue every small insert into it, also a plain `insert()`, a writer's batch and, since ClickHouse 26.10, `INSERT … SELECT`. Clickbox waits for these too, so success still means that the rows were written, and the notes on grouped failures and timeouts above apply to them.
+**A table can queue inserts by itself.** With the table setting `async_insert = 1`, ClickHouse can queue every small insert into it, also a plain `insert()`, a writer's batch and, since ClickHouse 26.10, `INSERT … SELECT`. Clickbox waits for these too, so success still means that the rows were written, and the notes on grouped failures and timeouts above apply to them. The exception is SQL that itself says `SETTINGS wait_for_async_insert = 0`: ClickHouse follows the statement, and `command()` can then succeed before the rows are written.

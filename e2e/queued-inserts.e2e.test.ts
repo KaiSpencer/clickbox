@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { type ClickHouseSettings, createClient } from "@clickhouse/client";
+import { Readable } from "node:stream";
+import { buffer } from "node:stream/consumers";
+import {
+  type ClickHouseClient,
+  type ClickHouseSettings,
+  createClient,
+  type ExecParams,
+} from "@clickhouse/client";
 import { command, insert, query } from "clickbox";
 import { expect } from "@effect/vitest";
 import { Database } from "@clickbox/core";
@@ -32,6 +39,10 @@ const withSettings = (url: string, settings: Record<string, number>) => {
     target.searchParams.set("clickhouse_setting_" + name, String(value));
   return target.href;
 };
+// The test writes out the queue itself, so nothing depends on the time.
+const held = { wait_for_async_insert: 0 as const, ...flushAfter(60_000) };
+const flush = (client: ClickHouseClient) =>
+  client.command({ query: "SYSTEM FLUSH ASYNC INSERT QUEUE" });
 const ids = query("SELECT id FROM t ORDER BY id", {});
 
 serverTests("Tables that queue inserts", (it) => {
@@ -80,25 +91,29 @@ serverTests("Tables that queue inserts", (it) => {
         `(id UInt64) ${QUEUES}, ${window}`,
       ]) {
         const client = yield* runtime(table);
-        const send = (token?: string) =>
-          client.insert({
-            table: "t",
-            values: [{ id: 1 }],
-            format: "JSONEachRow",
-            clickhouse_settings: {
-              async_insert: 0,
-              wait_for_async_insert: 1,
-              ...(token && { insert_deduplication_token: token }),
-            },
-          });
+        // The server gets each request twice, as after a proxy's retry.
+        const twice: ClickHouseClient = Object.assign(Object.create(client), {
+          exec: async (request: ExecParams & { values: Readable }) => {
+            const body = await buffer(request.values);
+            const send = () =>
+              client.exec({
+                ...request,
+                values: Readable.from([body], { objectMode: false }),
+              });
+            await buffer((await send()).stream);
+            return send();
+          },
+        });
         yield* Effect.promise(async () => {
-          // A batch that is sent again with its token, and an equal batch of a
-          // writer, which has a token of its own.
-          await send("a");
-          await send("a");
-          expect(await ids.run(client, {}), table).toHaveLength(1);
-          await send("b");
-          expect(await ids.run(client, {}), table).toHaveLength(2);
+          // An equal batch has a token of its own, so it is kept.
+          for (const batches of [1, 2]) {
+            const writer = insert("t", ["id"]).writer(twice, {
+              onBatchFailed: () => {},
+            });
+            await writer.write([{ id: 1n }]);
+            await writer.close();
+            expect(await ids.run(client, {}), table).toHaveLength(batches);
+          }
         });
       }
     }),
@@ -108,7 +123,7 @@ serverTests("Tables that queue inserts", (it) => {
   it.effect("fails insert() if the wait times out before the rows arrive", () =>
     Effect.gen(function* () {
       const client = yield* runtime(SMALL, {
-        ...flushAfter(3_000),
+        ...held,
         wait_for_async_insert_timeout: 1,
       });
       yield* Effect.promise(async () => {
@@ -116,11 +131,33 @@ serverTests("Tables that queue inserts", (it) => {
           insert("t", ["id"]).insert(client, [{ id: 1n }]),
         ).rejects.toMatchObject({ _tag: "DatabaseRejected" });
         expect(await ids.run(client, {})).toEqual([]);
-        await expect
-          .poll(() => ids.run(client, {}), { timeout: 10_000 })
-          .toEqual([{ id: 1n }]);
+        await flush(client);
+        expect(await ids.run(client, {})).toEqual([{ id: 1n }]);
       });
     }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "names the setting if the account may not wait for insert()",
+    () =>
+      Effect.gen(function* () {
+        const { url, seed, name } = yield* database;
+        yield* seed(["CREATE TABLE t " + SMALL]);
+        const account = yield* role(url, [`ALL ON ${name}.*`]);
+        yield* seed([
+          `ALTER USER ${account.name} SETTINGS wait_for_async_insert = 0 READONLY`,
+        ]);
+        const client = yield* opened(account.url);
+        yield* Effect.promise(async () => {
+          await expect(
+            insert("t", ["id"]).insert(client, [{ id: 1n }]),
+          ).rejects.toMatchObject({
+            _tag: "DatabaseRejected",
+            message: expect.stringContaining("wait_for_async_insert"),
+          });
+          expect(await ids.run(client, {})).toEqual([]);
+        });
+      }),
   );
 
   // Older versions could send an insert that was queued without waiting. The
@@ -157,6 +194,27 @@ serverTests("Tables that queue inserts", (it) => {
         ["refused, not waited for", yield* send("VALUES (100)", impatient)],
         ["refused", yield* send("VALUES (100)", wait)],
         ["timed out", yield* send("VALUES (4)", late)],
+        [
+          "refused, not waited for in its SQL",
+          yield* send("SETTINGS wait_for_async_insert=0 VALUES (100)", wait),
+        ],
+        // The log can leave out what tells them apart.
+        [
+          "refused, no settings",
+          yield* send("VALUES (100)", { ...impatient, log_query_settings: 0 }),
+        ],
+        [
+          "refused, no counters",
+          yield* send("VALUES (100)", { ...impatient, log_profile_events: 0 }),
+        ],
+        [
+          "written, no settings",
+          yield* send("VALUES (6)", { ...direct, log_query_settings: 0 }),
+        ],
+        [
+          "written, no counters",
+          yield* send("VALUES (7)", { ...wait, log_profile_events: 0 }),
+        ],
       ] as const;
       // Queued since 26.10 only.
       const select = yield* send("SELECT 5", impatient);
@@ -171,7 +229,12 @@ serverTests("Tables that queue inserts", (it) => {
       const proved: string[] = [];
       for (const [name, attempt] of attempts)
         if (yield* proves(attempt)) proved.push(name);
-      expect(proved).toEqual(["written", "written after waiting"]);
+      expect(proved).toEqual([
+        "written",
+        "written after waiting",
+        "written, no settings",
+        "written, no counters",
+      ]);
       expect(yield* proves(select)).toBe(
         !(yield* Effect.provide(
           Effect.flatMap(Database, (db) => since(db.rows, "26.10")),
@@ -257,23 +320,32 @@ serverTests("Tables that queue inserts", (it) => {
       const { url, seed } = yield* database;
       const plain = "(id UInt64) ENGINE=MergeTree ORDER BY id";
       yield* seed(["CREATE TABLE t " + plain, "CREATE TABLE t_new " + plain]);
-      const client = yield* opened(url, impatient);
+      const client = yield* opened(url, held);
       const send = (value: number) =>
         client.command({
           query: `INSERT INTO t VALUES (${value})`,
           clickhouse_settings: { async_insert: 1 },
         });
       const other = query("SELECT id FROM t_new", {});
+      const flushed = query(
+        "SELECT toString(status) AS status FROM system.asynchronous_insert_log WHERE database = currentDatabase() ORDER BY event_time_microseconds",
+        {},
+      );
       yield* Effect.promise(async () => {
         await send(1);
-        await client.command({ query: "SYSTEM FLUSH ASYNC INSERT QUEUE" });
+        await flush(client);
         expect(await ids.run(client, {})).toEqual([{ id: 1n }]);
         await send(2);
         await client.command({ query: "EXCHANGE TABLES t AND t_new" });
-        await client
-          .command({ query: "SYSTEM FLUSH ASYNC INSERT QUEUE" })
-          .catch(() => {});
-        await new Promise((done) => setTimeout(done, 2_000));
+        await flush(client).catch(() => {});
+        await client.command({
+          query: "SYSTEM FLUSH LOGS asynchronous_insert_log",
+        });
+        // Both inserts have ended, so no row can arrive later.
+        expect(await flushed.run(client, {})).toEqual([
+          { status: "Ok" },
+          { status: "FlushError" },
+        ]);
         expect(await ids.run(client, {})).toEqual([]);
         expect(await other.run(client, {})).toEqual([{ id: 1n }]);
       });
