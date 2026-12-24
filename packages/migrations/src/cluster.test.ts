@@ -484,6 +484,49 @@ it.live.each<
     ),
 );
 
+it.live("notices another mutation with the same command during the check", () =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE events (id UInt64, PROJECTION p (SELECT id ORDER BY id)) ENGINE = ReplicatedMergeTree ORDER BY id;",
+      clear,
+    ]);
+    const active = yield* onCluster(
+      { steps, external: [] },
+      "id",
+      ActiveCluster,
+    );
+    const found = yield* active!.follow(
+      { ...steps[1]!, sql: ran },
+      "mine:m2",
+      false,
+      0,
+    );
+    expect(found).toMatchObject({
+      is: "open",
+      reason: expect.stringMatching(
+        /Replica replica1 is still changing .*, and replica2 is still changing/,
+      ),
+    });
+  }).pipe(
+    Effect.scoped,
+    Effect.provide([
+      keeper([
+        {
+          version: 5,
+          mutations: again("0000000003@5"),
+          replicas: at("0000000003", "0000000003"),
+        },
+        {
+          version: 5,
+          mutations: again("0000000003@5", "0000000004@6"),
+          replicas: at("0000000003", "0000000003"),
+        },
+      ]),
+      NodeServices.layer,
+    ]),
+  ),
+);
+
 it("counts a type change as a rewrite unless something shows that it is not", () => {
   const step = { kind: "modifyColumn", path: "a.sql" } as const;
   expect(proofOf(step)).toBe("mutation");

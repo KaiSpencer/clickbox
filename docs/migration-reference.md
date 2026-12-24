@@ -687,7 +687,7 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 
 Any replica can run a command. Before each statement, Clickbox checks that all replicas of the database and of the journal are online and up to date. If one is not, or if a replica was added or removed during the run, it stops and names it. To remove a replica that no longer exists, use `SYSTEM DROP DATABASE REPLICA`.
 
-After an `ALTER`, Clickbox waits up to five minutes until every replica has the new definition and has changed its stored parts. If one does not get there, `apply` stops and says which one and what it still lacks. ClickHouse has accepted the statement, so nothing needs to be sent again. Repair the replica, then run `migrate apply` or `migrate resolve`, which only look at Keeper again. A wider column type or `MATERIALIZE PROJECTION` can take longer than that for a large table. Then run `migrate apply` again once the work is done. See [recovery](recovery.md#replicated-tables).
+After an `ALTER`, Clickbox waits up to five minutes until every replica has the new definition and has changed its stored parts. If one does not get there, `apply` stops and says which one and what it still lacks. ClickHouse has accepted the statement, so nothing needs to be sent again. Repair the replica, then run `migrate resolve <attempt-id>`, which only looks at Keeper again, or `migrate apply`, which then also runs the migrations that are left. A wider column type or `MATERIALIZE PROJECTION` can take longer than that for a large table. Then run one of them once the work is done. See [recovery](recovery.md#replicated-tables).
 
 Each replica loads a dictionary by itself, so its rows can differ between them until the next reload.
 

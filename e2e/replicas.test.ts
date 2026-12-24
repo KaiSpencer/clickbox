@@ -1534,6 +1534,43 @@ it.live("clears and builds projections on every server", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("follows one of two projections whose names look the same", () =>
+  Effect.gen(function* () {
+    const { at, migration, apply } = yield* shared("bytes", events);
+    yield* at(0, "migrate apply");
+    const [name, other] = ["`p\\xFF`", "`p\uFFFD`"];
+    yield* migration(
+      "20270102000000_add",
+      [name, other]
+        .map(
+          (n) =>
+            `ALTER TABLE events ADD PROJECTION ${n} (SELECT id ORDER BY old);\n`,
+        )
+        .join(""),
+    );
+    const add = yield* at(0, "migrate plan");
+    yield* at(0, "migrate apply --confirm " + add.confirmation);
+    const build = (n: string) =>
+      `ALTER TABLE events MATERIALIZE PROJECTION ${n}`;
+    yield* migration("20270103000000_build", build(name!) + ";\n");
+    const { confirmation } = yield* at(0, "migrate plan");
+    expect(
+      yield* Effect.flip(apply(1000, "never sent", confirmation)),
+    ).toMatchObject({ _tag: "ExecutionUncertain" });
+    const { attempt } = yield* at(0, "migrate status");
+    // The other one proves nothing.
+    yield* send(0, build(other!) + " SETTINGS mutations_sync = 2", "bytes");
+    yield* at(
+      0,
+      "migrate resolve " + attempt,
+      /recovery#projections-of-replicated-tables/,
+    );
+    yield* send(1, build(name!) + " SETTINGS mutations_sync = 2", "bytes");
+    yield* at(0, "migrate resolve " + attempt);
+    expect((yield* at(1, "migrate status")).pending).toBe(0);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("changes the type of stored values on every server", () =>
   Effect.gen(function* () {
     const { at, text, migration, apply } = yield* shared(

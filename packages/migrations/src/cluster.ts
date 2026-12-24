@@ -1,4 +1,5 @@
 import { Database, type DatabaseError } from "@clickbox/core";
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -43,10 +44,12 @@ const sameCommand = Effect.fn("Cluster.sameCommand")(function* <
   }
   return found;
 });
+// Keeper has no `\xFF`: that is how DefinitionText writes a byte that is not UTF-8.
 const unescaped = (text: string) =>
-  text.replace(
-    /\\(.)/g,
-    (_, c: string) => ({ n: "\n", t: "\t", r: "\r" })[c] ?? c,
+  text.replace(/\\(?:x[89A-F][0-9A-F]|([^]))/g, (whole, c?: string) =>
+    c === undefined
+      ? whole
+      : ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f", 0: "\0" }[c] ?? c),
   );
 const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-tables";
@@ -136,7 +139,7 @@ const literal = (text: string) => "'" + text.replace(/[\\']/g, "\\$&") + "'";
 const nodes = Schema.Struct({
   path: Schema.String,
   name: Schema.String,
-  value: Schema.String,
+  value: DefinitionText,
   version: Schema.String,
   children: Schema.String,
 });
@@ -147,7 +150,7 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
   if (!paths.length) return [];
   return yield* rowsOf(nodes)(
     yield* (yield* Database).rows(
-      `SELECT path, name, value, toString(version) AS version, toString(numChildren) AS children FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")})`,
+      `SELECT path, name, ${definitionText("z.value")} AS value, toString(version) AS version, toString(numChildren) AS children FROM system.zookeeper AS z WHERE path IN (${paths.map(literal).join(",")})`,
     ),
   );
 });
@@ -172,11 +175,12 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
   if (!entries.length) return { is: "missing" } as const;
   const [entry] = entries;
   const [{ sql }] = yield* Schema.decodeUnknownEffect(
-    Schema.Tuple([Schema.Struct({ sql: Schema.String })]),
+    Schema.Tuple([Schema.Struct({ sql: DefinitionText })]),
   )(
-    yield* db.rows("SELECT formatQuerySingleLine({sql:String}) AS sql", {
-      sql: step.sql.replace(/[\s;]+$/, ""),
-    }),
+    yield* db.rows(
+      `SELECT ${definitionText("f")} AS sql FROM (SELECT formatQuerySingleLine({sql:String}) AS f)`,
+      { sql: step.sql.replace(/[\s;]+$/, "") },
+    ),
   );
   const logged = unescaped(/^query: (.*)$/m.exec(entry!.value)?.[1] ?? "");
   // Only Clickbox sends this random ID, and only once, so it identifies the
@@ -683,6 +687,8 @@ const make = (
           .map((path) => path.slice(path.lastIndexOf("/") + 1));
         return [];
       }
+      const changing = (path: string) =>
+        `${path.slice(path.lastIndexOf("/") + 1)} is still changing the stored parts of ${table}`;
       const missing = paths.flatMap((path) => {
         const value = (name: string) =>
           values.find((n) => n.path === path && n.name === name)?.value;
@@ -691,7 +697,7 @@ const make = (
         return !(own >= version)
           ? [`${replica} still has an older definition of ${table}`]
           : pointer(path) < mutation
-            ? [`${replica} is still changing the stored parts of ${table}`]
+            ? [changing(path)]
             : [];
       });
       if (Number(total?.children) !== paths.length)
@@ -710,6 +716,16 @@ const make = (
             .filter((path) => pointer(path) < mutation)
             .map((path) => path.slice(path.lastIndexOf("/") + 1));
           return [];
+        }
+        // Another one can be new since then, and every replica needs all of them.
+        if (commanded) {
+          const same = yield* sameCommand(own.step, now);
+          for (const path of paths)
+            if (
+              pointer(path) >= mutation &&
+              same.some((n) => n.name > pointer(path))
+            )
+              missing.push(changing(path));
         }
       }
       return missing;

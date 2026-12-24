@@ -119,7 +119,7 @@ An attempt from a development version of Clickbox that did not record the versio
 
 ### Projections of replicated tables
 
-`MATERIALIZE PROJECTION` and `CLEAR PROJECTION` change no definition. Each one runs as a mutation, and Clickbox records the statement once every replica has finished it. If a replica needs longer than five minutes, the attempt stays open and the message names the replica. Run `migrate apply` again later. It only looks at Keeper. If the mutation fails, `system.mutations` on that replica shows the reason. See [a mutation that fails](#a-mutation-that-fails).
+`MATERIALIZE PROJECTION` and `CLEAR PROJECTION` change no definition. Each one runs as a mutation, and Clickbox records the statement once every replica has finished it. If a replica needs longer than five minutes, the attempt stays open and the message names the replica. Later, run `migrate resolve <attempt-id>`, which only looks at Keeper, or `migrate apply`, which then also runs the migrations that are left. If the mutation fails, `system.mutations` on that replica shows the reason. See [a mutation that fails](#a-mutation-that-fails).
 
 If the answer was lost, or somebody stopped the mutation with `KILL MUTATION`, Keeper can have no mutation that belongs to the attempt. Then finish it by hand:
 
@@ -417,7 +417,7 @@ If the connection still drops, the attempt has an unknown outcome and blocks fur
 
 A type rewrite, such as widening an integer, runs synchronously and sends nothing until it finishes. A large table can take longer than the 30 minutes above, or longer than the idle timeout of a proxy or load balancer in front of ClickHouse.
 
-For a [replicated table](#replicated-tables), `apply` waits for every replica, up to five minutes after the answer or after the connection is lost. A rewrite that takes longer leaves the attempt open. Run `migrate apply` again later. It only looks at Keeper. The rest of this section is about a table on one server.
+For a [replicated table](#replicated-tables), `apply` waits for every replica, up to five minutes after the answer or after the connection is lost. A rewrite that takes longer leaves the attempt open. Later, run `migrate resolve <attempt-id>`, which only looks at Keeper, or `migrate apply`, which then also runs the migrations that are left. The rest of this section is about a table on one server.
 
 ClickHouse keeps rewriting after the client has gone, so `apply` does not give up when that connection is lost. It prints a notice and checks the server every few seconds.
 
