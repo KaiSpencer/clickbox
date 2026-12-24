@@ -105,7 +105,7 @@ export type Insights = {
 };
 
 const minRuns = 20;
-const number = (value: number) => value.toLocaleString("en-US");
+export const number = (value: number) => value.toLocaleString("en-US");
 const plural = (n: number, one: string, many = one + "s") =>
   number(n) + " " + (n === 1 ? one : many);
 export const percent = (part: number, whole: number) => {

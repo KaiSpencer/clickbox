@@ -30,7 +30,7 @@ export const reportMarker = "<!-- clickbox:ci";
 export const combinedMarker = reportMarker + " bench -->\n";
 export const benchMarker = "<!-- clickbox:bench -->\n";
 
-const short = (sha: string) => "`" + sha.slice(0, 8) + "`";
+export const short = (sha: string) => "`" + sha.slice(0, 8) + "`";
 /** What a comment is about. A merge commit is not the head of the PR. */
 export function comparison(
   pr: PR,

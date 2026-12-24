@@ -1,17 +1,7 @@
 // Names what made validation refuse a statement. createClauses and viewClauses
 // also decide: admission accepts a CREATE only when they find nothing to name.
 import { alteredSettings, sourceClauses } from "./facts.ts";
-
-type Node = Readonly<Record<string, unknown>>;
-
-const isNode = (value: unknown): value is Node =>
-  !!value && typeof value === "object" && !Array.isArray(value);
-const node = (value: unknown): Node => (isNode(value) ? value : {});
-const text = (value: unknown) => (typeof value === "string" ? value : "");
-const children = (value: unknown): readonly Node[] => {
-  const list = node(value).children;
-  return Array.isArray(list) ? list.filter(isNode) : [];
-};
+import { children, node, text, type Node } from "@clickbox/core/tree";
 
 // One entry per clause, with the first few names that use it.
 class Clauses {
