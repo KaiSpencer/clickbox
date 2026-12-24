@@ -772,9 +772,29 @@ const validate = Effect.fn("Migration.validate")(function* (
     );
   };
   // The dictionaries that a statement uses, or why it is refused.
-  const lookUp = (path: string, name: string, kind: string, ast: unknown) => {
+  const lookUp = (
+    path: string,
+    name: string,
+    kind: string,
+    ast: { readonly select?: unknown },
+  ) => {
     const used = new Set<string>();
-    for (const use of lookups(ast)) {
+    const isView = kind === "view" || kind === "ordinaryView";
+    // ClickHouse replaces an ALIAS column by its expression, and in a default
+    // also every other column that has one.
+    const computed = [
+      ...(isView ? queryReads(ast.select).tables : [name]),
+    ].flatMap((table) =>
+      [...(tables.get(table)?.columns ?? [])]
+        .filter(([, c]) =>
+          isView ? c.kind === "ALIAS" : (c.kind ?? c.value) !== undefined,
+        )
+        .map(([column]) => column),
+    );
+    const hint = isView
+      ? " It cannot be an ALIAS column. For any other key, add a MATERIALIZED column with that key to the table, and use it here."
+      : " It cannot have a default of its own. For any other key, add a column without a default, and insert the key into it.";
+    for (const use of lookups(ast, computed, hint)) {
       if (typeof use === "string") return use;
       const known = dictionaries.get(use.dictionary)?.attributes;
       if (!known)

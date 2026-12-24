@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { keyFunctions } from "@clickbox/core/functions";
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { cli, clickbox, clickboxJson } from "./fixtures.ts";
@@ -439,6 +440,72 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       yield* p.apply();
       yield* p.clean;
       expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+    }),
+  );
+
+  it.effect("runs no lookup early for a key that Clickbox accepts", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(d);
+      yield* p.command(
+        "CREATE TABLE t (id UInt64, code String, stored UInt64 MATERIALIZED 1, written UInt64 DEFAULT 1, computed UInt64 ALIAS 1) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("CREATE VIEW one AS SELECT 1 AS k");
+      // ClickHouse accepts only a constant as the second value of tupleElement.
+      const folded = (key: string, from: string, analyzer: number) =>
+        p
+          .rows(
+            `DESCRIBE (SELECT tupleElement((1, 'x'), if(toString(${key}) = '1', 2, 1)) AS x FROM ${from}) SETTINGS enable_analyzer = ${analyzer}`,
+          )
+          .pipe(
+            Effect.as(true),
+            Effect.catch((error) =>
+              /must be a constant/.test(String(error.cause))
+                ? Effect.succeed(false)
+                : Effect.fail(error),
+            ),
+          );
+      const loaded = Effect.map(
+        p.rows(
+          "SELECT status FROM system.dictionaries WHERE database = currentDatabase() AND name = 'd'",
+        ),
+        ([row]) => (row as { status: string }).status !== "NOT_LOADED",
+      );
+      const view = (key: string, from: string) =>
+        p.command(
+          `CREATE OR REPLACE VIEW v AS SELECT dictHas('d', toUInt64(toString(${key}))) AS x FROM ${from}`,
+        );
+      const calls = keyFunctions.flatMap((name) =>
+        name === "CAST"
+          ? ["String", "Nullable(UInt8)", "Enum8('a' = 1)"].map(
+              (type) => `CAST(code AS ${type})`,
+            )
+          : name === "concat"
+            ? ["concat(code)", "concat(code, '')", "concat('', code)"]
+            : [`${name}(code)`],
+      );
+      for (const [key, from] of [
+        ...[...calls, "id", "(1, id)", "stored", "written"].map(
+          (key) => [key, "t"] as const,
+        ),
+        ["k", "one"],
+        ["s.k", "(SELECT 1 AS k) AS s"],
+        ["c.k", "(WITH c AS (SELECT 1 AS k) SELECT k FROM c) AS c"],
+        ["src.n", "t LEFT JOIN src ON src.id = t.id"],
+        ["k", "t CROSS JOIN one"],
+        ["a", "t ARRAY JOIN [1] AS a"],
+      ] as const) {
+        for (const analyzer of [0, 1])
+          expect(yield* folded(key, from, analyzer), key + from).toBe(false);
+        yield* view(key, from);
+        expect(yield* loaded, key + from).toBe(false);
+      }
+      // ClickHouse does run these early, so Clickbox refuses them.
+      expect(yield* folded("computed", "t", 0)).toBe(true);
+      for (const key of ["if(1, 1, id)", "toTypeName(id)"])
+        expect(yield* folded(key, "t", 1), key).toBe(true);
+      yield* Effect.exit(view("computed", "t"));
+      expect(yield* loaded).toBe(true);
     }),
   );
 

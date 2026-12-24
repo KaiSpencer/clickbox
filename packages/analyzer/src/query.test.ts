@@ -110,10 +110,7 @@ it.effect("does not promise a type that a stored row decides", () =>
       ["SELECT dictGetOrDefault('d', 'name', 1, {y:String}) AS x", undefined],
       ["SELECT dictGet('d', 'name', 1)", undefined],
       ["SELECT id FROM t WHERE dictHas('d', {id:UInt64})", undefined],
-      [
-        "SELECT arrayMap(i -> dictGet('d', 'a', i), ids) AS x FROM t",
-        undefined,
-      ],
+      ["SELECT arrayMap(i -> dictGet('d', 'a', i), ids) AS x FROM t", true],
       // The name of the column contains the value.
       ["SELECT dictGet('d', 'name', {id:UInt64})", true],
       [`SELECT toDateTime(0, ${zone}) AS x`, true],
@@ -157,7 +154,43 @@ it.effect("does not promise a type that a stored row decides", () =>
         "WITH CAST(tuple(1), 'Tuple(a UInt8)') AS k SELECT toDateTime(0, dictGet('d', 'zone', k.a))",
         true,
       ],
-      ["SELECT upper(dictGet('d', 'name', t.id)) AS x FROM t", undefined],
+      ...(
+        [
+          ["t.id", undefined],
+          ["(1, id)", undefined],
+          ["CAST(id AS String)", undefined],
+          ["id::String", undefined],
+          ["LOWER(concat('a', code))", undefined],
+          // ClickHouse can drop the column from these.
+          ["if(use_default, toUInt64(1), id)", true],
+          ["toTypeName(id)", true],
+          ["concat(code, NULL)", true],
+          ["concat(code, if(1, NULL, code))", true],
+          ["CAST(NULL AS Nullable(String))", true],
+          ["{id:UInt64}", true],
+          ["(1, 2)", true],
+          ["tuple(1, 'a')", true],
+          ["[id]", true],
+          ["use_default", true],
+          ["`b.c`", true],
+          ["t.use_default", true],
+        ] as const
+      ).map(
+        ([key, dynamic]) =>
+          [
+            `WITH 1 AS use_default, 2 AS \`b.c\` SELECT upper(dictGet('d', 'name', ${key})) AS x FROM src AS t`,
+            dynamic,
+          ] as const,
+      ),
+      // Only the key counts, not the default.
+      [
+        "SELECT upper(dictGetOrDefault('d', 'name', 1, code)) AS x FROM t",
+        true,
+      ],
+      [
+        "SELECT upper(dictGet('d', 'name', s.id)) AS x FROM (SELECT id FROM t) AS s",
+        undefined,
+      ],
       [
         "WITH c AS (SELECT dictHas('d', number) AS h FROM numbers(1)) SELECT tupleElement((1, 'x'), (SELECT h + 1 FROM c)) AS x",
         true,

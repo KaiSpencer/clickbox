@@ -80,56 +80,57 @@ export function dictionaryUse(node: Node): DictionaryUse | string {
 const lookupValues = (node: Node) =>
   list(node.arguments).slice(node.name === "dictHas" ? 1 : 2);
 
+/** The functions that can compute a key. None of them drops its column. */
+export const keyFunctions =
+  "lower upper concat CAST toString toUInt8 toUInt16 toUInt32 toUInt64 toInt8 toInt16 toInt32 toInt64 toDate toDateTime toUUID".split(
+    " ",
+  );
+const computesKey = new RegExp(`^(${keyFunctions.join("|")})$`, "i");
+
 /**
- * Finds the lookups whose key no column decides. ClickHouse runs these already
- * to work out the types of a query, so a type can depend on a stored row, as in
- * toDateTime(0, dictGet('d', 'zone', 1)). This follows aliases and the
- * parameters of a lambda, and takes any subquery for one value.
+ * Finds the lookups whose key is not visibly a column. ClickHouse runs one with
+ * a constant key already to work out the types of a query, so a type can depend
+ * on a stored row, as in toDateTime(0, dictGet('d', 'zone', 1)). It also drops
+ * columns, as in if(1, 1, id). So this accepts only what it knows, and no name
+ * that the statement gives to something else or that is in `computed`.
  */
-export function constantLookups(tree: unknown) {
-  const constants = new Set<string>();
-  const named: [string, unknown][] = [];
-  const hasColumn = (value: unknown): boolean => {
-    if (!value || typeof value !== "object") return false;
-    if (Array.isArray(value)) return value.some(hasColumn);
-    const node = value as Node;
-    if (node.type === "Subquery" || node.type === "Literal") return false;
-    if (node.type === "Identifier")
-      // The first part of k.a can be a constant tuple.
-      return ![node.name, String(node.name).split(".")[0]].some((name) =>
-        constants.has(String(name)),
-      );
-    return (
-      /Asterisk|Columns/.test(String(node.type)) ||
-      Object.values(node).some(hasColumn)
-    );
-  };
-  const collect = (value: unknown) => {
+export function unclearLookups(tree: unknown, computed: Iterable<string> = []) {
+  const taken = new Set(computed);
+  const collect = (value: unknown, parent?: unknown, parameter = false) => {
     if (!value || typeof value !== "object") return;
-    const node = value as Node;
-    if (typeof node.alias === "string" && node.type !== "TableIdentifier")
-      named.push([node.alias, { ...node, alias: undefined }]);
-    const [first, ...values] = list(node.arguments);
-    const parameters = (lambda: Node) =>
-      list(
-        (list(lambda.arguments)[0] as Node | undefined)?.arguments,
-      ) as Node[];
-    if (isNode(first) && first.name === "lambda")
-      for (const { name } of parameters(first))
-        named.push([String(name), values]);
-    // A lambda with a name can be called with anything.
-    if (node.name === "lambda" && node.alias)
-      for (const { name } of parameters(node)) constants.add(String(name));
-    Object.values(node).forEach(collect);
+    const { type, name, alias, default_expression } = value as Node;
+    // The alias of a table is not a value.
+    if (alias && !(isNode(parent) && parent.type === "TableExpression"))
+      taken.add(String(alias));
+    if (
+      type === "Identifier"
+        ? parameter
+        : type === "ColumnDeclaration" && default_expression
+    )
+      taken.add(String(name));
+    if (name === "lambda")
+      collect(list((value as Node).arguments)[0], value, true);
+    for (const child of Object.values(value)) collect(child, value, parameter);
   };
   collect(tree);
-  let size;
-  do {
-    size = constants.size;
-    for (const [name, value] of named)
-      if (!hasColumn(value)) constants.add(name);
-  } while (constants.size > size);
-  return (node: Node) => isLookup(node) && !hasColumn(lookupValues(node));
+  const isColumn = (value: unknown): boolean => {
+    if (!isNode(value)) return false;
+    // A name can have several parts, and each can contain a dot.
+    if (value.type === "Identifier" && typeof value.name === "string")
+      return ![...taken].some((t) => `.${value.name}.`.includes(`.${t}.`));
+    if (value.type !== "Function") return false;
+    const values = list(value.arguments);
+    return (
+      values.some(isColumn) &&
+      (value.name === "tuple" ||
+        (computesKey.test(String(value.name)) &&
+          // NULL makes the result NULL.
+          values.every(
+            (v) => isColumn(v) || string(literalOf(v)) !== undefined,
+          )))
+    );
+  };
+  return (node: Node) => isLookup(node) && !isColumn(lookupValues(node)[0]);
 }
 
 /** Whether anything in a tree looks something up. */

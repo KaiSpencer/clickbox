@@ -219,7 +219,16 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
       ["the key", "dictGet('d', 'id', id)", "no attribute id."],
       ["an identifier", "dictGet(d, 'name', id)", "in single quotes"],
       ["a database", "dictGet('app.d', 'name', id)", "without the name of"],
-      ["a constant key", "dictGet('d', 'name', 1)", "a key that uses a column"],
+      [
+        "a constant key",
+        "dictGet('d', 'name', 1)",
+        "needs a column as its key here",
+      ],
+      [
+        "another key",
+        "dictGet('d', 'name', if(1, 1, id))",
+        "For any other key, add",
+      ],
     ] as const
   ).flatMap(([what, call, reason]) =>
     [
@@ -229,6 +238,44 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
       (sql) =>
         [`${what} in ${sql.slice(0, 11)}`, [src, d, t, sql], reason] as const,
     ),
+  ),
+  // ClickHouse replaces these columns by their expression.
+  ...["ALIAS", "DEFAULT", "MATERIALIZED", "EPHEMERAL"].flatMap(
+    (kind) =>
+      [
+        [
+          `the key of a default is ${kind}`,
+          [
+            src,
+            d,
+            `CREATE TABLE t (id UInt64, k UInt64 ${kind} 1) ENGINE=MergeTree ORDER BY id`,
+            byName.replace("id)", "k)"),
+          ],
+          "It cannot have a default of its own.",
+        ],
+        [
+          `the same in one CREATE TABLE, ${kind}`,
+          [
+            src,
+            d,
+            `CREATE TABLE t (id UInt64, k UInt64 ${kind} 1, x String DEFAULT dictGet('d', 'name', k)) ENGINE=MergeTree ORDER BY id`,
+          ],
+          "It cannot have a default of its own.",
+        ],
+      ] as const,
+  ),
+  ...(["ALIAS", "MATERIALIZED"] as const).map(
+    (kind) =>
+      [
+        `the key in a view is ${kind}`,
+        [
+          src,
+          d,
+          `CREATE TABLE t (id UInt64, k UInt64 ${kind} cityHash64(id)) ENGINE=MergeTree ORDER BY id`,
+          "CREATE VIEW v AS SELECT dictGet('d', 'name', t.k) AS x FROM t",
+        ],
+        kind === "ALIAS" ? "It cannot be an ALIAS column." : true,
+      ] as const,
   ),
   [
     "a default that uses a dictionary of its own table",

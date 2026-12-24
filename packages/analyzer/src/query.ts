@@ -1,5 +1,5 @@
 import {
-  constantLookups,
+  unclearLookups,
   dictionaryUse,
   hasLookup,
   isLookup,
@@ -187,7 +187,7 @@ export function bindEnums(sql: string, tree: unknown) {
 // the row type less exact.
 function namedParameters(
   tree: unknown,
-  reads: ReturnType<typeof constantLookups>,
+  reads: ReturnType<typeof unclearLookups>,
 ) {
   const names = new Set<string>();
   // CTEs that a name changes. Their columns are ordinary values, but a scalar
@@ -260,10 +260,10 @@ export function inspectRead(
 ) {
   let dynamic = false;
   // The rows of a dictionary are values too, and no analysis has them.
-  const isConstant = constantLookups(tree);
+  const isUnclear = unclearLookups(tree);
   // A subquery inside an expression gives one value, whatever its key is.
   const reads = (node: Record<string, unknown>) =>
-    kind(node) === "Subquery" ? hasLookup(node) : isConstant(node);
+    kind(node) === "Subquery" ? hasLookup(node) : isUnclear(node);
   const usesNamed = namedParameters(tree, reads);
   // A subquery is one value in the query around it, so its type is not enough.
   const outer = new Set(

@@ -1,8 +1,8 @@
 import {
-  constantLookups,
   dictionaryUse,
   isLookup,
   namedFunction,
+  unclearLookups,
 } from "@clickbox/core/functions";
 import { unmarked } from "@clickbox/core/exact";
 
@@ -97,17 +97,22 @@ export const projectionClause = (name: string) => "PROJECTION " + name;
 /**
  * Every lookup in a dictionary, or why Clickbox refuses it. ClickHouse runs one
  * with a constant key when it creates the object, so that would need the source
- * and could decide a type.
+ * and could decide a type. It also does that for a column in `computed`. The
+ * hint says what to do about another key.
  */
-export function lookups(value: unknown) {
-  const isConstant = constantLookups(value);
+export function lookups(
+  value: unknown,
+  computed?: Iterable<string>,
+  hint = "",
+) {
+  const isUnclear = unclearLookups(value, computed);
   const found: ReturnType<typeof dictionaryUse>[] = [];
   const visit = (item: unknown): void => {
     if (!item || typeof item !== "object") return;
     if (isNode(item) && isLookup(item))
       found.push(
-        isConstant(item)
-          ? `${text(item.name)} needs a key that uses a column here.`
+        isUnclear(item)
+          ? `${text(item.name)} needs a column as its key here, such as id, (id, code), lower(code) or toUInt64(id), and no alias or lambda parameter with the same name.${hint}`
           : dictionaryUse(item),
       );
     Object.values(item).forEach(visit);

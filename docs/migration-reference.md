@@ -454,7 +454,9 @@ Clickbox supports `dictGet`, `dictGetOrDefault`, `dictGetOrNull`, `dictHas` and 
 
 - write the names of the dictionary and the attribute in single quotes, without the database. For several attributes, write `('name', 'region')`
 - an earlier statement must create the dictionary, and it must have the attribute
-- the key must use a column, or the default in `dictGetOrDefault` must. Otherwise ClickHouse looks the value up when it creates the object, which would need the source
+- the key must be a column, such as `country`, or `(country, region)` for a key of several attributes. It can also be a column in `lower`, `upper`, `concat`, `CAST`, `toString`, `toDate`, `toDateTime`, `toUUID` or `toInt8` to `toUInt64`. ClickHouse can treat other keys as constant, and then looks the value up when it creates the object, which would need the source
+- no alias or lambda parameter in the statement can have the name of that column. In a default, the column cannot have a default of its own. In a view, it cannot be an `ALIAS` column
+- for any other key, add a column that has it. For a view, this can be a `MATERIALIZED` column, such as `key UInt64 MATERIALIZED cityHash64(country)`. For a default, insert the key into the column
 - a default cannot use a dictionary that reads the same table, directly or through another dictionary. ClickHouse refuses that
 
 Creating these objects does not load the dictionary, but every insert or query that looks something up does. If the source is down and the dictionary is not loaded, they fail. This includes an insert into a table whose materialized view uses the dictionary. `plan` warns about this. An account needs the `dictGet` privilege for a dictionary that its inserts or queries use.
