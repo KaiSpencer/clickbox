@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import { granted } from "./attempt.ts";
 import { innerUuid } from "./catalog.ts";
 import { fault } from "./changes.ts";
+import { isCloud } from "./replicas.ts";
 
 /**
  * What DROP VIEW deletes if a materialized view keeps its own rows. ClickHouse
@@ -37,12 +38,46 @@ const canSee = Effect.fn("StoredDrop.canSee")(function* (
       );
 });
 
+// A Replicated database sends DROP VIEW to every replica, and each one can hold
+// other rows. Only Cloud shares them. Do not count the replicas instead: another
+// one can join at any time.
+const oneCopy = Effect.fn("StoredDrop.oneCopy")(function* (
+  path: string,
+  target: string,
+) {
+  const [database] = yield* (yield* Database)
+    .rows("SELECT engine FROM system.databases WHERE name=currentDatabase()")
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.Array(Schema.Struct({ engine: Schema.String })),
+        ),
+      ),
+      Effect.orElseSucceed(() => []),
+    );
+  const byHand =
+    "Look at the rows on every replica, drop the view yourself, then run migrate apply, which records that it is gone.";
+  if (!database)
+    return yield* fault(
+      path,
+      `Cannot see the engine of this database, so Clickbox does not drop ${target}: with the Replicated engine, other replicas can hold rows that the approval would not show. Grant SELECT on system.databases, without a row policy that hides this one. Or: ${byHand} See ${docs}.`,
+    );
+  if (database.engine !== "Replicated") return;
+  const cloud = yield* isCloud;
+  if (!cloud)
+    return yield* fault(
+      path,
+      `Clickbox does not drop ${target} in a database with the Replicated engine. Other replicas can hold rows that the approval would not show, and DROP VIEW deletes those too. ${byHand}${cloud === undefined ? " If this is ClickHouse Cloud, where all replicas share the rows, grant SELECT on system.table_engines instead." : ""} See ${docs}.`,
+    );
+});
+
 /** The view and the table that DROP VIEW would delete now. */
 export const storedDrop = Effect.fn("StoredDrop.read")(function* (
   path: string,
   target: string,
   view: string,
 ) {
+  yield* oneCopy(path, target);
   yield* canSee(path, target, view);
   const rows = yield* Schema.decodeUnknownEffect(
     Schema.Array(
