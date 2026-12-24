@@ -14,6 +14,7 @@ import {
   createUsers,
   database,
   emptyProject,
+  oldAnalyzer,
   role,
   serverTests,
 } from "./server.ts";
@@ -698,6 +699,7 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
             ? ["concat(code)", "concat(code, '')", "concat('', code)"]
             : [`${name}(code)`],
       );
+      const analyzers = (yield* oldAnalyzer(p.rows)) ? [0, 1] : [1];
       for (const [key, from] of [
         ...[...calls, "id", "(1, id)", "stored", "written"].map(
           (key) => [key, "t"] as const,
@@ -709,7 +711,7 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
         ["k", "t CROSS JOIN one"],
         ["a", "t ARRAY JOIN [1] AS a"],
       ] as const) {
-        for (const analyzer of [0, 1])
+        for (const analyzer of analyzers)
           expect(yield* folded(key, from, analyzer), key + from).toBe(false);
       }
       // ClickHouse does run these early, so such a key makes the row type dynamic.

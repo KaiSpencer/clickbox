@@ -7,6 +7,7 @@ import {
   createUsers,
   database,
   fixture,
+  oldAnalyzer,
   serverTests,
   since,
   role,
@@ -85,6 +86,10 @@ const asksZone = "timeZoneOf(any(ts))";
 // Another answer to that question, also for no rows.
 const answers = (zone: string) => (sql: string) =>
   sql.replace(asksZone, `if(count() >= 0, '${zone}', '')`);
+
+const is269 = Effect.fn(function* (rows: Parameters<typeof since>[0]) {
+  return (yield* since(rows, "26.9")) && !(yield* since(rows, "26.10"));
+});
 
 serverTests("Days of a backfill", (it) => {
   // Days around the two clock changes in New York in 2025. There, 9 March has 23
@@ -208,8 +213,11 @@ serverTests("Days of a backfill", (it) => {
     yield* zone("UTC");
     return { ...f, zone };
   });
-  const changed =
-    /daily (?:already has rows of this job, but they are not verified|was not changed)\. The time zone of sales\.ts was UTC when this job started and is now Asia\/Tokyo.*set it back and re(sume|verify)\. Otherwise create a new job with a new destination table/;
+  const changedFrom = (from: string, to: string) =>
+    RegExp(
+      `daily (?:already has rows of this job, but they are not verified|was not changed)\\. The time zone of sales\\.ts was ${from} when this job started and is now ${to}.*set it back and re(sume|verify)\\. Otherwise create a new job with a new destination table`,
+    );
+  const changed = changedFrom("UTC", "Asia/Tokyo");
   const days = [
     { day: "2025-01-01", n: 1 },
     { day: "2025-01-02", n: 1 },
@@ -252,27 +260,24 @@ serverTests("Days of a backfill", (it) => {
   );
 
   // Each table has one row, at 01:00 UTC on 1 January, which was stored while
-  // that was still 31 December. ClickHouse 26.12 skips rows by more partition
-  // keys than earlier versions, and no longer by a set of old days.
+  // that was still 31 December. ClickHouse skips rows by more partition keys since
+  // 26.9, and no longer by a set of old days.
   const old = "toDate(ts)";
   const layouts: readonly (readonly [
     storage: string,
-    hidden: boolean | "since 26.12" | "before 26.12",
+    hidden: boolean | "since 26.9" | "before 26.9" | "except 26.9",
     extra?: string,
   ])[] = [
     [`PARTITION BY ${old} ORDER BY ts`, true],
-    ["PARTITION BY toYYYYMMDD(ts) ORDER BY ts", "since 26.12"],
-    ["PARTITION BY toYYYYMM(ts) ORDER BY ts", "since 26.12"],
+    ["PARTITION BY toYYYYMMDD(ts) ORDER BY ts", "since 26.9"],
+    ["PARTITION BY toYYYYMM(ts) ORDER BY ts", "since 26.9"],
     [`ORDER BY ${old}`, true],
-    [`ORDER BY (${old}, ts)`, true],
+    // 26.9 compares ts itself, which is in this key too.
+    [`ORDER BY (${old}, ts)`, "except 26.9"],
     ["ORDER BY ts", false],
     ["ORDER BY tuple()", false],
     ["ORDER BY id", true, `INDEX x ${old} TYPE minmax GRANULARITY 1`],
-    [
-      "ORDER BY id",
-      "before 26.12",
-      `INDEX x ${old} TYPE set(10) GRANULARITY 1`,
-    ],
+    ["ORDER BY id", "before 26.9", `INDEX x ${old} TYPE set(10) GRANULARITY 1`],
     // Jobs don't use projections, so old days in one change nothing.
     [
       "ORDER BY id",
@@ -287,11 +292,14 @@ serverTests("Days of a backfill", (it) => {
     () =>
       Effect.gen(function* () {
         const f = yield* fixture;
-        const recent = yield* since(f.rows, "26.12");
+        const recent = yield* since(f.rows, "26.9");
+        const only = yield* is269(f.rows);
         const skipped = (hidden: (typeof layouts)[number][1]) =>
           typeof hidden === "boolean"
             ? hidden
-            : hidden === (recent ? "since 26.12" : "before 26.12");
+            : hidden === "except 26.9"
+              ? !only
+              : hidden === (recent ? "since 26.9" : "before 26.9");
         const sources = [
           ...layouts.map((l) => ["DateTime", ...l] as const),
           // Another tool can change the time zone in the type.
@@ -421,17 +429,25 @@ serverTests("Days of a backfill", (it) => {
         ...plain,
         column: "DateTime, INDEX x toDate(ts) TYPE minmax GRANULARITY 1",
       });
-      yield* reload(url, "sales", "UTC");
+      // The clocks of these two differ by 25 hours, so the index can hold rows of
+      // 3 January under 5 January. One day would not hide them on 26.9: only it
+      // compares `ts` with the start of a day, and then the index keeps one more
+      // day at the end of the range. It still skips rows stored under an earlier
+      // day. Neither the last batch nor the filtered check of the whole range may
+      // find these rows.
+      const zone = "Pacific/Pago_Pago";
+      const other = "Pacific/Kiritimati";
+      yield* reload(url, "sales", zone);
       yield* command(
-        "INSERT INTO sales SELECT toDateTime('2025-01-03 20:00:00', 'UTC'), number, 1 FROM numbers(1000)",
+        "INSERT INTO sales SELECT toDateTime('2025-01-03 23:30:00', 'Pacific/Pago_Pago'), number, 1 FROM numbers(1000)",
       );
       yield* command("TRUNCATE TABLE daily");
       yield* job("run", undefined, undefined, "--batches 2");
       // The server runs in another time zone for a while, and merges.
-      yield* reload(url, "sales", "Asia/Tokyo");
-      yield* job("resume", undefined, changed);
+      yield* reload(url, "sales", other);
+      yield* job("resume", undefined, changedFrom(zone, other));
       yield* command("OPTIMIZE TABLE sales FINAL");
-      yield* reload(url, "sales", "UTC");
+      yield* reload(url, "sales", zone);
       const skips =
         /daily already has rows of this job, but they are not verified\. ClickHouse skips some rows of sales .*An index of sales holds wrong values.*, then resume/;
       yield* job("resume", undefined, skips);
@@ -942,7 +958,8 @@ serverTests("Days of a backfill", (it) => {
         expect(yield* stored("copied")).toEqual(days.slice(0, 1));
         const copied =
           "SELECT day, sum(n) FROM copied WHERE day >= {from:Date} AND day < {to:Date} GROUP BY day";
-        for (const analyzer of [0, 1] as const)
+        const old = yield* oldAnalyzer(run);
+        for (const analyzer of old ? ([0, 1] as const) : ([1] as const))
           expect(
             yield* query(
               `SELECT NOT EXISTS (${source} EXCEPT ALL ${copied}) AND NOT EXISTS (${copied} EXCEPT ALL ${source}) AS ok`,

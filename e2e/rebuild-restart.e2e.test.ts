@@ -10,7 +10,13 @@ import {
   faulty,
   paused,
 } from "./rebuild-project.ts";
-import { connect, createUsers, role, serverTests } from "./server.ts";
+import {
+  connect,
+  createUsers,
+  oldAnalyzer,
+  role,
+  serverTests,
+} from "./server.ts";
 
 serverTests("Rebuild", (it) => {
   it.effect.each([
@@ -215,7 +221,7 @@ serverTests("Rebuild", (it) => {
         for (const settings of [
           {},
           { empty_result_for_aggregation_by_empty_set: 1 },
-          { enable_analyzer: 0 },
+          ...((yield* oldAnalyzer(p.rows)) ? [{ enable_analyzer: 0 }] : []),
           { enable_scalar_subquery_optimization: 0 },
         ] as ClickHouseSettings[])
           yield* refused(other, settings);
