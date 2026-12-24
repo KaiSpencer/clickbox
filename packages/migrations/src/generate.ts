@@ -22,6 +22,8 @@ import {
 } from "./schema.ts";
 
 import { withoutDictionaries } from "./catalog.ts";
+import { namesLookup } from "@clickbox/core/functions";
+import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
@@ -153,6 +155,13 @@ export const withKept = Effect.fn("Schema.withKept")(function* (
   before: Snapshot,
   { dropTable = [], renameTable = [] }: Options = {},
 ) {
+  // schema/ cannot have these yet, so its absence there must not drop them.
+  for (const t of before)
+    if (namesLookup(yield* editorTokens(t.sql)))
+      return yield* fault(
+        t.name,
+        "This uses a dictionary, so Clickbox cannot compare your migrations with schema/ yet. If the migration that added it is not applied anywhere, take the lookup out and write it in your queries instead. Otherwise remove the column or view in a new migration, or work without schema/ and write migrations by hand.",
+      );
   const leaving = new Set([
     ...dropTable,
     ...renameTable.map((hint) => hint.split("=")[0]),

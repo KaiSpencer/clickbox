@@ -1,6 +1,7 @@
 import {
   constantLookups,
   dictionaryUse,
+  hasLookup,
   isLookup,
   namedFunction,
   plainLookup,
@@ -186,7 +187,7 @@ export function bindEnums(sql: string, tree: unknown) {
 // the row type less exact.
 function namedParameters(
   tree: unknown,
-  isConstant: ReturnType<typeof constantLookups>,
+  reads: ReturnType<typeof constantLookups>,
 ) {
   const names = new Set<string>();
   // CTEs that a name changes. Their columns are ordinary values, but a scalar
@@ -198,7 +199,7 @@ function namedParameters(
     if (!value || typeof value !== "object" || kind(value) === "Literal")
       return false;
     if (kind(value) === "QueryParameter") return direct;
-    if (isConstant(value as Record<string, unknown>)) return true;
+    if (reads(value as Record<string, unknown>)) return true;
     // inspectRead checks the select list of a subquery itself. A name can also
     // decide its value from WHERE.
     if (kind(value) === "SelectQuery" && direct) return false;
@@ -260,7 +261,10 @@ export function inspectRead(
   let dynamic = false;
   // The rows of a dictionary are values too, and no analysis has them.
   const isConstant = constantLookups(tree);
-  const usesNamed = namedParameters(tree, isConstant);
+  // A subquery inside an expression gives one value, whatever its key is.
+  const reads = (node: Record<string, unknown>) =>
+    kind(node) === "Subquery" ? hasLookup(node) : isConstant(node);
+  const usesNamed = namedParameters(tree, reads);
   // A subquery is one value in the query around it, so its type is not enough.
   const outer = new Set(
     (tree as { list_of_selects?: { children?: unknown[] } }).list_of_selects
@@ -272,7 +276,7 @@ export function inspectRead(
   function depends(value: unknown): boolean {
     if (!value || typeof value !== "object") return false;
     if (kind(value) === "QueryParameter") return true;
-    if (isConstant(value as Record<string, unknown>)) return true;
+    if (reads(value as Record<string, unknown>)) return true;
     if (kind(value) === "SelectQuery") return false;
     return Object.values(value).some(depends);
   }

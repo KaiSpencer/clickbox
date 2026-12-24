@@ -454,7 +454,7 @@ Clickbox supports `dictGet`, `dictGetOrDefault`, `dictGetOrNull`, `dictHas` and 
 
 - write the names of the dictionary and the attribute in single quotes, without the database. For several attributes, write `('name', 'region')`
 - an earlier statement must create the dictionary, and it must have the attribute
-- the key must use a column. ClickHouse looks a constant key up when it creates the object, which would need the source
+- the key must use a column, or the default in `dictGetOrDefault` must. Otherwise ClickHouse looks the value up when it creates the object, which would need the source
 - a default cannot use a dictionary that reads the same table, directly or through another dictionary. ClickHouse refuses that
 
 Creating these objects does not load the dictionary, but every insert or query that looks something up does. If the source is down and the dictionary is not loaded, they fail. This includes an insert into a table whose materialized view uses the dictionary. `plan` warns about this. An account needs the `dictGet` privilege for a dictionary that its inserts or queries use.
@@ -479,9 +479,15 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `CREATE OR REPLACE DICTIONARY`, `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
-- `dictGet` in a file in `schema/`. For now, a project with `schema/` can use dictionaries only in typed queries
+- `dictGet` in a project with `schema/`, except in typed queries. See below
 - dictionaries in `schema/`. `migrate generate` leaves the ones from your migrations as they are and says so. `migrate revert` refuses a migration that creates or drops one
 - `migrate adopt`, and `schema accept`, `restore` and `push` for a dictionary that somebody changed. `schema diff` shows the change
+
+**Projects with `schema/`.** Clickbox cannot read `dictGet` from `schema/` yet. If a hand-written migration adds a default or a view that uses a dictionary, `migrate check`, `migrate generate`, `migrate rebase`, `schema push` and `rebuild create` stop and name it, because they compare your migrations with `schema/`. Until Clickbox supports this, do one of these:
+
+- write the lookup in your queries, not in a default or a view. If you have not applied the migration anywhere, take it out there
+- if you have applied it, remove the column or the view in a new migration
+- work without `schema/`, and write your migrations by hand
 
 ### Older servers
 

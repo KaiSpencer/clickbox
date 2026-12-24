@@ -41,10 +41,13 @@ export const isLookup = (node: Node) =>
   node.type === "Function" &&
   typeof node.name === "string" &&
   lookup.test(node.name);
-/** Whether SQL has the name of such a function, also without a call. */
+/** Whether SQL calls such a function. */
 export const namesLookup = (
   tokens: readonly { readonly word: boolean; readonly text: string }[],
-) => tokens.some((t) => t.word && lookup.test(t.text));
+) =>
+  tokens.some(
+    (t, i) => t.word && lookup.test(t.text) && tokens[i + 1]?.text === "(",
+  );
 const list = (value: unknown): readonly unknown[] =>
   isNode(value) && Array.isArray(value.children) ? value.children : [];
 const string = (value: unknown) =>
@@ -126,6 +129,12 @@ export function constantLookups(tree: unknown) {
   } while (constants.size > size);
   return (node: Node) => isLookup(node) && !hasColumn(lookupValues(node));
 }
+
+/** Whether anything in a tree looks something up. */
+export const hasLookup = (value: unknown): boolean =>
+  !!value &&
+  typeof value === "object" &&
+  ((isNode(value) && isLookup(value)) || Object.values(value).some(hasLookup));
 
 /**
  * Whether a column of a query is only a lookup of plain values, so that its type

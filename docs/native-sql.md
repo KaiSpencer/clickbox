@@ -37,7 +37,7 @@ WHERE dictHas('countries', country)
 
 Write the names of the dictionary and the attribute in single quotes, without the database. A parameter or an expression there is an error, because Clickbox could not know the type.
 
-The key can be a parameter, as in `dictGet('countries', 'name', {code:String}) AS name`. The alias is needed, because the name of the column would otherwise contain the value. If you use a lookup with a parameter or a constant key inside another expression, the row type is `Record<string, unknown>`: a stored value can then decide the type, as in `toDateTime(0, dictGet('users', 'time_zone', 1))`. ClickHouse also runs such a lookup while it describes the query. Offline it gets an empty value, so `toDate(dictGet('users', 'birthday', 1))` fails if `birthday` is a `String`. Declare the attribute as a `Date` instead.
+The key can be a parameter, as in `dictGet('countries', 'name', {code:String}) AS name`. The alias is needed, because the name of the column would otherwise contain the value. If you use a lookup with a parameter or a constant key, or a subquery with a lookup, inside another expression, the row type is `Record<string, unknown>`: a stored value can then decide the type, as in `toDateTime(0, dictGet('users', 'time_zone', 1))`. ClickHouse also runs such a lookup while it describes the query. Offline it gets an empty value, so `toDate(dictGet('users', 'birthday', 1))` fails if `birthday` is a `String`. Declare the attribute as a `Date` instead.
 
 ## Optional filters
 

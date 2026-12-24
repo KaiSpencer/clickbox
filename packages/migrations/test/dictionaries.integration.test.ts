@@ -490,6 +490,19 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       yield* fails(
         "Clickbox cannot read dictGet and dictHas from schema/ yet.",
       );
+      // Without this, generate would propose to drop the view.
+      yield* write(
+        "schema/src.sql",
+        src.replace("n UInt8", "n UInt8, m UInt8"),
+      );
+      yield* write("migrations/20260102000000_v/migration.sql", plainView);
+      const reason = "cannot compare your migrations with schema/ yet";
+      yield* fails(reason);
+      expect(
+        String(yield* Effect.flip(checkDesired(root, yield* load(root)))),
+      ).toContain(reason);
+      yield* write("migrations/20260103000000_w/migration.sql", "DROP VIEW v");
+      expect(yield* checkDesired(root, yield* load(root))).toBe(true);
       yield* fails(
         "Clickbox cannot revert a migration with a dictionary yet.",
         "20260101000000_a",

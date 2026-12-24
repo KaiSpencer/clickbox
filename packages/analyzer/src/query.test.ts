@@ -128,6 +128,27 @@ it.effect("does not promise a type that a stored row decides", () =>
         "SELECT toDateTime(0, dictGet('d', 'zone', (SELECT max(id) FROM t))) AS x",
         true,
       ],
+      // A column decides the key here, but the subquery still gives one value.
+      [
+        "SELECT tupleElement((1, 'x'), if((SELECT dictHas('d', number) FROM numbers(1)), 2, 1))",
+        true,
+      ],
+      [
+        "SELECT tupleElement((1, 'x'), (SELECT count() + 1 FROM t WHERE dictHas('d', id))) AS x",
+        true,
+      ],
+      [
+        "WITH (SELECT dictHas('d', number) FROM numbers(1)) AS h SELECT tupleElement((1, 'x'), h + 1) AS x",
+        true,
+      ],
+      [
+        "WITH c AS (SELECT dictHas('d', number) AS h FROM numbers(1)) SELECT tupleElement((1, 'x'), (SELECT h + 1 FROM c)) AS x",
+        true,
+      ],
+      [
+        "SELECT q.x FROM (SELECT dictGet('d', 'name', id) AS x FROM t) AS q",
+        undefined,
+      ],
       [
         "SELECT toDateTime(0, arrayMap(i -> dictGet('d', 'zone', i), [1])[1]) AS x",
         true,
