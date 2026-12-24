@@ -79,3 +79,63 @@ it.effect("allows other functions, and columns that share a name", () =>
       expect(yield* inspect(sql), sql).not.toThrow();
   }),
 );
+
+it.effect("needs the names of a dictionary and an attribute", () =>
+  Effect.gen(function* () {
+    for (const [call, reason] of [
+      ["dictGet(d, 'name', id)", "the name of a dictionary in single quotes"],
+      ["dictGet({d:String}, 'name', id)", "the name of a dictionary"],
+      ["dictHas(concat('d', ''), id)", "the name of a dictionary"],
+      ["dictGet('app.d', 'name', id)", "without the name of the database"],
+      ["dictGet('d', n, id)", "the name of an attribute in single quotes"],
+      ["dictGet('d', ('name', n), id)", "the name of an attribute"],
+      ["dictGet('d')", "the name of an attribute"],
+      ["dictIsIn('d', id, 1)", "Function disabled during analysis: dictIsIn"],
+      ["arrayMap(dictHas, xs, xs)", "Function disabled during analysis"],
+    ] as const)
+      expect(yield* inspect(`SELECT ${call} AS x FROM t`), call).toThrow(
+        reason,
+      );
+  }),
+);
+
+it.effect("does not promise a type that a stored row decides", () =>
+  Effect.gen(function* () {
+    const zone = "dictGet('d', 'zone', 1)";
+    for (const [sql, dynamic] of [
+      ["SELECT dictGet('d', 'name', id) AS x FROM t", undefined],
+      ["SELECT upper(dictGet('d', 'name', id)) AS x FROM t", undefined],
+      ["SELECT dictGet('d', ('a', 'b'), tuple(id, 1)) AS x FROM t", undefined],
+      ["SELECT dictGet('d', 'name', {id:UInt64}) AS x", undefined],
+      ["SELECT dictGetOrDefault('d', 'name', 1, {y:String}) AS x", undefined],
+      ["SELECT dictGet('d', 'name', 1)", undefined],
+      ["SELECT id FROM t WHERE dictHas('d', {id:UInt64})", undefined],
+      [
+        "SELECT arrayMap(i -> dictGet('d', 'a', i), ids) AS x FROM t",
+        undefined,
+      ],
+      // The name of the column contains the value.
+      ["SELECT dictGet('d', 'name', {id:UInt64})", true],
+      [`SELECT toDateTime(0, ${zone}) AS x`, true],
+      [`SELECT toDateTime(0, ${zone})`, true],
+      [`SELECT toDateTime(0, (SELECT ${zone}))`, true],
+      ["SELECT toDateTime(0, dictGet('d', 'zone', {id:UInt64})) AS x", true],
+      [`WITH ${zone} AS z SELECT toDateTime(0, z) AS x FROM t`, true],
+      [`SELECT ${zone} AS z, toDateTime(0, z) AS x FROM t`, true],
+      ["WITH 1 AS k SELECT toDateTime(0, dictGet('d', 'zone', k)) AS x", true],
+      [`SELECT toDateTime(0, (SELECT ${zone} AS z)) AS x`, true],
+      [
+        "SELECT toDateTime(0, dictGet('d', 'zone', (SELECT max(id) FROM t))) AS x",
+        true,
+      ],
+      [
+        "SELECT toDateTime(0, arrayMap(i -> dictGet('d', 'zone', i), [1])[1]) AS x",
+        true,
+      ],
+    ] as const)
+      expect(
+        ((yield* inspect(sql))() as { dynamic?: boolean }).dynamic,
+        sql,
+      ).toBe(dynamic);
+  }),
+);

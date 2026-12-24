@@ -106,9 +106,9 @@ it.effect.each<readonly [string, string]>([
   // everything around them.
   [
     table(
-      ", j JSON(max_dynamic_paths=8, a UInt8, SKIP b), a String DEFAULT dictGet('d', 'a', id)",
+      ", j JSON(max_dynamic_paths=8, a UInt8, SKIP b), a UInt8 DEFAULT dictIsIn('d', id, 1)",
     ),
-    "Migrations cannot reach outside their database: function dictGet.",
+    "Migrations cannot reach outside their database: function dictIsIn.",
   ],
   [
     table(", j JSON(a UInt8), n UInt8 DEFAULT 256"),
@@ -349,7 +349,7 @@ it.effect.each<readonly [string, string]>([
     view(
       "SELECT x FROM s JOIN (SELECT dictGet('d', 'a', x) AS x FROM r) USING x",
     ),
-    "Migrations cannot reach outside their database: function dictGet.",
+    "No dictionary d exists at this point. Clickbox supports dictGet and dictHas only for a dictionary that an earlier migration creates.",
   ],
   [
     view(

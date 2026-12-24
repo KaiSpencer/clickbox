@@ -1082,6 +1082,8 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
     // The path of the migration by the name of the dictionary.
     dropped: ReadonlyMap<string, string>,
     own: ReadonlySet<string>,
+    // Objects whose use of it was already checked in the migrations.
+    checked: ReadonlySet<string> = new Set(),
   ) {
     if (!dropped.size) return;
     const db = yield* Database;
@@ -1089,6 +1091,7 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
       Effect.flatMap(db.rows(dictionaryCalls(own)), viewRows),
     );
     for (const row of rows) {
+      if (row.db === row.local && checked.has(row.name)) continue;
       const ast = yield* Effect.option(parseExact(row.sql));
       for (const [target, path] of dropped) {
         if (row.db === row.local && row.name === target) continue;
@@ -1869,11 +1872,14 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   const drops = pending.filter(
     (s) => s.kind === "dropDictionary" && !reviewed.absent.has(s.path),
   );
-  const dictionaries = dictionariesOf(managedAfter(applied));
+  const present = managedAfter(applied);
+  const dictionaries = dictionariesOf(present);
   yield* checkDictionaryUses(
     // Also of one that this run creates, so that it does not stop halfway.
     new Map(drops.map((s) => [s.target, s.path])),
     dictionaries,
+    // An earlier statement can still remove the use.
+    new Set(present.map((t) => t.name)),
   );
   const others = drops.length
     ? yield* otherDictionaries(dictionaries)

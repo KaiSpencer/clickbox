@@ -1,4 +1,9 @@
-import { namedFunction } from "@clickbox/core/functions";
+import {
+  constantLookups,
+  dictionaryUse,
+  isLookup,
+  namedFunction,
+} from "@clickbox/core/functions";
 import { unmarked } from "@clickbox/core/exact";
 
 // What a statement depends on, read from the parser's tree. Admission decides
@@ -74,6 +79,8 @@ export type ColumnUse = {
   // A projection that selects *. ClickHouse can drop a column that only the
   // wildcard covers, but it refuses to rename any.
   readonly star?: boolean;
+  // The dictionaries that a default looks something up in.
+  readonly dictionaries?: ReadonlySet<string>;
 };
 const plainColumns = (value: unknown): boolean => {
   const current = node(value);
@@ -87,6 +94,27 @@ const plainColumns = (value: unknown): boolean => {
 export const tableTTL = "the table TTL";
 export const indexClause = (name: string) => "INDEX " + name;
 export const projectionClause = (name: string) => "PROJECTION " + name;
+/**
+ * Every lookup in a dictionary, or why Clickbox refuses it. ClickHouse runs one
+ * with a constant key when it creates the object, so that would need the source
+ * and could decide a type.
+ */
+export function lookups(value: unknown) {
+  const isConstant = constantLookups(value);
+  const found: ReturnType<typeof dictionaryUse>[] = [];
+  const visit = (item: unknown): void => {
+    if (!item || typeof item !== "object") return;
+    if (isNode(item) && isLookup(item))
+      found.push(
+        isConstant(item)
+          ? `${text(item.name)} needs a key that uses a column here.`
+          : dictionaryUse(item),
+      );
+    Object.values(item).forEach(visit);
+  };
+  visit(value);
+  return found;
+}
 // Clauses other than the keys that name columns. ClickHouse refuses to drop
 // such a column. It can rename one, except in a projection.
 export function columnUses(ast: unknown): readonly ColumnUse[] {
@@ -95,7 +123,18 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
   const uses: ColumnUse[] = [];
   const add = (clause: string, value: unknown, owner?: string) => {
     const columns = identifiers(value);
-    if (columns.size) uses.push({ clause, columns, ...(owner && { owner }) });
+    if (!columns.size) return;
+    const dictionaries = new Set(
+      lookups(value).flatMap((use) =>
+        typeof use === "string" ? [] : [use.dictionary],
+      ),
+    );
+    uses.push({
+      clause,
+      columns,
+      ...(owner && { owner }),
+      ...(dictionaries.size && { dictionaries }),
+    });
   };
   for (const column of children(list.columns)) {
     const name = text(column.name);
@@ -933,7 +972,8 @@ const localEngines =
 // Names the first thing in a statement that reaches outside the target
 // database. Replay runs statements in this process, where file() reads local
 // files and the URL engine opens a connection as soon as it is created.
-export function outside(value: unknown): string | undefined {
+// A lookup in a dictionary is allowed in a default and in the query of a view.
+export function outside(value: unknown, lookup = false): string | undefined {
   if (!value || typeof value !== "object") return undefined;
   const current = node(value);
   const type = text(current.type);
@@ -954,7 +994,8 @@ export function outside(value: unknown): string | undefined {
   const reference = namedFunction(current) ?? "";
   if (outsideFunctions.test(reference)) return "function " + reference;
   if (type === "Function") {
-    if (outsideFunctions.test(name)) return "function " + name;
+    if (outsideFunctions.test(name) && !(lookup && isLookup(current)))
+      return "function " + name;
     const right = children(current.arguments)[1];
     if (membership.test(name) && right) {
       // A qualified name is a table in another database unless its first part
@@ -965,8 +1006,13 @@ export function outside(value: unknown): string | undefined {
         return "function " + text(right.name) + " after IN";
     }
   }
-  for (const child of Object.values(value)) {
-    const found = outside(child);
+  for (const [key, child] of Object.entries(value)) {
+    const found = outside(
+      child,
+      lookup ||
+        (type === "CreateQuery" && key === "select") ||
+        (type === "ColumnDeclaration" && key === "default_expression"),
+    );
     if (found) return found;
   }
   return undefined;

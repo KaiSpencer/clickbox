@@ -29,3 +29,111 @@ export function namedFunction(node: Node): string | undefined {
     ? first.name
     : undefined;
 }
+
+/** A function that looks something up in a dictionary, with what it names. */
+export type DictionaryUse = {
+  readonly dictionary: string;
+  readonly attributes: readonly string[];
+};
+const lookup =
+  /^dict(Has|Get|GetOrNull|GetOrDefault|Get(String|U?Int(8|16|32|64)|Float(32|64)|Date|DateTime|UUID|IPv[46])(OrDefault)?)$/;
+export const isLookup = (node: Node) =>
+  node.type === "Function" &&
+  typeof node.name === "string" &&
+  lookup.test(node.name);
+const list = (value: unknown): readonly unknown[] =>
+  isNode(value) && Array.isArray(value.children) ? value.children : [];
+const string = (value: unknown) =>
+  isNode(value) &&
+  value.field_type === "String" &&
+  typeof value.value === "string"
+    ? value.value
+    : undefined;
+const literalOf = (value: unknown) =>
+  isNode(value) && value.type === "Literal" ? value.value : undefined;
+
+/** The dictionary and the attributes of a lookup, or why they are not known. */
+export function dictionaryUse(node: Node): DictionaryUse | string {
+  const fn = String(node.name);
+  const [first, second] = list(node.arguments);
+  const dictionary = string(literalOf(first));
+  if (dictionary === undefined)
+    return `${fn} needs the name of a dictionary in single quotes, such as ${fn}('countries', …).`;
+  if (!/^[a-z_]\w*$/i.test(dictionary))
+    return `${fn} needs the plain name of a dictionary in this database, without the name of the database.`;
+  if (fn === "dictHas") return { dictionary, attributes: [] };
+  // ('a', 'b') is one literal, and tuple('a', 'b') is a function.
+  const value = literalOf(second);
+  const names =
+    isNode(value) && value.field_type === "Tuple" && Array.isArray(value.value)
+      ? value.value.map(string)
+      : isNode(second) && second.type === "Function" && second.name === "tuple"
+        ? list(second.arguments).map((item) => string(literalOf(item)))
+        : [string(value)];
+  const attributes = names.filter((name) => name !== undefined);
+  return attributes.length && attributes.length === names.length
+    ? { dictionary, attributes }
+    : `${fn} needs the name of an attribute in single quotes, or several in parentheses, such as ('a', 'b').`;
+}
+
+// Everything after the names: the key, and a default.
+const lookupValues = (node: Node) =>
+  list(node.arguments).slice(node.name === "dictHas" ? 1 : 2);
+
+/**
+ * Finds the lookups whose key no column decides. ClickHouse runs these already
+ * to work out the types of a query, so a type can depend on a stored row, as in
+ * toDateTime(0, dictGet('d', 'zone', 1)). This follows aliases and the
+ * parameters of a lambda, and takes any subquery for one value.
+ */
+export function constantLookups(tree: unknown) {
+  const constants = new Set<string>();
+  const named: [string, unknown][] = [];
+  const hasColumn = (value: unknown): boolean => {
+    if (!value || typeof value !== "object") return false;
+    if (Array.isArray(value)) return value.some(hasColumn);
+    const node = value as Node;
+    if (node.type === "Subquery" || node.type === "Literal") return false;
+    if (node.type === "Identifier") return !constants.has(String(node.name));
+    return (
+      /Asterisk|Columns/.test(String(node.type)) ||
+      Object.values(node).some(hasColumn)
+    );
+  };
+  const collect = (value: unknown) => {
+    if (!value || typeof value !== "object") return;
+    const node = value as Node;
+    if (typeof node.alias === "string" && node.type !== "TableIdentifier")
+      named.push([node.alias, { ...node, alias: undefined }]);
+    const [lambda, ...values] = list(node.arguments);
+    if (isNode(lambda) && lambda.name === "lambda")
+      for (const name of list(
+        (list(lambda.arguments)[0] as Node | undefined)?.arguments,
+      ))
+        if (isNode(name)) named.push([String(name.name), values]);
+    Object.values(node).forEach(collect);
+  };
+  collect(tree);
+  let size;
+  do {
+    size = constants.size;
+    for (const [name, value] of named)
+      if (!hasColumn(value)) constants.add(name);
+  } while (constants.size > size);
+  return (node: Node) => isLookup(node) && !hasColumn(lookupValues(node));
+}
+
+/**
+ * Whether a column of a query is only a lookup of plain values, so that its type
+ * is always the type of the attribute.
+ */
+export const plainLookup = (node: Node) =>
+  isLookup(node) &&
+  lookupValues(node).every(
+    (value) =>
+      isNode(value) &&
+      /^(Literal|Identifier|QueryParameter)$/.test(String(value.type)),
+  ) &&
+  // Without an alias, the name of the column contains the values.
+  (!!node.alias ||
+    !lookupValues(node).some((v) => isNode(v) && v.type === "QueryParameter"));

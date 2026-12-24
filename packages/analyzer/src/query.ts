@@ -1,4 +1,10 @@
-import { namedFunction } from "@clickbox/core/functions";
+import {
+  constantLookups,
+  dictionaryUse,
+  isLookup,
+  namedFunction,
+  plainLookup,
+} from "@clickbox/core/functions";
 import { replaceParameters, withoutTerminator } from "@clickbox/core/wasm";
 import {
   definition,
@@ -178,7 +184,10 @@ export function bindEnums(sql: string, tree: unknown) {
 // Whether a node uses a name that WITH gives to a parameter, or to anything
 // calculated from one. Scopes can hide some of these names, and those only make
 // the row type less exact.
-function namedParameters(tree: unknown) {
+function namedParameters(
+  tree: unknown,
+  isConstant: ReturnType<typeof constantLookups>,
+) {
   const names = new Set<string>();
   // CTEs that a name changes. Their columns are ordinary values, but a scalar
   // subquery can read them.
@@ -189,6 +198,7 @@ function namedParameters(tree: unknown) {
     if (!value || typeof value !== "object" || kind(value) === "Literal")
       return false;
     if (kind(value) === "QueryParameter") return direct;
+    if (isConstant(value as Record<string, unknown>)) return true;
     // inspectRead checks the select list of a subquery itself. A name can also
     // decide its value from WHERE.
     if (kind(value) === "SelectQuery" && direct) return false;
@@ -248,13 +258,21 @@ export function inspectRead(
   disabled?: ReadonlySet<string>,
 ) {
   let dynamic = false;
-  const usesNamed = namedParameters(tree);
+  // The rows of a dictionary are values too, and no analysis has them.
+  const isConstant = constantLookups(tree);
+  const usesNamed = namedParameters(tree, isConstant);
+  // A subquery is one value in the query around it, so its type is not enough.
+  const outer = new Set(
+    (tree as { list_of_selects?: { children?: unknown[] } }).list_of_selects
+      ?.children,
+  );
   // Values in a computed projection can change its name or type (e.g.
   // tupleElement). A sample is no proof of a static contract. Filters,
   // LIMIT and aliased parameter leaves can retain precise row inference.
   function depends(value: unknown): boolean {
     if (!value || typeof value !== "object") return false;
     if (kind(value) === "QueryParameter") return true;
+    if (isConstant(value as Record<string, unknown>)) return true;
     if (kind(value) === "SelectQuery") return false;
     return Object.values(value).some(depends);
   }
@@ -314,7 +332,10 @@ export function inspectRead(
         if (kind(rhs) === "Identifier" && depends(rhs))
           throw Error("Dynamic table sources are disabled");
       }
-      checkFunction(fn);
+      if (isLookup(item) && !disabled?.has(fn.toLowerCase())) {
+        const use = dictionaryUse(item);
+        if (typeof use === "string") throw Error(use);
+      } else checkFunction(fn);
     }
     // APPLY(name) and arrayMap(name, xs) call a function by its bare name.
     const named = namedFunction(item);
@@ -338,6 +359,8 @@ export function inspectRead(
           kind(column) === "QueryParameter" &&
           (column as { alias?: string }).alias
         )
+          continue;
+        if (outer.has(item) && plainLookup(column as Record<string, unknown>))
           continue;
         if (depends(column) || usesNamed(column)) dynamic = true;
       }

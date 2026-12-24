@@ -396,6 +396,52 @@ serverTests("Dictionaries", (it) => {
         }),
     );
 
+  it.effect.runIf(createUsers)("looks values up in defaults and views", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", yield* loadable(p));
+      yield* p.add(
+        "uses",
+        `CREATE TABLE o (id UInt64, name String, again String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id;
+CREATE VIEW v AS SELECT id, dictGetOrDefault('d', 'name', id, '?') AS name FROM o;
+CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name FROM src`,
+      );
+      yield* p.apply();
+      yield* p.clean;
+      // Creating them does not need the source.
+      expect(
+        yield* p.rows(
+          "SELECT status FROM system.dictionaries WHERE database = currentDatabase()",
+        ),
+      ).toEqual([{ status: "NOT_LOADED" }]);
+      yield* p.command("INSERT INTO src VALUES (1, 'one', 1)");
+      yield* p.command("SYSTEM RELOAD DICTIONARY d");
+      yield* p.command("INSERT INTO src VALUES (1, 'one', 1)");
+      expect(
+        yield* p.rows(
+          "SELECT o.name AS name, again, v.name AS view FROM o JOIN v USING id WHERE o.name != '' LIMIT 1",
+        ),
+      ).toEqual([{ name: "one", again: "one", view: "one" }]);
+
+      const early = yield* p.add("early", "DROP DICTIONARY d");
+      yield* p.run(
+        ["migrate", "plan"],
+        /is used by the DEFAULT expression of o\.again/,
+      );
+      yield* p.fs.remove(early.replace(/\/migration.sql$/, ""), {
+        recursive: true,
+      });
+      // The same run removes every use first.
+      yield* p.add(
+        "drop",
+        "DROP VIEW mv;\nDROP VIEW v;\nALTER TABLE o DROP COLUMN again;\nDROP DICTIONARY d",
+      );
+      yield* p.apply();
+      yield* p.clean;
+      expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+    }),
+  );
+
   it.effect("lists other dictionaries, and approves only those", () =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -585,6 +631,28 @@ serverTests("Dictionaries", (it) => {
       expect(
         JSON.stringify(yield* p.rows(`SELECT * FROM ${p.journal}`)),
       ).not.toContain(marker);
+    }),
+  );
+
+  it.effect("lets schema push change a table that none reads any more", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const other = src.replace("TABLE src", "TABLE other");
+      yield* p.add("d", d);
+      yield* p.add(
+        "moved",
+        `DROP DICTIONARY d;\n${other};\n${dictionary("CLICKHOUSE(TABLE 'other')")}`,
+      );
+      yield* p.apply();
+      const wider = (sql: string) => sql.replace("n UInt8", "n UInt8, x UInt8");
+      yield* p.file("schema/src.sql", wider(src));
+      yield* p.file("schema/other.sql", other);
+      expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
+        "ALTER TABLE src ADD COLUMN x UInt8",
+      );
+      yield* p.file("schema/src.sql", src);
+      yield* p.file("schema/other.sql", wider(other));
+      yield* p.run(["schema", "push"], /A dictionary reads this table/);
     }),
   );
 

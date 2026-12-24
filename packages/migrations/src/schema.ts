@@ -2,11 +2,13 @@ import { replayBatches } from "./replay.ts";
 import { byRevision, type Event } from "./plan.ts";
 import { fault } from "./changes.ts";
 import { Database } from "@clickbox/core";
+import { isLookup } from "@clickbox/core/functions";
+import { editorTokens } from "@clickbox/core/lexer";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import { definedViews, localView } from "./definition.ts";
+import { definedViews, emptyDictionary, localView } from "./definition.ts";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -115,6 +117,16 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
         s.path,
         "Desired schema files may contain only CREATE statements.",
       );
+    // Without its dictionary, the replay of schema/ would fail.
+    if (
+      (yield* editorTokens(s.sql)).some(
+        (t) => t.word && isLookup({ type: "Function", name: t.text }),
+      )
+    )
+      return yield* fault(
+        s.path,
+        "Clickbox cannot read dictGet and dictHas from schema/ yet. For now, a project with schema/ can use dictionaries only in typed queries.",
+      );
     if (seen.has(s.target))
       return yield* fault(s.path, "Duplicate definition for " + s.target);
     seen.add(s.target);
@@ -165,6 +177,7 @@ const checkReplay = Effect.fn("Schema.checkReplay")(function* (
 });
 const replayStep = Effect.fn("Schema.replayStep")(function* (
   step: MigrationSteps[number],
+  dictionaries: Map<string, string> = new Map(),
 ) {
   const db = yield* Database;
   // A replay must not run on a schedule. STOP VIEWS stops only existing views.
@@ -183,6 +196,13 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
           fault(step.path, "Schema replay failed: " + replayReason(e)),
         ),
       );
+  if (step.kind !== "dictionary") return;
+  // A seed can need the dictionary, and a replay must not contact its source. So
+  // keep the exact definition, and an empty dictionary in its place.
+  const [exact] = yield* readSchema(db, new Set([step.target]));
+  dictionaries.set(step.target, exact!.sql);
+  yield* db.command(`DROP DICTIONARY ${step.target}`);
+  yield* db.command(yield* emptyDictionary(step.sql));
 });
 
 // A snapshot is reused only for the same DDL, contracts and engine version.
@@ -248,6 +268,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     contracts: Snapshot;
     done: MigrationSteps;
     sources: SourceColumns;
+    // The definition of each dictionary, by name.
+    dictionaries: Map<string, string>;
     state?: Snapshot;
   };
   let engine: Engine | undefined;
@@ -260,7 +282,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     const { version, contracts } = yield* Effect.gen(function* () {
       const db = yield* Database;
       const version = yield* db.rows("SELECT version() AS version");
-      yield* Effect.forEach(external, replayStep, { discard: true });
+      yield* Effect.forEach(external, (step) => replayStep(step), {
+        discard: true,
+      });
       return {
         version,
         contracts: external.length
@@ -278,6 +302,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       contracts,
       done: [],
       sources: new Map(),
+      dictionaries: new Map(),
     });
   });
   const run = Effect.fn("Schema.reconstruct")(function* (
@@ -370,16 +395,20 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
             ? defined.find((s) => s.path === step.path)
             : undefined,
           queries.has(step.path) ? edges : undefined,
-          replayStep(step),
+          replayStep(step, current.dictionaries),
         );
         yield* recordSources(step, edges, current.sources);
         if (frozen.has(step.path)) yield* outdated(step.path);
       }
       yield* checkViewWrites(views, edges);
-      return (yield* replayed(yield* inspectSchema(), [
-        ...external,
-        ...ddl,
-      ])).filter((t) => !names.has(t.name));
+      const found = (yield* inspectSchema()).map((t) =>
+        t.engine === "Dictionary"
+          ? { ...t, sql: current.dictionaries.get(t.name) ?? t.sql }
+          : t,
+      );
+      return (yield* replayed(found, [...external, ...ddl])).filter(
+        (t) => !names.has(t.name),
+      );
     }).pipe(
       Effect.provideContext(current.services),
       Effect.onError(() => Scope.close(current.scope, Exit.void)),
