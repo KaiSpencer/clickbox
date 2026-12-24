@@ -1,6 +1,7 @@
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { join } from "node:path";
+import { clickbox } from "./fixtures.ts";
 import { STARTED, hold, start } from "./hold.ts";
 import { proxy, type Rule } from "./proxy.ts";
 import {
@@ -21,9 +22,17 @@ import {
   userWith,
   waiting,
 } from "./rebuild-project.ts";
-import { connect, createUsers, serverTests } from "./server.ts";
+import {
+  connect,
+  createUsers,
+  missingInsert,
+  role,
+  serverTests,
+} from "./server.ts";
 
 const IDENTITY = /"phase":"identity"/;
+const keep =
+  "Keep writes to events paused until clickbox migrate apply has swapped the tables.";
 
 serverTests("Rebuild", (it) => {
   // `begin` applies the rebuild up to its copy.
@@ -415,6 +424,97 @@ serverTests("Rebuild", (it) => {
   );
 
   // An insert of version 0.9.0 or older could write to the next table.
+  const copied = (phase: string) =>
+    new RegExp(
+      `FORMAT JSONEachRow[^]*"path":"rebuild:[^"]*/insert/0"[^]*"phase":"${phase}"`,
+    );
+  // The whole error of a run.
+  const message = (p: { cwd: string; migrations: string }, url: string) =>
+    Effect.map(
+      clickbox(
+        ["rebuild", "run", "events", ...paused, p.migrations, "--json"],
+        url,
+        p.cwd,
+      ),
+      ({ stdout }) => JSON.parse(stdout).error as string,
+    );
+  const copyInserts = (p: Effect.Success<ReturnType<typeof project>>) =>
+    Effect.map(p.jobs, (jobs) =>
+      jobs.filter((j) => j.path.endsWith("/insert/0")).map((j) => j.phase),
+    );
+  it.effect.each<readonly [string, Rule["fault"]]>([
+    ["is not written", { status: 503 }],
+    ["is written without an answer", "loseResponse"],
+  ])("does not copy a batch again whose record %s", ([, fault]) =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, { match: copied("succeeded"), fault });
+      expect(yield* message(p, net.url)).toBe(
+        `events: Unknown outcome for batch 0 (${net.sent(COPY)[0]!.queryId}). It is not sent again. When the insert has ended, run clickbox rebuild resolve events. ${keep}`,
+      );
+      expect(net.sent(COPY)).toHaveLength(1);
+      if (fault === "loseResponse")
+        expect(yield* copyInserts(p)).toEqual(["started", "succeeded"]);
+      else {
+        expect(yield* copyInserts(p)).toEqual(["started"]);
+        yield* p.rebuild("run", paused, /rebuild resolve events/);
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
+        yield* p.rebuild("resolve");
+      }
+      yield* p.finish();
+    }),
+  );
+
+  // The checks before the copy find a missing grant, so this one goes later.
+  it.effect.skipIf(!createUsers)(
+    "sends a refused batch again, unless the refusal is not recorded",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const user = yield* role(p.url, [
+          `ALL ON ${p.database}.*`,
+          "SELECT, INSERT, CREATE TABLE, CREATE DATABASE ON clickbox.*",
+          "SELECT ON system.*",
+        ]);
+        const admin = yield* connect(p.url);
+        const table = p.database + ".events_new";
+        const revoked: Rule = {
+          match: COPY,
+          fault: {
+            holdRequest: () =>
+              admin.command({
+                query: `REVOKE INSERT ON ${table} FROM ${user.name}`,
+              }),
+          },
+        };
+        const first = yield* faulty(user.url, revoked);
+        expect(yield* message(p, first.url)).toBe(
+          `events: ClickHouse rejected batch 0. Grant ${yield* missingInsert(p.rows, "id, day, v", table)}, then run the copy again. ${keep}`,
+        );
+        expect(yield* copyInserts(p)).toEqual(["failed", "started"]);
+
+        yield* Effect.promise(() =>
+          admin.command({ query: `GRANT INSERT ON ${table} TO ${user.name}` }),
+        );
+        const second = yield* faulty(user.url, revoked, {
+          match: copied("failed"),
+          fault: { status: 503 },
+        });
+        expect(yield* message(p, second.url)).toMatch(
+          /^events: Unknown outcome for batch 0 /,
+        );
+        expect(second.sent(COPY)).toHaveLength(1);
+        expect(yield* copyInserts(p)).toEqual(["failed", "started", "started"]);
+        // Not even with every grant.
+        yield* p.rebuild("run", paused, /rebuild resolve events/);
+        expect(yield* p.count("events_new")).toBe(0);
+        yield* p.command("SYSTEM FLUSH LOGS query_log");
+        yield* p.rebuild("resolve", [], /ended with an error/);
+        yield* p.restart();
+        yield* p.finish();
+      }),
+  );
+
   it.effect("keeps a copy closed until its older insert is settled", () =>
     Effect.gen(function* () {
       const p = yield* created();
