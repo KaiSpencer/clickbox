@@ -189,13 +189,17 @@ export const driftNote = (
   { from, to }: { readonly from: string; readonly to: string },
 ) => `Who runs ${view} changed from ${from} to ${to}.`;
 
-/** The last definition of every view, also of one that was dropped. */
+/**
+ * The last definition of every view, also of one that was dropped. An ordinary
+ * and a materialized view can have had the same name.
+ */
 export const lastViews = (steps: MigrationSteps) => {
-  const last = new Map<string, string>();
-  for (const step of steps)
-    if (creates(step, "view", "materialized view"))
-      last.set(step.target, step.sql);
-  return [...last].map(([name, sql]) => ({ name, sql }));
+  const last = new Map<string, { name: string; sql: string }>();
+  for (const { kind, target: name, sql } of steps.filter((step) =>
+    creates(step, "view", "materialized view"),
+  ))
+    last.set((kind === "ordinaryView") + name, { name, sql });
+  return [...last.values()];
 };
 
 const notStated = Effect.fn("ViewSecurity.notStated")(function* (

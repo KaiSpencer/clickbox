@@ -35,7 +35,7 @@ import {
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
 import { checkStated, lastViews } from "./view-security.ts";
-import { checkDefiners, checkDeployer } from "./view-rights.ts";
+import { checkDefiners, checkDeployer, keepNamed } from "./view-rights.ts";
 import {
   additions,
   notReady,
@@ -564,6 +564,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         );
     // The live state may already match the desired definitions.
     // Compare ordinary views as they are: drift gave them the recorded types.
+    const before = actual;
     actual = yield* alignLive(
       db,
       desired,
@@ -573,6 +574,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
           (t.engine === "View" && live.find((l) => l.name === t.name)) || t,
       ),
     );
+    actual = yield* keepNamed(before, actual);
   }
   // Plan with what the server shows, so that a hidden key alone changes nothing.
   // A view or dictionary with another change is created again as a whole, which

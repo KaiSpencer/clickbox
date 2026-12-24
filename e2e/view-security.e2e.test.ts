@@ -640,6 +640,56 @@ serverTests("who runs a materialized view", (it) => {
       }),
   );
 
+  for (const schedule of ["", refresh])
+    it.effect.skipIf(!createUsers)(
+      `pushes a change from a user to the account that deploys ${schedule}`,
+      () =>
+        Effect.gen(function* () {
+          const p = yield* feeding;
+          for (const name of ["users", "totals"])
+            yield* p.file(
+              `schema/${name}.sql`,
+              `CREATE TABLE ${name} (id UInt32) ENGINE = MergeTree ORDER BY id;`,
+            );
+          const user = as(p.owner.name);
+          yield* p.migrate(materialized(user, schedule));
+          const push = ["schema", "push", "--preserve-history"];
+          // Alone, in other words, and together with another query.
+          for (const [clause, rest] of [
+            [current, ""],
+            ["SQL SECURITY DEFINER", ""],
+            [current, " AND id > 0"],
+          ] as const) {
+            yield* p.file(
+              "schema/mv.sql",
+              materialized(clause, schedule) + rest + ";",
+            );
+            const plan = yield* p.exec(push);
+            expect(plan.sql).toEqual([
+              "DROP VIEW mv;",
+              expect.stringContaining("CREATE MATERIALIZED VIEW mv"),
+            ]);
+            expect(plan.risks.join(" ")).toContain(
+              `Who runs mv changes from ${user} to the account that deploys.`,
+            );
+          }
+          const deployer = p.at(p.account.url);
+          const { confirmation } = yield* deployer(push);
+          yield* deployer([
+            ...push,
+            "--allow-destructive",
+            "--confirm",
+            confirmation,
+          ]);
+          const [{ sql }] = (yield* p.rows(
+            "SELECT create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND name = 'mv'",
+          )) as [{ sql: string }];
+          expect(sql).toContain(as(p.account.name));
+          // The migrations still name the other user, but this is done.
+          expect((yield* deployer(push)).sql).toEqual([]);
+        }),
+    );
+
   it.effect.skipIf(!createUsers)(
     "keeps a baseline with a clause, and notices a user with a host",
     () =>

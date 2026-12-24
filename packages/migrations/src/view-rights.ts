@@ -8,9 +8,11 @@ import {
   invoker,
   materializedParts,
   ordinaryParts,
+  withSecurity,
   writtenUser,
 } from "./definition.ts";
 import { creates } from "./objects.ts";
+import type { Snapshot } from "./catalog.ts";
 import type { MigrationSteps } from "./source.ts";
 
 const setting = Schema.is(
@@ -51,6 +53,37 @@ const clausesOf = (steps: MigrationSteps) =>
             ],
       ),
   );
+
+const isMyself = (user: string) =>
+  Effect.flatMap(Database, (db) =>
+    Effect.map(
+      db.rows("SELECT currentUser() = {user:String} AS result", { user }),
+      granted,
+    ),
+  );
+
+/**
+ * If schema/ leaves the user of a materialized view to the account that deploys,
+ * any user matches it. `before` still shows one that the migrations do not leave
+ * open. Put that back, so that push changes it, unless this account has pushed
+ * the view already.
+ */
+export const keepNamed = Effect.fn("ViewSecurity.keepNamed")(function* (
+  before: Snapshot,
+  actual: Snapshot,
+) {
+  return yield* Effect.forEach(actual, (view) =>
+    Effect.gen(function* () {
+      const former = before.find(({ name }) => name === view.name);
+      const parts = former && (yield* materializedParts(former.sql));
+      if (parts?.definer === undefined || !parts.security) return view;
+      const now = yield* materializedParts(view.sql);
+      return !now || now.security || (yield* isMyself(parts.definer))
+        ? view
+        : { ...view, sql: yield* withSecurity(view.sql, parts.security) };
+    }),
+  );
+});
 
 /** Whether the users who have to run these views exist. */
 export const checkDefiners = Effect.fn("ViewSecurity.checkDefiners")(function* (
@@ -122,15 +155,7 @@ export const checkDeployer = Effect.fn("ViewSecurity.checkDeployer")(function* (
     if (!runs || runs === invoker || seen.has(runs)) continue;
     seen.add(runs);
     // Nobody needs a grant to name themselves.
-    if (
-      user !== undefined &&
-      granted(
-        yield* db.rows("SELECT currentUser() = {user:String} AS result", {
-          user,
-        }),
-      )
-    )
-      continue;
+    if (user !== undefined && (yield* isMyself(user))) continue;
     const grant =
       user === undefined
         ? "ALLOW SQL SECURITY NONE ON *.*"

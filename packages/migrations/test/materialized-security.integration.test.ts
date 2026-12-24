@@ -12,6 +12,7 @@ import { review } from "../src/review.ts";
 import { reconstruct } from "../src/schema.ts";
 import { validateDeployment } from "../src/validate.ts";
 import { checkDefiners, checkDeployer } from "../src/view-rights.ts";
+import { checkStated, lastViews } from "../src/view-security.ts";
 
 const table = (name: string) =>
   `CREATE TABLE ${name} (id UInt32) ENGINE = MergeTree ORDER BY id`;
@@ -229,6 +230,39 @@ it.live.each(["", append])(
       yield* p.fs.writeFileString(join(file, "migration.sql"), v("") + ";\n");
       expect((yield* p.next(v(""))).sql).toEqual([]);
     }).pipe(Effect.provide(platform)),
+);
+
+it.effect("remembers the clause of both kinds of a view", () =>
+  Effect.gen(function* () {
+    const plain = (clause = "") =>
+      `CREATE VIEW v ${clause && clause + " "}AS SELECT id FROM events`;
+    const lost = Effect.fnUntraced(function* (now: string, ...past: string[]) {
+      const before = lastViews(yield* history([past]));
+      const desired = yield* history([[now]]);
+      return (yield* checkStated(desired, before))?.reason;
+    });
+    for (const [clause, refresh] of [
+      [a, ""],
+      [none, ""],
+      [current, ""],
+      [a, append],
+    ])
+      expect(
+        yield* lost(
+          view("", { refresh }),
+          view(clause, { refresh }),
+          drop,
+          plain(),
+          drop,
+        ),
+      ).toContain(`v has ${clause}`);
+    expect(yield* lost(plain(), plain(a), drop, view(), drop)).toContain(
+      `v has ${a}`,
+    );
+    // Neither kind says anything about the other one.
+    expect(yield* lost(plain(), view(a), drop)).toBeUndefined();
+    expect(yield* lost(view(), plain(a), drop)).toBeUndefined();
+  }),
 );
 
 it.live("keeps CURRENT_USER in what it generates", () =>
