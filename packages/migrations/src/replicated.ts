@@ -188,6 +188,8 @@ export const refuseReplicated = Effect.fn("Replicated.refuse")(function* (
 });
 export const refuseReplicatedSteps = Effect.fn("Replicated.refuseSteps")(
   function* (steps: MigrationSteps) {
+    // What will never work goes first, because its message says what to change.
+    yield* plainSteps(steps);
     for (const step of steps) {
       const table = yield* plainTable(step);
       if (table)

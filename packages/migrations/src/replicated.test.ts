@@ -187,6 +187,32 @@ it.effect("refuses to swap or replace a replicated table, and says why", () =>
   }),
 );
 
+it.effect.each([
+  [/own path or replica name/, [table("ReplicatedMergeTree('/custom', 'r')")]],
+  [
+    /EXCHANGE TABLES.*RENAME TABLE/,
+    [
+      table("ReplicatedMergeTree"),
+      table("MergeTree", "next"),
+      "EXCHANGE TABLES events AND next;",
+    ],
+  ],
+  [
+    /View v replaces.*APPEND/,
+    [
+      table("ReplicatedMergeTree"),
+      "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR TO events AS SELECT 1 AS id;",
+    ],
+  ],
+] as const)("a plan names what it can never deploy: %s", ([expected, sql]) =>
+  Effect.gen(function* () {
+    const steps = yield* parse(...sql);
+    expect(yield* Effect.flip(validateDeployment(steps))).toMatchObject({
+      reason: expect.stringMatching(expected),
+    });
+  }),
+);
+
 it.effect("refuses to deploy a replicated table", () =>
   Effect.gen(function* () {
     const steps = yield* parse(table("ReplicatedMergeTree"));
