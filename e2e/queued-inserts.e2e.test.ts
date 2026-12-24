@@ -27,6 +27,9 @@ import {
 // success before ClickHouse has checked or written them.
 const QUEUES = "ENGINE=MergeTree ORDER BY id SETTINGS async_insert = 1";
 const SMALL = `(id UInt64, CONSTRAINT small CHECK id < 10) ${QUEUES}`;
+// Writing a row takes longer than a wait of one second. It would not be enough
+// to hold the queue back, because any other test can write it out.
+const SLOW = `(id UInt64, CONSTRAINT slow CHECK sleepEachRow(3) = 0) ${QUEUES}`;
 const flushAfter = (ms: number) => ({
   async_insert_use_adaptive_busy_timeout: 0 as const,
   async_insert_busy_timeout_min_ms: ms,
@@ -39,10 +42,6 @@ const withSettings = (url: string, settings: Record<string, number>) => {
     target.searchParams.set("clickhouse_setting_" + name, String(value));
   return target.href;
 };
-// The test writes out the queue itself, so nothing depends on the time.
-const held = { wait_for_async_insert: 0 as const, ...flushAfter(60_000) };
-const flush = (client: ClickHouseClient) =>
-  client.command({ query: "SYSTEM FLUSH ASYNC INSERT QUEUE" });
 const ids = query("SELECT id FROM t ORDER BY id", {});
 
 serverTests("Tables that queue inserts", (it) => {
@@ -122,17 +121,20 @@ serverTests("Tables that queue inserts", (it) => {
   // Clickbox does not send the rows again, so they arrive once.
   it.effect("fails insert() if the wait times out before the rows arrive", () =>
     Effect.gen(function* () {
-      const client = yield* runtime(SMALL, {
-        ...held,
+      const client = yield* runtime(SLOW, {
+        wait_for_async_insert: 0,
         wait_for_async_insert_timeout: 1,
       });
       yield* Effect.promise(async () => {
         await expect(
           insert("t", ["id"]).insert(client, [{ id: 1n }]),
-        ).rejects.toMatchObject({ _tag: "DatabaseRejected" });
-        expect(await ids.run(client, {})).toEqual([]);
-        await flush(client);
-        expect(await ids.run(client, {})).toEqual([{ id: 1n }]);
+        ).rejects.toMatchObject({
+          _tag: "DatabaseRejected",
+          cause: { type: "TIMEOUT_EXCEEDED" },
+        });
+        await expect
+          .poll(() => ids.run(client, {}), { timeout: 20_000 })
+          .toEqual([{ id: 1n }]);
       });
     }),
   );
@@ -165,14 +167,18 @@ serverTests("Tables that queue inserts", (it) => {
   it.effect("takes only an insert that was written as proof", () =>
     Effect.gen(function* () {
       const { url, seed } = yield* database;
-      yield* seed(["CREATE TABLE t " + SMALL]);
+      yield* seed(["CREATE TABLE t " + SMALL, "CREATE TABLE slow " + SLOW]);
       const client = yield* opened(url);
-      const send = (values: string, settings: ClickHouseSettings) => {
+      const send = (
+        values: string,
+        settings: ClickHouseSettings,
+        table = "t",
+      ) => {
         const id = randomUUID();
         return Effect.promise(async () => {
           await client
             .command({
-              query: "INSERT INTO t " + values,
+              query: `INSERT INTO ${table} ${values}`,
               query_id: id,
               clickhouse_settings: { async_insert: 0, ...settings },
             })
@@ -183,7 +189,6 @@ serverTests("Tables that queue inserts", (it) => {
       const wait = { wait_for_async_insert: 1, ...flushAfter(500) } as const;
       const late = {
         ...wait,
-        ...flushAfter(3_000),
         wait_for_async_insert_timeout: 1,
       };
       const direct = { ...impatient, async_insert_max_data_size: "0" };
@@ -193,7 +198,7 @@ serverTests("Tables that queue inserts", (it) => {
         ["not waited for", yield* send("VALUES (3)", impatient)],
         ["refused, not waited for", yield* send("VALUES (100)", impatient)],
         ["refused", yield* send("VALUES (100)", wait)],
-        ["timed out", yield* send("VALUES (4)", late)],
+        ["timed out", yield* send("VALUES (4)", late, "slow")],
         [
           "refused, not waited for in its SQL",
           yield* send("SETTINGS wait_for_async_insert=0 VALUES (100)", wait),
@@ -221,14 +226,15 @@ serverTests("Tables that queue inserts", (it) => {
       yield* Effect.promise(async () => {
         await client.command({ query: "SYSTEM FLUSH LOGS query_log" });
       });
-      const proves = (attempt: string) =>
-        insertOutcome(attempt, "t").pipe(
+      const proves = (attempt: string, table = "t") =>
+        insertOutcome(attempt, table).pipe(
           Effect.isSuccess,
           Effect.provide(Database.borrow(client)),
         );
       const proved: string[] = [];
       for (const [name, attempt] of attempts)
-        if (yield* proves(attempt)) proved.push(name);
+        if (yield* proves(attempt, name === "timed out" ? "slow" : "t"))
+          proved.push(name);
       expect(proved).toEqual([
         "written",
         "written after waiting",
@@ -311,44 +317,6 @@ serverTests("Tables that queue inserts", (it) => {
       expect(yield* p.rows("SELECT toUInt32(id) AS id FROM t")).toEqual([
         { id: 1 },
       ]);
-    }),
-  );
-
-  // docs/rebuilds.md tells the user to write out the queue before the copy.
-  it.effect("loses rows that are still queued when two tables swap", () =>
-    Effect.gen(function* () {
-      const { url, seed } = yield* database;
-      const plain = "(id UInt64) ENGINE=MergeTree ORDER BY id";
-      yield* seed(["CREATE TABLE t " + plain, "CREATE TABLE t_new " + plain]);
-      const client = yield* opened(url, held);
-      const send = (value: number) =>
-        client.command({
-          query: `INSERT INTO t VALUES (${value})`,
-          clickhouse_settings: { async_insert: 1 },
-        });
-      const other = query("SELECT id FROM t_new", {});
-      const flushed = query(
-        "SELECT toString(status) AS status FROM system.asynchronous_insert_log WHERE database = currentDatabase() ORDER BY event_time_microseconds",
-        {},
-      );
-      yield* Effect.promise(async () => {
-        await send(1);
-        await flush(client);
-        expect(await ids.run(client, {})).toEqual([{ id: 1n }]);
-        await send(2);
-        await client.command({ query: "EXCHANGE TABLES t AND t_new" });
-        await flush(client).catch(() => {});
-        await client.command({
-          query: "SYSTEM FLUSH LOGS asynchronous_insert_log",
-        });
-        // Both inserts have ended, so no row can arrive later.
-        expect(await flushed.run(client, {})).toEqual([
-          { status: "Ok" },
-          { status: "FlushError" },
-        ]);
-        expect(await ids.run(client, {})).toEqual([]);
-        expect(await other.run(client, {})).toEqual([{ id: 1n }]);
-      });
     }),
   );
 

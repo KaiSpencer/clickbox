@@ -43,7 +43,11 @@ export const database = E.gen(function* () {
         query,
         query_params,
         abort_signal,
-        clickhouse_settings: { ...settings, database },
+        clickhouse_settings: {
+          ...settings,
+          wait_for_async_insert: 1,
+          database,
+        },
       }),
     );
   const rows = <T>(query: string, query_params = {}) =>
