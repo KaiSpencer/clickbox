@@ -116,7 +116,17 @@ If `events` is empty, as in CI or a new environment, there is nothing to copy. `
 
 ## 3. Copy the rows
 
-Pause all writes and wait for running inserts to end. Then start the copy:
+Pause all writes and wait for running inserts to end. This includes asynchronous inserts. ClickHouse can queue them and write their rows later, even after it has confirmed the insert. Once your writers have stopped, write out the queue on every server that they use:
+
+```sql
+SYSTEM FLUSH ASYNC INSERT QUEUE
+```
+
+This needs the privilege of the same name. Run it without a table name, because only then does it also wait for inserts that ClickHouse is already writing. On ClickHouse 26.3 it can miss an insert that is just leaving the queue, so run it again after a few seconds.
+
+**Rows that are still queued at the swap are lost.** They belong to the old table under its old name, so ClickHouse writes them to neither table. A sender that does not wait gets no error. `rebuild run` stops if it sees an insert in the queue. Without the `SHOW USERS` privilege it sees only those of its own account.
+
+Then start the copy:
 
 ```sh
 npx clickbox rebuild run events --ingestion-paused

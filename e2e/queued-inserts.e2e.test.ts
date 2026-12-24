@@ -251,6 +251,35 @@ serverTests("Tables that queue inserts", (it) => {
     }),
   );
 
+  // docs/rebuilds.md tells the user to write out the queue before the copy.
+  it.effect("loses rows that are still queued when two tables swap", () =>
+    Effect.gen(function* () {
+      const { url, seed } = yield* database;
+      const plain = "(id UInt64) ENGINE=MergeTree ORDER BY id";
+      yield* seed(["CREATE TABLE t " + plain, "CREATE TABLE t_new " + plain]);
+      const client = yield* opened(url, impatient);
+      const send = (value: number) =>
+        client.command({
+          query: `INSERT INTO t VALUES (${value})`,
+          clickhouse_settings: { async_insert: 1 },
+        });
+      const other = query("SELECT id FROM t_new", {});
+      yield* Effect.promise(async () => {
+        await send(1);
+        await client.command({ query: "SYSTEM FLUSH ASYNC INSERT QUEUE" });
+        expect(await ids.run(client, {})).toEqual([{ id: 1n }]);
+        await send(2);
+        await client.command({ query: "EXCHANGE TABLES t AND t_new" });
+        await client
+          .command({ query: "SYSTEM FLUSH ASYNC INSERT QUEUE" })
+          .catch(() => {});
+        await new Promise((done) => setTimeout(done, 2_000));
+        expect(await ids.run(client, {})).toEqual([]);
+        expect(await other.run(client, {})).toEqual([{ id: 1n }]);
+      });
+    }),
+  );
+
   it.effect("copies a rebuild and a backfill into such a table", (ctx) =>
     Effect.gen(function* () {
       const { cmd, apply, ...p } = yield* tooling;
