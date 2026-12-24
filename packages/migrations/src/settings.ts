@@ -1,4 +1,5 @@
 import {
+  Database,
   DatabaseError,
   newerReadSettings,
   readSettings,
@@ -49,6 +50,7 @@ const isUnfiltered = Schema.is(
     ]),
   ]),
 );
+const ask = "SELECT " + filterColumn;
 /**
  * Runs a query that returns one row with `filterColumn`, and stops if the user
  * has a filter. The same query has to ask, because the filter could change
@@ -63,6 +65,10 @@ export const unfiltered = Effect.fn("Settings.unfiltered")(function* <E, R>(
     const error: unknown = answer.failure;
     if (!(error instanceof DatabaseError) || !unfit(error.reason))
       return yield* Effect.fail(answer.failure);
+    // The query itself can be at fault, such as for a journal without a column.
+    const alone = yield* Effect.result((yield* Database).rows(ask));
+    if (alone._tag === "Success" && isUnfiltered(alone.success))
+      return yield* Effect.fail(answer.failure);
   } else if (isUnfiltered(answer.success)) return answer.success[0];
   return yield* fault(
     name,
@@ -70,4 +76,4 @@ export const unfiltered = Effect.fn("Settings.unfiltered")(function* <E, R>(
   );
 });
 export const refuseFilter = (db: DatabaseShape, name: string) =>
-  unfiltered(name, db.rows("SELECT " + filterColumn));
+  unfiltered(name, db.rows(ask)).pipe(Effect.provideService(Database, db));

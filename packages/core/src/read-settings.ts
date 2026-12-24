@@ -63,6 +63,6 @@ export function refusedSetting({ operation, reason, cause }: DatabaseError) {
       ? { ...readSettings, ...newerReadSettings }[name]
       : undefined;
   return value === undefined
-    ? `The server does not let this account change the setting ${name}, which Clickbox needs. Allow it for the account or in its settings profile, or use another account.`
+    ? `The server does not let this account change the setting ${name}, which this request sets. Allow it for the account or in its settings profile, or use another account.`
     : `Clickbox reads with ${name} = '${value}', because other values can hide rows without an error, and the server does not let this account change it. Set ${name} = '${value}' for the account or in its settings profile, or allow the change there.`;
 }

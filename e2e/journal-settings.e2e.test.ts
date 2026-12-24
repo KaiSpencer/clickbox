@@ -269,6 +269,16 @@ serverTests("Reads and user settings", (it) => {
         expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
         expect(yield* p.history).toEqual(history);
       }));
+  test("does not blame a filter for a journal without a column", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      yield* p.command(`ALTER TABLE ${p.journal} DROP COLUMN digest`);
+      yield* p.run(
+        yield* p.user(),
+        ["migrate", "status"],
+        /UNKNOWN_IDENTIFIER/,
+      );
+    }));
   test("does not send a filter from CLICKBOX_URL with a read", () =>
     Effect.gen(function* () {
       const p = yield* seeded;
@@ -406,11 +416,11 @@ serverTests("Reads and user settings", (it) => {
         yield* p.run(net.url, args, refusal);
       expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
       yield* p.file("q.sql", "SELECT id FROM events");
-      yield* run(
-        [process.execPath, cli, "explain", "q.sql"],
-        net.url,
-        refusal,
-        p.dir,
-      );
+      for (const args of [
+        ["explain", "q.sql"],
+        ["check", "--live", "q.sql"],
+        ["check", "--compare", "live", "q.sql"],
+      ])
+        yield* run([process.execPath, cli, ...args], net.url, refusal, p.dir);
     }));
 });
