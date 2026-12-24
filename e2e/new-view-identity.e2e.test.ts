@@ -23,26 +23,24 @@ const project = Effect.fn("NewView.project")(function* (
   yield* p.exec(["migrate", "apply"]);
   yield* p.addMigration("view", statements.join(";\n"));
   const { confirmation } = yield* p.exec(["migrate", "plan"]);
-  const race = (match: RegExp, changes: readonly string[], failure?: RegExp) =>
-    held(
-      p.url,
-      match,
-      Effect.forEach(changes, (sql) => p.command(sql)),
-      (url) =>
-        clickboxJson(
-          [
-            "migrate",
-            "apply",
-            p.migrations,
-            // A plan that needs no approval has none.
-            ...(confirmation ? ["--confirm", confirmation] : []),
-          ],
-          url,
-          failure,
-          p.cwd,
-        ),
+  const apply = (url: string, failure?: RegExp) =>
+    clickboxJson(
+      [
+        "migrate",
+        "apply",
+        p.migrations,
+        // A plan that needs no approval has none.
+        ...(confirmation ? ["--confirm", confirmation] : []),
+      ],
+      url,
+      failure,
+      p.cwd,
     );
-  return { ...p, race };
+  const run = (changes: readonly string[]) =>
+    Effect.forEach(changes, (sql) => p.command(sql));
+  const race = (match: RegExp, changes: readonly string[], failure?: RegExp) =>
+    held(p.url, [[match, run(changes)]], (url) => apply(url, failure));
+  return { ...p, apply, run, race };
 });
 // The journal entry of the second statement, which is sent before it.
 const second = /#0*2"[^]*"phase":"started"/;
@@ -170,6 +168,55 @@ serverTests("What a run creates and then drops", (it) => {
           expect(status).not.toHaveProperty("blocked");
         }),
     );
+  // How Clickbox asks which table has a name.
+  const asks = /^SELECT toString\(uuid\) AS uuid FROM system\.tables WHERE/;
+  const started = /_view[^]*"phase":"started"/;
+  it.effect("a table that was missing for a moment", () =>
+    Effect.gen(function* () {
+      const p = yield* project(["ALTER TABLE d ADD COLUMN e UInt8"]);
+      const slow = yield* held(
+        p.url,
+        [
+          [asks, p.run(["DROP TABLE d"])],
+          [
+            started,
+            p.run([
+              "CREATE TABLE d (id UInt32) ENGINE = MergeTree ORDER BY id",
+            ]),
+          ],
+        ],
+        (url) =>
+          p.apply(
+            url,
+            /d was replaced after approval.* This statement was not sent/,
+          ),
+      );
+      expect(slow.requests.some((r) => r.sql.startsWith("ALTER"))).toBe(false);
+      expect(yield* p.exec(["migrate", "status"])).not.toHaveProperty(
+        "blocked",
+      );
+    }),
+  );
+  it.effect("a table that was another one for a moment", () =>
+    Effect.gen(function* () {
+      const p = yield* project(["ALTER TABLE d COMMENT COLUMN id 'note'"]);
+      const swap = p.run(["EXCHANGE TABLES t AND d"]);
+      let asked = 0;
+      // The questions before the run, before the journal entry and before the
+      // statement. The attempt must record the table that gets the statement.
+      yield* held(
+        p.url,
+        [
+          [(r) => asks.test(r.sql) && ++asked === 3, swap],
+          [started, swap],
+        ],
+        p.apply,
+      );
+      expect(yield* p.exec(["migrate", "status"])).toMatchObject({
+        pending: 0,
+      });
+    }),
+  );
   it.effect("a view that refreshes does not replace the rows of another", () =>
     Effect.gen(function* () {
       const change =
@@ -248,10 +295,14 @@ serverTests("What a run creates and then drops", (it) => {
         const there = yield* connect(target.href);
         const slow = yield* held(
           target.href,
-          /_drop[^]*"phase":"started"/,
-          Effect.forEach(swap, (query) =>
-            Effect.tryPromise(() => there.command({ query })),
-          ),
+          [
+            [
+              /_drop[^]*"phase":"started"/,
+              Effect.forEach(swap, (query) =>
+                Effect.tryPromise(() => there.command({ query })),
+              ),
+            ],
+          ],
           (url) =>
             run(
               ["migrate", "apply", "--confirm", confirmation],

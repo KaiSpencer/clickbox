@@ -314,38 +314,42 @@ export const until = (condition: () => boolean) =>
     while (!condition()) await new Promise((resolve) => setTimeout(resolve, 5));
   });
 
-// Runs the changes when this request arrives, before ClickHouse gets it.
-export const held = Effect.fn("Proxy.held")(function* <A, E, R, B, F, Q>(
+// Runs the changes of each pair when its request arrives, before ClickHouse gets
+// that request.
+export const held = Effect.fn("Proxy.held")(function* <E, R, B, F, Q>(
   url: string,
-  match: RegExp,
-  changes: Effect.Effect<A, E, R>,
+  pairs: ReadonlyArray<readonly [Match, Effect.Effect<unknown, E, R>]>,
   apply: (url: string) => Effect.Effect<B, F, Q>,
 ) {
-  const arrived = Promise.withResolvers<void>();
-  const gate = Promise.withResolvers<void>();
+  const holds = pairs.map(([match, changes]) => ({
+    match,
+    changes,
+    arrived: Promise.withResolvers<void>(),
+    gate: Promise.withResolvers<void>(),
+  }));
   const slow = yield* proxy(url, {
-    rules: [
-      {
-        match,
-        once: true,
-        fault: {
-          holdRequest: () => {
-            arrived.resolve();
-            return gate.promise;
-          },
+    rules: holds.map(({ match, arrived, gate }) => ({
+      match,
+      once: true,
+      fault: {
+        holdRequest: () => {
+          arrived.resolve();
+          return gate.promise;
         },
       },
-    ],
+    })),
   });
   yield* Effect.all(
     [
       apply(slow.url),
-      Effect.promise(() => arrived.promise).pipe(
-        Effect.andThen(changes),
-        Effect.ensuring(Effect.sync(() => gate.resolve())),
+      ...holds.map(({ changes, arrived, gate }) =>
+        Effect.promise(() => arrived.promise).pipe(
+          Effect.andThen(changes),
+          Effect.ensuring(Effect.sync(() => gate.resolve())),
+        ),
       ),
     ],
-    { concurrency: 2 },
+    { concurrency: "unbounded" },
   );
   return slow;
 });

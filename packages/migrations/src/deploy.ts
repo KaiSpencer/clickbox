@@ -343,10 +343,12 @@ export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
     );
   return found.uuid;
 });
-export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
+export const tableIdentity = (name: string) =>
+  Effect.flatMap(tableUuid(name), (uuid) => provenIdentity(name, uuid));
+export const provenIdentity = Effect.fn("Migration.provenIdentity")(function* (
   name: string,
+  uuid: string | undefined,
 ) {
-  const uuid = yield* tableUuid(name);
   if (!uuid || /^0[-0]+$/.test(uuid))
     return yield* fault(
       name,

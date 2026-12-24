@@ -49,6 +49,7 @@ import {
   managedAfter,
   dropWarning,
   nothingCreated,
+  provenIdentity,
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
@@ -200,27 +201,29 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Such a view deletes the rows of its table.
   const table =
     step.kind === "view" && step.replaces ? step.destination : step.target;
-  const unchanged = Effect.fnUntraced(function* (
-    name: string,
-    uuid: string | undefined,
-    wanted = live?.identities.get(name),
-  ) {
-    if (wanted !== undefined && uuid !== wanted)
-      return yield* new InvalidMigration({
-        path: step.path,
-        reason:
-          name +
-          " was replaced after approval. This statement did not run. Review migrate plan again.",
-      });
-  });
-  // Without an approval, the last check compares with this one.
-  let seen: string | undefined;
+  const replaced = (name: string) =>
+    new InvalidMigration({
+      path: step.path,
+      reason:
+        name +
+        " was replaced after approval. This statement did not run. Review migrate plan again.",
+    });
+  const unchanged = (name: string, uuid: string | undefined) => {
+    const wanted = live?.identities.get(name);
+    return wanted === undefined || uuid === wanted
+      ? Effect.void
+      : replaced(name);
+  };
+  // What has these names now. An object that does not exist has none, and one in
+  // an Ordinary database has only zeros. The attempt records this answer, and the
+  // last check before the statement must give the same one.
+  const seen = new Map<string, string | undefined>();
   for (const name of step.kind === "exchangeTables"
     ? [step.target, step.to]
     : [table])
-    if (live && (live.identities.has(name) || !creates(step))) {
-      seen = yield* tableUuid(name);
-      yield* unchanged(name, seen);
+    if (live) {
+      seen.set(name, yield* tableUuid(name));
+      yield* unchanged(name, seen.get(name));
     }
   // Before the attempt is recorded. So if its outcome is lost, nothing had this
   // name when it started, and a dictionary with the same definition is its own.
@@ -237,17 +240,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
     live && altersInPlace(step.kind)
-      ? yield* tableIdentity(step.target)
+      ? yield* provenIdentity(step.target, seen.get(step.target))
       : undefined;
   // The two tables of a swap, in the order of their names before it.
   const other =
     identity && step.kind === "exchangeTables"
-      ? yield* tableIdentity(step.to)
+      ? yield* provenIdentity(step.to, seen.get(step.to))
       : undefined;
-  // The attempt proves its outcome with these, so they must be the approved
-  // ones even if a table was replaced since the check above.
-  if (identity) yield* unchanged(step.target, identity);
-  if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
   // What CREATE OR REPLACE may replace. Its UUID shows later whether the
   // statement ran.
   const old = mayReplace(step) ? live?.identities.get(step.target) : undefined;
@@ -409,7 +408,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
                   step.kind === "ordinaryView" ? "View" : "Dictionary",
                 )
               : Effect.flatMap(tableUuid(table), (uuid) =>
-                  unchanged(table, uuid, live.identities.get(table) ?? seen),
+                  uuid === seen.get(table) ? Effect.void : replaced(table),
                 ),
         ),
         Effect.catch((error) =>

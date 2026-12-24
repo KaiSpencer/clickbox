@@ -900,15 +900,19 @@ it.live("sends nothing to a table that somebody replaced", () =>
     // After the last journal entry before the statement.
     yield* held(
       url(0),
-      /_drop[^]*"phase":"started"/,
-      Effect.forEach(
+      [
         [
-          "DROP TABLE swapped.events SYNC",
-          events.replace("events", "swapped.events"),
-          "INSERT INTO swapped.events VALUES (1, 'a')",
+          /_drop[^]*"phase":"started"/,
+          Effect.forEach(
+            [
+              "DROP TABLE swapped.events SYNC",
+              events.replace("events", "swapped.events"),
+              "INSERT INTO swapped.events VALUES (1, 'a')",
+            ],
+            (sql) => send(0, sql),
+          ),
         ],
-        (sql) => send(0, sql),
-      ),
+      ],
       (slow) =>
         text(slow, "migrate apply --confirm " + confirmation).pipe(
           Effect.map(({ stdout, stderr }) =>
