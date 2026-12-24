@@ -486,9 +486,9 @@ serverTests("Materialized views that keep their own rows", (it) => {
       yield* project.command("DETACH TABLE other PERMANENTLY");
       expect(
         yield* project.rows(
-          `SELECT table FROM system.detached_tables WHERE uuid = '${uuid}'`,
+          "SELECT database, table, uuid FROM system.detached_tables",
         ),
-      ).toEqual([{ table: "other" }]);
+      ).toContainEqual({ database: project.database, table: "other", uuid });
       yield* project.command("ATTACH TABLE other");
       yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
       expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });

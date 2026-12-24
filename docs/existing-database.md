@@ -131,8 +131,10 @@ The view knows its internal table by UUID. If someone swapped that table with an
    SELECT database, table FROM system.dropped_tables WHERE uuid = '<uuid>'
    ```
 
+   Look for the same UUID in this list too. It has no `WHERE`, because ClickHouse 26.3 fails with one:
+
    ```sql
-   SELECT database, table FROM system.detached_tables WHERE uuid = '<uuid>'
+   SELECT database, table, uuid FROM system.detached_tables
    ```
 
    Bring a dropped one back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop), and a detached one with `ATTACH`. If its name is taken, rename the table that has it first.
