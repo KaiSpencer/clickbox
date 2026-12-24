@@ -56,13 +56,13 @@ it.effect("tables and dictionaries come after what they use", () =>
       dictionary("e", "a"),
       dictionary("d", "c"),
     ];
-    expect(yield* order(objects)).toEqual([
-      ...["c", "d", "a", "z", "y", "e"],
-      "v",
-    ]);
+    expect(yield* order(objects)).toEqual(["c", "d", "a", "z", "y", "e", "v"]);
     // Without a dictionary, no table moves.
     expect(yield* order([using("a", "d"), ...plain])).toEqual([
-      ...["a", "z", "y", "c"],
+      "a",
+      "z",
+      "y",
+      "c",
     ]);
     // Replay reports a cycle. No object is lost.
     expect(

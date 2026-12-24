@@ -2753,14 +2753,16 @@ it.live("warns about a new lookup that needs the source", () =>
       "schema/totals.sql": totals,
       "schema/d.sql": dictionary("d"),
       "schema/e.sql": dictionary("e"),
+      "queries/size.sql": "SELECT dictGet('d', 'size', id) AS size FROM events",
     });
     // schema/ still matches afterwards.
     yield* project.commit({
       [second]:
         "CREATE VIEW w AS SELECT dictGet('d', 'size', 1) AS a, dictGet('e', 'size', 1) AS b;\nDROP VIEW w;",
     });
-    const { reviews, problems } = yield* project.report(0);
+    const { reviews, problems, queries } = yield* project.report(0);
     expect(problems).toEqual([]);
+    expect(queries.checked).toBe(1);
     const { kind, message } = reviews.find((r) => r.subject === "w")!;
     expect(kind).toBe("deploy");
     for (const name of ["d", "e"])

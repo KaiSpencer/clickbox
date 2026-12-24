@@ -703,20 +703,15 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
         /create the dictionary d, but schema\/ has no file for it\. .*--drop-dictionary d .*\nCREATE DICTIONARY d /s,
       );
       expect(yield* p.fails(p.check)).toMatch(/schema\/ has no file for it/);
-      expect(
-        yield* p.plan({
-          dropDictionary: ["d"],
-          dropView: ["v", "mv"],
-          destructive: true,
-        }),
-      ).toEqual([
+      const views = { dropView: ["v", "mv"], destructive: true };
+      expect(yield* p.plan({ dropDictionary: ["d"], ...views })).toEqual([
         "DROP VIEW mv",
         "DROP VIEW v",
         "ALTER TABLE t DROP COLUMN x",
         "DROP DICTIONARY d",
       ]);
       expect(
-        yield* p.fails(p.plan({ dropDictionary: ["d", "other"] })),
+        yield* p.fails(p.plan({ dropDictionary: ["d", "other"], ...views })),
       ).toMatch(/Unused .*dictionary drop hints/);
     }).pipe(Effect.scoped),
   );

@@ -546,7 +546,9 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
         expect(warnings).toEqual([
           {
             path,
-            reason: expect.stringMatching(/plan refuses this statement if no part/),
+            reason: expect.stringMatching(
+              /plan refuses this statement if no part/,
+            ),
           },
         ]);
         expect(yield* p.phases(path)).toEqual([]);
@@ -854,9 +856,17 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       );
       // The dictionary reads this table.
       yield* p.file("schema/a.sql", t(more));
-      yield* p.file("schema/src.sql", src.replace("n UInt8", "n UInt16"));
+      yield* p.file(
+        "schema/src.sql",
+        src.replace("n UInt8", "n UInt8, m Int8"),
+      );
       expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
-        "ALTER TABLE src MODIFY COLUMN n UInt16",
+        "ALTER TABLE src ADD COLUMN m Int8",
+      );
+      yield* p.file("schema/src.sql", src.replace("name String, ", ""));
+      yield* p.run(
+        ["schema", "push", "--allow-destructive"],
+        /d\.sql: .*reads src\.name/,
       );
       yield* p.file("schema/src.sql", src);
       yield* p.file("schema/d.sql", d.replace("300", "400"));
@@ -868,7 +878,8 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
 
       yield* p.fs.remove(p.dir + "/schema/d.sql");
       yield* p.file("schema/a.sql", t(""));
-      const missing = /create the dictionary d, but schema\/ has no file for it/;
+      const missing =
+        /create the dictionary d, but schema\/ has no file for it/;
       yield* p.run(["schema", "push"], missing);
       yield* p.run(["migrate", "check"], missing);
       const drop = ["migrate", "generate", "drop", "--allow-destructive"];
