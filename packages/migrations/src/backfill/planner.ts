@@ -1,5 +1,5 @@
 import { Database } from "@clickbox/core";
-import { parseSql } from "@clickbox/core/parser";
+import { parseExact } from "@clickbox/core/exact";
 import { migrationStatements } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
@@ -8,11 +8,13 @@ import { fault, hash, type Snapshot } from "../schema.ts";
 import {
   configV2,
   daysOf,
+  filtered,
   intervals,
   predicate,
   type Partition,
   type Spec,
 } from "./ranges.ts";
+import { namesIn, parseFilter } from "./filter.ts";
 import { unclear } from "./visible.ts";
 
 const ident = Schema.Struct({
@@ -71,7 +73,7 @@ export function partitionOf(ast: unknown, spec: Spec): Partition | undefined {
     return key.name;
 }
 const parse = (sql: string, name: string) =>
-  parseSql(sql).pipe(
+  parseExact(sql).pipe(
     Effect.mapError(() =>
       fault(name, "Cannot parse bounded SQL or table definition."),
     ),
@@ -127,7 +129,10 @@ export const loadDefinition = Effect.fn("Backfill.definition")(function* (
   const ast = yield* parse(sql, name);
   const { source, destination, range } = spec;
   // Without quotes, a column named null would be the value.
-  const where = predicate({ ...range, column: "`" + range.column + "`" });
+  const where = filtered(
+    predicate({ ...range, column: "`" + range.column + "`" }),
+    spec.filter,
+  );
   const base = `INSERT INTO ${destination} SELECT 1 FROM ${source} WHERE ${where}`;
   const expected = yield* parse(base, name);
   if (
@@ -299,6 +304,19 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
     partition,
     layout.batches,
   ]);
+  const columns = [
+    ...new Set([
+      spec.range.column,
+      ...(spec.filter === undefined
+        ? []
+        : namesIn(
+            yield* parseFilter(spec.filter).pipe(
+              Effect.mapError(() => fault(name, "Cannot read the filter.")),
+            ),
+          )),
+    ]),
+  ];
+  // `checkFilter` proves the rest of a job with a filter.
   const reason = unclear(job.ast, spec.range.column);
   return {
     name,
@@ -309,6 +327,8 @@ export const planDefinition = Effect.fn("Backfill.planDefinition")(function* (
     partition,
     followsServer: followsServer(spec.range, type),
     unclear: reason,
+    // What the comparison with and without WHERE reads.
+    columns,
     ...layout,
   };
 });

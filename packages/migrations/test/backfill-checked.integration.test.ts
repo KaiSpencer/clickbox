@@ -124,6 +124,141 @@ it.layer(platform)((it) => {
     60_000,
   );
 
+  it.effect("refuses a filter by a column whose value can change", () =>
+    Effect.gen(function* () {
+      const filtered = (column: string) =>
+        project(
+          events +
+            totals +
+            `ALTER TABLE events ADD COLUMN extra ${column};` +
+            view.replace("GROUP BY", "WHERE extra = 1 GROUP BY"),
+        );
+      yield* filtered("UInt8 DEFAULT 1");
+      expect(
+        yield* Effect.flip(filtered("UInt8 DEFAULT rand() % 2")),
+      ).toMatchObject({ reason: expect.stringMatching(/extra/) });
+    }),
+  );
+
+  it.effect("refuses a filter in a job without a version", () =>
+    Effect.gen(function* () {
+      const { fs, dir, root } = yield* project(events + totals + view);
+      const spec = {
+        source: "events",
+        destination: "totals",
+        from: 0,
+        to: 8,
+        batchSize: 4,
+        note: "Earlier versions ignored other fields too.",
+      };
+      const json = join(dir, "backfills/job/backfill.json");
+      yield* fs.writeFileString(json, JSON.stringify(spec));
+      const { revision } = (yield* readJob(root, "job")) as {
+        revision: string;
+      };
+      const { note: _, ...known } = spec;
+      yield* fs.writeFileString(json, JSON.stringify(known));
+      expect(yield* readJob(root, "job")).toMatchObject({ revision });
+      for (const filter of ["amount > 5", null]) {
+        yield* fs.writeFileString(json, JSON.stringify({ ...spec, filter }));
+        expect(yield* Effect.flip(readJob(root, "job"))).toMatchObject({
+          reason: expect.stringMatching(
+            /Only clickbox backfill create can write a job with "filter"/,
+          ),
+        });
+      }
+    }),
+  );
+
+  // Each edit gets the text of a file and returns the new one.
+  const where = "label != '\\xFF' AND amount > 5";
+  const wider = (text: string) => text.replaceAll("> 5", "> 4");
+  const none = (text: string) =>
+    text.replaceAll(/ AND \(`?label`? [^)]*\)/g, "");
+  it.effect.each<
+    [string, Partial<Record<"json" | "sql" | "verify", typeof wider>>, RegExp?]
+  >([
+    ["nothing", {}],
+    [
+      "only spaces",
+      { sql: (s) => s.replaceAll("\n", "\n  "), verify: (s) => s + "\n" },
+    ],
+    ["backfill.json", { json: (s) => s.replace("> 5", "> 4") }, /range|WHERE/],
+    ["backfill.sql", { sql: wider }, /range|WHERE/],
+    ["verify.sql", { verify: wider }, /do not agree on the WHERE/],
+    [
+      "a verify.sql that always passes",
+      { verify: () => "SELECT {from:UInt64} < {to:UInt64} AS ok" },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "one of the two reads in verify.sql",
+      { verify: (s) => s.replace("> 5", "> 4") },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "all files, but not the definition of the view",
+      {
+        json: (s) => s.replace('> 5",', '> 4",'),
+        sql: wider,
+        verify: wider,
+      },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "the definition of the view",
+      { json: (s) => s.replace(/(AS SELECT .*)> 5/, "$1> 4") },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "a job without the filter",
+      {
+        json: (s) => {
+          const { filter: _, ...spec } = JSON.parse(s);
+          return JSON.stringify(spec);
+        },
+        sql: none,
+        verify: none,
+      },
+      /do not agree on the WHERE/,
+    ],
+    [
+      "a job without the definitions",
+      {
+        json: (s) => {
+          const { checked: _, ...spec } = JSON.parse(s);
+          return JSON.stringify(spec);
+        },
+      },
+      /Only clickbox backfill create can write a job with "filter"/,
+    ],
+  ])("reads a job with a filter after a change to %s", ([, edits, reason]) =>
+    Effect.gen(function* () {
+      const { fs, dir, root, job } = yield* project(
+        events + totals + view.replace("GROUP BY", `WHERE ${where} GROUP BY`),
+      );
+      expect(job.spec).toMatchObject({
+        filter: "label != '\\xFF' AND amount > 5",
+      });
+      for (const [kind, edit] of Object.entries(edits)) {
+        const path = join(
+          dir,
+          "backfills/job",
+          kind === "verify" ? "verify.sql" : "backfill." + kind,
+        );
+        const text = yield* fs.readFileString(path);
+        const next = edit(text);
+        expect(next).not.toBe(text);
+        yield* fs.writeFileString(path, next);
+      }
+      const read = readJob(root, "job");
+      if (!reason) return expect((yield* read).sql).toContain("label");
+      expect(yield* Effect.flip(read)).toMatchObject({
+        reason: expect.stringMatching(reason),
+      });
+    }),
+  );
+
   it.effect("names what changed, and in which migration", () =>
     Effect.gen(function* () {
       const p = yield* project(
