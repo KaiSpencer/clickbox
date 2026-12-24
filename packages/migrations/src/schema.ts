@@ -40,6 +40,7 @@ import {
   tables,
   type Snapshot,
 } from "./catalog.ts";
+import { createdBy, creates } from "./objects.ts";
 
 export const hash = (value: unknown) =>
   createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -93,15 +94,7 @@ export const inOrder = (steps: MigrationSteps) =>
     name: s.target,
     sql: s.sql,
     kind:
-      s.kind === "view"
-        ? "materialized view"
-        : s.kind === "ordinaryView"
-          ? "view"
-          : s.kind === "storedView"
-            ? "stored view"
-            : s.kind === "dictionary"
-              ? "dictionary"
-              : "table",
+      s.kind === "storedView" ? "stored view" : (createdBy(s.kind) ?? "table"),
   }));
 export const definitions = Effect.fn("Schema.definitions")(function* (
   directory: string,
@@ -123,7 +116,7 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   const steps = yield* readSteps(directory, [files]);
   const seen = new Set<string>();
   for (const s of steps) {
-    if (!/^(create|dictionary|view|storedView|ordinaryView)$/.test(s.kind))
+    if (!creates(s))
       return yield* fault(
         s.path,
         "Desired schema files may contain only CREATE statements.",
@@ -257,15 +250,12 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
       yield* db.command(sql.replace(/^CREATE/, "CREATE OR REPLACE"));
   const [old] = replaced ? yield* readSchema(db, new Set([step.target])) : [];
   // A replay must not run on a schedule. STOP VIEWS stops only existing views.
-  const statements =
-    step.kind === "view" || step.kind === "storedView"
-      ? [
-          yield* localView(step.sql),
-          ...(step.kind === "view" && step.refresh
-            ? ["SYSTEM STOP VIEWS"]
-            : []),
-        ]
-      : [step.sql];
+  const statements = creates(step, "materialized view")
+    ? [
+        yield* localView(step.sql),
+        ...("refresh" in step && step.refresh ? ["SYSTEM STOP VIEWS"] : []),
+      ]
+    : [step.sql];
   for (const sql of statements)
     yield* db
       .command(sql)
@@ -414,7 +404,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     if (created.length && edges.unmet) return yield* edges.unmet;
     const paths = new Set(created.map((s) => s.path));
     const defined = yield* definedViews(steps);
-    const views = defined.filter((s) => s.kind === "view" && paths.has(s.path));
+    const views = defined.filter(
+      (s) => creates(s, "materialized view") && paths.has(s.path),
+    );
     const ddl = steps.filter((s) => s.kind !== "insert");
     const replay = steps.filter(
       (s) => s.kind !== "insert" || paths.has(s.path),

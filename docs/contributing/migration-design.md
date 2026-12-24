@@ -124,6 +124,8 @@ Keep migration decisions in the workspace's migrations package. The CLI supplies
 
 Use Effect Schema for journal records and tagged outcomes. Provide filesystem and ClickHouse implementations through Layers. The pure planner must be testable with in-memory values. Keep schema snapshots separate from the journal. A clean history does not prove the live schema has no drift.
 
+What a kind of statement creates is decided once, in `objects.ts`. Ask `creates` or `createdBy` instead of listing kinds, and `objectOf` for the engine name in a snapshot. A list that misses a new kind compiles, and the check then skips it without saying so.
+
 ## Plan before writing
 
 1. Load the entire source and journal. A missing journal on a new target means empty history. Permission or connection failures must never be interpreted as empty history.

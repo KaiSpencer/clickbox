@@ -22,6 +22,7 @@ import {
 import { differences, openReplay, type Snapshot } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { groupsRows, validateReplay } from "./validate.ts";
+import { createdBy, creates, destinationOf } from "./objects.ts";
 
 type Definition = { readonly path: string; readonly sql: string };
 
@@ -86,7 +87,7 @@ function reasons(
   const others = changes
     .filter(
       ({ kind, target, dataImpact }) =>
-        kind !== "view" &&
+        createdBy(kind) !== "materialized view" &&
         dataImpact !== "none" &&
         !losses.some((loss) => /^\w+/.exec(loss)?.[0] === target),
     )
@@ -167,7 +168,8 @@ const createOnly = Effect.fn("Schema.createOnly")(function* (
     statements,
     Effect.fnUntraced(function* ({ kind, target, sql }) {
       if (kind === "dropView") objects.delete(target);
-      if (!/^(create|view|ordinaryView)$/.test(kind) || objects.has(target))
+      const created = createdBy(kind);
+      if (!created || created === "dictionary" || objects.has(target))
         return sql;
       objects.add(target);
       const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
@@ -293,13 +295,17 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         reasons: causes.length ? causes : ["Rows would be lost or rewritten."],
       };
     const replaced = yield* replacedIn(to);
-    const created = result.changes.filter((change) => change.kind === "view");
+    const created = result.changes.filter(
+      (change) => createdBy(change.kind) === "materialized view",
+    );
     const statements = yield* createOnly(
       result.changes.map((change) => {
         const last = wanted.findLast((step) => step.target === change.target);
         // A migration makes a new view wait for its schedule. Here it runs at
         // once, as it does when the whole database is created.
-        return change.kind === "view" && last?.kind === "view"
+        return createdBy(change.kind) === "materialized view" &&
+          last &&
+          creates(last, "materialized view")
           ? { ...change, sql: last.sql }
           : change;
       }),
@@ -339,9 +345,15 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         ...created
           .filter((view) => {
             const step = wanted.findLast(
-              (step) => step.target === view.target && step.kind === "view",
+              (step) =>
+                step.target === view.target &&
+                creates(step, "materialized view"),
             );
-            return step?.kind === "view" && !step.refresh;
+            return (
+              !!step &&
+              creates(step, "materialized view") &&
+              !(step.kind === "view" && step.refresh)
+            );
           })
           .map((v) => onlyNew(v.target)),
       ],
@@ -576,7 +588,11 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         return [
           `${file(step.path)}: not run, because ${step.kind.startsWith("drop") ? "no migration before it creates this" : "it changes nothing"}: ${firstLine(step.sql)}`,
         ];
-      if (step.kind === "view" && !step.refresh) return [onlyNew(step.target)];
+      if (
+        creates(step, "materialized view") &&
+        !(step.kind === "view" && step.refresh)
+      )
+        return [onlyNew(step.target)];
       if (reviewed.replacing.get(step.at)?.does !== "change")
         return (reviewed.notes.get(step.at) ?? []).map(
           (note) =>
@@ -587,10 +603,10 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
             )}`,
         );
       const view = steps.findLast(
-        (s) => s.kind === "view" && s.target === step.target,
+        (s) => creates(s, "materialized view") && s.target === step.target,
       );
-      return view?.kind === "view"
-        ? [replaces(step.target, view.destination)]
+      return view && creates(view, "materialized view")
+        ? [replaces(step.target, destinationOf(view))]
         : [];
     });
     const sent = fresh.filter((step) => !needless(step));

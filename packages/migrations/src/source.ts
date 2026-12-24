@@ -11,6 +11,7 @@ import {
 
 import { InvalidMigration } from "./changes.ts";
 import { rebuildsIn, singleSteps } from "./model.ts";
+import { creates } from "./objects.ts";
 export { InvalidMigration };
 
 const list = Effect.fn("MigrationSource.list")(function* (
@@ -329,7 +330,7 @@ export const adoptionSteps = Effect.fn("Migrations.adoption")(function* (
     /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
   );
   for (const step of baseline)
-    if (!/^(create|view|storedView|ordinaryView|dictionary)$/.test(step.kind))
+    if (!creates(step))
       return yield* new InvalidMigration({
         path: step.path,
         reason: "An adoption baseline must contain only object definitions.",

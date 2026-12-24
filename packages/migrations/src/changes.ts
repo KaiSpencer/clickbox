@@ -49,6 +49,7 @@ import type { DictionaryUses } from "./facts.ts";
 import { takenAway } from "@clickbox/core/dictionary";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
+import { objectOf, type ObjectKind } from "./objects.ts";
 
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
   "InvalidMigration",
@@ -133,14 +134,13 @@ const replaceWith = (
     ? `Run clickbox rebuild create ${name}, which writes the migration.`
     : byHand;
 
-export const kindOf = (engine: string) =>
-  engine === "View"
-    ? "an ordinary view"
-    : engine === "MaterializedView" || engine === "StoredView"
-      ? "a materialized view"
-      : engine === "Dictionary"
-        ? "a dictionary"
-        : "a table";
+const described: { readonly [K in ObjectKind]: string } = {
+  table: "a table",
+  view: "an ordinary view",
+  "materialized view": "a materialized view",
+  dictionary: "a dictionary",
+};
+export const kindOf = (engine: string) => described[objectOf(engine)];
 
 type Touched = {
   readonly table: string;
@@ -541,7 +541,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
         );
       continue;
     }
-    if (previous.engine === "MaterializedView") {
+    if (objectOf(previous.engine) === "materialized view") {
       const from = yield* viewParts(previous.sql);
       const to = next && (yield* viewParts(next.sql));
       const sameHead =
@@ -1242,7 +1242,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     if (t.engine === "StoredView" && !previous)
       return yield* fault(t.name, needsTarget);
     if (
-      t.engine === "MaterializedView" &&
+      objectOf(t.engine) === "materialized view" &&
       (previous?.sql !== t.sql || recreated.has(t.name))
     ) {
       if (requeried.has(t.name)) continue;

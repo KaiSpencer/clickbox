@@ -111,6 +111,36 @@ it.live.each<readonly [string, readonly string[], true | string | RegExp]>([
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );
 
+// Every reason in checkViewWrites, except that the destination takes no rows:
+// ClickHouse runs no view that reads from this one, so nothing else can fail.
+it.live.each<readonly [string, string | undefined]>([
+  ["SELECT id, 1 AS n FROM s", undefined],
+  ["SELECT toString(id) AS id, 1 AS n FROM s", undefined],
+  ["SELECT e AS id FROM s", "A view cannot read s.e, because"],
+  ["SELECT twice AS id FROM s", "A view cannot read s.twice, because"],
+  ["SELECT id FROM s WHERE _part != ''", "A view cannot use _part on its"],
+  [
+    "SELECT id FROM s WHERE id IN (SELECT id FROM (SELECT id FROM s) AS a PREWHERE id = 1)",
+    "ClickHouse cannot run the query of view w: check SQL and dependencies (ILLEGAL_PREWHERE). Every insert into the source table would fail.",
+  ],
+  [
+    "SELECT groupArray(id) AS id FROM s",
+    "View w returns id as Array(UInt32), which ClickHouse cannot convert to UInt32 in w. Every insert",
+  ],
+])("a view must be able to store what %s returns", ([query, refused]) =>
+  Effect.gen(function* () {
+    const steps = yield* history([
+      "CREATE TABLE s (id UInt32, e UInt32 EPHEMERAL, twice UInt32 ALIAS e * 2) ENGINE = MergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW w (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id AS " +
+        query,
+    ]);
+    const result = yield* Effect.result((yield* openReplay()).checked(steps));
+    expect(
+      result._tag === "Failure" ? String(result.failure) : undefined,
+    ).toEqual(refused && expect.stringContaining(refused));
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
 layer(NodeServices.layer)("where the statement may be", (it) => {
   const project = Effect.fn(function* (directories: Record<string, string>) {
     const fs = yield* FileSystem.FileSystem;

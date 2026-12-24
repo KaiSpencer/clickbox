@@ -20,6 +20,7 @@ import { appendingView, definedViews, exactly } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import { batchKey, type Reviewed } from "./model.ts";
 import type { ViewEdges } from "./validate.ts";
+import { creates, destinationOf } from "./objects.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: DefinitionText }));
 const tables = Schema.Array(Schema.Struct({ name: Schema.String }));
@@ -59,7 +60,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   const db = yield* Database;
   const views = new Map(
     (yield* definedViews(steps)).flatMap((s) =>
-      s.kind === "view" ? [[s.target, s] as const] : [],
+      creates(s, "materialized view") ? [[s.target, s] as const] : [],
     ),
   );
   let unwritable: ReturnType<typeof fault> | undefined;
@@ -73,15 +74,17 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     if (!view) continue;
     const broken = edges.get(step.path)?.broken;
     if (broken) return yield* fault(step.path, broken);
-    const fails = step.refresh
-      ? "Every refresh would fail."
-      : "Every insert into the source table would fail.";
+    const fails =
+      step.kind === "view" && step.refresh
+        ? "Every refresh would fail."
+        : "Every insert into the source table would fail.";
     const describe = (source: string) =>
       db
         .rows("DESCRIBE TABLE " + source)
         .pipe(Effect.flatMap(Schema.decodeUnknownEffect(columns)));
     const source = "(" + view.query + ")";
-    const destination = quoteIdentifier(step.destination);
+    const to = destinationOf(step);
+    const destination = quoteIdentifier(to);
     const stored = new Map(
       (yield* describe(destination))
         .filter((c) => !/^(MATERIALIZED|ALIAS)$/.test(c.default_type))
@@ -94,7 +97,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       for (const { text, ...column } of yield* exactColumns(
         yield* db.rows(
           `SELECT c.name AS text, ${definitionText("c.name")} AS name, ${definitionText("c.type")} AS type FROM system.columns AS c WHERE database = currentDatabase() AND table = {name:String}`,
-          { name: step.destination },
+          { name: to },
         ),
       )) {
         if (seen.has(text)) alike.add(text);
@@ -144,7 +147,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     if (!(yield* writes(outputs, `null(${quoteString(same.join(", "))})`))) {
       unwritable ??= fault(
         step.path,
-        `View ${name} writes to ${step.destination}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. ${fails}`,
+        `View ${name} writes to ${to}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. ${fails}`,
       );
       continue;
     }
@@ -152,11 +155,11 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       if (!(yield* writes([output])))
         return yield* fault(
           step.path,
-          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)!.type} in ${step.destination}. ${fails}`,
+          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)!.type} in ${to}. ${fails}`,
         );
     return yield* fault(
       step.path,
-      `ClickHouse cannot write what view ${name} returns to ${step.destination}. ${fails}`,
+      `ClickHouse cannot write what view ${name} returns to ${to}. ${fails}`,
     );
   }
   if (unwritable) return yield* unwritable;
@@ -337,7 +340,8 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
   edges: ReadonlyMap<string, ViewEdges> | undefined,
   change: Effect.Effect<A, E, R>,
 ) {
-  if (view?.kind !== "view" || !edges) return void (yield* change);
+  if (!view || !creates(view, "materialized view") || !edges)
+    return void (yield* change);
   const db = yield* Database;
   const used = new Set(
     (yield* db
@@ -384,7 +388,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   const swapped = [step.target, step.to];
   const views = new Map<string, MigrationSteps[number]>();
   for (const s of before) {
-    if (/^(view|storedView|ordinaryView)$/.test(s.kind)) views.set(s.target, s);
+    if (creates(s, "view", "materialized view")) views.set(s.target, s);
     if (s.kind === "dropView") views.delete(s.target);
   }
   const using = [...views.values()].filter((view) => {

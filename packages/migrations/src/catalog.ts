@@ -41,6 +41,7 @@ import {
   type Rendering,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates, objectOf, storedView } from "./objects.ts";
 
 const table = Schema.Struct({
   name: Schema.String,
@@ -51,16 +52,9 @@ const table = Schema.Struct({
 export const tables = Schema.Array(table);
 // Replacing a view gives it another UUID, so that is no identity.
 export const isView = (engine: string | undefined) =>
-  engine === "MaterializedView" || engine === "View";
+  engine !== storedView &&
+  ["view", "materialized view"].includes(objectOf(engine));
 export type Snapshot = typeof tables.Type;
-/**
- * The engine that Clickbox gives a materialized view without a TO table. Its rows
- * are its own, so it has an identity like a table. Code that does not know this
- * engine must not take it for a view that can be dropped and created again.
- */
-export const storedView = "StoredView";
-export const isMaterialized = (engine: string | undefined) =>
-  engine === "MaterializedView" || engine === storedView;
 // ClickHouse keeps the rows of such a view in a table with one of these names,
 // and builds the result of a refresh in the last one.
 export const hiddenTable =
@@ -141,7 +135,7 @@ export const storedDefinition = Effect.fn("Schema.storedDefinition")(function* (
 });
 // Nothing is stored in either, so a new one with the same definition is as good.
 export const hasIdentity = (engine: string | undefined) =>
-  !isView(engine) && engine !== "Dictionary";
+  engine === storedView || objectOf(engine) === "table";
 // The definition of a dictionary as it may be shown and compared. A server can
 // be set to show passwords, and what it hides differs by version. So this keeps
 // only what a migration could contain.
@@ -288,11 +282,11 @@ const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
 ) {
   const clauses = new Map<string, string>();
   for (const step of steps) {
-    if (step.kind === "view" || step.kind === "dropView")
+    if (creates(step, "materialized view") || step.kind === "dropView")
       clauses.delete(step.target);
-    if (step.kind !== "view" && step.kind !== "storedView") continue;
+    if (!creates(step, "materialized view")) continue;
     const declared = (yield* securityOf(step.sql))?.security;
-    if (declared || (step.kind === "view" && step.refresh))
+    if (declared || ("refresh" in step && step.refresh))
       clauses.set(step.target, declared ?? "");
   }
   return clauses;
@@ -353,9 +347,9 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
         if (!names.delete(name)) names.add(name);
     // Only these declare types, which a version can belong to.
     if (
-      !/^(create|addColumn|view|storedView|ordinaryView|modifyQuery)$/.test(
-        step.kind,
-      )
+      !creates(step, "table", "view", "materialized view") &&
+      step.kind !== "addColumn" &&
+      step.kind !== "modifyQuery"
     )
       continue;
     if (yield* namesStateVersion(step.sql)) names.add(step.target);
@@ -427,8 +421,8 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
   const partsOf = (engine: string, sql: string) =>
     engine === "View" ? ordinaryParts(sql) : viewParts(sql);
   for (const step of yield* definedViews(steps))
-    if (step.kind === "view" || step.kind === "ordinaryView") {
-      const engine = step.kind === "view" ? "MaterializedView" : "View";
+    if (creates(step, "view", "materialized view")) {
+      const engine = creates(step, "view") ? "View" : "MaterializedView";
       if ((yield* partsOf(engine, step.sql))?.columns.length === 0)
         inferredList.add(step.target);
       else inferredList.delete(step.target);

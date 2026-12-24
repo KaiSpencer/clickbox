@@ -49,6 +49,7 @@ import { range } from "../report.ts";
 import { digests, historyFaults, readHistory } from "./history.ts";
 import type { Finding, Report } from "./report.ts";
 import { checkoutSql, mergeProject } from "./tree.ts";
+import { creates } from "@clickbox/migrations/objects";
 
 type Target = ReturnType<typeof project>;
 
@@ -729,7 +730,9 @@ const analyse = Effect.fn("CI.analyse")(function* (steps: MigrationSteps) {
     adaptLocal(steps).pipe(
       Effect.flatMap(({ local }) =>
         validateDeployment(
-          steps.map((s, i) => (s.kind === "view" ? s : local[i]!)),
+          steps.map((s, i) =>
+            creates(s, "materialized view") ? s : local[i]!,
+          ),
         ).pipe(Effect.catch(() => validateReplay(local))),
       ),
     ),
@@ -1249,8 +1252,7 @@ export const collect = Effect.fn("CI.collect")(function* (
     const managed = new Set<string>();
     for (const step of steps) {
       if (pending.includes(step)) continue;
-      if (/^(create|view|ordinaryView|dictionary)$/.test(step.kind))
-        managed.add(step.target);
+      if (creates(step)) managed.add(step.target);
       if (/^(drop(Table|View|Dictionary)|renameTable)$/.test(step.kind))
         managed.delete(step.target);
       if (step.kind === "renameTable") managed.add(step.to);
@@ -1277,11 +1279,7 @@ export const collect = Effect.fn("CI.collect")(function* (
         continue;
       }
       const name =
-        step.kind === "create" ||
-        step.kind === "storedView" ||
-        step.kind === "view" ||
-        step.kind === "ordinaryView" ||
-        step.kind === "dictionary" ||
+        creates(step) ||
         step.kind === "dropTable" ||
         step.kind === "dropView" ||
         step.kind === "dropDictionary"

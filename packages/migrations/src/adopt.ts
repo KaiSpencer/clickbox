@@ -3,12 +3,10 @@ import {
   hasIdentity,
   hiddenOf,
   hiddenTable,
-  isMaterialized,
   isView,
   sameColumns,
   shownDictionary,
   storedDefinition,
-  storedView,
 } from "./catalog.ts";
 import { kindOf } from "./changes.ts";
 import { withoutColumns } from "./definition.ts";
@@ -47,6 +45,7 @@ import {
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { engines, validateDeployment } from "./validate.ts";
+import { creates, objectOf, storedView } from "./objects.ts";
 
 const metadata = Schema.decodeUnknownEffect(
   Schema.Array(
@@ -236,7 +235,11 @@ const checkReplaced = Effect.fn("Adopt.checkReplaced")(function* (
 ) {
   const views = yield* replacingViews(
     objects.filter((o) => !isView(o.engine)).map((o) => o.name),
-    new Set(objects.filter((o) => isMaterialized(o.engine)).map((o) => o.name)),
+    new Set(
+      objects
+        .filter((o) => objectOf(o.engine) === "materialized view")
+        .map((o) => o.name),
+    ),
   );
   for (const [table, view] of views)
     return yield* reject(
@@ -293,6 +296,22 @@ const capture = Effect.fn("Adopt.capture")(function* (
   yield* AnalysisEngine.pipe(
     Effect.provide(localAnalysis([...external, ...steps])),
   );
+  // No later migration could drop or change one that makes every insert fail.
+  const stored = steps.filter((s) => s.kind === "storedView");
+  if (stored.length)
+    yield* Effect.flatMap(openReplay(root, false), (replay) =>
+      replay.checked(steps, stored),
+    ).pipe(
+      // Only one embedded engine can be open at a time.
+      Effect.scoped,
+      Effect.catchTag("InvalidMigration", (error) =>
+        reject(
+          stored.find((s) => s.path === error.path)?.target ?? error.path,
+          error.reason +
+            " Correct the view first, or select other objects with --table.",
+        ),
+      ),
+    );
   const saved = yield* desiredViews(root, steps);
   yield* initialize(root);
   yield* fs.makeDirectory(schema);
@@ -458,11 +477,7 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
       return yield* reject(e.target, "Cannot adopt an external table.");
   for (const [i, step] of steps.entries()) {
     const object = objects[i];
-    if (
-      !object ||
-      step.target !== object.name ||
-      !/^(create|view|storedView|ordinaryView|dictionary)$/.test(step.kind)
-    )
+    if (!object || step.target !== object.name || !creates(step))
       return yield* reject(step.path, "Unexpected object in exported DDL.");
     for (const dep of views.ordinary.get(step.path)?.reads?.tables ?? [])
       if (!readable.has(dep)) return yield* missing(step.target, dep);

@@ -63,6 +63,7 @@ import {
   syntaxError,
   viewClauses,
 } from "./rejection.ts";
+import { creates } from "./objects.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
   name: Schema.String,
@@ -968,9 +969,7 @@ const validate = Effect.fn("Migration.validate")(function* (
       const named = "to" in step ? [step.target, step.to] : [step.target];
       const kept = named.find((name) => !!name && storedViews.has(name));
       if (kept && (step.kind !== "renameColumn" || kept === step.target))
-        return /^(create|view|storedView|ordinaryView|dictionary)$/.test(
-          step.kind,
-        )
+        return creates(step)
           ? kept + " already exists at this point."
           : keepsRows(kept);
       const view = named.find((name) => !!name && ordinaryViews.has(name));
@@ -981,10 +980,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         // The name of a column.
         (step.kind !== "renameColumn" || view === step.target)
       )
-        return step.kind === "view" ||
-          step.kind === "storedView" ||
-          step.kind === "create" ||
-          step.kind === "dictionary"
+        return creates(step)
           ? view + " already exists at this point."
           : step.kind === "insert"
             ? view + " is a view. Insert into the table that it reads."
@@ -999,9 +995,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         !(step.kind === "dictionary" && step.replace) &&
         (step.kind !== "renameColumn" || dictionary === step.target)
       )
-        return /^(create|view|storedView|ordinaryView|dictionary)$/.test(
-          step.kind,
-        )
+        return creates(step)
           ? dictionary + " already exists at this point, as a dictionary."
           : dictionary +
               " is a dictionary. Clickbox supports only CREATE, CREATE OR REPLACE and DROP DICTIONARY for it.";
@@ -1058,9 +1052,7 @@ const validate = Effect.fn("Migration.validate")(function* (
       // A refresh copies the definition when it starts, and swaps in a table with
       // only its own rows when it ends.
       if (
-        step.kind !== "create" &&
-        step.kind !== "view" &&
-        step.kind !== "storedView" &&
+        !creates(step, "table", "materialized view") &&
         step.kind !== "dropView"
       ) {
         for (const name of step.kind === "exchangeTables"
@@ -1102,12 +1094,12 @@ const validate = Effect.fn("Migration.validate")(function* (
       external = outside(ast);
       if (
         !external &&
-        /^(create|addColumn|view|storedView|ordinaryView)$/.test(step.kind)
+        (step.kind === "addColumn" ||
+          creates(step, "table", "view", "materialized view"))
       ) {
         const looked = lookUp(step.path, step.target, step.kind, ast);
         if (typeof looked === "string") return looked;
-        if (/^(view|storedView|ordinaryView)$/.test(step.kind))
-          created = looked;
+        if (creates(step, "view", "materialized view")) created = looked;
       }
       const table = tables.get(step.target);
       if (table && !table.groups) engineOf.set(step.path, table.engine);
@@ -1563,7 +1555,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         });
         return true;
       }
-      if (step.kind !== "view" && step.kind !== "storedView") {
+      if (!creates(step, "materialized view")) {
         for (const [name, v] of activeViews)
           if (
             breaksView(v, step.target, step.column) ||

@@ -344,6 +344,25 @@ serverTests("Materialized views that keep their own rows", (it) => {
         ["migrate", "adopt"],
         /last: .*last reads counts, .*never runs a view for the rows of counts/,
       );
+      // Also if the reader comes first by name.
+      const first = yield* existing([
+        table,
+        view,
+        "CREATE MATERIALIZED VIEW after ENGINE = MergeTree ORDER BY c AS SELECT c FROM counts",
+      ]);
+      yield* first.exec(
+        ["migrate", "adopt"],
+        /after: .*after reads counts, .*never runs a view for the rows of counts/,
+      );
+      // Clickbox could not drop this one later.
+      const broken = yield* existing([
+        "CREATE TABLE t (id UInt32, e UInt32 EPHEMERAL) ENGINE = MergeTree ORDER BY id",
+        "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY id AS SELECT e AS id FROM t",
+      ]);
+      yield* broken.exec(
+        ["migrate", "adopt"],
+        /counts: A view cannot read t\.e, .*Correct the view first/,
+      );
     }),
   );
 

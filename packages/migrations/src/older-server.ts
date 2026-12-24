@@ -6,6 +6,7 @@ import { ordinaryParts, settingNames, viewParts } from "./definition.ts";
 import { alteredSettings, filtersProjection } from "./facts.ts";
 import { editorTokens, singleSteps, type SingleStep } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates } from "./objects.ts";
 
 // Replay runs a newer ClickHouse than many servers. Say before applying what
 // this server may reject. A rejected statement changes nothing, so these are
@@ -49,10 +50,7 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
     const declared = new Map<SingleStep, readonly string[]>();
     for (const step of steps)
       if (
-        step.kind === "create" ||
-        step.kind === "storedView" ||
-        step.kind === "view" ||
-        step.kind === "ordinaryView" ||
+        creates(step, "table", "view", "materialized view") ||
         step.kind === "addColumn" ||
         step.kind === "addProjection" ||
         step.kind === "modifyCodec"
@@ -113,9 +111,9 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
           : []),
         // Also before 26.8.
         ...(beforeOrder &&
-        (step.kind === "view"
+        (creates(step, "materialized view")
           ? yield* viewParts(step.sql)
-          : step.kind === "ordinaryView"
+          : creates(step, "view")
             ? yield* ordinaryParts(step.sql)
             : undefined
         )?.commentAfterQuery

@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { safely } from "./backfill.ts";
 import { InvalidMigration } from "./changes.ts";
-import { isView, storedView } from "./catalog.ts";
+import { isView } from "./catalog.ts";
 import { readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
@@ -58,6 +58,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { validateDeployment } from "./validate.ts";
+import { creates, storedView } from "./objects.ts";
 
 type Table = Snapshot[number];
 const identifier = /^[a-z_]\w*$/i;
@@ -149,8 +150,7 @@ const usedNames = (steps: MigrationSteps) => {
   return singleSteps(steps).flatMap((step) =>
     step.kind === "renameTable"
       ? [step.to]
-      : /^(create|view|ordinaryView|dictionary)$/.test(step.kind) &&
-          !fresh.has(step.path)
+      : creates(step) && !fresh.has(step.path)
         ? [step.target]
         : [],
   );

@@ -30,6 +30,7 @@ import {
   InvalidMigration,
   type MigrationSteps,
 } from "./source.ts";
+import { creates } from "./objects.ts";
 
 function replayFailure(error: ExecutionUncertain) {
   const reason =
@@ -165,7 +166,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
   const all = [...external, ...steps];
   const views = yield* validateReplay((yield* adaptLocal(all)).local);
   for (const step of steps) {
-    if (step.kind !== "view" && step.kind !== "storedView") continue;
+    if (!creates(step, "materialized view")) continue;
     for (const source of views.get(step.path)!.sources)
       if (!known.has(source)) return yield* missing(step.path, source);
   }

@@ -29,6 +29,7 @@ import * as Schema from "effect/Schema";
 import { runInside, type Server } from "./container.ts";
 import type { Source } from "./files.ts";
 import type { Seed } from "./seeds.ts";
+import { createdBy, creates } from "@clickbox/migrations/objects";
 
 export const database = "dev";
 const meta = "clickbox_dev";
@@ -177,7 +178,7 @@ export const desired = Effect.fn("Dev.desired")(function* (
     // The history keeps the source of a dictionary, so that an edit is noticed.
     if (step.kind === "dictionary") sql = step.sql;
     // Replay also removes the schedule of a view, which a real server can run.
-    if (step.kind === "view" || step.kind === "storedView") {
+    if (creates(step, "materialized view")) {
       sql = step.sql;
       if ((yield* securityOf(sql))?.securityAt.length) {
         sql = yield* withSecurity(sql, "");
@@ -205,10 +206,11 @@ export const desired = Effect.fn("Dev.desired")(function* (
   const tables = [...activeTables(steps)];
   // Views and dictionaries. One can take the name of another that was dropped.
   const others = new Map<string, string>();
-  for (const { kind, target } of steps)
-    if (/^(view|storedView|ordinaryView|dictionary)$/.test(kind))
-      others.set(target, kind);
+  for (const { kind, target } of steps) {
+    const object = createdBy(kind);
+    if (object && object !== "table") others.set(target, kind);
     else if (/^drop(View|Dictionary)$/.test(kind)) others.delete(target);
+  }
   const remarks = [...others]
     .filter(([, kind]) => kind === "dictionary")
     .map(
@@ -400,7 +402,8 @@ const because = (error: Error) =>
  * INSERT whose rows reach a view that throws it.
  */
 const collided = (kind: string, { reason }: DatabaseError) =>
-  /^(create|view|ordinaryView)$/.test(kind) &&
+  // Not for a dictionary.
+  ["table", "view", "materialized view"].includes(createdBy(kind) ?? "") &&
   reason === "TABLE_ALREADY_EXISTS";
 
 const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
