@@ -970,7 +970,14 @@ const usesTable = Effect.fnUntraced(function* (
   if (alias(ast)) {
     const args = ast.storage.engine.arguments.children.map(text);
     if (!args.length || args.includes(undefined)) return "unclear";
-    // However the server reads the name, no table has a dot in this project.
+    // Only the internal table of a view has a dot in its name.
+    if (
+      args.length === 1
+        ? args[0] === row.local + "." + table
+        : args[0] === row.local && args[1] === table
+    )
+      return true;
+    // However the server reads the name, no other table has one in this project.
     if (args.at(-1)!.split(".").at(-1) !== table) return false;
     // The server splits a single argument at its dot, and stores Alias(db.t) as
     // Alias('db.t'). With two, each is a whole name.

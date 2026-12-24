@@ -84,6 +84,36 @@ export const storedDrop = Effect.fn("StoredDrop.read")(function* (
   } satisfies StoredDrop;
 });
 
+// A row policy or a setting can hide rows of a system table without an error. The
+// plan of a query shows every filter that the server adds to it.
+const seesAll = Effect.fn("StoredDrop.seesAll")(function* (
+  path: string,
+  target: string,
+  table: "tables" | "detached_tables",
+) {
+  const plan = yield* (yield* Database)
+    .rows(`EXPLAIN PLAN SELECT uuid FROM system.${table}`)
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.Array(Schema.Struct({ explain: Schema.String })),
+        ),
+      ),
+      Effect.map((rows) => rows.map((row) => row.explain).join("\n")),
+      Effect.mapError((error) =>
+        fault(
+          path,
+          `Cannot check whether ${target} is gone. Grant SELECT on system.${table}. ${error.message}`,
+        ),
+      ),
+    );
+  if (!plan.includes("ReadFromSystem") || /filter/i.test(plan))
+    return yield* fault(
+      path,
+      `Cannot prove that ${target} is gone, because this account may not see every row of system.${table}. Use an account without a row policy on it. Nothing was recorded.`,
+    );
+});
+
 /**
  * Proves that somebody dropped the view and its internal table, so that there is
  * nothing left to delete. Anything that is still there can hold the rows.
@@ -95,6 +125,14 @@ export const storedGone = Effect.fn("StoredDrop.gone")(function* (
 ) {
   yield* canSee(path, target, view);
   const db = yield* Database;
+  // Another name than the recorded one is hidden without this.
+  if (!granted(yield* db.rows("CHECK GRANT SHOW TABLES ON *")))
+    return yield* fault(
+      path,
+      `Cannot check whether ${target} is gone. Grant SHOW TABLES on this database.`,
+    );
+  yield* seesAll(path, target, "tables");
+  yield* seesAll(path, target, "detached_tables");
   const table = internalTable(view);
   const objects = Schema.decodeUnknownEffect(
     Schema.Array(Schema.Struct({ name: Schema.String, id: Schema.String })),
@@ -123,12 +161,6 @@ export const storedGone = Effect.fn("StoredDrop.gone")(function* (
           ),
         ),
       ),
-      Effect.mapError((error) =>
-        fault(
-          path,
-          `Cannot check whether ${target} is only detached. Grant SELECT on system.detached_tables. ${error.message}`,
-        ),
-      ),
     );
   const left = [
     ...live,
@@ -140,7 +172,7 @@ export const storedGone = Effect.fn("StoredDrop.gone")(function* (
   const internal = left.some((row) => row.name === table);
   if (
     left.length ||
-    // A row policy can hide them from system.tables, but not from this.
+    // This does not depend on what system.tables shows.
     (yield* tableExists(target)) ||
     (yield* tableExists("`" + table + "`"))
   )

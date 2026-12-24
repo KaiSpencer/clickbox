@@ -861,6 +861,14 @@ serverTests("Materialized views that keep their own rows", (it) => {
           `CREATE TABLE reader AS u ENGINE = Distributed('default', currentDatabase(), '${name}')`,
         ],
         [
+          "TABLE",
+          `CREATE TABLE reader ENGINE = Alias('${project.database}', '${name}') SETTINGS allow_experimental_alias_table_engine = 1`,
+        ],
+        [
+          "TABLE",
+          `CREATE TABLE reader ENGINE = Alias('${project.database}.${name}') SETTINGS allow_experimental_alias_table_engine = 1`,
+        ],
+        [
           "DICTIONARY",
           `CREATE DICTIONARY reader (c String, total UInt64) PRIMARY KEY c SOURCE(CLICKHOUSE(DB '${project.database}' TABLE '${name}')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)`,
         ],
@@ -1029,20 +1037,39 @@ serverTests("Materialized views that keep their own rows", (it) => {
     }),
   );
 
-  it.effect.skipIf(!createUsers)("needs to see detached tables", () =>
+  it.effect.skipIf(!createUsers)("needs to see everything that is left", () =>
     Effect.gen(function* () {
       const project = yield* dropping();
-      yield* project.command("DROP VIEW counts");
-      const { url } = yield* role(project.url, [
+      const hidden = yield* project.hidden;
+      yield* project.command("DETACH TABLE counts PERMANENTLY");
+      yield* project.command(`DETACH TABLE ${hidden} PERMANENTLY`);
+      const { name, url } = yield* role(project.url, [
         `SHOW, SELECT, INSERT, CREATE, ALTER ON ${project.database}.*`,
         `SHOW, SELECT, INSERT, CREATE, ALTER ON ${project.journal.split(".")[0]}.*`,
       ]);
-      yield* clickboxJson(
-        ["migrate", "plan", project.migrations],
-        url,
-        /Grant SELECT on system\.detached_tables/,
-        project.cwd,
+      const plan = (failure: RegExp) =>
+        clickboxJson(
+          ["migrate", "plan", project.migrations],
+          url,
+          failure,
+          project.cwd,
+        );
+      yield* plan(/Grant SELECT on system\.detached_tables/);
+      yield* project.command(
+        `GRANT SELECT ON system.detached_tables TO ${name}`,
       );
+      yield* plan(/counts is gone\. It is detached/);
+      // It hides what is left without an error.
+      for (const table of ["tables", "detached_tables"]) {
+        const policy = `${name} ON system.${table}`;
+        yield* Effect.acquireUseRelease(
+          project.command(
+            `CREATE ROW POLICY ${policy} USING ${table === "tables" ? "name != 'other'" : `database != '${project.database}'`} TO ${name}`,
+          ),
+          () => plan(new RegExp(`every row of system\\.${table}\\.`)),
+          () => Effect.orDie(project.command(`DROP ROW POLICY ${policy}`)),
+        );
+      }
     }),
   );
 });
