@@ -965,7 +965,10 @@ serverTests("Materialized views that keep their own rows", (it) => {
   // Each of these leaves something that can hold the rows.
   const left: Record<
     string,
-    readonly [change: (hidden: string) => readonly string[], refused: RegExp]
+    readonly [
+      change: (hidden: string, other: string) => readonly string[],
+      refused: RegExp,
+    ]
   > = {
     "its internal table is back": [
       (hidden) => [
@@ -988,6 +991,23 @@ serverTests("Materialized views that keep their own rows", (it) => {
       ],
       /Cannot prove that counts is gone/,
     ],
+    "its internal table is in another database": [
+      (hidden, other) => [
+        `CREATE TABLE saved AS ${hidden}`,
+        "DROP VIEW counts SYNC",
+        `RENAME TABLE saved TO ${other}.${hidden}`,
+      ],
+      /counts is gone, but its internal table still exists/,
+    ],
+    "its internal table is detached in another database": [
+      (hidden, other) => [
+        `CREATE TABLE saved AS ${hidden}`,
+        "DROP VIEW counts SYNC",
+        `RENAME TABLE saved TO ${other}.${hidden}`,
+        `DETACH TABLE ${other}.${hidden} PERMANENTLY`,
+      ],
+      /counts is gone, but its internal table still exists/,
+    ],
     "another view has its name": [
       () => ["DROP VIEW counts SYNC", view],
       /Managed schema drift/,
@@ -997,7 +1017,8 @@ serverTests("Materialized views that keep their own rows", (it) => {
     it.effect(`does not count one as gone if ${name}`, () =>
       Effect.gen(function* () {
         const project = yield* dropping();
-        for (const sql of change(yield* project.hidden))
+        const { database: other } = yield* emptyProject;
+        for (const sql of change(yield* project.hidden, other))
           yield* project.command(sql);
         const { exitCode, stdout } = yield* project.output(["migrate", "plan"]);
         expect(exitCode).toBe(1);

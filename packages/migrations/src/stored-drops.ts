@@ -137,10 +137,11 @@ export const storedGone = Effect.fn("StoredDrop.gone")(function* (
   const objects = Schema.decodeUnknownEffect(
     Schema.Array(Schema.Struct({ name: Schema.String, id: Schema.String })),
   );
-  // A view that was renamed or moved keeps its UUID.
+  // A view that was renamed or moved keeps its UUID, and the name of its table
+  // has that UUID in every database.
   const live = yield* objects(
     yield* db.rows(
-      "SELECT name, toString(uuid) AS id FROM system.tables WHERE uuid={view:UUID} OR (database=currentDatabase() AND name IN ({target:String},{table:String}))",
+      "SELECT name, toString(uuid) AS id FROM system.tables WHERE uuid={view:UUID} OR name={table:String} OR (database=currentDatabase() AND name={target:String})",
       { view, target, table },
     ),
   );
@@ -166,7 +167,9 @@ export const storedGone = Effect.fn("StoredDrop.gone")(function* (
     ...live,
     ...detached.filter(
       (row) =>
-        row.id === view || (row.here && [target, table].includes(row.name)),
+        row.id === view ||
+        row.name === table ||
+        (row.here && row.name === target),
     ),
   ];
   const internal = left.some((row) => row.name === table);
