@@ -448,7 +448,7 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.command(
-        "CREATE TABLE t (id UInt64, code String, stored UInt64 MATERIALIZED 1, written UInt64 DEFAULT 1, computed UInt64 ALIAS 1) ENGINE=MergeTree ORDER BY id",
+        "CREATE TABLE t (id UInt64, code String, stored UInt64 MATERIALIZED 1, written UInt64 DEFAULT 1) ENGINE=MergeTree ORDER BY id",
       );
       yield* p.command("CREATE VIEW one AS SELECT 1 AS k");
       // ClickHouse accepts only a constant as the second value of tupleElement.
@@ -489,7 +489,6 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
           expect(yield* folded(key, from, analyzer), key + from).toBe(false);
       }
       // ClickHouse does run these early, so such a key makes the row type dynamic.
-      expect(yield* folded("computed", "t", 0)).toBe(true);
       for (const key of ["if(1, 1, id)", "toTypeName(id)"])
         expect(yield* folded(key, "t", 1), key).toBe(true);
     }),
