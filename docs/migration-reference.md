@@ -485,7 +485,6 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
-- `migrate revert` for a migration that creates, replaces or drops a dictionary
 - `migrate adopt`, and `schema accept`, `restore` and `push` for a dictionary that somebody changed. `schema diff` shows the change
 
 #### Replace a dictionary
@@ -505,6 +504,12 @@ Remove the use in an earlier statement, and add it again after the replacement. 
 If the new definition takes away one of these things, `plan` and `apply` also look for uses outside your migrations and list other dictionaries, as for `DROP DICTIONARY`. They compare types as you wrote them here, so `Int32` instead of `INT` counts too. Otherwise they do not look.
 
 Clickbox replaces only the dictionary that `plan` found. If another dictionary, a table or a view has the name by then, it sends nothing. If the answer is lost, see [recover from a lost replacement](recovery.md#recover-from-a-lost-view-replacement).
+
+#### Revert a dictionary
+
+[`migrate revert`](recovery.md#undo-or-reorder-a-migration) takes the earlier definition from your migrations, never from the server. It undoes a replacement with `CREATE OR REPLACE DICTIONARY` and a drop with `CREATE DICTIONARY`. To undo a migration that creates a dictionary, pass `--drop-dictionary` with its name, as for a view. If a later migration uses something that the revert would take away, such as a new attribute, Clickbox refuses and names what uses it.
+
+A revert does not change stored rows. They keep the values that were looked up while the other definition was in place.
 
 #### Dictionaries in schema
 
