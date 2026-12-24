@@ -54,6 +54,18 @@ Some definitions need your decision first:
 - **A table that your migrations do not have, or a column that the table on the target does not have.** `restore` and `push` show the statement to run yourself, and `accept` refuses the definition.
 - **A table or a view with the name of the dictionary.** All three commands stop. Find out who created it.
 
+## Replicated tables
+
+In a project with [replicated tables](migration-reference.md#replicated-tables), `schema accept` works, and `schema restore` and `schema push` do not yet. All servers share the history, so accept a change once, on any of them.
+
+**`schema diff` shows only the server that you connect to.** After an `ALTER`, a replica can show the old columns until it has caught up. A difference there can then be a delay, not drift, and a real one can be missing. Compare with another server, or look at `system.replication_queue`.
+
+`schema accept --confirm` checks this. If the project manages a replicated table, it needs `SELECT` on `system.zookeeper`. It stops if a replica does not have the current definition of a table, or if somebody changes the database while it runs. The preview only warns.
+
+It does not record that a [materialized view without a `TO` table](existing-database.md#materialized-views-without-a-to-table) is gone, because each server had its own rows of it. Use `migrate generate --drop-view` and `migrate apply`, which checks that every replica has run the drop.
+
+It refuses a column with a changed type, because `migrate apply` cannot make that change to a replicated table yet.
+
 ## If restore or push stops halfway
 
 These two commands keep no record of their statements. Right before each statement that changes or drops something, they check that the object is still the one from the preview. A short moment remains between the check and the statement. If a statement fails, no later one is sent, and the message says how many ran.

@@ -528,7 +528,8 @@ const execute = Effect.fn("CLI.execute")(function* (
     /^backfill-(run|resume|reverify)$/.test(action) ||
     /^rebuild-(run|resume|restart)$/.test(action) ||
     (/^schema-(accept|restore|push)$/.test(action) && !!values.confirm);
-  // A command that writes makes the same check itself, and can refuse.
+  // A command that writes makes the same check itself, and can refuse. So does
+  // adopt, because the tables that it finds decide which check is right.
   const advise = Effect.gen(function* () {
     const steps = yield* load(root);
     const external = yield* externalSteps(root);
@@ -547,7 +548,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     Effect.ignore,
   );
   const check = yield* Effect.forkScoped(
-    writes ? checkServer : Effect.andThen(checkServer, advise),
+    writes || action === "adopt"
+      ? checkServer
+      : Effect.andThen(checkServer, advise),
   );
   yield* Effect.addFinalizer((exit) =>
     Exit.hasInterrupts(exit) ? Fiber.interrupt(check) : Fiber.join(check),
@@ -781,7 +784,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           : "identitiesAccepted" in data && data.identitiesAccepted
             ? "Recorded table identities. Run schema diff to review remaining changes."
             : data.sql.length
-              ? "path" in data
+              ? "path" in data && "guidance" in data
                 ? "Created " + data.path + "\n" + data.guidance
                 : "Verified"
               : "No changes",
@@ -854,10 +857,8 @@ const execute = Effect.fn("CLI.execute")(function* (
         (data.recorded
           ? "\nNo application DDL executed."
           : "\nDatabase unchanged. " +
-            ("recordable" in data && data.recordable === false
-              ? "Review the SQL. Clickbox cannot record a baseline with replicated tables yet, so migrate adopt --apply refuses it."
-              : "Review the SQL, then run clickbox migrate adopt --apply" +
-                (rest[0] ? " " + rest[0] : "")) +
+            "Review the SQL, then run clickbox migrate adopt --apply" +
+            (rest[0] ? " " + rest[0] : "") +
             ("review" in data && data.review ? "\n" + data.review : "")),
     };
   }

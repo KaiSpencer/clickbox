@@ -19,6 +19,8 @@ type State = {
   readonly entry?: Record<string, string>;
   // Nodes of the entry, and mutations, that a row policy hides.
   readonly hidden?: number;
+  // Replicas that a row policy hides.
+  readonly unseen?: number;
   readonly position?: number;
   readonly server?: string;
 };
@@ -53,6 +55,13 @@ const keeper = (states: readonly State[]) => {
         String((state.mutations ?? []).length + (state.hidden ?? 0)),
       ),
       ...(state.mutations ?? []).map((m) => node(root + "/mutations", m)),
+      node(
+        root,
+        "replicas",
+        "",
+        "0",
+        String(state.replicas.length + (state.unseen ?? 0)),
+      ),
       ...state.replicas.flatMap(({ version, pointer = "" }, i) => [
         node(root + "/replicas", "replica" + (i + 1)),
         node(
@@ -444,6 +453,58 @@ const healthy = (replicas: string[], journal = replicas) => {
     }) as unknown as DatabaseShape;
   return { sent, db: using({}) };
 };
+const lagging = { ...none, version: 2, replicas: two(2, 1) };
+const moved = { ...none, version: 2, replicas: two(2, 2) };
+// The states of two looks: the end of the log, then the table, for each.
+it.live.each<readonly [string, readonly State[], boolean, RegExp?]>([
+  ["nothing changed", [none], true],
+  ["a server lags at first", [none, lagging], true, /replica2 still has an/],
+  [
+    "a server is hidden",
+    [{ ...none, unseen: 1 }],
+    true,
+    /events in Keeper is hidden/,
+  ],
+  ["the table changed", [none, none, none, moved], true, /^Somebody changed/],
+  [
+    // As with a setting, which leaves the numbers of the table alone.
+    "the log moved",
+    [none, none, { ...none, position: 2 }],
+    true,
+    /^Somebody changed/,
+  ],
+  ["Keeper is hidden", [none], false, /GRANT SELECT ON system\.zookeeper TO/],
+])("holds what it read: %s", ([, states, granted, reason]) =>
+  Effect.gen(function* () {
+    const { active } = yield* cluster;
+    const real = yield* Database;
+    const { db } = healthy(["replica1", "replica2"]);
+    const both = {
+      ...real,
+      granted: () => Effect.succeed(granted),
+      rows: (...args: Parameters<DatabaseShape["rows"]>) =>
+        args[0].includes("engine LIKE 'Replicated%")
+          ? Effect.succeed([{ name: "events" }])
+          : /FROM system\.(databases|table_engines|clusters)|AS n FROM/.test(
+                args[0],
+              )
+            ? db.rows(...args)
+            : real.rows(...args),
+    };
+    const result = yield* active
+      .hold("path")
+      .pipe(
+        Effect.flatten,
+        Effect.provideService(Database, both),
+        Effect.result,
+      );
+    expect(result).toMatchObject(
+      reason
+        ? { failure: { path: "path", reason: expect.stringMatching(reason) } }
+        : { _tag: "Success" },
+    );
+  }).pipe(Effect.provide(keeper(states))),
+);
 it.live("does not read a journal that this server has not created yet", () =>
   Effect.gen(function* () {
     let looks = 0;
@@ -784,6 +845,10 @@ it.live("finds an outside replica although the migration changes more", () =>
         "ALTER TABLE v MODIFY REFRESH EVERY 2 YEAR APPEND;",
       ),
     ).toMatch(/^Clickbox: View v reads t, which has 3/);
-    expect(yield* advise(1, refreshing, "DROP VIEW v;")).toBe("");
+    // It may have missed rows already, whatever happens to it now.
+    for (const change of ["DROP VIEW v;", "DROP VIEW v; " + view("")])
+      expect(
+        yield* advise(change.split(";").length - 1, refreshing, change),
+      ).toMatch(/^Clickbox: View v reads t, which has 3/);
   }),
 );
