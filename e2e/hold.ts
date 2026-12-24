@@ -10,14 +10,19 @@ export const start = (
   p: { cwd: string; migrations: string },
   url: string,
   args: readonly string[],
+  // To parse the output, leave out stderr: it can have a warning about the server.
+  only?: "stdout",
 ) => {
   const child = spawn(process.execPath, [cli, ...args, p.migrations], {
     cwd: p.cwd,
     env: { ...process.env, CLICKBOX_URL: url },
   });
   let output = "";
-  for (const stream of [child.stdout, child.stderr])
-    stream.on("data", (chunk) => (output += chunk));
+  child.stdout.on("data", (chunk) => (output += chunk));
+  // Read stderr in any case, because a full pipe would block the process.
+  child.stderr.on("data", (chunk) => {
+    if (!only) output += chunk;
+  });
   return new Promise<string>((done) => child.on("close", () => done(output)));
 };
 export type At = (sql: string, started: boolean) => boolean;

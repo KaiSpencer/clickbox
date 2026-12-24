@@ -192,9 +192,10 @@ serverTests("Adopting dictionaries", (it) => {
       );
       yield* p.adopt();
       yield* p.command(empty.replace("CREATE", "CREATE OR REPLACE"));
-      // Nothing comes after the reason, such as the definition.
+      // Nothing comes after the reason, such as the definition. Only a server
+      // outside the tested range adds a warning.
       const refused =
-        /"d: This dictionary has inline credentials, [^"{}]* with --table\."\}\s*$/;
+        /"d: This dictionary has inline credentials, [^"{}]* with --table\."\}\s*(?:Clickbox: ClickHouse [\d.]+ is outside the tested range [\d.]+–[\d.]+\. Continuing\.\s*)?$/;
       yield* p.run(["migrate", "adopt", "--apply"], refused);
       yield* p.fs.remove(p.dir + "/schema", { recursive: true });
       yield* p.fs.remove(p.migrations, { recursive: true });
