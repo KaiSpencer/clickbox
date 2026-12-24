@@ -80,8 +80,8 @@ The versions differ, so test each one:
 | --- | --- | --- | --- |
 | Time zone: the condition cache for `toDate(ts)` on a table sorted by `ts` that was attached again | Old answer | Correct | Correct |
 | Another default for an added column: the condition cache for that column | Correct | Old answer | Old answer |
-| Time zone: rows skipped for `toDate(ts)` by a partition key `toYYYYMM(ts)` or `toYYYYMMDD(ts)` | No | No | Yes |
-| Time zone: rows skipped for `toDate(ts)` by a `set` index on `toDate(ts)` | Yes | Yes | No |
+| Time zone: rows skipped for `toDate(ts)` by a partition key `toYYYYMM(ts)` or `toYYYYMMDD(ts)` | No | No | Yes, since 26.9 |
+| Time zone: rows skipped for `toDate(ts)` by a `set` index on `toDate(ts)` | Yes | Yes | No, since 26.9 |
 
 The condition cache gave correct answers in all three versions for a filter on `ts` itself after a new time zone, and after an `UPDATE`, a new type, another `ALIAS`, a replaced SQL function or a reloaded dictionary. On 26.3 it also kept the answer for `toDate(toDateTime(id))` when the next session had another `session_timezone`. The `WHERE` of a job can't have such an expression.
 

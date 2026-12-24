@@ -2,11 +2,12 @@ import { expect } from "@effect/vitest";
 import { Cause, Effect } from "effect";
 import { randomUUID } from "node:crypto";
 import { Database } from "@clickbox/core";
-import { database, serverTests } from "./server.ts";
+import { database, oldAnalyzer, serverTests } from "./server.ts";
 
+const OLD_ANALYZER = "enable_analyzer = 0";
 const SETTINGS = [
   "",
-  "enable_analyzer = 0",
+  OLD_ANALYZER,
   // Clickbox sends these. Otherwise ClickHouse can queue this insert.
   "async_insert = 0, async_insert_max_data_size = 0, wait_for_async_insert = 1",
   "enable_scalar_subquery_optimization = 0",
@@ -34,19 +35,21 @@ serverTests("Target of an INSERT", (it) => {
         db.rows(`SELECT toUInt32(count()) AS n FROM ${name}`),
         (rows) => (rows as [{ n: number }])[0].n,
       );
-    return { db, create, count };
+    const old = yield* oldAnalyzer(db.rows);
+    const settings = SETTINGS.filter((s) => old || s !== OLD_ANALYZER);
+    return { db, create, count, all: settings };
   });
 
   // Together with the next test: the condition starts after the server has found
   // the target, and the server does not look for it again later.
   it.effect("is found before the condition starts", () =>
     Effect.gen(function* () {
-      const { db, create } = yield* fixture;
+      const { db, create, all } = yield* fixture;
       yield* create("present");
       const condition =
         "(SELECT throwIf(sum(sleepEachRow(0.01)) = 0, 'evaluated') FROM numbers(5) SETTINGS max_block_size = 1) = 0";
       const sent = yield* Effect.forEach(
-        SETTINGS.flatMap((settings) =>
+        all.flatMap((settings) =>
           ["missing", "present"].map((table) => ({ settings, table })),
         ),
         ({ settings, table }) =>
@@ -90,7 +93,7 @@ serverTests("Target of an INSERT", (it) => {
 
   it.effect("is not chosen again while the condition is evaluated", () =>
     Effect.gen(function* () {
-      const { db, create, count } = yield* fixture;
+      const { db, create, count, all } = yield* fixture;
       // True, but it takes about four seconds.
       const slow =
         "(SELECT sum(sleepEachRow(0.1)) FROM numbers(40) SETTINGS max_block_size = 1) = 0";
@@ -124,7 +127,7 @@ serverTests("Target of an INSERT", (it) => {
       });
       // One failure does not hide the others.
       const results = yield* Effect.forEach(
-        SETTINGS,
+        all,
         (settings, i) =>
           Effect.gen(function* () {
             const table = "t_" + i;

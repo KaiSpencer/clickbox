@@ -56,6 +56,19 @@ export const since = Effect.fn("Fixture.since")(function* (
   return current >= series(release)!;
 });
 
+// 26.9 alone refuses to turn the analyzer off. Any other error still fails.
+export const oldAnalyzer = <E extends { readonly cause?: unknown }, R>(
+  run: (sql: string) => Effect.Effect<unknown, E, R>,
+) =>
+  run("SELECT 1 SETTINGS enable_analyzer = 0").pipe(
+    Effect.as(true),
+    Effect.catch((error) =>
+      /the analyzer is mandatory/.test(String(error.cause))
+        ? Effect.succeed(false)
+        : Effect.fail(error),
+    ),
+  );
+
 // Since 26.12 the server reports the missing INSERT privilege at table
 // scope for these writes. Earlier releases include the exact column list.
 export const missingInsert = Effect.fn("Fixture.missingInsert")(function* (
