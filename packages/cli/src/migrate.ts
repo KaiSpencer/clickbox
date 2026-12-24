@@ -9,6 +9,7 @@ import {
   connectionHint,
   Database,
   DatabaseError,
+  refusedSetting,
 } from "@clickbox/core";
 import { readable, unmarked } from "@clickbox/core/exact";
 import { platform, question } from "@clickbox/core/platform";
@@ -886,18 +887,11 @@ function diagnostic(error: unknown) {
       (connectionHint(error.cause) ?? "Check its format and parameters.")
     );
   if (error instanceof DatabaseError) {
-    // The message can hold more than the name, such as values.
-    const setting =
-      /^(?:SETTING_CONSTRAINT_VIOLATION|READONLY)$/.test(error.reason ?? "") &&
-      error.cause instanceof Error
-        ? /\b[Ss]etting '?(\w+)|'(\w+)' setting/.exec(error.cause.message)
-        : undefined;
+    const refused = refusedSetting(error);
     return (
       "ClickHouse request failed" +
-      (error.reason ? " (" + error.reason + ")" : "") +
-      (setting
-        ? `. The server does not let this account change the setting ${setting[1] ?? setting[2]}, which Clickbox needs. Allow it, or use another account.`
-        : ". Check the target and credentials.")
+      (error.reason ? " (" + error.reason + "). " : ". ") +
+      (refused ?? "Check the target and credentials.")
     );
   }
   if (error instanceof Error && !("_tag" in error)) return error.message;

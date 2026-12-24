@@ -8,7 +8,7 @@ import {
   startAttempt,
   stoppedBy,
 } from "./attempt.ts";
-import { Database } from "@clickbox/core";
+import { Database, refusedSetting } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
@@ -826,17 +826,26 @@ export const gate = Effect.fn("Backfill.gate")(function* (
 export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
   const settings = yield* knownSettings(db);
-  const safe = db.withSettings?.(settings);
-  if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some") {
+  // Embedded chDB has no user settings.
+  if (!db.withSettings) return db;
+  const safe = db.withSettings(settings);
+  const answer = yield* Effect.result(safe.rows("SELECT 1"));
+  if (answer._tag === "Success") {
     yield* refuseFilter(safe, name);
     return safe;
   }
-  // The same settings can cut this answer short. A setting that it does not
-  // show counts as wrong.
+  // Only a refusal says something about the settings.
+  if (!refusedSetting(answer.failure))
+    return yield* Effect.fail(answer.failure);
+  // The values of the user. They can cut this answer short. A setting that it does
+  // not show counts as wrong.
+  const own = db.withSettings(
+    Object.fromEntries(Object.keys(settings).map((s) => [s, undefined])),
+  );
   const rows = yield* Schema.decodeUnknownEffect(
     Schema.Array(Schema.Struct({ name: Schema.String, value: Schema.String })),
   )(
-    yield* db.rows(
+    yield* own.rows(
       "SELECT name, value FROM system.settings WHERE name IN (" +
         Object.keys(settings)
           .map((s) => `'${s}'`)
@@ -863,8 +872,8 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
           .join(", ") +
         ". Then run the same command again. A job that has started continues where it stopped.",
     );
-  yield* refuseFilter(db, name);
-  return db;
+  // Nothing shows a limit. Never go on with the settings of the user.
+  return yield* Effect.fail(answer.failure);
 });
 
 const runAction = Effect.fn("Backfill.action")(function* (
@@ -1185,9 +1194,8 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   const db = yield* Database;
   const safe = yield* safely(name);
   // The user's own value, read with all other safe settings, or the query cache
-  // or a limit could spoil the answer. If the server lets Clickbox change none,
-  // the connection is the user's own, and safely has seen that final is off.
-  const { final: _, ...others } = yield* knownSettings(db);
+  // or a limit could spoil the answer.
+  const others = { ...(yield* knownSettings(db)), final: undefined };
   const final =
     safe !== db &&
     (yield* readFinal.pipe(

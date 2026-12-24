@@ -35,6 +35,14 @@ Clickbox ignores `log_level`, because the client's logs contain SQL and paramete
 
 Keep credentials in your shell or a secret manager, not in committed files. Use a read-only account for checks and editor analysis, and a separate account with DDL rights for migrations.
 
+### Settings of the account
+
+Some ClickHouse settings leave out rows without an error, for example `limit`, `offset`, `page`, `final`, `additional_table_filters`, overflow modes such as `read_overflow_mode = 'break'`, and the query cache. So Clickbox sends the default of ClickHouse with everything it reads, whatever your user, its settings profile or `CLICKBOX_URL` say. This also applies to queries that you analyze or explain on a server. A `SETTINGS` clause in a query still wins. Your migration statements keep the settings of your user. `clickbox insights` handles [its own settings](insights.md).
+
+If the server does not let the account change such a setting and it has another value, every command that reads from the server stops before it changes anything. This is also true for a high value such as `limit = 1000`. The error names the setting and the value to set, for the account or in its settings profile. A setting that is locked at its default is fine.
+
+ClickHouse 26.8 and later also have the setting `filter`, which nobody can turn off for a single request. If your user has one, the commands that read the migration history stop and ask you to remove it. `clickbox check`, `clickbox explain`, `schema pull --external`, `migrate adopt` without `--apply` and live analysis in the editor do not read the history, so they do not notice it, and it can hide rows from them.
+
 ## TypeScript configuration
 
 Typed SQL imports are enabled by one `contentMappers` entry, which [`clickbox init`](imports.md#configure-typescript) adds for you.

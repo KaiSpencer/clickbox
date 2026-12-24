@@ -6,6 +6,7 @@ import { expect } from "@effect/vitest";
 import { comparing, reload } from "./backfill-jobs.ts";
 import { clickboxJson } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
+import { safeSettings } from "../packages/migrations/src/settings.ts";
 import { createUsers, fixture, role, serverTests } from "./server.ts";
 
 // A source, a view that counts its rows by the key, and a job for the view.
@@ -530,12 +531,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
   it("the docs have every safe setting in their statements", async () => {
     const read = (path: string) =>
       readFile(new URL("../" + path, import.meta.url), "utf8");
-    const code = await read("packages/migrations/src/settings.ts");
-    const names = [
-      .../const safeSettings[^{]*\{([^]*?)\n\};/
-        .exec(code)![1]!
-        .matchAll(/^ {2}(\w+):/gm),
-    ].map(([, name]) => name!);
+    const names = Object.keys(safeSettings);
     expect(names.length).toBeGreaterThan(25);
     const statements = [
       ...(await read("docs/backfills.md")).matchAll(/\bSETTINGS\n([^]*?)```/g),

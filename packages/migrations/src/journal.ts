@@ -1,11 +1,11 @@
-import { Database, type DatabaseShape } from "@clickbox/core";
+import { Database } from "@clickbox/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import { Event } from "./plan.ts";
-import { readWhole, wrongSettings } from "./settings.ts";
+import { filterColumn, refuseFilter, unfiltered } from "./settings.ts";
 
 const decodeExists = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
@@ -18,7 +18,6 @@ const decodeVisibility = Schema.decodeUnknownEffect(
     }),
   ),
 );
-const decodeRows = Schema.decodeUnknownEffect(Schema.Array(Schema.Unknown));
 const decodeHistory = Schema.decodeUnknownEffect(
   Schema.Struct({
     n: Schema.String,
@@ -133,9 +132,7 @@ function persistent(project?: string, jobs = false) {
   let layout: Set<string> | undefined;
   // The first statement must not be sent if the history cannot be read after it.
   const nothing = Effect.gen(function* () {
-    yield* readWhole(yield* name, (db) =>
-      Effect.flatMap(db.rows("SELECT " + wrongSettings), decodeRows),
-    );
+    yield* refuseFilter(yield* Database, yield* name);
     return [];
   });
   const history = Effect.fn("Journal.read")(function* () {
@@ -159,15 +156,13 @@ function persistent(project?: string, jobs = false) {
       void,
       Effect.Error<ReturnType<typeof checkVisible>>
     > = Effect.void;
-    const { row, db: whole } = yield* readWhole(
+    const row = yield* unfiltered(
       journal,
-      Effect.fnUntraced(function* (db: DatabaseShape) {
-        // The settings can also spoil this check. So it only counts if the
-        // history below shows that they were right.
+      Effect.gen(function* () {
+        // A filter can also spoil this check. So it only counts if the history
+        // below shows that there was none.
         visible = Effect.fromResult(
-          yield* Effect.result(
-            checkVisible(journal).pipe(Effect.provideService(Database, db)),
-          ),
+          yield* Effect.result(checkVisible(journal)),
         );
         timing =
           jobs &&
@@ -176,10 +171,10 @@ function persistent(project?: string, jobs = false) {
             { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
           )).length > 0;
         // Cloud replicas may lag behind an acknowledged append. Read the latest.
-        // One row with everything, because the settings of a user can cut or
-        // filter the rows of a result without an error.
-        const rows = yield* db.rows(
-          `SELECT ${wrongSettings}, toString(count()) AS n, groupArray(array(path, digest, attempt, phase, ` +
+        // One row with everything, because a filter can take single rows out of a
+        // result without an error.
+        return yield* db.rows(
+          `SELECT ${filterColumn}, toString(count()) AS n, groupArray(array(path, digest, attempt, phase, ` +
             (timing ? "ifNull(toString(duration_ms), '0')" : "''") +
             ", COLUMNS('^table_ids$'))) AS events FROM " +
             journal +
@@ -187,7 +182,6 @@ function persistent(project?: string, jobs = false) {
             consistent,
           project ? { id: project } : {},
         );
-        return yield* decodeRows(rows);
       }),
     );
     yield* visible;
@@ -210,8 +204,7 @@ function persistent(project?: string, jobs = false) {
       ),
     );
     // A policy that hid rows can be gone since, or have come since the first look.
-    if (yield* ExactJournals)
-      yield* checkVisible(journal).pipe(Effect.provideService(Database, whole));
+    if (yield* ExactJournals) yield* checkVisible(journal);
     return events;
   });
 
@@ -251,20 +244,18 @@ function persistent(project?: string, jobs = false) {
         if (duration_ms !== undefined || table_ids) {
           if (!layout || (identified && !layout.has("table_ids"))) {
             // A missing name would leave its value out of the row.
-            const { row: columns } = yield* readWhole(journal, (db) =>
-              Effect.flatMap(
-                db.rows(
-                  `SELECT ${wrongSettings}, groupArray(name) AS names FROM system.columns WHERE database=` +
-                    (journal.includes(".")
-                      ? "{db:String}"
-                      : "currentDatabase()") +
-                    " AND table={table:String} AND name IN ('duration_ms','table_ids')",
-                  {
-                    db: journal.split(".")[0]!,
-                    table: journal.split(".").at(-1)!,
-                  },
-                ),
-                decodeRows,
+            const columns = yield* unfiltered(
+              journal,
+              db.rows(
+                `SELECT ${filterColumn}, groupArray(name) AS names FROM system.columns WHERE database=` +
+                  (journal.includes(".")
+                    ? "{db:String}"
+                    : "currentDatabase()") +
+                  " AND table={table:String} AND name IN ('duration_ms','table_ids')",
+                {
+                  db: journal.split(".")[0]!,
+                  table: journal.split(".").at(-1)!,
+                },
               ),
             );
             layout = new Set((yield* decodeNames(columns)).names);

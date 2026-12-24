@@ -490,8 +490,18 @@ serverTests("Generated backfills", (it) => {
         yield* fix("any");
         yield* act(
           "resume",
-          /group_by_overflow_mode = 'throw' \(now ('any'|unknown)\)/,
+          /Set group_by_overflow_mode = 'throw' for the account/,
         );
+        // Nothing can read the value of this one.
+        yield* p.command(
+          `ALTER USER ${user.name} SETTINGS limit = 1000 READONLY`,
+        );
+        yield* act("resume", /Set limit = '0' for the account/);
+        // Only a copy needs this one, so other reads work.
+        yield* p.command(
+          `ALTER USER ${user.name} SETTINGS optimize_use_projections = 1 CONST`,
+        );
+        yield* act("resume", /optimize_use_projections = '0' \(now '1'\)/);
         yield* fix("throw");
         expect((yield* act("resume")).state).toBe("verified");
 
