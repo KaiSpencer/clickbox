@@ -189,6 +189,33 @@ const before = <R>(
     );
   });
 const LOOK = /apply_deleted_mask = 0/;
+// What the published version 0.9.0 sent for the first batch of `project`, and
+// the first part of the digest that it recorded. Do not generate these again.
+const OLD_COPY =
+  "INSERT INTO events_new (`id`, `day`, `v`) SELECT `id`, `day`, `v` FROM events WHERE _partition_id = '20260101' SETTINGS insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0, use_skip_indexes = 0";
+const OLD_HASH = "650b82c68d23fe7d";
+const OLD_DIGEST =
+  "874a42e413d99cce80ed0ff7876608eff8a2e2742c5ebd0ac1f9a1667297d7fa";
+// Turns the journal of a copy with one insert into the one that 0.9.0 wrote, and
+// returns the ID of that insert.
+const asOldVersion = Effect.fn("Rebuild.asOldVersion")(function* (
+  p: Effect.Success<ReturnType<typeof project>>,
+) {
+  const inserts = `path LIKE '%/v2/insert/%' AND NOT endsWith(attempt, ':${OLD_HASH}')`;
+  yield* p.command(
+    `INSERT INTO ${p.backfills} SELECT * REPLACE (concat(splitByChar(':', attempt)[1], ':${OLD_HASH}') AS attempt) FROM (SELECT * FROM ${p.backfills} WHERE ${inserts})`,
+  );
+  yield* p.command(
+    `ALTER TABLE ${p.backfills} DELETE WHERE ${inserts}, UPDATE digest = concat('${OLD_DIGEST}', substring(digest, 65)) WHERE 1 SETTINGS mutations_sync = 1`,
+  );
+  const rows = (yield* p.rows(
+    `SELECT DISTINCT attempt FROM ${p.backfills} WHERE path LIKE '%/v2/insert/0'`,
+  )) as { attempt: string }[];
+  expect(rows).toEqual([
+    { attempt: expect.stringMatching(new RegExp(`^[^:]+:${OLD_HASH}$`)) },
+  ]);
+  return rows[0]!.attempt;
+});
 const JOURNAL_LOOK = /_backfills\) AS visible/;
 
 serverTests("Rebuild", (it) => {
@@ -962,6 +989,36 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild("resolve");
       yield* p.restart();
       yield* p.finish(1_000_000);
+    }),
+  );
+
+  it.effect("continues a copy that version 0.9.0 has started", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      yield* asOldVersion(p);
+      const net = yield* proxy(p.url);
+      yield* p.rebuild("run", paused, undefined, net.url);
+      // Only the batch that was left.
+      expect(net.sent(COPY)).toHaveLength(1);
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("settles an insert that version 0.9.0 has sent", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, { match: COPY, fault: "close" });
+      yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+      const attempt = yield* asOldVersion(p);
+      yield* p.rebuild("resolve", [], /Cannot prove INSERT outcome/);
+      const older = yield* connect(p.url);
+      yield* Effect.promise(() =>
+        older.command({ query: OLD_COPY, query_id: attempt }),
+      );
+      yield* p.command("SYSTEM FLUSH LOGS query_log");
+      yield* p.rebuild("resolve");
+      yield* p.finish();
     }),
   );
 
