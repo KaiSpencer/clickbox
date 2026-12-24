@@ -7,6 +7,10 @@ function warning(step: SingleStep, reviewed: Reviewed) {
   const replacing = reviewed.replacing.get(path)?.does;
   const ordinary = reviewed.ordinary.get(path);
   const unseen = [...(reviewed.unseen.get(path) ?? [])];
+  if (kind === "dictionary")
+    return `Clickbox has not contacted the source. To test it after applying, run SYSTEM RELOAD DICTIONARY ${step.target}.`;
+  if (kind === "dropDictionary" && !reviewed.absent.has(path))
+    return "Queries that use the dictionary fail until it exists again.";
   return reviewed.absent.has(path)
     ? /(Index|Projection)$/.test(kind)
       ? "Nothing to change, so Clickbox records the statement without running it."

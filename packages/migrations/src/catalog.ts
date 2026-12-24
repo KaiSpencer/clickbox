@@ -19,6 +19,8 @@ import {
   unmarked,
 } from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
+import { editorTokens } from "@clickbox/core/lexer";
+import { readDictionary } from "@clickbox/core/dictionary";
 import {
   keepSettings,
   definedViews,
@@ -47,6 +49,25 @@ export const tables = Schema.Array(table);
 export const isView = (engine: string | undefined) =>
   engine === "MaterializedView" || engine === "View";
 export type Snapshot = typeof tables.Type;
+// Nothing is stored in either, so a new one with the same definition is as good.
+export const hasIdentity = (engine: string | undefined) =>
+  !isView(engine) && engine !== "Dictionary";
+// The definition of a dictionary as it may be shown and compared. A server can
+// be set to show passwords, and what it hides differs by version. So this keeps
+// only what a migration could contain.
+export const shownDictionary = Effect.fn("Schema.shownDictionary")(function* (
+  name: string,
+  sql: string,
+) {
+  const read = readDictionary(yield* editorTokens(sql), true);
+  return "refused" in read
+    ? `CREATE DICTIONARY ${name} /* not shown: it has inline credentials, or something else that Clickbox does not support */;`
+    : sql;
+});
+// Generation, reconciliation and schema/ do not know dictionaries yet, and must
+// neither drop nor change the ones that migrations created.
+export const withoutDictionaries = (snapshot: Snapshot) =>
+  snapshot.filter((t) => t.engine !== "Dictionary");
 const rowsSchema = Schema.Array(
   Schema.Struct({
     ...table.fields,
@@ -93,8 +114,14 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         row.name,
         "Missing definition. Verify metadata privileges.",
       );
-    const { sql, engine } = yield* portable(row.sql, row.database, row.engine);
-    if (row.uuid && !isView(engine)) identities?.set(row.name, row.uuid);
+    const { sql, engine } = yield* portable(
+      row.engine === "Dictionary"
+        ? yield* shownDictionary(row.name, row.sql)
+        : row.sql,
+      row.database,
+      row.engine,
+    );
+    if (row.uuid && hasIdentity(engine)) identities?.set(row.name, row.uuid);
     result.push({
       name: row.name,
       engine,

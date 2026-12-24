@@ -1,0 +1,627 @@
+import { execFile } from "node:child_process";
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { expect } from "@effect/vitest";
+import { Effect } from "effect";
+import { cli, clickbox, clickboxJson } from "./fixtures.ts";
+import { proxy, type Rule } from "./proxy.ts";
+import {
+  baseUrl,
+  connect,
+  createUsers,
+  database,
+  emptyProject,
+  role,
+  serverTests,
+} from "./server.ts";
+import { userName } from "./setup.ts";
+
+const src =
+  "CREATE TABLE src (id UInt64, name String, n UInt8) ENGINE=MergeTree ORDER BY id";
+const dictionary = (source: string) =>
+  `CREATE DICTIONARY d (id UInt64, name String) PRIMARY KEY id SOURCE(${source}) LAYOUT(HASHED()) LIFETIME(300)`;
+const d = dictionary("CLICKHOUSE(TABLE 'src')");
+// Clickbox does not say whether it uses d, and never shows any of this.
+const other =
+  "CREATE DICTIONARY other (id UInt64, x String) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id, ''TOPSECRET'' AS x FROM d')) LAYOUT(FLAT()) LIFETIME(1)";
+const CREATE = /^CREATE DICTIONARY/;
+const DROP = /^DROP DICTIONARY/;
+
+const project = Effect.gen(function* () {
+  const p = yield* emptyProject;
+  yield* p.fs.remove(p.dir + "/schema/events.sql");
+  // Clickbox looks for the name in every dictionary that the account can see,
+  // and other tests on this server have some with the same name.
+  const { url } = createUsers
+    ? yield* role(p.url, [
+        `ALL ON ${p.database}.*`,
+        `ALL ON ${p.journal}`,
+        `ALL ON ${p.backfills}`,
+        "CREATE DATABASE ON clickbox.*",
+      ])
+    : p;
+  const run = (args: string[], failure?: RegExp, on = url) =>
+    clickboxJson(
+      [...args, p.migrations],
+      on,
+      failure,
+      p.cwd,
+    ) as Effect.Effect<any>;
+  const apply = (failure?: RegExp, on = url) =>
+    Effect.gen(function* () {
+      const { confirmation } = yield* run(["migrate", "plan"]);
+      const confirm = confirmation ? ["--confirm", confirmation] : [];
+      return yield* run(["migrate", "apply", ...confirm], failure, on);
+    });
+  yield* p.addMigration("src", src);
+  yield* apply();
+  return {
+    ...p,
+    admin: p.url,
+    url,
+    run,
+    apply,
+    add: (name: string, sql: string) =>
+      Effect.map(p.addMigration(name, sql), (dir) => dir + "/migration.sql"),
+    phases: (path: string) =>
+      Effect.map(
+        p.rows(
+          `SELECT phase FROM ${p.journal} WHERE database_name = currentDatabase() AND path = '${path}' ORDER BY phase`,
+        ),
+        (rows) => (rows as { phase: string }[]).map((r) => r.phase),
+      ),
+    clean: Effect.gen(function* () {
+      expect(yield* run(["migrate", "status"])).toMatchObject({ pending: 0 });
+      expect(yield* run(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  };
+});
+
+// A dictionary connects as its own user, and only one without a password works.
+const loadable = Effect.fnUntraced(function* (
+  p: Effect.Success<typeof project>,
+) {
+  const admin = yield* connect(baseUrl());
+  const user = userName();
+  yield* Effect.acquireRelease(
+    Effect.promise(() =>
+      admin.command({
+        query: `CREATE USER ${user} IDENTIFIED WITH no_password`,
+      }),
+    ),
+    () =>
+      Effect.promise(() =>
+        admin.command({ query: "DROP USER IF EXISTS " + user }),
+      ),
+  );
+  yield* p.command(`GRANT SELECT ON ${p.database}.src TO ${user}`);
+  return dictionary(`CLICKHOUSE(USER '${user}' TABLE 'src')`);
+});
+
+// Applies while somebody changes the target after the last check of the plan, and
+// after the statement `after` was sent.
+const meanwhile = Effect.fnUntraced(function* (
+  p: Effect.Success<typeof project>,
+  reason: RegExp,
+  changes: readonly string[],
+  after?: RegExp,
+) {
+  const arrived = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const hold: Rule = {
+    // The first read before the attempt is recorded.
+    match: (r) =>
+      /FROM system\.tables/.test(r.sql) &&
+      r.params.has("param_target") &&
+      (!after || slow.sent(after).length > 0),
+    once: true,
+    fault: {
+      holdRequest: () => {
+        arrived.resolve();
+        return gate.promise;
+      },
+    },
+  };
+  const slow = yield* proxy(p.url, { rules: [hold] });
+  yield* Effect.all(
+    [
+      p.apply(reason, slow.url),
+      Effect.gen(function* () {
+        yield* Effect.promise(() => arrived.promise);
+        for (const change of changes) yield* p.command(change);
+        gate.resolve();
+      }),
+    ],
+    { concurrency: 2 },
+  );
+  return slow;
+});
+
+serverTests("Dictionaries", (it) => {
+  it.effect.runIf(createUsers)("creates, loads and drops one", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command("INSERT INTO src VALUES (1, 'one', 1)");
+      yield* p.add("d", yield* loadable(p));
+      const plan = yield* p.run(["migrate", "plan"]);
+      expect(plan.confirmation).toBeFalsy();
+      expect(plan.statements[0].warning).toContain(
+        "Clickbox has not contacted the source.",
+      );
+      yield* p.apply();
+      yield* p.clean;
+      expect(
+        yield* p.rows("SELECT dictGet('d', 'name', toUInt64(1)) AS name"),
+      ).toEqual([{ name: "one" }]);
+
+      yield* p.add("drop", "DROP DICTIONARY d");
+      expect((yield* p.run(["migrate", "plan"])).confirmation).toBeTruthy();
+      yield* p.apply();
+      yield* p.clean;
+      expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+    }),
+  );
+
+  it.effect.each([
+    ["CREATE", CREATE, d, undefined],
+    ["DROP", DROP, "DROP DICTIONARY d", d],
+  ] as const)("resolves %s after a lost answer", ([, match, sql, before]) =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      if (before) {
+        yield* p.add("before", before);
+        yield* p.apply();
+      }
+      const path = yield* p.add("change", sql);
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match, fault: "loseResponse", once: true }],
+      });
+      yield* p.apply(/Unknown outcome/, faulty.url);
+      yield* p.run(["migrate", "apply"], /Unknown outcome/);
+      expect(faulty.sent(match)).toHaveLength(1);
+      yield* p.run(["migrate", "resolve", faulty.sent(match)[0]!.queryId!]);
+      expect(yield* p.phases(path)).toEqual(["started", "unknown", "verified"]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("does not resolve a CREATE that may still arrive", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: CREATE, fault: "close" }],
+      });
+      yield* p.apply(/Unknown outcome/, faulty.url);
+      const attempt = faulty.requests.find((r) => CREATE.test(r.sql))!.queryId!;
+      yield* p.run(
+        ["migrate", "resolve", attempt],
+        /cannot prove|Cannot prove/,
+      );
+      // Neither does another definition under its name.
+      yield* p.command(d.replace("HASHED", "FLAT"));
+      yield* p.run(
+        ["migrate", "resolve", attempt],
+        /Cannot prove the intended change/,
+      );
+      yield* p.run(["migrate", "apply"], /Unknown outcome/);
+    }),
+  );
+
+  // Somebody changes the target after the plan was approved, and after apply
+  // checked it.
+  const T = "CREATE TABLE d (id UInt64) ENGINE=MergeTree ORDER BY id";
+  it.effect.each([
+    [
+      "CREATE over the same dictionary",
+      undefined,
+      d,
+      [d],
+      /d exists, but no migration created it/,
+    ],
+    [
+      "DROP of another dictionary",
+      d,
+      "DROP DICTIONARY d",
+      ["DROP DICTIONARY d", d.replace("HASHED", "FLAT")],
+      /d is not the dictionary that was planned/,
+    ],
+    [
+      "DROP of a table",
+      d,
+      "DROP DICTIONARY d",
+      ["DROP DICTIONARY d", T],
+      /d is not the dictionary that was planned/,
+    ],
+    [
+      "DROP after another dictionary was created",
+      d,
+      "DROP DICTIONARY d",
+      [other],
+      /Dictionary \S+\.other is new since the approval/,
+    ],
+    // Creating the view loads the dictionary, which needs a user of its own.
+    ...(createUsers
+      ? ([
+          [
+            "DROP after a view started to use it",
+            d,
+            "DROP DICTIONARY d",
+            ["CREATE VIEW other AS SELECT name FROM dictionary('d')"],
+            /other uses d/,
+          ],
+        ] as const)
+      : []),
+  ] as const)("does not send %s", ([, before, sql, changes, reason]) =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      if (before) {
+        yield* p.add("before", createUsers ? yield* loadable(p) : before);
+        yield* p.apply();
+      }
+      yield* p.add("change", sql);
+      const slow = yield* meanwhile(p, reason, changes);
+      expect(slow.sent(CREATE)).toHaveLength(0);
+      expect(slow.sent(DROP)).toHaveLength(0);
+    }),
+  );
+
+  it.effect.runIf(createUsers)(
+    "does not drop one that something started to read as a table",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.add("d", yield* loadable(p));
+        yield* p.apply();
+        yield* p.add("drop", "DROP DICTIONARY d");
+        for (const sql of [
+          "VIEW other AS SELECT name FROM d",
+          "VIEW other AS SELECT s.id AS id FROM src AS s INNER JOIN d ON d.id = s.id",
+          "VIEW other AS SELECT id FROM src WHERE (id, name) IN d",
+          "VIEW other AS SELECT id FROM src WHERE id IN (SELECT id FROM d)",
+          "TABLE other (id UInt64) ENGINE=Merge(currentDatabase(), '^d$')",
+          "TABLE other (id UInt64, CONSTRAINT c CHECK id IN (SELECT id FROM d)) ENGINE=MergeTree ORDER BY id",
+        ]) {
+          const slow = yield* meanwhile(p, /Live dependency .*other/, [
+            "CREATE " + sql,
+          ]);
+          expect(slow.sent(DROP), sql).toHaveLength(0);
+          yield* p.command("DROP TABLE other SYNC");
+        }
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect("does not drop another one than the same run created", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      const path = yield* p.add("drop", "DROP DICTIONARY d");
+      const slow = yield* meanwhile(
+        p,
+        /d is not the dictionary that was planned/,
+        ["DROP DICTIONARY d", d],
+        CREATE,
+      );
+      expect(slow.sent(CREATE)).toHaveLength(1);
+      expect(slow.sent(DROP)).toHaveLength(0);
+      expect(yield* p.phases(path)).toEqual([]);
+    }),
+  );
+
+  it.effect.runIf(createUsers)(
+    "names a missing grant on a named collection, and can try again",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const path = yield* p.add(
+          "d",
+          dictionary("MYSQL(NAME no_such_collection TABLE 'users')"),
+        );
+        for (let i = 0; i < 2; i++)
+          yield* p.apply(
+            /ACCESS_DENIED.*Missing grant NAMED COLLECTION ON no_such_collection/,
+          );
+        expect(yield* p.phases(path)).toEqual([
+          "failed",
+          "failed",
+          "started",
+          "started",
+        ]);
+        expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+      }),
+  );
+
+  it.effect("accepts an index and a projection with the name source", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add(
+        "t",
+        "CREATE TABLE t (a UInt64, source String, INDEX source (lower(source)) TYPE bloom_filter GRANULARITY 1) ENGINE=MergeTree ORDER BY a",
+      );
+      yield* p.add(
+        "index",
+        "ALTER TABLE src ADD INDEX source (lower(name)) TYPE bloom_filter GRANULARITY 1",
+      );
+      yield* p.add(
+        "projection",
+        "ALTER TABLE t ADD PROJECTION source (SELECT (a), count() GROUP BY a)",
+      );
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+
+  for (const [what, sql, reason] of [
+    [
+      "a default",
+      "CREATE TABLE other (id UInt64, x String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id",
+      /other uses d/,
+    ],
+    [
+      "a materialized view",
+      "CREATE MATERIALIZED VIEW other ENGINE=MergeTree ORDER BY id AS SELECT id, dictGetOrDefault(d, 'name', id, '') AS x FROM src",
+      /other uses d/,
+    ],
+    [
+      "a view that reads it as a table",
+      "CREATE VIEW other AS SELECT name FROM dictionary('d')",
+      /other uses d/,
+    ],
+    [
+      "a table of the Dictionary engine",
+      "CREATE TABLE other (id UInt64, name String) ENGINE=Dictionary('DB.d')",
+      /other uses d/,
+    ],
+    [
+      "a view with a computed name",
+      "CREATE VIEW other AS SELECT dictGet(concat('', 'd'), 'name', id) AS x FROM src",
+      /Cannot tell whether .*other .*uses d/,
+    ],
+  ] as const)
+    it.effect.runIf(createUsers)(
+      `keeps one that ${what} outside Clickbox uses`,
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project;
+          yield* p.add("d", yield* loadable(p));
+          yield* p.apply();
+          yield* p.command(sql.replaceAll("DB.", p.database + "."));
+          yield* p.add("drop", "DROP DICTIONARY d");
+          yield* p.run(["migrate", "plan"], reason);
+          yield* p.command("DROP TABLE other SYNC");
+          yield* p.apply();
+          yield* p.clean;
+        }),
+    );
+
+  it.effect("lists other dictionaries, and approves only those", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.add("first", "ALTER TABLE src ADD COLUMN x UInt8");
+      yield* p.add("drop", "DROP DICTIONARY d");
+      const before = yield* p.run(["migrate", "plan"]);
+      expect(before.statements[1].warning).not.toContain("other");
+      yield* p.command(other);
+      yield* p.run(
+        ["migrate", "apply", "--confirm", before.confirmation],
+        /require current approval/,
+      );
+      yield* p.run(["migrate", "apply"], /require current approval/);
+      expect(yield* p.run(["migrate", "status"])).toMatchObject({ pending: 2 });
+      const plan = yield* p.run(["migrate", "plan"]);
+      expect(plan.statements[1].warning).toContain(
+        `No migration created these dictionaries: ${p.database}.other. `,
+      );
+      expect(plan.statements[1].warning).toContain(
+        "did not check whether one of them uses d",
+      );
+      expect(JSON.stringify(plan)).not.toContain("TOPSECRET");
+      yield* p.apply();
+      yield* p.clean;
+    }),
+  );
+
+  it.effect.runIf(createUsers)(
+    "says that an account may not see every dictionary",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.add("d", d);
+        yield* p.apply();
+        const elsewhere = yield* database;
+        yield* p.command(other.replace("other", elsewhere.name + ".other"));
+        yield* p.add("drop", "DROP DICTIONARY d");
+        const warning = (url: string) =>
+          Effect.map(
+            p.run(["migrate", "plan"], undefined, url),
+            (plan) => plan.statements[0].warning as string,
+          );
+        const limited = yield* warning(p.url);
+        expect(limited).toContain("may not see every dictionary and database");
+        expect(limited).not.toContain(elsewhere.name);
+        const full = yield* warning(p.admin);
+        expect(full).toContain("No migration created these dictionaries");
+        expect(full).not.toContain("may not see");
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  it.effect("lists a dictionary from a file of the server", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.add("drop", "DROP DICTIONARY d");
+      const configured = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /FROM system\.dictionaries/,
+            fault: {
+              rewrite: (body) =>
+                body.replace(
+                  /^[^]* ORDER BY db,name/,
+                  "SELECT '' AS db,'cfg' AS name,'' AS uuid",
+                ),
+            },
+          },
+        ],
+      });
+      const plan = yield* p.run(["migrate", "plan"], undefined, configured.url);
+      expect(plan.statements[0].warning).toMatch(/dictionaries: (.*, )?cfg\. /);
+    }),
+  );
+
+  it.effect("finds a name that is taken, and a changed source", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(T);
+      yield* p.add("d", d);
+      yield* p.run(["migrate", "plan"], /Existing unmanaged object d/);
+      yield* p.command("DROP TABLE d SYNC");
+      yield* p.apply();
+      yield* p.add("n", "ALTER TABLE src DROP COLUMN n");
+      yield* p.apply();
+      const path = yield* p.add("name", "ALTER TABLE src DROP COLUMN name");
+      yield* p.run(["migrate", "plan"], /Dictionary d reads src\.name/);
+      yield* p.fs.remove(join(p.migrations, path, ".."), { recursive: true });
+      yield* p.clean;
+    }),
+  );
+
+  // Clickbox refuses QUERY, and every server shows it, so this needs no server
+  // that is set to show passwords.
+  const marker = "TOPSECRET";
+  // Also as hexadecimal, or with the characters that stand for a byte.
+  const shown = new RegExp(
+    `${marker}|${Buffer.from(marker).toString("hex")}|\\0|\\\\u0000|[\uDC80-\uDCFF]|\\\\udc`,
+    "i",
+  );
+  it.effect.each([
+    ["", marker],
+    // Clickbox reads such a definition as hexadecimal.
+    [" with bytes that are not UTF-8", marker + "\\\\xFF"],
+  ])("never shows a definition that it would refuse%s", ([, value]) =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.command("DROP DICTIONARY d");
+      yield* p.command(
+        dictionary(`CLICKHOUSE(QUERY 'SELECT id, ''${value}'' FROM src')`),
+      );
+      expect(
+        JSON.stringify(
+          yield* p.rows(
+            "SELECT create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND name = 'd'",
+          ),
+        ),
+      ).toContain(marker);
+      yield* p.fs.makeDirectory(p.dir + "/queries");
+      yield* p.file("queries/read.sql", "SELECT id FROM src");
+      yield* p.file("queries/d.sql", "SELECT id FROM d");
+      yield* p.add("next", "ALTER TABLE src ADD COLUMN x UInt8");
+      const at = [p.migrations];
+      const recorded = /SOURCE\(CLICKHOUSE\(TABLE 'src'\)\)/;
+      const commands: (readonly [string[], RegExp])[] = [
+        [["schema", "diff", ...at], /not shown: it has inline credentials/],
+        [["migrate", "plan", ...at], /Managed schema drift/],
+        [["migrate", "apply", ...at], /Managed schema drift/],
+        [["migrate", "status", ...at], /pending/],
+        [["explain", "queries/d.sql"], /its engine is Dictionary/],
+        [["explain", "queries/read.sql"], /src/],
+        [["insights"], /Read from one server/],
+        [["insights", "--untagged"], /Read from one server/],
+        [["migrate", "adopt", p.dir + "/new/migrations"], /d \(Dictionary\)/],
+        [
+          ["migrate", "adopt", p.dir + "/new/migrations", "--table", "d"],
+          /Dictionary/,
+        ],
+        [
+          ["schema", "pull", "--external", "--table", "d", ...at],
+          /d \(Dictionary\)/,
+        ],
+      ];
+      const show = Effect.fnUntraced(function* (
+        args: string[],
+        expected: RegExp,
+      ) {
+        // In a process of its own, because that also has logs.
+        const output = yield* Effect.promise(
+          () =>
+            new Promise<string>((done) =>
+              execFile(
+                process.execPath,
+                [cli, ...args],
+                { cwd: p.cwd, env: { ...process.env, CLICKBOX_URL: p.admin } },
+                (_, stdout, stderr) => done(stdout + stderr),
+              ),
+            ),
+        );
+        expect(output, args.join(" ")).toMatch(expected);
+        expect(output, args.join(" ")).not.toMatch(shown);
+      });
+      for (const [args, expected] of commands) {
+        yield* show(args, expected);
+        yield* show([...args, "--json"], /./);
+      }
+      yield* p.fs.remove(
+        join(p.migrations, readdirSync(p.migrations).sort().at(-1)!),
+        { recursive: true },
+      );
+      for (const action of ["accept", "restore", "push"])
+        yield* show(["schema", action, ...at], recorded);
+      const files = (dir: string): string[] =>
+        readdirSync(dir).flatMap((name) => {
+          const path = join(dir, name);
+          return statSync(path).isDirectory() ? files(path) : [path];
+        });
+      for (const file of files(p.dir))
+        expect(readFileSync(file).includes(marker), file).toBe(false);
+      expect(
+        JSON.stringify(yield* p.rows(`SELECT * FROM ${p.journal}`)),
+      ).not.toContain(marker);
+    }),
+  );
+
+  it.effect("tells bytes that are not UTF-8 apart", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const comment = (byte: string) => `${d} COMMENT 'caf\\x${byte}'`;
+      yield* p.add("d", comment("E9"));
+      yield* p.apply();
+      yield* p.clean;
+      yield* p.command("DROP DICTIONARY d");
+      yield* p.command(comment("E8"));
+      // It fails if there is drift.
+      yield* p.run(["schema", "diff"], /"name":"d".*xE9.*xE8/s);
+    }),
+  );
+
+  it.effect("sends nothing of a refused definition to the server", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.addMigration(
+        "secret",
+        `CREATE TABLE t (id UInt8) ENGINE=Memory;\n${dictionary(`CLICKHOUSE(TABLE 'src' PASSWORD '${marker}')`)}`,
+      );
+      const seen = yield* proxy(p.url, {});
+      for (const command of ["plan", "apply", "status"]) {
+        const { exitCode, stdout, stderr } = yield* clickbox(
+          ["migrate", command, p.migrations],
+          seen.url,
+          p.cwd,
+        );
+        expect(exitCode).not.toBe(0);
+        expect(stdout + stderr).toMatch(/cannot have PASSWORD/);
+        expect(stdout + stderr).not.toContain(marker);
+      }
+      expect(seen.requests.filter((r) => r.sql.includes(marker))).toEqual([]);
+      expect(yield* p.rows("EXISTS TABLE t")).toEqual([{ result: 0 }]);
+    }),
+  );
+});

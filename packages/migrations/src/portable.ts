@@ -133,7 +133,7 @@ export const portable = Effect.fn("Adopt.portable")(function* (
         (t.text === "(" && previous === "IN" && tokens[i + 4]?.text === ")"));
     if (
       !set &&
-      !["TABLE", "VIEW", "TO", "FROM"].includes(word) &&
+      !["TABLE", "VIEW", "DICTIONARY", "TO", "FROM"].includes(word) &&
       !(word === "JOIN" && previous !== "ARRAY") &&
       !(t.text === "," && lists.has(depth)) &&
       !(depends && (i === dependsOn || t.text === ","))

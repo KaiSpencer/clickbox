@@ -1238,13 +1238,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     const managed = new Set<string>();
     for (const step of steps) {
       if (pending.includes(step)) continue;
-      if (/^(create|view|ordinaryView)$/.test(step.kind))
+      if (/^(create|view|ordinaryView|dictionary)$/.test(step.kind))
         managed.add(step.target);
-      if (
-        step.kind === "dropTable" ||
-        step.kind === "dropView" ||
-        step.kind === "renameTable"
-      )
+      if (/^(drop(Table|View|Dictionary)|renameTable)$/.test(step.kind))
         managed.delete(step.target);
       if (step.kind === "renameTable") managed.add(step.to);
     }
@@ -1273,8 +1269,10 @@ export const collect = Effect.fn("CI.collect")(function* (
         step.kind === "create" ||
         step.kind === "view" ||
         step.kind === "ordinaryView" ||
+        step.kind === "dictionary" ||
         step.kind === "dropTable" ||
-        step.kind === "dropView"
+        step.kind === "dropView" ||
+        step.kind === "dropDictionary"
           ? step.target
           : step.kind === "renameTable"
             ? step.to

@@ -54,6 +54,14 @@ const project = Effect.fnUntraced(function* (add = ADD) {
     (rows) => rows.length,
   );
   const status = run(["migrate", "status"]);
+  // How often a statement reached the server.
+  const sent = Effect.gen(function* () {
+    yield* p.command("SYSTEM FLUSH LOGS query_log");
+    const rows = yield* p.rows(
+      "SELECT toUInt32(count()) AS n FROM system.query_log WHERE type IN ('QueryStart', 'ExceptionBeforeStart') AND current_database = currentDatabase() AND match(query, '^ALTER TABLE t (MATERIALIZE|CLEAR) PROJECTION')",
+    );
+    return (rows as { n: number }[])[0]!.n;
+  });
   return {
     ...p,
     run,
@@ -69,13 +77,15 @@ const project = Effect.fnUntraced(function* (add = ADD) {
       Effect.flatMap(status, ({ attempt }) =>
         run(["migrate", "resolve", attempt], failure),
       ),
-    // How often a statement reached the server.
-    sent: Effect.gen(function* () {
-      yield* p.command("SYSTEM FLUSH LOGS query_log");
-      const rows = yield* p.rows(
-        "SELECT toUInt32(count()) AS n FROM system.query_log WHERE type != 'QueryStart' AND current_database = currentDatabase() AND match(query, '^ALTER TABLE t (MATERIALIZE|CLEAR) PROJECTION')",
-      );
-      return (rows as { n: number }[])[0]!.n;
+    sent,
+    // The server can log a statement after its mutation is done.
+    sentOnce: Effect.gen(function* () {
+      let n = yield* sent;
+      for (let i = 0; !n && i < 100; i++) {
+        yield* Effect.sleep("100 millis");
+        n = yield* sent;
+      }
+      expect(n).toBe(1);
     }),
     covered: Effect.map(
       p.rows(
@@ -166,7 +176,7 @@ serverTests("Projections of stored rows", (suite) => {
           const { ok, text } = yield* p.apply([], 2000);
           expect(text).toMatch(/Waiting for the server to finish it/);
           expect(ok).toBe(true);
-          expect(yield* p.sent).toBe(1);
+          yield* p.sentOnce;
           expect(yield* p.status).toMatchObject({ pending: 0 });
         }),
       );
@@ -193,7 +203,7 @@ serverTests("Projections of stored rows", (suite) => {
           yield* p.until(0);
           expect(yield* p.resolve()).not.toHaveProperty("rejected");
           expect(yield* p.status).toMatchObject({ pending: 0 });
-          expect(yield* p.sent).toBe(1);
+          yield* p.sentOnce;
         }),
       );
 
