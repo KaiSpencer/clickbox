@@ -62,7 +62,7 @@ In a project with [replicated tables](migration-reference.md#replicated-tables),
 
 With `--confirm`, these three commands check this. If the project manages a replicated table, they need `SELECT` on `system.zookeeper`. They stop if a replica does not have the current definition of a table, or if somebody changes the database while they read it. The previews only warn.
 
-After each statement, `restore` and `push` wait until every server has the change. Their approval also covers the set of replicas, so preview again after you add or remove a server. They refuse a view that reads a table with a replica outside the database, because that view would miss rows. They also refuse a new table without a replicated engine if the database has several replicas.
+After each statement, `restore` and `push` wait until every server has the change. Their approval also covers the set of replicas, so preview again after you add or remove a server. Before the first migration, `push` can tell two environments apart only if their Keeper paths or host names differ, so check `CLICKBOX_URL` before you confirm. They refuse a view that reads a table with a replica outside the database, because that view would miss rows. They also refuse a new table without a replicated engine if the database has several replicas.
 
 `schema accept` does not record that a [materialized view without a `TO` table](existing-database.md#materialized-views-without-a-to-table) is gone, because each server had its own rows of it. Use `migrate generate --drop-view` and `migrate apply`, which checks that every replica has run the drop.
 
