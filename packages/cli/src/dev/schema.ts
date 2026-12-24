@@ -1,5 +1,6 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { withFile } from "@clickbox/core/data-file";
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
@@ -141,6 +142,8 @@ const Statement = Schema.Struct({ path: Schema.String, sql: Schema.String });
 export type Desired = {
   readonly statements: readonly (typeof Statement.Type)[];
   readonly notes: readonly string[];
+  /** Notes that are only true once the database has these definitions. */
+  readonly remarks?: readonly string[];
   /** The tables that exist in the end. */
   readonly tables: readonly string[];
   /** Tables, views and dictionaries, if that is not the number of statements. */
@@ -204,15 +207,17 @@ export const desired = Effect.fn("Dev.desired")(function* (
   for (const { kind, target } of steps)
     if (/^(view|ordinaryView|dictionary)$/.test(kind)) others.add(target);
     else if (/^drop(View|Dictionary)$/.test(kind)) others.delete(target);
-  for (const { kind, target } of steps)
-    if (kind === "dictionary" && others.has(target))
-      notes.push(
+  const remarks = steps
+    .filter(({ kind, target }) => kind === "dictionary" && others.has(target))
+    .map(
+      ({ target }) =>
         target +
-          ": this dictionary is empty here, because clickbox dev does not connect to its source. Lookups return the default values",
-      );
+        ": this dictionary is empty here, because clickbox dev does not connect to its source. Lookups return the default values",
+    );
   return {
     statements,
     notes: [...new Set(notes)],
+    remarks: [...new Set(remarks)],
     tables,
     objects: tables.length + others.size,
     source,
@@ -324,7 +329,7 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
 const Table = Schema.Struct({
   name: Schema.String,
   engine: Schema.String,
-  sql: Schema.String,
+  sql: DefinitionText,
 });
 /**
  * Tables that the user replaced or changed so that merges could now change rows
@@ -336,7 +341,7 @@ const merging = Effect.fn("Dev.merging")(function* (
   if (!expected.length) return [];
   const live = yield* (yield* Database)
     .rows(
-      `SELECT name, engine, create_table_query AS sql FROM system.tables WHERE database = '${database}' AND name IN (${expected.map(({ table }) => text(table)).join(", ")})`,
+      `SELECT name, engine, ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database = '${database}' AND name IN (${expected.map(({ table }) => text(table)).join(", ")})`,
     )
     .pipe(Effect.flatMap(decode(Table)));
   return yield* Effect.forEach(

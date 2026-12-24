@@ -539,7 +539,8 @@ it.live("the history keeps the source of a dictionary", () =>
       ],
       objects: 2,
       tables: ["events"],
-      notes: [
+      notes: [],
+      remarks: [
         "kept: this dictionary is empty here, because clickbox dev does not connect to its source. Lookups return the default values",
       ],
     });
@@ -786,6 +787,20 @@ it.live(
       yield* Effect.sleep("1500 millis");
       expect(said.join("\n")).toContain("Deleted all local rows");
       expect(writes).toContain("DROP DATABASE");
+      // A dictionary that was not created is not called empty.
+      const empty = () =>
+        said.filter((line) => line.includes("this dictionary is empty here"));
+      const before = offers();
+      yield* save(
+        events.replace("a String", "a String, c String") +
+          "; CREATE DICTIONARY extra (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'events')) LAYOUT(HASHED()) LIFETIME(300)",
+      );
+      expect(offers()).toBe(before + 1);
+      expect(said.join("\n")).toContain("this CREATE DICTIONARY runs only");
+      expect(empty()).toEqual([]);
+      keys.reset = true;
+      yield* Effect.sleep("1500 millis");
+      expect(empty()).toHaveLength(1);
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
   30_000,
 );

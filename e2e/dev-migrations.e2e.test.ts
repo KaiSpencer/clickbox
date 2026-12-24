@@ -347,6 +347,13 @@ test("dictionaries are created without their source", async () => {
   expect(created.stderr).toContain("Created 3 objects");
   expect(created.stderr).toContain("here: this dictionary is empty here");
   expect(created.stderr).toContain("elsewhere: this dictionary is empty here");
+  // One that is only offered with a reset does not exist, so it is not empty.
+  await write(third, dictionary("extra", "CLICKHOUSE(TABLE 'events')"));
+  const offered = await dev(project, ...sql(rows));
+  expect(offered).toMatchObject({ code: 1, stdout: "" });
+  expect(offered.stderr).toContain("this CREATE DICTIONARY runs only");
+  expect(offered.stderr).not.toContain("is empty here");
+  await rm(join(project.root, dirname(third)), { recursive: true });
   // Only the local server gets the empty source. The history, a new migration
   // and the migration check have the real one.
   const kept = await dev(

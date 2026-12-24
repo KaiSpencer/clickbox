@@ -33,6 +33,7 @@ import {
   forget,
   objects,
   offerKey,
+  once,
   pause,
   report,
   resetRequests,
@@ -113,8 +114,8 @@ const serve = Effect.fn("Dev.serve")(function* (
   // Check the definitions before anything starts.
   let files = yield* settled(migrations, source);
   let wanted = yield* desired(migrations, source).pipe(using(files));
-  const notes = new Set(wanted.notes);
-  for (const note of notes) yield* say(note);
+  const notes = new Set<string>();
+  yield* once(wanted.notes, notes);
   const image = serverImage(dev?.version);
   const guarding = yield* startGuard;
   yield* pull(image.image, guarding.owns);
@@ -177,11 +178,7 @@ const serve = Effect.fn("Dev.serve")(function* (
       if (outcome.is !== "superseded") return outcome;
       files = yield* settled(migrations, source);
       wanted = yield* desired(migrations, source).pipe(using(files));
-      for (const note of wanted.notes)
-        if (!notes.has(note)) {
-          notes.add(note);
-          yield* say(note);
-        }
+      yield* once(wanted.notes, notes);
     }
   }).pipe(
     connected(server),
@@ -211,6 +208,7 @@ const serve = Effect.fn("Dev.serve")(function* (
   else if (outcome.is === "unchanged")
     yield* say("Ready with the data of the last run · " + objects(wanted));
   else yield* report(outcome, wanted);
+  if (!waiting) yield* once(wanted.remarks, notes);
   let listening = false;
   const usable = Effect.suspend(() => {
     if (listening) return Effect.void;

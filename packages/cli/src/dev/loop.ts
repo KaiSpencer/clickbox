@@ -128,6 +128,18 @@ const firstLine = (sql: string) => {
   return first + (rest.length ? " …" : "");
 };
 
+/** Say what this session has not said yet. */
+export const once = Effect.fn("Dev.once")(function* (
+  lines: readonly string[] = [],
+  said: Set<string>,
+) {
+  for (const line of lines)
+    if (!said.has(line)) {
+      said.add(line);
+      yield* say(line);
+    }
+});
+
 /** Say what happened to a database that is complete. */
 export const report = Effect.fn("Dev.report")(function* (
   outcome: Exclude<Outcome, { is: "damaged" | "risky" | "superseded" }>,
@@ -282,11 +294,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     valid = false;
     const wanted = yield* desired(migrations, source).pipe(using(files));
     valid = true;
-    for (const note of wanted.notes)
-      if (!notes.has(note)) {
-        notes.add(note);
-        yield* say(note);
-      }
+    yield* once(wanted.notes, notes);
     if (damaged && !reset)
       return yield* offer(
         "Not applied, because the database is incomplete. " + remedy(keys),
@@ -330,6 +338,7 @@ export const follow = Effect.fn("Dev.follow")(function* (session: {
     applied = wanted;
     if (outcome.is === "created" || outcome.is === "reset") seeds = loading;
     yield* report(outcome, wanted);
+    yield* once(wanted.remarks, notes);
     yield* session.usable;
     if (source === "schema" && !hinted && outcome.is !== "unchanged") {
       hinted = true;
