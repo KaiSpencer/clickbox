@@ -95,6 +95,20 @@ Within a command, one chDB session replays the history once and continues when t
 
 Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
 
+`replicated.ts` holds what is special about replicated tables. `openReplay` runs them in chDB without the `Replicated` prefix, and `withReplicated` gives the engine its name back in the snapshot, so generated SQL and comparisons with a server have the real one. `portable.ts` removes the default Keeper arguments that a server shows. The replay refuses other arguments, because no server would show the same definition. `adaptLocal` is only for offline analysis and still accepts them. `validateDeployment` refuses every replicated table, and `openReplay` refuses one in `external/`.
+
+### Hidden values
+
+A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` where the user wrote a key or a password. Comparing two such definitions is fine, but nothing made from one may be written, or sent as a change. The checks of types may still `DESCRIBE` such a query on the server: that stores nothing. The text could change a type only where a constant expression chooses the type by such a value, such as `toFixedString(s, if(HMAC('md5', 'x', 'a') = HMAC('md5', 'x', 'b'), 16, 32))`. Replay has the same problem there. `hidden.ts` finds the text, and these places stop:
+
+- `verifiedChanges`, for every planned statement of generate, revert, accept, push, restore and a change in place in `clickbox dev`
+- `createMigration`, for every generated migration. This is the second line for a new command.
+- `inspect` in `adopt.ts`, because adopt and pull write their files themselves
+
+SQL from the user's files is never checked, only named in a warning, because the text can be theirs. `backfill.json` can hold it too. Those definitions are only compared and never run.
+
+`clickbox dev` runs a new materialized view as the user wrote it, so it has the real key. `shownStatement` prints a statement without its literals, numbers and comments. The error texts of ClickHouse need nothing, because it hides keys there itself. Use it for every message there that names one.
+
 ## CLI behavior
 
 | Operation | Contract |

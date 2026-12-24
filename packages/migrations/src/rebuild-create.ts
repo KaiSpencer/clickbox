@@ -11,6 +11,7 @@ import { readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
 import { withKept } from "./generate.ts";
+import { byHand, hiddenReason, hidesValue } from "./hidden.ts";
 import {
   ExactJournals,
   jobJournal,
@@ -57,6 +58,7 @@ import {
   readSteps,
   type MigrationSteps,
 } from "./source.ts";
+import { isReplicated } from "./replicated.ts";
 import { validateDeployment } from "./validate.ts";
 import { creates, storedView } from "./objects.ts";
 
@@ -263,7 +265,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
     if ([from, to].some((t) => t.engine !== "MergeTree"))
       return yield* fault(
         table,
-        `A rebuild supports only MergeTree tables for now, and this one ${from.engine === to.engine ? `uses ${from.engine}` : `changes from ${from.engine} to ${to.engine}`}.`,
+        `A rebuild supports only MergeTree tables for now, and this one ${from.engine === to.engine ? `uses ${from.engine}` : `changes from ${from.engine} to ${to.engine}`}.${[from, to].some((t) => isReplicated(t.engine)) ? " Create a second table with another name and copy the rows into it instead." : ""}`,
       );
     const change = yield* compare(from, to);
     if (change.others.length)
@@ -325,6 +327,14 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       `RENAME TABLE ${fresh} TO ${old};`,
     ];
     const contents = sql.join("\n\n") + "\n";
+    if (yield* hidesValue(contents))
+      return yield* fault(
+        table,
+        hiddenReason(
+          byHand +
+            " A rebuild has four statements: see https://clickbox.dev/docs/rebuilds#1-create-the-migration",
+        ),
+      );
     const added = yield* named(parseRebuild(migration, contents));
     const steps = [...history, ...added];
     const [rebuild] = rebuildsIn(added);

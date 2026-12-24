@@ -7,7 +7,7 @@ import { backfillTable, JournalName } from "./journal.ts";
 
 // A Replicated database copies table definitions to every replica, but not the
 // rows of a table without a Replicated engine. Clickbox deploys no Replicated
-// engines yet, so its tables and its journal would hold other rows on each.
+// engines yet (see replicated.ts), so its tables and its journal would hold other rows on each.
 const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-databases";
 const alternative =
@@ -146,7 +146,7 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
     });
   for (const { name, target } of found) {
     let reason =
-      "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox does not support Replicated table engines yet.";
+      "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox cannot create replicated tables yet.";
     if (!target) {
       // Someone may have created these tables with a Replicated engine.
       const names = [journal, ...(jobs ? [backfillTable(journal)] : [])];

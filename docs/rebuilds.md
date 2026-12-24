@@ -270,6 +270,7 @@ It changes the sorting key, the primary key, the partition key, the sampling key
 - a stored column whose name contains a backtick, a backslash or bytes that are not UTF-8
 - a larger integer type for a column that a constraint uses, because the constraint could then refuse rows that it accepted before
 - a dictionary from your migrations that reads the table. Drop it in a migration before the rebuild, and create it again in one after the swap. Queries that use it fail in between.
+- a table with a key that ClickHouse [hides](drift.md#keys-and-passwords), such as in a default with `HMAC`. Write the four statements yourself with `npx clickbox migrate create`.
 - any other change to the table in `schema/`. Make it in a migration of its own, before or after the rebuild.
 - a new column type while a view that Clickbox manages reads the table. Drop the view in a migration before the rebuild, and create it again in one after it.
 

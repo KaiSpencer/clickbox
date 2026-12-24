@@ -20,6 +20,8 @@ The export includes a baseline, which is a migration that describes the schema y
 
 Use the same committed baseline and project ID in every environment, and pause schema changes while you verify a target.
 
+**Not with replicated tables yet.** If the baseline has a `Replicated…MergeTree` table, both commands below refuse it and change nothing. You can still [keep the definitions and review changes to them](migration-reference.md#replicated-tables). To manage only the other objects, select them with `--table` when you first export.
+
 | Target | Command | Result |
 | --- | --- | --- |
 | Existing database that matches the baseline | `npx clickbox migrate adopt --apply` | Verifies the recorded objects and records the baseline without running its DDL |
@@ -36,6 +38,7 @@ The runner applies the committed migration SQL, not the files in `schema/`. Afte
 - Adoption covers one database and the [supported SQL](migration-reference.md#supported-sql). If it finds an object it cannot adopt, it names the object and the reason. Use `--table` to select the others.
 - For a materialized view with a `TO` table, include that table. For every materialized view, either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
 - A table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) can only be adopted together with that view, because each refresh gives the table a new identity. This needs a database with the `Atomic` engine. If the view is in another database, use `--table` to select other objects.
+- An object with a key that ClickHouse [hides](drift.md#keys-and-passwords), such as a view with `HMAC`, cannot be adopted or pulled, because Clickbox does not know the key.
 - Full adoption skips internal tables of ClickHouse that belong to no view, and lists them. A running refresh uses one named `.tmp.inner_id.<uuid>`. Others, such as `.inner_id.<uuid>`, can be left over from a crash and can still hold rows. Clickbox never drops them.
 - Database qualifiers are removed, so the target database can have a different name in each environment.
 - Verification compares server-rendered definitions conservatively. A formatting or version difference can need review even when the schemas are equivalent.
@@ -65,7 +68,8 @@ What Clickbox refuses:
 - Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself. If someone dropped the view and created it again with the same definition, `schema accept` works: it records the new UUID, as for [a replaced table](drift.md#replaced-tables). The new view starts without the old rows. [Get them back first](#if-the-view-was-dropped), because ClickHouse keeps them for a few minutes only.
 - Dropping or renaming its source table, or changing a column that it reads.
 - Using it in a dictionary, another materialized view or a [backfill](backfills.md).
-- Adopting one with `REFRESH`, or in a database with the `Ordinary` engine.
+- Adopting one with `REFRESH`, in a database with the `Ordinary` engine, or with a `Replicated…MergeTree` engine.
+- Recording the baseline in a [`Replicated` database](migration-reference.md#replicated-databases) with several replicas, because each replica would keep other rows for the view.
 
 **A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. Adoption stops and names such a view if it is among the objects that you adopt. It does not look at views in other databases, or at those that you leave out with `--table`.
 

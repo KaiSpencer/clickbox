@@ -119,7 +119,9 @@ function issues() {
     gh("issue", ...command, "--body", change.body);
     if (change.close) gh("issue", "close", String(previous.number));
   }
-  const { discover, upgrade, embedded, e2e } = JSON.parse(env.RESULTS);
+  const { discover, upgrade, embedded, replicas, e2e } = JSON.parse(
+    env.RESULTS,
+  );
   const reports = results(JSON.parse(discover.outputs.jobs || "[]"));
   const incomplete = reports.some(
     (r) => !["success", "failure"].includes(r.status),
@@ -133,7 +135,7 @@ function issues() {
     !infra,
     "Check registry resolution, setup and artifact collection.",
   );
-  for (const [key, job] of Object.entries({ upgrade, embedded })) {
+  for (const [key, job] of Object.entries({ upgrade, embedded, replicas })) {
     if (job.result !== "skipped")
       update(key, job.result === "success", "See the " + key + " job.");
   }
