@@ -1,16 +1,16 @@
 # Use an existing database
 
-Bring a database you already run under Clickbox. Adoption saves your current tables and views as SQL files, then records them as the starting point for future [migrations](migrations.md). It copies no rows and runs no DDL on your database.
+Bring a database you already run under Clickbox. Adoption saves your current tables, views and dictionaries as SQL files, then records them as the starting point for future [migrations](migrations.md). It copies no rows and runs no DDL on your database.
 
 ## Export your schema
 
-Set `CLICKBOX_URL` to the existing database and name the objects you own. Leave out every `--table` flag to export all visible application tables and views in the selected database.
+Set `CLICKBOX_URL` to the existing database and name the objects you own. Leave out every `--table` flag to export all visible application tables, views and dictionaries in the selected database.
 
 ```sh
 npx clickbox migrate adopt --table events --table totals --table country_counts
 ```
 
-Clickbox reads metadata, orders tables before views and replays the exported DDL in disposable chDB. It writes one SQL file per object under `schema/`, a timestamped baseline migration and the project ID. It copies no rows and writes nothing to the target. It refuses to overwrite an existing schema directory or migration history.
+Clickbox reads metadata, orders the objects by what they use and replays the exported DDL in disposable chDB. It writes one SQL file per object under `schema/`, a timestamped baseline migration and the project ID. It copies no rows and writes nothing to the target. It refuses to overwrite an existing schema directory or migration history.
 
 Review the object list, because the server can hide objects from your account, and check the generated definitions for sensitive literals and environment-specific details before you commit them.
 
@@ -47,6 +47,16 @@ Adoption includes [ordinary views](migration-reference.md#ordinary-views). If yo
 ClickHouse keeps the columns and types that a view had when it was created, so a view can be older than its tables. If a view still returns an old type, or a column that its query no longer returns, adoption stops and prints a `CREATE OR REPLACE VIEW` statement for each such view. Replacing a view changes what its readers get, so review the statements, run them yourself and adopt again. A view that only misses newer columns is adopted as it is.
 
 Some views cannot be managed, such as those with query parameters or `SQL SECURITY`. See [what is not supported](migration-reference.md#ordinary-views).
+
+## Dictionaries
+
+Adoption includes [dictionaries](migration-reference.md#dictionaries). It does not load or change them. If you use `--table`, also select the table that a dictionary reads, and every dictionary that a default or a view uses. If one is missing, the error names it.
+
+**Check the SQL before you commit it.** Clickbox cannot recognise a password in a `COMMENT`, the default of an attribute or a `WHERE`.
+
+Clickbox refuses a dictionary with inline credentials, or with something else that it does not support, and does not show its definition. To adopt it, put its address and credentials in a [named collection](https://clickhouse.com/docs/operations/named-collections), create it again with that collection and adopt again. It also refuses a dictionary that reads a view, another dictionary or a table that you do not manage. Select the other objects with `--table` then, and leave out what uses that dictionary.
+
+A default can look up a key that is the same for every row, such as `dictGet('countries', 'name', 'NL')`. Clickbox adopts it, but `migrate apply` refuses to create such a table in an empty database, because that would need the rows of the dictionary. See [using a dictionary](migration-reference.md#dictionaries).
 
 ## Tables you do not manage
 

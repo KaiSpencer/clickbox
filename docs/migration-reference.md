@@ -436,7 +436,7 @@ The account that applies the migration needs a grant for the collection, for exa
 
 For example, `SOURCE(POSTGRESQL(NAME crm TABLE 'users'))`. Clickbox cannot recognise a password in a place that is meant for something else, such as a `COMMENT`, the value of `WHERE`, the default of an attribute or an SQL comment outside `SOURCE`. Do not write one there. If a password was in a file that you committed, change the password, because it stays in the Git history.
 
-The database of a target can have a dictionary that Clickbox would refuse, for example one that somebody created with a password. Clickbox shows its name and not its definition, also if the server is set to show passwords.
+`migrate adopt` can [take over existing dictionaries](existing-database.md#dictionaries). The database of a target can have a dictionary that Clickbox would refuse, for example one that somebody created with a password. Clickbox shows its name and not its definition, also if the server is set to show passwords.
 
 **The source is not tested.** Creating a dictionary does not contact its source. The first query that uses it does, and fails if the address or the password is wrong. To test it, run `SYSTEM RELOAD DICTIONARY countries` after you apply the migration. Clickbox refuses that statement in a migration, because its result depends on another system.
 
@@ -485,7 +485,6 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
-- `migrate adopt`
 
 #### Replace a dictionary
 

@@ -1,5 +1,6 @@
 import { AnalysisEngine, Database } from "@clickbox/core";
-import { isView } from "./catalog.ts";
+import { hasIdentity, isView, shownDictionary } from "./catalog.ts";
+import { kindOf } from "./changes.ts";
 import { withoutColumns } from "./definition.ts";
 import { drift, hash, openReplay, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
@@ -13,7 +14,12 @@ import { JournalName, backfillTable, MigrationJournal } from "./journal.ts";
 import { atomicOnly } from "./deploy.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { localAnalysis } from "./local.ts";
-import { creationOrder, ordered } from "./order.ts";
+import {
+  creationOrder,
+  dictionarySource,
+  ordered,
+  usedDictionaries,
+} from "./order.ts";
 import { plan } from "./plan.ts";
 import {
   discover,
@@ -38,8 +44,13 @@ const metadata = Schema.decodeUnknownEffect(
     }),
   ),
 );
-// The engines the migration runner accepts, plus views.
-const adoptable: readonly string[] = [...engines, "MaterializedView", "View"];
+// The engines the migration runner accepts, plus views and dictionaries.
+const adoptable: readonly string[] = [
+  ...engines,
+  "MaterializedView",
+  "View",
+  "Dictionary",
+];
 // Where ClickHouse builds the result of a refresh before it swaps in the table.
 // A crash can leave one behind.
 const temporary =
@@ -111,6 +122,16 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       skipped.push(row.name);
       continue;
     }
+    // Before anything else reads the definition, which can hold a password.
+    if (
+      row.engine === "Dictionary" &&
+      (yield* shownDictionary(row.name, row.create_table_query)) !==
+        row.create_table_query
+    )
+      return yield* reject(
+        row.name,
+        "This dictionary has inline credentials, or something else that Clickbox does not support, so its definition is not shown. To adopt it, put its address and credentials in a named collection on the server, create it again with that collection, and adopt again. Otherwise select other objects with --table.",
+      );
     const { sql, engine } = yield* portable(
       row.create_table_query,
       row.database,
@@ -146,7 +167,12 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       "adopt",
       "No visible application tables. Check CLICKBOX_URL and metadata permissions.",
     );
-  return { objects: yield* creationOrder(objects, ordered), skipped };
+  return {
+    objects: yield* creationOrder(objects, ordered),
+    skipped,
+    // Everything in the database, by name.
+    live: new Map(rows.map((row) => [row.name, row.engine])),
+  };
 });
 
 // Clickbox identifies a table by its UUID, unless it also manages the view that
@@ -184,7 +210,7 @@ const capture = Effect.fn("Adopt.capture")(function* (
       schema,
       "Refusing to overwrite an existing schema directory.",
     );
-  const { objects, skipped } = yield* inspect(selected);
+  const { objects, skipped, live } = yield* inspect(selected);
   yield* checkReplaced(objects);
   const dir =
     new Date().toISOString().replace(/\D/g, "").slice(0, 14) + "_adopt";
@@ -210,7 +236,7 @@ const capture = Effect.fn("Adopt.capture")(function* (
     }),
   );
   const external = yield* externalSteps(root);
-  yield* verifyDefinitions(steps, objects, external);
+  yield* verifyDefinitions(steps, objects, external, live);
   if (external.length) yield* drift([], root);
   yield* AnalysisEngine.pipe(
     Effect.provide(localAnalysis([...external, ...steps])),
@@ -230,6 +256,9 @@ const capture = Effect.fn("Adopt.capture")(function* (
     baseline: file,
     objects: objects.map((o) => o.name),
     skipped: skipped.length ? skipped : undefined,
+    review: objects.some((o) => o.engine === "Dictionary")
+      ? "Check the definitions of the dictionaries before you commit them. Clickbox cannot recognise a password in a COMMENT, a default or a WHERE."
+      : undefined,
     schema,
     recorded: false,
   };
@@ -314,9 +343,10 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   steps: Effect.Success<ReturnType<typeof readSteps>>,
   objects: Effect.Success<ReturnType<typeof inspect>>["objects"],
   external: Effect.Success<ReturnType<typeof externalSteps>>,
+  live: ReadonlyMap<string, string>,
 ) {
   const tables = new Set(
-    objects.filter((o) => !isView(o.engine)).map((o) => o.name),
+    objects.filter((o) => hasIdentity(o.engine)).map((o) => o.name),
   );
   const readable = new Set([
     ...tables,
@@ -328,6 +358,33 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
       view,
       "Include dependency --table " + table + " or exclude this view.",
     );
+  // The validator would only say that these do not exist.
+  for (const { name, engine, sql } of objects) {
+    if (engine === "Dictionary") {
+      const source = yield* dictionarySource(sql);
+      if (source === undefined || tables.has(source)) continue;
+      const found = external.some((e) => e.target === source)
+        ? "an external table"
+        : live.has(source)
+          ? kindOf(live.get(source)!)
+          : "not a visible table of this database";
+      return yield* reject(
+        name,
+        found === "a table"
+          ? `Include dependency --table ${source} or exclude this dictionary.`
+          : `This dictionary reads ${source}, which is ${found}. Clickbox supports only a table that it manages. Select other objects with --table.`,
+      );
+    }
+    for (const used of (yield* usedDictionaries(sql)).keys())
+      if (
+        live.get(used) === "Dictionary" &&
+        !objects.some((o) => o.name === used)
+      )
+        return yield* reject(
+          name,
+          `Include dependency --table ${used} or exclude this ${isView(engine) ? "view" : "table"}.`,
+        );
+  }
   // The validator needs the table of such a view to be there.
   for (const step of steps)
     if (step.kind === "view" && step.replaces && !tables.has(step.destination))
@@ -352,7 +409,7 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
     if (
       !object ||
       step.target !== object.name ||
-      !/^(create|view|ordinaryView)$/.test(step.kind)
+      !/^(create|view|ordinaryView|dictionary)$/.test(step.kind)
     )
       return yield* reject(step.path, "Unexpected object in exported DDL.");
     for (const dep of views.ordinary.get(step.path)?.reads?.tables ?? [])
@@ -404,7 +461,7 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
     );
   const steps = yield* readSteps(root, [first]);
   const names = steps.map((s) => s.target);
-  const { objects } = yield* inspect(names);
+  const { objects, live } = yield* inspect(names);
   yield* checkReplaced(objects);
   for (const [i, step] of steps.entries()) {
     const obj = objects[i];
@@ -418,7 +475,7 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
       );
   }
   const external = yield* externalSteps(root);
-  yield* verifyDefinitions(steps, objects, external);
+  yield* verifyDefinitions(steps, objects, external, live);
   if (external.length) yield* drift([], root);
   const dir = file.split("/")[0]!;
   return yield* Effect.gen(function* () {
@@ -471,7 +528,7 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
   const { objects } = yield* inspect(names);
   const snapshots = [];
   for (const obj of objects) {
-    if (isView(obj.engine) || managed.some((s) => s.target === obj.name))
+    if (!hasIdentity(obj.engine) || managed.some((s) => s.target === obj.name))
       return yield* reject(obj.name, "Select an unmanaged source table.");
     const file = path.join(dir, obj.name + ".sql");
     const old = (yield* fs.exists(file))

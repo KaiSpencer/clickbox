@@ -840,7 +840,8 @@ const execute = Effect.fn("CLI.execute")(function* (
         (data.recorded
           ? "\nNo application DDL executed."
           : "\nDatabase unchanged. Review the SQL, then run clickbox migrate adopt --apply" +
-            (rest[0] ? " " + rest[0] : "")),
+            (rest[0] ? " " + rest[0] : "") +
+            ("review" in data && data.review ? "\n" + data.review : "")),
     };
   }
   return yield* live(action, root, values.confirm).pipe(

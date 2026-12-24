@@ -316,8 +316,6 @@ const shapes: readonly Shape[] = [
       "CREATE DICTIONARY names (id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)",
     ],
     seed: ["INSERT INTO t VALUES (1, 'a')"],
-    refused:
-      /\bnames \(Dictionary\): Unsupported or incomplete definitions\. Select supported objects with --table\./,
   },
   {
     name: "a Memory table",
