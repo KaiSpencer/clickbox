@@ -45,36 +45,36 @@ export const safeSettings: Record<string, string> = {
   allow_aggregate_partitions_independently: "0",
 };
 
-// Not checked below. Except for `limit`, they cannot change what a read of a
-// journal returns: it is a local MergeTree table without projections or
-// constraints, only gets new rows, and nothing groups, sorts or joins them. So
+// Not checked below. They cannot change what a read of a journal returns: it is a
+// local MergeTree table without projections or constraints, only gets new rows,
+// and nothing groups, sorts or joins them. The history is also a single row of
+// the result, which `limit` cannot cut. A setting that removes it is noticed. So
 // accounts that may not change settings can keep their values, which are often
 // the defaults of the server.
 const harmless = new Set([
-  "final",
-  "skip_unavailable_shards",
+  "limit",
+  "offset",
+  "additional_result_filter",
+  "result_overflow_mode",
   "group_by_overflow_mode",
   "sort_overflow_mode",
   "join_overflow_mode",
   "distinct_overflow_mode",
   "transfer_overflow_mode",
+  "final",
+  "skip_unavailable_shards",
   "optimize_using_constraints",
   "use_query_condition_cache",
   "optimize_use_projections",
   "optimize_use_implicit_projections",
   "optimize_aggregation_in_order",
   "allow_aggregate_partitions_independently",
-  // ClickHouse reports 0 for this one inside a query, whatever it is. So
-  // `Journal.read` compares the number of rows instead.
-  "limit",
 ]);
-const journalSettings = [
-  ...Object.entries(safeSettings).filter(([name]) => !harmless.has(name)),
-  // Only newer servers know it, so it cannot be in the list above.
-  ["page", "0"] as const,
-];
-// One row, so that no limit can cut the answer. A setting that the server does
-// not know cannot change a result, so it counts as right.
+const journalSettings = Object.entries(safeSettings).filter(
+  ([name]) => !harmless.has(name),
+);
+// A setting that the server does not know cannot change a result, so it counts
+// as right.
 const currentSettings =
   "SELECT [" +
   journalSettings
@@ -86,75 +86,29 @@ const currentSettings =
 const decodeCurrent = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ current: Schema.Array(Schema.String) })),
 );
+export const noRow = (journal: string) =>
+  fault(
+    journal,
+    "The settings of your ClickHouse user remove the row that this read of the history always returns. Set offset, page, filter, additional_result_filter and empty_result_for_aggregation_by_empty_set back to their defaults for this user.",
+  );
 const bools: Record<string, string> = { false: "0", true: "1" };
 const wrongSettings = Effect.fn("Settings.wrong")(function* (
   db: DatabaseShape,
+  journal: string,
 ) {
-  const [row] = yield* decodeCurrent(yield* db.rows(currentSettings));
-  // `offset`, `page` or a filter has removed even this row.
-  if (!row) return undefined;
+  const rows = yield* db.rows(currentSettings).pipe(
+    // A filter of the user names a column that this query does not have.
+    Effect.catchIf(
+      (error) => error.reason === "UNKNOWN_IDENTIFIER",
+      () => noRow(journal),
+    ),
+  );
+  const [row] = yield* decodeCurrent(rows);
+  if (!row) return yield* noRow(journal);
   return journalSettings.flatMap(([name, value], i) => {
     const now = row.current[i] ?? "";
     return (bools[now] ?? now) === value ? [] : [{ name, value, now }];
   });
-});
-// These can remove the row with the values, or make the query for it fail.
-const blocking = [
-  ["additional_result_filter", ""],
-  ["offset", "0"],
-  ["page", "0"],
-] as const;
-
-const refused = (error: unknown) =>
-  error instanceof DatabaseError &&
-  /^(SETTING_CONSTRAINT_VIOLATION|READONLY)$/.test(error.reason ?? "");
-// The server does not let the account change a setting, so use `instead`.
-export const ifRefused = <A, E, R>(query: Effect.Effect<A, E, R>, instead: A) =>
-  Effect.catch(query, (error) =>
-    refused(error) ? Effect.succeed(instead) : Effect.fail(error),
-  );
-const cannotChange = (journal: string, settings: string) =>
-  fault(
-    journal,
-    `The settings of your ClickHouse user can cut the history in this table short without an error, and the server does not let Clickbox change them. Set ${settings} for this user.`,
-  );
-
-// Changes only what stands in the way of the values.
-const readable = Effect.fn("Settings.readable")(function* (
-  db: DatabaseShape,
-  journal: string,
-) {
-  const first = yield* Effect.result(wrongSettings(db));
-  if (first._tag === "Success" && first.success)
-    return { db, wrong: first.success };
-  // No answer, or an account that cannot read at all.
-  if (
-    first._tag === "Failure" &&
-    (!(first.failure instanceof DatabaseError) ||
-      first.failure.reason === undefined ||
-      refused(first.failure))
-  )
-    return yield* Effect.fail(first.failure);
-  let current = db;
-  for (const [name, value] of blocking) {
-    const next = current.withSettings!({ [name]: value });
-    const result = yield* Effect.result(wrongSettings(next));
-    if (result._tag === "Success") {
-      if (result.success) return { db: next, wrong: result.success };
-    } else if (refused(result.failure))
-      return yield* cannotChange(journal, `${name} = '${value}'`);
-    else if (
-      result.failure instanceof DatabaseError &&
-      result.failure.reason === "UNKNOWN_SETTING"
-    )
-      continue;
-    current = next;
-  }
-  if (first._tag === "Failure") return yield* Effect.fail(first.failure);
-  return yield* fault(
-    journal,
-    "ClickHouse returned no row for a query that always has one. Check the settings of your ClickHouse user.",
-  );
 });
 
 const connections = new WeakMap<DatabaseShape, DatabaseShape>();
@@ -169,19 +123,30 @@ export const wholeJournals = Effect.fn("Settings.wholeJournals")(function* (
   if (known) return known;
   // Only stand-ins in tests have no settings.
   if (!db.withSettings) return db;
-  const { db: base, wrong } = yield* readable(db, journal);
-  let whole = base;
+  const wrong = yield* wrongSettings(db, journal);
+  let whole = db;
   if (wrong.length) {
-    whole = base.withSettings!(
+    whole = db.withSettings(
       Object.fromEntries(wrong.map(({ name, value }) => [name, value])),
     );
-    const left = (yield* ifRefused(wrongSettings(whole), wrong)) ?? wrong;
+    const left = yield* wrongSettings(whole, journal).pipe(
+      Effect.catchIf(
+        (error) =>
+          error instanceof DatabaseError &&
+          /^(SETTING_CONSTRAINT_VIOLATION|READONLY)$/.test(error.reason ?? ""),
+        () => Effect.succeed(wrong),
+      ),
+    );
     if (left.length)
-      return yield* cannotChange(
+      return yield* fault(
         journal,
-        left
-          .map(({ name, value, now }) => `${name} = '${value}' (now '${now}')`)
-          .join(", "),
+        "The settings of your ClickHouse user can cut the history in this table short without an error, and the server does not let Clickbox change them. Set " +
+          left
+            .map(
+              ({ name, value, now }) => `${name} = '${value}' (now '${now}')`,
+            )
+            .join(", ") +
+          " for this user.",
       );
   }
   connections.set(db, whole);

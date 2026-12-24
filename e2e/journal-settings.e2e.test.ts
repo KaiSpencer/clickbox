@@ -103,63 +103,62 @@ serverTests("Journals and user settings", (it) => {
       expect(yield* p.history).toEqual(history);
     }));
 
-  for (const [setting, refusal] of [
-    [
-      "limit = 2",
-      /returned only 2 of 4 rows of this history.*Set limit = '0' for your ClickHouse user/,
-    ],
-    ["offset = 1", /Set offset = '0' for this user/],
-    [
-      "additional_result_filter = 'phase != \\'verified\\''",
-      /Set additional_result_filter = '' for this user/,
-    ],
-    [
-      "read_overflow_mode = 'break'",
+  const refuses = Effect.fn(function* (settings: string, refusal: RegExp) {
+    const p = yield* seeded;
+    const history = yield* p.history;
+    yield* p.addMigration("a", "ALTER TABLE events ADD COLUMN a String");
+    const net = yield* proxy(yield* p.user(settings));
+    yield* p.run(net.url, ["migrate", "status"], refusal);
+    yield* p.run(net.url, ["migrate", "apply"], refusal);
+    expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
+    expect(yield* p.history).toEqual(history);
+  });
+  test("names a wrong setting that it may not change", () =>
+    refuses(
+      "read_overflow_mode = 'break' READONLY",
       /Set read_overflow_mode = 'throw' \(now 'break'\) for this user/,
-    ],
-  ] as const) {
-    test(`refuses if it may not change ${setting}`, () =>
-      Effect.gen(function* () {
-        const p = yield* seeded;
-        const history = yield* p.history;
-        yield* p.addMigration("a", "ALTER TABLE events ADD COLUMN a String");
-        const net = yield* proxy(yield* p.user(setting + " READONLY"));
-        yield* p.run(net.url, ["migrate", "status"], refusal);
-        yield* p.run(net.url, ["migrate", "apply"], refusal);
-        expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
-        expect(yield* p.history).toEqual(history);
-      }));
-
-    test(`changes ${setting} for a read-only user`, () =>
-      Effect.gen(function* () {
-        const p = yield* seeded;
-        const url = yield* p.user(setting + ", readonly = 2");
-        expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
-          pending: 0,
-        });
-      }));
-  }
-
-  test("reads every page", () =>
+    ));
+  for (const settings of [
+    "offset = 1",
+    "additional_result_filter = 'phase != \\'verified\\''",
+  ])
+    test(`stops with ${settings}`, () =>
+      refuses(settings, /remove the row.*Set offset, page, filter,/));
+  test("changes a wrong setting for a read-only user", () =>
     Effect.gen(function* () {
       const p = yield* seeded;
-      const known = yield* p.rows(
-        "SELECT 1 FROM system.settings WHERE name = 'page'",
-      );
-      if (!known.length) return;
-      for (const page of [1, 2]) {
-        const url = yield* p.user(`page = ${page}, limit = 2`);
+      const url = yield* p.user("read_overflow_mode = 'break', readonly = 2");
+      expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
+        pending: 0,
+      });
+    }));
+  // Only newer servers know these.
+  for (const [setting, settings, refusal] of [
+    ["page", "page = 1 READONLY, limit = 2 READONLY"],
+    ["page", "page = 2, limit = 2", /remove the row/],
+    ["filter", "filter = 'blockSize() = 1'"],
+    ["filter", "filter = 'blockSize() = 2'", /remove the row/],
+  ] as const)
+    test(`with ${settings}: ${refusal ? "stops" : "works"}`, () =>
+      Effect.gen(function* () {
+        const p = yield* seeded;
+        const known = yield* p.rows(
+          `SELECT 1 FROM system.settings WHERE name = '${setting}'`,
+        );
+        if (!known.length) return;
+        if (refusal) return yield* refuses(settings, refusal);
+        const url = yield* p.user(settings);
         expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
+          applied: 2,
           pending: 0,
         });
-      }
-    }));
+      }));
 
   test("works for a user who may not change these settings", () =>
     Effect.gen(function* () {
       const p = yield* seeded;
       const url = yield* p.user(
-        "limit = 1000 READONLY, offset = 0 READONLY, additional_result_filter = '' READONLY, skip_unavailable_shards = 1 READONLY, use_query_cache = 0 READONLY, read_overflow_mode = 'throw' READONLY, use_query_condition_cache = 1 READONLY, optimize_use_projections = 1 READONLY",
+        "limit = 1000 READONLY, result_overflow_mode = 'break' READONLY, skip_unavailable_shards = 1 READONLY, use_query_cache = 0 READONLY, read_overflow_mode = 'throw' READONLY, use_query_condition_cache = 1 READONLY, optimize_use_projections = 1 READONLY",
       );
       yield* p.addMigration("a", "ALTER TABLE events ADD COLUMN a String");
       expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({

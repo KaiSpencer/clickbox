@@ -151,7 +151,7 @@ A swap and a backfill that overlap also look for each other before they change a
 - an older version of Clickbox, which does not look for the other side, so use the same version everywhere
 - a backfill of a project with another ID that uses the same database
 
-Some settings of a ClickHouse user, such as `limit` or `result_overflow_mode = 'break'`, cut results short without an error, and these checks could then miss something. While a swap is pending, `migrate plan` and `migrate apply` set safe values for them. If the server doesn't allow that, both commands stop before the first statement, and the error names the values to set for your user.
+Some settings of a ClickHouse user, such as `read_overflow_mode = 'break'` or `additional_table_filters`, leave out rows without an error. With a part of the history, an applied statement would look pending. So Clickbox changes such a setting when it reads the history. If the server does not allow that, the command stops before it sends or records anything, and names the setting to correct for that user. It also stops if `offset`, `page` or a filter for results leaves nothing of the answer. `limit` has no effect on the history.
 
 **Where it works.** The database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The deploying account needs `SELECT`, `INSERT`, `CREATE TABLE` and `DROP TABLE` on both names.
 

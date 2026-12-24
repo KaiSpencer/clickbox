@@ -648,7 +648,7 @@ serverTests("Rebuild", (it) => {
       const p = yield* created();
       // This run reads the jobs before the restart, and the migrations after it.
       const slow = yield* hold(p.url, (sql) =>
-        /^SELECT COLUMNS.*FROM clickbox\.j_\w+(?<!_backfills)\b/.test(sql),
+        /AS events FROM clickbox\.j_\w+(?<!_backfills)\b/.test(sql),
       );
       const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
       yield* slow.waiting;

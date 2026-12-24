@@ -1,11 +1,11 @@
-import { Database, type DatabaseShape } from "@clickbox/core";
+import { Database } from "@clickbox/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import { Event } from "./plan.ts";
-import { ifRefused, wholeJournals } from "./settings.ts";
+import { noRow, wholeJournals } from "./settings.ts";
 
 const decodeExists = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
@@ -18,8 +18,13 @@ const decodeVisibility = Schema.decodeUnknownEffect(
     }),
   ),
 );
-const decodeCounts = Schema.decodeUnknownEffect(
-  Schema.Array(Schema.Struct({ n: Schema.String })),
+const decodeHistory = Schema.decodeUnknownEffect(
+  Schema.Array(
+    Schema.Struct({
+      n: Schema.String,
+      events: Schema.Array(Schema.Array(Schema.String)),
+    }),
+  ),
 );
 const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(Event));
 
@@ -124,7 +129,7 @@ function persistent(project?: string, jobs = false) {
   );
   // Each persistent journal is scoped to one command and target.
   let layout: Set<string> | undefined;
-  const history = Effect.fn("Journal.read")(function* () {
+  const readAll = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
     const journal = yield* name;
     if (project) {
@@ -148,35 +153,37 @@ function persistent(project?: string, jobs = false) {
     const scope = project
       ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
       : "";
-    const params: Record<string, string> = project ? { id: project } : {};
-    const all = Effect.fnUntraced(function* (db: DatabaseShape) {
-      const rows = yield* db.rows(
-        "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
-          (timing
-            ? ", ifNull(toString(duration_ms), '0') AS duration_ms"
-            : "") +
-          // Every row has the number of all of them, from the same moment. A
-          // count in another query could miss rows that were added in between.
-          ", toString(count() OVER ()) AS n FROM " +
+    // One row with everything, because the settings of a user can cut or filter
+    // the rows of a result without an error.
+    const [history] = yield* decodeHistory(
+      yield* db.rows(
+        "SELECT toString(count()) AS n, groupArray(array(path, digest, attempt, phase, " +
+          (timing ? "ifNull(toString(duration_ms), '0')" : "''") +
+          ", COLUMNS('^table_ids$'))) AS events FROM " +
           journal +
           scope +
           consistent,
-        params,
-      );
-      const n = Number((yield* decodeCounts(rows))[0]?.n ?? 0);
-      const events = yield* decodeEvents(rows);
-      return { n, events, complete: events.length >= n };
-    });
-    let result = yield* all(db);
-    // The setting `limit` cuts it without an error. Nothing can ask for its value.
-    if (!result.complete && db.withSettings)
-      result = yield* ifRefused(all(db.withSettings({ limit: "0" })), result);
-    if (!result.complete)
+        project ? { id: project } : {},
+      ),
+    );
+    if (!history) return yield* noRow(journal);
+    if (history.events.length !== Number(history.n))
       return yield* fault(
         journal,
-        `ClickHouse returned only ${result.events.length} of ${result.n} rows of this history, without an error. Set limit = '0' for your ClickHouse user, and check its other settings.`,
+        `ClickHouse returned only ${history.events.length} of ${history.n} rows of this history. Check the settings of your ClickHouse user.`,
       );
-    const { events } = result;
+    const events = yield* decodeEvents(
+      history.events.map(
+        ([path, digest, attempt, phase, duration_ms, table_ids]) => ({
+          path,
+          digest,
+          attempt,
+          phase,
+          ...(timing ? { duration_ms } : {}),
+          ...(table_ids === undefined ? {} : { table_ids }),
+        }),
+      ),
+    );
     // A policy that hid rows can be gone since, or have come since the first look.
     if (yield* ExactJournals) yield* checkVisible(journal);
     return events;
@@ -185,7 +192,7 @@ function persistent(project?: string, jobs = false) {
   return {
     read: Effect.gen(function* () {
       const db = yield* wholeJournals(yield* name);
-      return yield* history().pipe(Effect.provideService(Database, db));
+      return yield* readAll().pipe(Effect.provideService(Database, db));
     }),
     prepare: Effect.gen(function* () {
       const db = yield* Database;

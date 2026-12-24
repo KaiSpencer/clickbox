@@ -320,10 +320,10 @@ serverTests("EXCHANGE TABLES", (it) => {
           {
             match: ({ sql }) => {
               started ||= /"phase":"started"/.test(sql);
-              return started && sql.startsWith("SELECT COLUMNS(");
+              return started && sql.includes("AS events FROM");
             },
             // No rows.
-            fault: { status: 200, body: "" },
+            fault: { status: 200, body: '{"n":"0","events":[]}\n' },
             once: true,
           },
         ],

@@ -573,10 +573,10 @@ serverTests("Rebuild", (it) => {
       let reads = 0;
       const net = yield* faulty(p.url, {
         match: ({ sql }) =>
-          sql.startsWith("SELECT COLUMNS(") &&
+          sql.includes("AS events FROM") &&
           !sql.includes("_backfills") &&
           ++reads > 1,
-        fault: { status: 200, body: "" },
+        fault: { status: 200, body: '{"n":"0","events":[]}\n' },
       });
       expect(yield* p.at(net.url)(["migrate", "apply"])).toEqual({
         applied: [],
@@ -597,7 +597,7 @@ serverTests("Rebuild", (it) => {
       let reads = 0;
       const slow = yield* hold(
         p.url,
-        (sql) => sql.startsWith("SELECT COLUMNS(") && ++reads === 2,
+        (sql) => sql.includes("AS events FROM") && ++reads === 2,
       );
       const apply = start(p, slow.url, ["migrate", "apply"]);
       const second = yield* Effect.raceFirst(
