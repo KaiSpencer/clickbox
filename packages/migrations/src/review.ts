@@ -53,7 +53,7 @@ function warning(step: SingleStep, reviewed: Reviewed) {
                           : []),
                         ...(kind === "removeTTL" || kind === "removeColumnTTL"
                           ? [
-                              "Nothing expires any more. What has expired stays deleted.",
+                              `${kind === "removeTTL" ? "The rows" : "The values"} no longer expire. What has expired stays deleted.`,
                             ]
                           : []),
                         ...(kind === "addIndex"

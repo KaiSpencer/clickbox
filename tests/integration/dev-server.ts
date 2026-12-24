@@ -23,6 +23,10 @@ export const devServer = Effect.fn(function* (
   const loads: string[] = [];
   const columns: { table: string; name: string; type: string }[] = [];
   const parts: ({ part: string } & (typeof columns)[number])[] = [];
+  const live = {
+    engine: "MergeTree",
+    sql: "CREATE TABLE dev.events (`id` UInt64) ENGINE = MergeTree ORDER BY id",
+  };
   let failing: string | undefined;
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
@@ -42,6 +46,8 @@ export const devServer = Effect.fn(function* (
     // A column can be added, because nothing is left of an earlier one.
     if (sql.startsWith("SELECT engine"))
       return row({ engine: "MergeTree", empty: 1 });
+    if (sql.startsWith("SELECT name, engine, "))
+      return row({ name: "events", ...live });
     if (sql.includes("system.parts_columns"))
       return row({ files: 0, visible: 1, total: 1, running: 0 });
     if (sql.includes("getSetting('alter_sync')")) return row({ value: "1" });
@@ -96,6 +102,8 @@ export const devServer = Effect.fn(function* (
     columns,
     /** The same for indexes and projections. */
     parts,
+    /** The engine and the definition that the table `events` has by now. */
+    live,
     /** From now on an INSERT into this table fails. */
     fail: (table: string) => void (failing = table),
     /** `on` runs before the answer to each SELECT, with its number. */

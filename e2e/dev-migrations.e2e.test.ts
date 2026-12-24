@@ -201,6 +201,36 @@ test("a merge must not change rows after a new column", async () => {
     stdout: "1\ta\n2\tb\n",
   });
 
+  // The same goes for a table that the user replaced or changed.
+  const swap = "EXCHANGE TABLES events AND other";
+  for (const [change, undo, reason] of [
+    [
+      [
+        "CREATE TABLE other (id UInt64, name String) ENGINE = SummingMergeTree ORDER BY id",
+        swap,
+      ],
+      [swap, "DROP TABLE other"],
+      "events: this has the engine SummingMergeTree here",
+    ],
+    [
+      [
+        "ALTER TABLE events MODIFY TTL toDateTime(id + 4000000000) GROUP BY id SET name = max(name)",
+      ],
+      ["ALTER TABLE events REMOVE TTL"],
+      "events: this has a TTL with GROUP BY here",
+    ],
+  ] as const) {
+    const changed = await dev(project, ...sql(...change));
+    expect(changed, changed.stderr).toMatchObject({ code: 0 });
+    await write(third, "ALTER TABLE events ADD COLUMN hits UInt64;\n");
+    const stopped = await dev(project, ...sql(names));
+    expect(stopped).toMatchObject({ code: 1, stdout: "" });
+    expect(stopped.stderr).toContain(reason);
+    await rm(join(project.root, dirname(third)), { recursive: true });
+    const undone = await dev(project, ...sql(...undo));
+    expect(undone, undone.stderr).toMatchObject({ code: 0 });
+  }
+
   // Rows from before a column read its default, until a merge stores that. So
   // another default would change some of them.
   const x = "SELECT x FROM events ORDER BY id";
@@ -317,6 +347,13 @@ test("dictionaries are created without their source", async () => {
   expect(created.stderr).toContain("Created 3 objects");
   expect(created.stderr).toContain("here: this dictionary is empty here");
   expect(created.stderr).toContain("elsewhere: this dictionary is empty here");
+  // One that is only offered with a reset does not exist, so it is not empty.
+  await write(third, dictionary("extra", "CLICKHOUSE(TABLE 'events')"));
+  const offered = await dev(project, ...sql(rows));
+  expect(offered).toMatchObject({ code: 1, stdout: "" });
+  expect(offered.stderr).toContain("this CREATE DICTIONARY runs only");
+  expect(offered.stderr).not.toContain("is empty here");
+  await rm(join(project.root, dirname(third)), { recursive: true });
   // Only the local server gets the empty source. The history, a new migration
   // and the migration check have the real one.
   const kept = await dev(

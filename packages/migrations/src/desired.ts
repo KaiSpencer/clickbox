@@ -21,7 +21,7 @@ import {
 } from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
-import { validateReplay } from "./validate.ts";
+import { groupsRows, validateReplay } from "./validate.ts";
 
 type Definition = { readonly path: string; readonly sql: string };
 
@@ -168,6 +168,41 @@ const modified = Effect.fn("Schema.modified")(function* (
 });
 
 /**
+ * The tables that these statements may only change because of their engine. The
+ * live table must still have it.
+ */
+const engines = (statements: Planned, tables: Snapshot) => {
+  const targets = new Set(
+    single(statements)
+      .filter(({ kind }) => typeof keepsRows[kind as Kind] === "object")
+      .map(({ target }) => target),
+  );
+  return tables
+    .filter(({ name }) => targets.has(name))
+    .map(({ name, engine }) => ({ table: name, engine }));
+};
+
+/**
+ * Why these statements could change rows in a merge. ClickHouse accepts them for
+ * tables of any engine, and the planner has no opinion about that.
+ */
+const merges = Effect.fn("Schema.merges")(function* (
+  statements: Planned,
+  tables: Snapshot,
+) {
+  const found: string[] = [];
+  for (const { kind, target, sql } of single(statements)) {
+    const keeps = keepsRows[kind as Kind];
+    const table = tables.find(({ name }) => name === target);
+    if (typeof keeps !== "object" || !table) continue;
+    const ast = yield* parseSql(table.sql);
+    if (!keeps.includes(table.engine) || groupsRows(ast))
+      found.push(`${target}: ${why(kind, sql)}`);
+  }
+  return found;
+});
+
+/**
  * How a disposable database gets from one set of definitions to another without
  * losing or rewriting a row, or why it cannot. The definitions must be what one
  * server runs. Nothing here may reach a deployment.
@@ -199,7 +234,10 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     const ordinary = new Set(
       [...from, ...to].filter((t) => t.engine === "View").map((t) => t.name),
     );
-    const causes = reasons(result.risks, result.changes, to, ordinary);
+    const causes = [
+      ...reasons(result.risks, result.changes, to, ordinary),
+      ...(yield* merges(result.changes, from)),
+    ];
     if (causes.length || result.destructive || result.rewrite)
       return {
         safe: false as const,
@@ -217,6 +255,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       safe: true as const,
       adds: yield* additions(result.changes, from, to),
       modifies: yield* modified(result.changes, from),
+      engines: engines(result.changes, from),
       statements,
       // These statements delete whatever has the name of the view.
       views: result.changes
@@ -336,8 +375,8 @@ const label = (kind: string) =>
     .replace(/^d(?=ictionary)/, "createD")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .toUpperCase();
-const why = (path: string, kind: string, sql: string) =>
-  `${file(path)}: this ${label(kind)} ${
+const why = (kind: string, sql: string) =>
+  `this ${label(kind)} ${
     kind === "dropView"
       ? "removes a view"
       : kind === "ordinaryView" || /dictionary$/i.test(kind)
@@ -462,7 +501,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       .slice(ran);
     const risks = fresh.flatMap((step) => {
       const kind = riskyKind({ ...step, path: step.at }, reviewed);
-      return kind ? [why(step.path, kind, step.sql)] : [];
+      return kind ? [`${file(step.path)}: ${why(kind, step.sql)}`] : [];
     });
     if (risks.length) return { safe: false as const, reasons: risks };
     const replay = yield* openReplay();
@@ -498,6 +537,10 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       safe: true as const,
       adds: yield* additions(planned, from, yield* replay.at(steps)),
       modifies: [],
+      engines: engines(
+        sent.map((step) => classify(step)),
+        from,
+      ),
       statements: sent.map((step) => step.sql),
       views: [],
       notes: [...new Set(notes)],
