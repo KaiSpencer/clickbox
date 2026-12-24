@@ -10,7 +10,12 @@ import {
   type Snapshot,
 } from "./catalog.ts";
 import { fault, readsOf } from "./changes.ts";
-import { definedViews, ordinaryParts, sameViewQuery } from "./definition.ts";
+import {
+  definedViews,
+  hidesOuterWith,
+  ordinaryParts,
+  sameViewQuery,
+} from "./definition.ts";
 import { declarations, hasScalarSubquery } from "./facts.ts";
 import { batchKey, rebuildsIn, waits } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
@@ -86,6 +91,8 @@ const returns = Effect.fn("Schema.returns")(function* (
     if (!source || (source.hides && reads.star)) return undefined;
     found.push([name, source]);
   }
+  // The query would read what is there now, and not the stand-ins.
+  if (found.length && (yield* hidesOuterWith(parts.select))) return undefined;
   // Its value can decide a type. The stand-ins do not have the real rows, and
   // the pending statements can write others.
   if (
