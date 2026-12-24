@@ -2742,6 +2742,44 @@ CREATE MATERIALIZED VIEW mv${i} TO t${i} AS SELECT id, ${sql} AS v FROM events G
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("warns about a new lookup that needs the source", () =>
+  Effect.gen(function* () {
+    const dictionary = (name: string) =>
+      `\nCREATE DICTIONARY ${name} (id UInt64, size UInt32) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'events')) LAYOUT(FLAT()) LIFETIME(1);`;
+    const third = "migrations/20260103000000_third/migration.sql";
+    const project = yield* repository({
+      [first]: events + "\n" + totals + dictionary("d") + dictionary("e"),
+      "schema/events.sql": events,
+      "schema/totals.sql": totals,
+    });
+    // schema/ still matches afterwards.
+    yield* project.commit({
+      [second]:
+        "CREATE VIEW w AS SELECT dictGet('d', 'size', 1) AS a, dictGet('e', 'size', 1) AS b;\nDROP VIEW w;",
+    });
+    const { reviews, problems } = yield* project.report(0);
+    expect(problems).toEqual([]);
+    const { kind, message } = reviews.find((r) => r.subject === "w")!;
+    expect(kind).toBe("deploy");
+    for (const name of ["d", "e"])
+      expect(message).toMatch(
+        new RegExp(
+          `needs the rows of the dictionary ${name} .* migrate plan refuses this statement if it is not applied yet\\.`,
+        ),
+      );
+    // Nobody can edit it once it is on main.
+    yield* project.git("checkout", "-q", "main");
+    yield* project.git("merge", "-q", "--ff-only", "feature");
+    yield* project.git("checkout", "-q", "-b", "next");
+    const b = "ALTER TABLE totals ADD COLUMN b UInt8;";
+    yield* project.commit({
+      [third]: b,
+      "schema/totals.sql": totals.replace("n UInt64", "n UInt64, b UInt8"),
+    });
+    expect((yield* project.report(0)).reviews).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("explains why it cannot start", () =>
   Effect.gen(function* () {
     const { run, root, git } = yield* repository();

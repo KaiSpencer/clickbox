@@ -32,7 +32,7 @@ import {
   adaptLocal,
   checkOwnership,
   localAnalysis,
-  reconstruct,
+  earlyLookups,
 } from "@clickbox/migrations/local";
 import {
   initialize,
@@ -452,8 +452,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     const steps = [...external, ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
     // Finds a lookup that would need the source of its dictionary.
-    if (!checked && history.some((s) => s.kind === "dictionary"))
-      yield* reconstruct(local.slice(external.length), undefined, root);
+    const warnings = history.some((s) => s.kind === "dictionary")
+      ? yield* earlyLookups(local.slice(external.length), root)
+      : [];
     if (!checked || adaptations.length)
       yield* AnalysisEngine.pipe(
         Effect.provide(
@@ -465,10 +466,14 @@ const execute = Effect.fn("CLI.execute")(function* (
         "Replayed " +
         steps.length +
         " statements in chDB" +
-        adaptations.map((a) => "\n" + a).join(""),
+        adaptations.map((a) => "\n" + a).join("") +
+        warnings
+          .map(({ path, reason }) => `\nWarning: ${path}: ${reason}`)
+          .join(""),
       data: {
         replayed: steps.length,
         ...(adaptations.length ? { adaptations } : {}),
+        ...(warnings.length ? { warnings } : {}),
       },
     };
   }

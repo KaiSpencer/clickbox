@@ -828,6 +828,8 @@ export const collect = Effect.fn("CI.collect")(function* (
       ),
     );
 
+  // What the migration check says about single statements, by path.
+  const notes = new Map<string, string>();
   if (managed) {
     const { CLICKBOX_URL: _, ...env } = process.env;
     const parent = dirname(target.migrations);
@@ -860,6 +862,9 @@ export const collect = Effect.fn("CI.collect")(function* (
           String(JSON.parse(check.stdout).error).replaceAll(copy, parent),
         ],
       });
+    else if (check)
+      for (const { path, reason } of JSON.parse(check.stdout).warnings ?? [])
+        notes.set(path, [notes.get(path) ?? [], reason].flat().join(" "));
   }
 
   // A schema can be compared without its queries.
@@ -1703,7 +1708,9 @@ export const collect = Effect.fn("CI.collect")(function* (
     );
     for (const step of views ? pending : []) {
       const change = classify(step, views);
-      const { warnings, backfill } = review(step, views!);
+      const { warnings: reviewed, backfill } = review(step, views!);
+      const note = notes.get(step.path);
+      const warnings = note ? [note, ...reviewed] : reviewed;
       const columns = [change, ...(change.actions ?? [])].flatMap((c) =>
         "column" in c && (c === change || c.dataImpact !== "none")
           ? [c.column]

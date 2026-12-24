@@ -169,6 +169,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
 
 export {
   checkOwnership,
+  earlyLookups,
   readSchema,
   reconstruct,
   replayed,
