@@ -540,10 +540,8 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
     }
     spans.push([start, as]);
   }
-  const name =
-    user === undefined || /^CURRENT_USER$/i.test(user)
-      ? undefined
-      : userName(user);
+  const named = user !== undefined && !/^CURRENT_USER$/i.test(user);
+  const name = named ? userName(user!) : undefined;
   // ClickHouse has a user a@host beside a, under this whole name.
   const definer = name === undefined || from === "%" ? name : name + "@" + from;
   return {
@@ -560,6 +558,15 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
         : definer !== undefined
           ? "DEFINER = " + writtenUser(definer) + " SQL SECURITY DEFINER"
           : undefined,
+    // The clause as it is written, if it names a user with escapes in the name.
+    // Somebody chose that one, so it is not the same as CURRENT_USER.
+    unread:
+      named && definer === undefined && type !== "NONE"
+        ? spans
+            .flatMap(([from, to]) => tokens.slice(from, to))
+            .map((token) => token.text)
+            .join(" ")
+        : undefined,
     // In bytes, like clausesAt.
     securityAt: spans.map(
       ([from, to]) =>

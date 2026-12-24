@@ -687,6 +687,29 @@ serverTests("who runs a materialized view", (it) => {
           expect(sql).toContain(as(p.account.name));
           // The migrations still name the other user, but this is done.
           expect((yield* deployer(push)).sql).toEqual([]);
+
+          // The other way round: the migrations leave it open, and schema/ names
+          // who runs the view already, or somebody else.
+          yield* p.command("DROP VIEW mv SYNC");
+          yield* p.command(materialized(user, schedule));
+          yield* p.migrate("DROP VIEW mv");
+          yield* p.addMigration("open", materialized(current, schedule));
+          yield* p.apply(p.account.url);
+          for (const [name, changes] of [
+            [p.account.name, false],
+            [p.owner.name, true],
+          ] as const) {
+            yield* p.file(
+              "schema/mv.sql",
+              materialized(as(name), schedule) + ";",
+            );
+            const plan = yield* p.exec(push);
+            expect(plan.sql).toHaveLength(changes ? 2 : 0);
+            if (changes)
+              expect(plan.risks.join(" ")).toContain(
+                `Who runs mv changes from ${as(p.account.name)} to ${user}.`,
+              );
+          }
         }),
     );
 

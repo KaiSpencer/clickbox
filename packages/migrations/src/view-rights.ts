@@ -1,10 +1,12 @@
 import { Database } from "@clickbox/core";
+import { parseSql } from "@clickbox/core/parser";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { granted } from "./attempt.ts";
 import { fault } from "./changes.ts";
 import {
+  currentUser,
   invoker,
   materializedParts,
   ordinaryParts,
@@ -22,21 +24,34 @@ const unchecked = (name: string, message: string) =>
   Console.error(
     `Clickbox: ${name}: ${message} ClickHouse checks it when it creates the view.`,
   );
+// The parser also reads a name with escapes.
+const namedIn = (ast: unknown) =>
+  (
+    ast as {
+      readonly sql_security?: {
+        readonly definer?: { readonly username?: { readonly name?: string } };
+      };
+    }
+  ).sql_security?.definer?.username?.name;
 const clausesOf = (steps: MigrationSteps) =>
   Effect.map(
     Effect.forEach(
       steps.filter((step) => creates(step, "view", "materialized view")),
       (step) =>
         Effect.gen(function* () {
-          const ordinary = yield* ordinaryParts(step.sql);
-          const parts = ordinary ?? (yield* materializedParts(step.sql));
-          const runs = ordinary ? ordinary.runs : parts?.security;
-          return { step, ordinary: !!ordinary, parts, runs };
+          if (step.kind === "ordinaryView") {
+            const parts = yield* ordinaryParts(step.sql);
+            const { runs, definer: user } = parts ?? {};
+            return { step, ordinary: true, parts, runs, user };
+          }
+          const parts = yield* materializedParts(step.sql);
+          const user = namedIn(yield* parseSql(step.sql));
+          return { step, ordinary: false, parts, runs: parts?.security, user };
         }),
     ),
     (all) =>
-      all.flatMap(({ step, ordinary, parts, runs }) =>
-        !parts || (ordinary && !runs)
+      all.flatMap(({ step, ordinary, parts, runs, user }) =>
+        ordinary && !runs
           ? []
           : [
               {
@@ -45,10 +60,10 @@ const clausesOf = (steps: MigrationSteps) =>
                 // Whether a server can add a clause that the statement lacks. It
                 // always does that for a view with REFRESH, which is documented.
                 open:
-                  !parts.securityAt.length &&
+                  parts?.securityAt.length === 0 &&
                   (ordinary || !("refresh" in parts && parts.refresh)),
                 ordinary,
-                user: runs === "SQL SECURITY NONE" ? undefined : parts.definer,
+                user: runs === "SQL SECURITY NONE" ? undefined : user,
               },
             ],
       ),
@@ -61,6 +76,25 @@ const isMyself = (user: string) =>
       granted,
     ),
   );
+
+/** A materialized view with the clause that another definition of it has. */
+export const withClauseOf = Effect.fn("ViewSecurity.withClauseOf")(function* (
+  view: Snapshot[number],
+  other: Snapshot[number],
+) {
+  const parts = yield* materializedParts(other.sql);
+  return parts
+    ? {
+        ...view,
+        sql: yield* withSecurity(
+          view.sql,
+          parts.security ??
+            parts.unread ??
+            (parts.securityAt.length ? currentUser : ""),
+        ),
+      }
+    : view;
+});
 
 /**
  * If schema/ leaves the user of a materialized view to the account that deploys,
@@ -76,11 +110,13 @@ export const keepNamed = Effect.fn("ViewSecurity.keepNamed")(function* (
     Effect.gen(function* () {
       const former = before.find(({ name }) => name === view.name);
       const parts = former && (yield* materializedParts(former.sql));
-      if (parts?.definer === undefined || !parts.security) return view;
+      const named = parts?.definer !== undefined || !!parts?.unread;
+      if (!former || !named) return view;
       const now = yield* materializedParts(view.sql);
-      return !now || now.security || (yield* isMyself(parts.definer))
-        ? view
-        : { ...view, sql: yield* withSecurity(view.sql, parts.security) };
+      if (!now || now.security || now.unread) return view;
+      if (parts.definer !== undefined && (yield* isMyself(parts.definer)))
+        return view;
+      return yield* withClauseOf(view, former);
     }),
   );
 });

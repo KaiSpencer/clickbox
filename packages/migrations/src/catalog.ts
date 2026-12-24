@@ -293,7 +293,11 @@ const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
     const parts = yield* securityOf(step.sql);
     if (parts?.security) clauses.set(step.target, parts.security);
     else if ("refresh" in step && step.refresh) clauses.set(step.target, "");
-    else if (parts?.securityAt.length && creates(step, "materialized view"))
+    else if (
+      parts?.securityAt.length &&
+      creates(step, "materialized view") &&
+      !("unread" in parts && parts.unread)
+    )
       clauses.set(step.target, currentUser);
   }
   return clauses;

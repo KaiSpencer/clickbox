@@ -107,14 +107,24 @@ export function securityNote(
 // account that creates the view. Without it, there is a case that no clause says.
 const nobody = "no clause";
 const deployer = "the account that deploys";
+const unread = "a clause that Clickbox cannot read";
 
 /** Who runs a materialized view, in words. */
 export const materializedRuns = Effect.fn("ViewSecurity.materializedRuns")(
   function* (sql: string) {
     const parts = yield* materializedParts(sql);
+    if (!parts) {
+      // An unusual column list, which a view with REFRESH cannot have.
+      const ast = (yield* parseSql(sql)) as { readonly sql_security?: unknown };
+      return ast.sql_security ? unread : nobody;
+    }
     return (
-      parts?.security ??
-      (parts?.refresh || parts?.securityAt.length ? deployer : nobody)
+      parts.security ??
+      (parts.unread
+        ? unread
+        : parts.refresh || parts.securityAt.length
+          ? deployer
+          : nobody)
     );
   },
 );
@@ -145,7 +155,7 @@ export const materializedNote = Effect.fn("ViewSecurity.materializedNote")(
           : `Its query reads nothing but the inserted rows, so whoever inserts into ${source} needs no other rights.`
         : to === "SQL SECURITY NONE"
           ? `ClickHouse checks nobody's rights on ${listed(tables)} and ${destination}.`
-          : `ClickHouse runs it with the rights of ${to === deployer ? deployer : userIn(to)}, who needs ${
+          : `ClickHouse runs it with the rights of ${to === deployer ? deployer : to === unread ? "the user it names" : userIn(to)}, who needs ${
               parts?.replaces
                 ? "SELECT, INSERT, CREATE TABLE and DROP TABLE on the whole database, because every refresh fills a new table. Without them, ClickHouse refuses the view."
                 : `SELECT on ${listed(tables)} and INSERT on ${destination}. Without them, ${parts?.refresh ? "its refreshes" : `inserts into ${source}`} fail.`
@@ -247,7 +257,7 @@ export const checkStated = Effect.fn("ViewSecurity.checkStated")(function* (
         if (was?.securityAt.length)
           return {
             path: step.target,
-            reason: `${name} has ${was.security ?? currentUser}, and its definition in schema/ does not say who runs it. Add the clause there to keep it. To remove it on purpose, write a migration by hand that drops the view and creates it without the clause.`,
+            reason: `${name} has ${was.security ?? was.unread ?? currentUser}, and its definition in schema/ does not say who runs it. Add the clause there to keep it. To remove it on purpose, write a migration by hand that drops the view and creates it without the clause.`,
           };
       }
       continue;

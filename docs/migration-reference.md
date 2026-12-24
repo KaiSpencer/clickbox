@@ -344,7 +344,7 @@ SELECT today() AS day, count() AS events FROM events;
 
 **Changes.** `ALTER TABLE v MODIFY REFRESH … APPEND` and `ALTER TABLE v MODIFY QUERY …` change the view in place, and `migrate generate` writes them. Neither runs the query at once, and rows that are already stored stay as they are. Write the whole schedule, because `MODIFY REFRESH` also removes the settings and dependencies that you leave out. `migrate apply` needs `--confirm` for both.
 
-**User.** Every view with a schedule runs as one user, by default the account that creates it. See [who runs a materialized view](#who-runs-a-materialized-view).
+**User.** A view with a schedule runs with the rights of the account that creates it, unless it names another user or has `SQL SECURITY NONE`. See [who runs a materialized view](#who-runs-a-materialized-view).
 
 ### Views that replace their table
 

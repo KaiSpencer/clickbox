@@ -114,6 +114,14 @@ it.effect("says who runs a materialized view, and what a change does", () =>
         [[view(a, { refresh: append })], [drop, view("", { refresh: append })]],
         `Who runs v changes from ${a} to the account that deploys. ${rights("the account that deploys", "its refreshes")}`,
       ],
+      ...[
+        'DEFINER = "a\\x2db" SQL SECURITY DEFINER',
+        "(id) DEFINER = a SQL SECURITY DEFINER",
+      ].map((clause): [string[][], string] => [
+        [[view(clause)], [drop, view()]],
+        `v loses a clause that Clickbox cannot read. ${inserter}`,
+      ]),
+      [[[view("(id)")], [drop, view()]], ""],
       // Without REFRESH, the server no longer writes a clause.
       [
         [[view("", { refresh: append })], [drop, view()]],
@@ -140,6 +148,16 @@ const cases: readonly [string, string, string, boolean][] = [
   ["", b, "", false],
   ["", b, a, false],
   ["", "DEFINER = `a` SQL SECURITY DEFINER", a, true],
+  // A name with escapes is a name. A local replay only has the user default.
+  ["", b, 'DEFINER = "de\\x66ault" SQL SECURITY DEFINER', false],
+  [
+    "",
+    "DEFINER = default SQL SECURITY DEFINER",
+    'DEFINER = "de\\x66ault" SQL SECURITY DEFINER',
+    true,
+  ],
+  ["", 'DEFINER = "a""b" SQL SECURITY DEFINER', current, true],
+  ["", 'DEFINER = "a""b" SQL SECURITY DEFINER', "", false],
   // Another user than a, and ClickHouse writes that one in two ways.
   ["", "DEFINER = a@'localhost' SQL SECURITY DEFINER", a, false],
   ["", "DEFINER = a@'%' SQL SECURITY DEFINER", a, true],
@@ -316,6 +334,26 @@ it.effect.each<readonly [string, string, string | undefined, boolean]>([
           : /v does not say who runs it.*ignore_empty_sql_security_in_create_view_query is off/,
       );
     }),
+);
+it.effect.each([
+  view("DEFINER = b SQL SECURITY DEFINER"),
+  view('DEFINER = "\\x62" SQL SECURITY DEFINER'),
+  // An unusual column list hides the clause from everything but the parser.
+  view("(id) DEFINER = b SQL SECURITY DEFINER"),
+])("stops if the user is missing in %s", (sql) =>
+  Effect.gen(function* () {
+    const steps = yield* history([[sql]]);
+    const db = Layer.succeed(Database)({
+      rows: (_, params) =>
+        Effect.succeed(params?.user === "b" ? [] : [{ name: "other" }]),
+      command: () => Effect.die("unexpected write"),
+      append: () => Effect.die("unexpected write"),
+    });
+    const error = yield* Effect.flip(
+      checkDefiners(steps).pipe(Effect.provide(db)),
+    );
+    expect(String(error)).toMatch(/The user b, who has to run v, does not/);
+  }),
 );
 it.effect("does not stop if it cannot see the users", () =>
   Effect.gen(function* () {
