@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import {
+  connect,
   createProject,
   dev,
   requests,
@@ -272,7 +273,11 @@ test("views and projections at the end, and a rebuild only from the start", asyn
 
   await migration(
     2,
-    `ALTER TABLE events ADD PROJECTION by_name (SELECT id, name ORDER BY name);
+    `CREATE VIEW names AS SELECT name FROM events;
+CREATE OR REPLACE VIEW names AS SELECT id, name FROM events;
+CREATE VIEW gone AS SELECT 1 AS x;
+DROP VIEW gone;
+ALTER TABLE events ADD PROJECTION by_name (SELECT id, name ORDER BY name);
 CREATE TABLE extra (id UInt64) ENGINE = MergeTree ORDER BY id;
 ALTER TABLE extra ADD COLUMN note String;
 `,
@@ -282,28 +287,82 @@ ALTER TABLE extra ADD COLUMN note String;
     "SELECT name FROM system.projections WHERE database = currentDatabase()";
   const all = "1\tearly\n2\tseeded\n3\tmine\n";
   await run(
-    all + "events\nextra\n" + "by_name\n",
-    ...sql(rows, objects, projections),
+    all + "events\nextra\nnames\n" + "by_name\n",
+    ...sql("SELECT id, name FROM names ORDER BY id", objects, projections),
   );
   await migration(3, "ALTER TABLE events DROP PROJECTION by_name;\n");
   await run(all, ...sql(rows, projections));
 
-  // An ordinary view needs a reset for now.
-  await migration(4, "CREATE VIEW names AS SELECT id FROM events;\n");
-  const view = await dev(project, ...sql(rows));
-  expect(view).toMatchObject({ code: 1, stdout: "" });
-  expect(view.stderr).toContain("runs only in a new database: CREATE VIEW");
+  // The user's view must survive, even if a migration drops its own one again.
+  // ClickHouse lists no columns for one with parameters.
+  await run("", ...sql("CREATE VIEW own AS SELECT {x:UInt64} AS id"));
+  await migration(
+    4,
+    "CREATE VIEW IF NOT EXISTS own AS SELECT 1 AS id;\nDROP VIEW own;\n",
+  );
+  const own = await dev(project, ...sql(rows));
+  expect(own).toMatchObject({ code: 1, stdout: "" });
+  expect(own.stderr).toContain("own: this already exists here");
+  await rm(join(project.root, "migrations/20260104000000_m4"), {
+    recursive: true,
+  });
+  await run("7\n", ...sql("SELECT id FROM own(x=7)", "DROP VIEW own"));
+
+  // A view of the user that took the place of one from a migration holds no
+  // rows, so the next change replaces it.
+  await run("", ...sql("CREATE OR REPLACE VIEW names AS SELECT 7 AS id"));
+  await migration(4, "CREATE OR REPLACE VIEW names AS SELECT * FROM events;\n");
+  await run(all, ...sql("SELECT id, name FROM names ORDER BY id"));
+  // A table that has the name must survive.
+  await run(
+    "",
+    ...sql(
+      "DROP VIEW names",
+      "CREATE TABLE names (id UInt64) ENGINE = MergeTree ORDER BY id",
+      "INSERT INTO names VALUES (7)",
+    ),
+  );
   await migration(
     5,
+    "CREATE OR REPLACE VIEW names AS SELECT id FROM events;\n",
+  );
+  const taken = await dev(project, ...sql(rows));
+  expect(taken).toMatchObject({ code: 1, stdout: "" });
+  expect(taken.stderr).toContain("names: something in the database has this");
+  await rm(join(project.root, "migrations/20260105000000_m5"), {
+    recursive: true,
+  });
+  await run("7\n", ...sql("SELECT id FROM names"));
+  await migration(5, "DROP VIEW names;\n");
+  expect(await dev(project, ...sql(rows))).toMatchObject({ code: 1 });
+  await rm(join(project.root, "migrations/20260105000000_m5"), {
+    recursive: true,
+  });
+  // DROP VIEW would also delete a materialized view with its rows.
+  await run(
+    "7\n",
+    ...sql(
+      "SELECT id FROM names",
+      "DROP TABLE names",
+      "CREATE MATERIALIZED VIEW names ENGINE = MergeTree ORDER BY id AS SELECT id FROM events",
+      "INSERT INTO names VALUES (8)",
+    ),
+  );
+  await migration(5, "DROP VIEW names;\n");
+  expect(await dev(project, ...sql(rows))).toMatchObject({ code: 1 });
+  await rm(join(project.root, "migrations/20260105000000_m5"), {
+    recursive: true,
+  });
+  await run("8\n", ...sql("SELECT id FROM names"));
+
+  await migration(
+    6,
     `CREATE TABLE events_new (id UInt64, name String) ENGINE = MergeTree ORDER BY (name, id);
 INSERT INTO events_new (id, name) SELECT id, name FROM events;
 EXCHANGE TABLES events AND events_new;
 RENAME TABLE events_new TO events_old;
 `,
   );
-  await rm(join(project.root, "migrations/20260104000000_m4"), {
-    recursive: true,
-  });
   const refused = await dev(project, ...sql(rows));
   expect(refused).toMatchObject({ code: 1, stdout: "" });
   expect(refused.stderr).toContain("this EXCHANGE TABLES can delete, move");
@@ -389,5 +448,64 @@ test("dictionaries are created without their source", async () => {
     code: 0,
     stdout: "1\tknown\t0\n",
   });
+  expect(requests).toBe(0);
+}, 180_000);
+
+test("ClickHouse refuses a name that somebody took while a change ran", async () => {
+  const { project, write } = await onlyMigrations();
+  await write(first, events + ";\nCREATE VIEW o AS SELECT id FROM events;\n");
+  const session = start(project);
+  const said = (text: string) =>
+    until(text, () => session.output.stderr.includes(text));
+  await said("Listening on");
+  const query = await connect(project);
+  await query("CREATE TABLE theirs (id UInt64) ENGINE = MergeTree ORDER BY id");
+  await query("INSERT INTO theirs VALUES (7)");
+
+  // This view of the user makes every INSERT into events take seconds.
+  await query(
+    "CREATE MATERIALIZED VIEW slow ENGINE = Memory AS SELECT sleepEachRow(3) AS s FROM events",
+  );
+
+  // The user's table takes the name of the view while the INSERT runs.
+  await write(
+    second,
+    `DROP VIEW o;
+INSERT INTO events VALUES (1, 'a');
+CREATE TABLE IF NOT EXISTS o (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events;
+`,
+  );
+  await until(
+    "the INSERT",
+    async () =>
+      (await query(
+        "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO events%'",
+      )) === "1",
+  ).catch((error) => {
+    throw Error(error.message + " in\n" + session.output.stderr);
+  });
+  await query("RENAME TABLE theirs TO o");
+  await said("The database is incomplete.");
+  expect(session.output.stderr).toContain("already exists");
+  expect(session.output.stderr).toContain("A reset deletes it too");
+  expect(await query("SELECT id FROM o")).toBe("7");
+  expect(
+    await query(
+      "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = 'r'",
+    ),
+  ).toBe("0");
+
+  // What the message says keeps the rows, and the definitions then work.
+  await query("CREATE DATABASE kept");
+  await query("RENAME TABLE o TO kept.o");
+  session.child.kill("SIGTERM");
+  await session.code;
+  const reset = await dev(
+    project,
+    "--reset",
+    ...sql("SELECT id FROM kept.o", rows),
+  );
+  expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "7\n1\ta\n" });
   expect(requests).toBe(0);
 }, 180_000);
