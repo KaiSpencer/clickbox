@@ -948,7 +948,11 @@ it.live("lets a view read only rows that all servers have", () =>
     ).toMatchObject({
       reason: expect.stringMatching(/View again reads events, which has 3/),
     });
-    expect((yield* at(0, "migrate status")).pending).toBe(1);
+    // Only the first statement is in the history, so nothing is unfinished.
+    expect(yield* count(0, "shared.migrations")).toBe(history + 2);
+    const stopped = yield* at(0, "migrate status");
+    expect(stopped.pending).toBe(1);
+    expect(stopped.blocked).toBeFalsy();
     yield* leave("events");
     expect((yield* at(1, "migrate apply")).applied).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
