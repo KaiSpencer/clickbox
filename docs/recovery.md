@@ -27,7 +27,39 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 
 A DROP refused by the table size guard is recorded as failed. Review the guard and plan again. If the journal loses the acknowledgement for a start record, the same process can mark that attempt failed after reading it back, before dispatching SQL. An interrupted process cannot make that guarantee. An empty query log never authorizes a retry.
 
-Proving that a rejected `CREATE` left nothing behind needs `SHOW TABLES` on the target and read access to `system.processes`. `migrate resolve` also reads `system.query_log`. If an object with that name exists, including one that `IF NOT EXISTS` would have kept, the attempt stays blocked until you rename or remove it. ClickHouse Cloud and `Replicated` databases apply DDL across replicas, so one replica cannot prove absence and the attempt stays blocked there.
+Proving that a rejected `CREATE` left nothing behind needs `SHOW TABLES` on the target and read access to `system.processes`. `migrate resolve` also reads `system.query_log`. If an object with that name exists, including one that `IF NOT EXISTS` would have kept, the attempt stays blocked until you rename or remove it. ClickHouse Cloud and `Replicated` databases apply DDL across replicas, so one replica cannot prove absence and the attempt stays blocked there. With [replicated tables](#replicated-tables), Clickbox reads the proof from Keeper instead.
+
+## Replicated tables
+
+This is about [replicated tables](migration-reference.md#replicated-tables) on your own servers. ClickHouse writes each statement for a `Replicated` database to a log in Keeper, with the ID of the attempt. `migrate apply` reads that log if an answer is lost, and `migrate resolve <attempt-id>` does the same later. Both need `SELECT` on `system.zookeeper`. Neither sends the statement again.
+
+| What Keeper shows | What happens | What to do |
+| --- | --- | --- |
+| Every replica ran the statement and has the change | Recorded as done | Run `migrate apply` for the rest. |
+| ClickHouse accepted it, but a replica still lacks the change | The attempt stays open, and no later statement is sent | Look at `system.replication_queue` and `system.mutations` on the replica that the message names. Once it has caught up, run `migrate apply` again. |
+| A replica failed to run it | The attempt stays open | Read the error in the message. Repair the replica, then resolve again. |
+| The server that received it can still run it | The attempt stays open | Resolve again later. After a crash, this can take half a minute. |
+| ClickHouse did not run it, and never will | Recorded as failed | Correct the cause and run `migrate apply` again. |
+| Nothing | The attempt stays blocked, also if the change is there, because somebody else can have made it | See below. |
+
+A log without an entry does not prove that the request never arrived. It can still be on its way, or ClickHouse has removed the entry, because it keeps only the latest ones (`logs_to_keep`, 1,000 by default).
+
+1. Run `migrate resolve` on each server. The server that got the request can still have it in `system.query_log`, after the log flushes. A finished query with this ID and this exact statement proves that it ran. This needs `SELECT` on `system.query_log`. The log must also show the settings of the query, so it proves nothing with `log_query_settings = 0`.
+2. If no server has a record, look at the schema. **If the change is there, leave the attempt blocked and do not undo it.** Somebody else can have made it, or the request itself, and undoing it could delete rows that arrived since.
+3. **If the statement removes, renames or replaces something, leave the attempt blocked**, unless you can show that the object is still the original one and that nothing in it is newer than the attempt. This is about `DROP`, `RENAME`, `CREATE OR REPLACE`, and `ALTER` with `DROP`, `RENAME` or `MODIFY`. The statement can have run already, and somebody can have created something new with the same name since. Running it again would delete that.
+4. If the statement only adds something that is not there, such as a table or a column, first rule out that the request can still arrive:
+   1. Make sure that the CLI process has ended.
+   2. Restart every proxy or load balancer between the CLI and ClickHouse, or have its operator confirm that it no longer holds the request and does not send it again.
+   3. Restart ClickHouse on **every server that could have received the request**, one after the other. With a load balancer, that is each server behind it. A restart deletes the rows of every `Memory` table on that server, so if you cannot lose those, stop here and leave the attempt blocked.
+   4. Once all servers are back, repeat steps 1 and 2. The request can have run in the meantime. If `migrate resolve` records an outcome, or the change is there now, do not run the statement.
+
+   Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, and resolve the attempt again. If you cannot do all of this, leave the attempt blocked.
+
+```sh
+clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABLE events ADD COLUMN note String'
+```
+
+If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
 
 ## Recover from a lost table swap
 
@@ -151,7 +183,7 @@ Drop `t_new` and `t_old` when `t` is right, and keep the backup until then.
 - A projection: see [old files of a projection](#old-files-of-a-projection).
 - A column: rows from before the drop show the old values instead of the default. `ALTER TABLE t CLEAR COLUMN c` sets the column to its default in every row, so it also deletes the values that were written since then. If you need those, copy the rows to a new table instead.
 
-**What Clickbox cannot see.** After a server restart, or after `DETACH TABLE` and `ATTACH TABLE`, ClickHouse no longer reports the files of an index whose cleanup was stopped. Clickbox then adds an index with that name, and the index hides rows. If you stopped the cleanup of an index, rewrite the table with the `OPTIMIZE TABLE` statement above before you use its name again. Clickbox still finds the files of a column. Clickbox notices a row policy that hides parts of the table from the account. It cannot notice one on `system.mutations` that hides an unfinished cleanup, or one on `system.parts_columns` that hides a column by its name. So the account that applies migrations needs to see all rows of the system tables. With replicated tables, Clickbox looks only at the replica that it is connected to.
+**What Clickbox cannot see.** On a [replicated table](migration-reference.md#replicated-tables), it looks for old files only on the server that it is connected to. If somebody stopped a cleanup with `KILL MUTATION`, check the parts on every replica before you add the name again. After a server restart, or after `DETACH TABLE` and `ATTACH TABLE`, ClickHouse no longer reports the files of an index whose cleanup was stopped. Clickbox then adds an index with that name, and the index hides rows. If you stopped the cleanup of an index, rewrite the table with the `OPTIMIZE TABLE` statement above before you use its name again. Clickbox still finds the files of a column. Clickbox notices a row policy that hides parts of the table from the account. It cannot notice one on `system.mutations` that hides an unfinished cleanup, or one on `system.parts_columns` that hides a column by its name. So the account that applies migrations needs to see all rows of the system tables. With replicated tables, Clickbox looks only at the replica that it is connected to.
 
 **Detached partitions.** A detached partition keeps its old files. If you attach it after its table dropped a column, an index or a projection and used the name again, its rows show the old values of the column, the index hides rows, or the projection gives wrong results. If you attach it before the name is used again, Clickbox finds the values of the column, but not the files of the index or projection. So attach the partition first, rewrite the table with the `OPTIMIZE TABLE` statement above, and only then use the name again. If the name is already in use, attach the partition and then use the repairs above.
 

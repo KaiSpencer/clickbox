@@ -90,3 +90,19 @@ it.live("generates and checks migrations for replicated tables", () =>
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
+
+it.live("rebuilds no other table of such a project, also offline", () =>
+  Effect.gen(function* () {
+    const { run, save, edit } = yield* project;
+    yield* save("events", events("ReplicatedMergeTree"));
+    yield* save(
+      "plain",
+      "CREATE TABLE plain (id UInt64, n UInt64) ENGINE = MergeTree ORDER BY id;",
+    );
+    yield* run("migrate generate initial");
+    yield* edit("plain", "BY id", "BY (id, n)");
+    expect((yield* run("rebuild create plain", 1)).error).toMatch(
+      /does not support replicated tables yet/,
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

@@ -9,6 +9,7 @@ import {
   exchangeRejected,
   granted,
   insertOutcome,
+  terminal,
 } from "./attempt.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
@@ -57,6 +58,14 @@ import {
   type TableFunction,
 } from "./facts.ts";
 import { approval } from "./generate.ts";
+import { InvalidMigration } from "./changes.ts";
+import {
+  ActiveCluster,
+  type Cluster,
+  onCluster,
+  readHistory,
+  waitedForAll,
+} from "./cluster.ts";
 import { notCleaned } from "./leftovers.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { awaitsRepair, checkKeptViews } from "./target-views.ts";
@@ -2033,7 +2042,7 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const events = yield* journal.read;
+  const events = yield* readHistory(steps, journal.read);
   const pending = yield* Effect.fromResult(plan(steps, events));
   const found = yield* drift(
     steps.slice(0, steps.length - pending.length),
@@ -2042,6 +2051,44 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
     events,
   );
   return { ...found, changes: yield* explained(found.changes) };
+});
+
+// What the DDL log says about an attempt whose answer was lost. It looks once.
+const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
+  cluster: Cluster,
+  step: MigrationSteps[number],
+  attempt: string,
+) {
+  const found = yield* cluster.follow(step, attempt, false, 0).pipe(
+    Effect.flatMap((entry) =>
+      // Without an entry, the query log of this server can prove it, if it
+      // shows that this exact statement finished and waited for all replicas.
+      entry.is !== "missing" && entry.is !== "unclear"
+        ? Effect.succeed(entry)
+        : Effect.flatMap(terminal(attempt, step.sql, waitedForAll), (ended) =>
+            ended === "finished"
+              ? cluster.arrived(step, Date.now())
+              : Effect.succeed(entry),
+          ),
+    ),
+    Effect.mapError((error) =>
+      error instanceof InvalidMigration
+        ? error
+        : fault(
+            step.path,
+            "Cannot read the DDL log in Keeper, which shows what became of this statement. Run GRANT SELECT ON system.zookeeper TO this account. No history was recorded.",
+          ),
+    ),
+  );
+  // Somebody else can have made the same change while this request is on its way.
+  if (found.is === "missing" || found.is === "unclear")
+    return yield* fault(
+      step.path,
+      `The DDL log of the database does not show what became of this attempt. The request may still arrive, or ClickHouse has removed its entry, because it keeps only the latest ones. Do not undo the change if you see it. The query log of the server that got the request can still prove it, so connect to each server and resolve there. If that does not help, see https://clickbox.dev/docs/recovery#replicated-tables. No history was recorded.`,
+    );
+  if (found.is === "open")
+    return yield* fault(step.path, found.reason + " No history was recorded.");
+  return found.is;
 });
 
 // Without this proof the attempt stays blocked.
@@ -2111,6 +2158,14 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
 ) {
   const steps = yield* load(root);
   const id = yield* projectId(root);
+  return yield* onCluster(steps, id, settleAttempt(root, steps, id, attempt));
+});
+const settleAttempt = Effect.fn("Migration.settle")(function* (
+  root: string,
+  steps: MigrationSteps,
+  id: string | undefined,
+  attempt: string,
+) {
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
@@ -2143,6 +2198,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
   const { rewrites, absent, idle } = yield* validateDeployment(steps);
+  const cluster = yield* ActiveCluster;
+  if (cluster) yield* cluster.check(path);
   // `migrate apply` never sends the copy of a rebuild either.
   const copied = step.kind === "insert" && !!step.copy;
   if (absent.has(path) || copied) {
@@ -2160,6 +2217,17 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   }
   const event = { attempt, path, digest: step.digest };
   const resolved = { ...event, phase: "verified" } as const;
+  if (cluster && (yield* sharedOutcome(cluster, step, attempt)) === "refused") {
+    const failed = { ...event, phase: "failed" } as const;
+    yield* Effect.fromResult(plan(steps, [...events, failed]));
+    yield* journal.append(failed);
+    return {
+      path,
+      attempt,
+      rejected: true,
+      pinned: pinned(events, step.digest),
+    };
+  }
   if (step.kind === "exchangeTables") {
     const [a, b] = attempt.split(":").slice(1);
     // Look for the statement first. If it ends in between, the UUIDs show it.

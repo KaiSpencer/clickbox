@@ -1,3 +1,4 @@
+import { refuseReplicatedSteps } from "./replicated.ts";
 import { join } from "node:path";
 import { Database } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
@@ -406,6 +407,8 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         ]
       : []),
   ];
+  // Also for another table, because the history is shared.
+  yield* refuseReplicatedSteps(history);
   return {
     table,
     old: rebuild.old,

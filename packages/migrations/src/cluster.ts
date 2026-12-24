@@ -1,0 +1,618 @@
+import { Database, type DatabaseError } from "@clickbox/core";
+import * as Console from "effect/Console";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
+import { serverException } from "./attempt.ts";
+import { fault, type InvalidMigration } from "./changes.ts";
+import { JournalName, JournalReplicas, SharedJournal } from "./journal.ts";
+import { changesParts } from "./model.ts";
+import { isCloud } from "./replicas.ts";
+import { replicatedState } from "./replicated.ts";
+import type { MigrationSteps } from "./source.ts";
+
+// Projects with replicated tables, in a Replicated database on servers that
+// people run themselves. All replicas share the tables and the history, and any
+// of them can answer. The reasons are in docs/contributing/migration-design.md.
+
+type Step = MigrationSteps[number];
+const guide =
+  "See https://clickbox.dev/docs/migration-reference#replicated-tables";
+const keeperGrant = "SELECT ON system.zookeeper";
+
+/** How long to wait for all replicas to have a change. Then the attempt stays open. */
+export const ReplicaWait = Context.Reference<number>("clickbox/ReplicaWait", {
+  defaultValue: () => 5 * 60_000,
+});
+
+const rowsOf = <S extends Schema.Top>(row: S) =>
+  Schema.decodeUnknownEffect(Schema.Array(row));
+const literal = (text: string) => "'" + text.replace(/[\\']/g, "\\$&") + "'";
+const nodes = Schema.Struct({
+  path: Schema.String,
+  name: Schema.String,
+  value: Schema.String,
+  version: Schema.String,
+  children: Schema.String,
+});
+// Fails without the grant, and if the server cannot reach Keeper.
+const keeper = Effect.fn("Cluster.keeper")(function* (
+  paths: readonly string[],
+) {
+  if (!paths.length) return [];
+  return yield* rowsOf(nodes)(
+    yield* (yield* Database).rows(
+      `SELECT path, name, value, toString(version) AS version, toString(numChildren) AS children FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")})`,
+    ),
+  );
+});
+
+// What the log of a Replicated database says about one statement.
+const inLog = Effect.fn("Cluster.inLog")(function* (
+  step: Step,
+  attempt: string,
+) {
+  const db = yield* Database;
+  const [database] = yield* rowsOf(Schema.Struct({ log: Schema.String }))(
+    yield* db.rows(
+      "SELECT concat(zookeeper_path,'/log') AS log FROM system.database_replicas WHERE database=currentDatabase()",
+    ),
+  );
+  if (!database) return yield* fault(step.path, "Cannot find the DDL log.");
+  const { log } = database;
+  const entries = (yield* keeper([log])).filter((e) =>
+    e.value.split("\n").includes("initial_query_id: " + attempt),
+  );
+  // ClickHouse removes old entries, so this does not mean that it never ran.
+  if (!entries.length) return { is: "missing" } as const;
+  const [entry] = entries;
+  const [{ sql }] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ sql: Schema.String })]),
+  )(
+    yield* db.rows("SELECT formatQuerySingleLine({sql:String}) AS sql", {
+      sql: step.sql.replace(/[\s;]+$/, ""),
+    }),
+  );
+  const logged = (/^query: (.*)$/m.exec(entry!.value)?.[1] ?? "").replace(
+    /\\(.)/g,
+    (_, c: string) => ({ n: "\n", t: "\t", r: "\r" })[c] ?? c,
+  );
+  // Only Clickbox sends this random ID, and only once, so it identifies the
+  // statement. The kind and the name are a check against mistakes. The text of a
+  // logged CREATE is not ours: the server adds a UUID, and columns to a view.
+  const head = logged.startsWith("CREATE ")
+    ? logged.split(" UUID '")[0]!
+    : logged.split(" ", 3).join(" ");
+  if (entries.length > 1 || !(sql + " ").startsWith(head + " "))
+    return yield* fault(
+      step.path,
+      "The DDL log has another statement with the ID of this attempt, so Clickbox cannot tell what happened to it.",
+    );
+  const path = log + "/" + entry!.name;
+  let found: Effect.Success<ReturnType<typeof keeper>> = [];
+  const has = (name: string) =>
+    found.some((n) => n.path === path && n.name === name);
+  // The server that runs an entry holds `try`, and replaces it with `committed`
+  // in one step. ClickHouse lists the nodes before it reads them, so a single
+  // look at that moment can miss both.
+  for (let look = 0; look < 2 && !has("committed"); look++) {
+    found = yield* keeper([path, path + "/finished"]);
+    if (has("try")) return { is: "running" } as const;
+  }
+  if (!has("committed")) {
+    // A row policy could hide `committed` or `try`, but not from this number.
+    const now = (yield* keeper([log])).find((e) => e.name === entry!.name);
+    const whole =
+      Number(now?.children) === found.filter((n) => n.path === path).length;
+    // ClickHouse removes these nodes of an old entry before the entry itself, and
+    // `committed` with them. So without them, it can have run.
+    return {
+      is: whole && has("active") && has("synced") ? "refused" : "removed",
+    } as const;
+  }
+  return {
+    is: "committed",
+    finished: new Map(
+      found
+        .filter((n) => n.path !== path)
+        .map((n) => [n.name, n.value.trim()] as const),
+    ),
+  } as const;
+});
+
+const member = Schema.Struct({
+  shard: Schema.String,
+  replica: Schema.String,
+  active: Schema.Number,
+  lag: Schema.Number,
+});
+// The replicas of a Replicated database, all of them up to date.
+const replicasOf = Effect.fn("Cluster.replicas")(function* (
+  database: string,
+  path: string,
+) {
+  const db = yield* Database;
+  for (let tries = 1; ; tries++) {
+    const members = yield* rowsOf(member)(
+      yield* db.rows(
+        // A configured cluster can have the same name, but no such replicas.
+        "SELECT database_shard_name AS shard, database_replica_name AS replica, toUInt8(ifNull(is_active,0)) AS active, toUInt32(least(ifNull(replication_lag,1),1)) AS lag FROM system.clusters WHERE cluster={database:String} AND database_replica_name!='' ORDER BY shard, replica",
+        { database },
+      ),
+    );
+    const [total] = yield* rowsOf(Schema.Struct({ n: Schema.Number }))(
+      yield* db.rows(
+        "SELECT toUInt32(total_replicas) AS n FROM system.database_replicas WHERE database={database:String}",
+        { database },
+      ),
+    );
+    if (!total?.n || total.n !== members.length)
+      return yield* fault(
+        path,
+        `Clickbox cannot see all replicas of ${database}. Check that the server can reach Keeper, and that no row policy hides rows of system.clusters or system.database_replicas.`,
+      );
+    if (new Set(members.map((m) => m.shard)).size > 1)
+      return yield* fault(
+        path,
+        `${database} has several shards. Clickbox supports replicated tables only in one shard.`,
+      );
+    const down = members.filter((m) => !m.active);
+    if (down.length)
+      return yield* fault(
+        path,
+        `Replica ${down.map((m) => m.replica).join(", ")} of ${database} is offline. Start it again. If it no longer exists, remove it with SYSTEM DROP DATABASE REPLICA. Then try again.`,
+      );
+    const behind = members.filter((m) => m.lag);
+    if (!behind.length) return members.map((m) => m.shard + "|" + m.replica);
+    // Another statement can be on its way.
+    if (tries === 20)
+      return yield* fault(
+        path,
+        `Replica ${behind.map((m) => m.replica).join(", ")} of ${database} has not run all earlier statements yet. Try again later.`,
+      );
+    yield* Effect.sleep("250 millis");
+  }
+});
+
+/** The database has the replicas and the history that replicated tables need. */
+const inspect = Effect.fn("Cluster.inspect")(function* (
+  path: string,
+  plain: string | undefined,
+) {
+  const db = yield* Database;
+  const journal = yield* JournalName;
+  const [home, name] = journal.split(".") as [string, string];
+  const databases = yield* rowsOf(
+    Schema.Struct({
+      name: Schema.String,
+      engine: Schema.String,
+      target: Schema.Number,
+    }),
+  )(
+    yield* db.rows(
+      "SELECT name, engine, toUInt8(name=currentDatabase()) AS target FROM system.databases WHERE name IN (currentDatabase(),{home:String})",
+      { home },
+    ),
+  );
+  const target = databases.find((d) => d.target);
+  if (target?.engine !== "Replicated" || (yield* isCloud) !== false)
+    return yield* fault(
+      path,
+      `Clickbox deploys replicated tables only to a database with the Replicated engine, on servers that you run yourself. ${target ? `${target.name} uses the ${target.engine} engine${target.engine === "Replicated" ? ", but this server did not say that it is not ClickHouse Cloud" : ""}.` : "It cannot see the engine of this database."} ${guide}`,
+    );
+  const create = (database: string) =>
+    `CREATE DATABASE ${database} ENGINE = Replicated('/clickhouse/databases/${database}', '{shard}', '{replica}')`;
+  const own = databases.find((d) => d.name === home);
+  const tables = yield* rowsOf(Schema.Struct({ engine: Schema.String }))(
+    yield* db.rows(
+      "SELECT engine FROM system.tables WHERE database={home:String} AND name={name:String}",
+      { home, name },
+    ),
+  );
+  if (!own)
+    return yield* fault(
+      path,
+      `All replicas must share the migration history, and the database ${home} does not exist or is hidden from this account. Create it on every server, with the shard and replica names that ${target.name} uses: ${create(home)}. ${guide}`,
+    );
+  if (
+    own.engine !== "Replicated" ||
+    tables.some((t) => t.engine !== "ReplicatedMergeTree")
+  )
+    return yield* fault(
+      path,
+      `All replicas must share the migration history, and ${tables.length ? journal : `the database ${home}`} is not replicated. Clickbox never converts a journal. Create a database for a new one on every server, with the shard and replica names that ${target.name} uses: ${create(home + "_replicated")}. Then set journal to "${home}_replicated.${name}" in clickbox.config.ts. ${guide}`,
+    );
+  const members = yield* replicasOf(target.name, path);
+  if (members.length > 1 && plain !== undefined)
+    return yield* fault(
+      path,
+      `${plain} has no replicated engine, and ${target.name} has ${members.length} replicas, so each would hold other rows. Give it an engine such as ReplicatedMergeTree. A materialized view needs TO with such a table. ${guide}`,
+    );
+  const keepers =
+    home === target.name ? members : yield* replicasOf(home, path);
+  // With another path in Keeper, a server would have a history of its own.
+  const without = members.filter((m) => !keepers.includes(m));
+  if (without.length)
+    return yield* fault(
+      path,
+      `All replicas must share the migration history, but the database ${home} does not have replica ${without.map((m) => m.split("|").at(-1)).join(", ")} of ${target.name}. Create ${home} on every server with the same path in Keeper, and with the shard and replica names that ${target.name} uses. ${guide}`,
+    );
+  if (tables.length) {
+    const [state] = yield* rowsOf(
+      Schema.Struct({
+        total: Schema.Number,
+        active: Schema.Number,
+        broken: Schema.Number,
+      }),
+    )(
+      yield* db.rows(
+        "SELECT toUInt32(total_replicas) AS total, toUInt32(active_replicas) AS active, toUInt8(is_readonly OR is_session_expired) AS broken FROM system.replicas WHERE database={home:String} AND table={name:String}",
+        { home, name },
+      ),
+    );
+    if (
+      !state ||
+      state.broken ||
+      state.active !== state.total ||
+      state.total !== keepers.length
+    )
+      return yield* fault(
+        path,
+        `Not every replica of ${journal} works. Check system.replicas on each server, then try again.`,
+      );
+  }
+  return { target: members, journal: keepers };
+});
+
+// Settings of the account could hide a replica that failed, or not wait at all.
+const settings = {
+  distributed_ddl_output_mode: "throw",
+  // Not the default, because the query log leaves those out.
+  distributed_ddl_task_timeout: "181",
+  alter_sync: "1",
+};
+/** Whether a row of the query log shows that the statement waited for all replicas. */
+export const waitedForAll = `Settings['distributed_ddl_task_timeout']='${settings.distributed_ddl_task_timeout}' AND Settings['distributed_ddl_output_mode'] IN ('','throw')`;
+type Unread = InvalidMigration | DatabaseError | Schema.SchemaError;
+type Outcome =
+  // "missing" has no entry in the DDL log. "unclear" has one that proves nothing.
+  | { readonly is: "done" | "refused" | "missing" | "unclear" }
+  // It ran or can still run. Nothing may send it again.
+  | { readonly is: "open"; readonly reason: string };
+
+const make = ({
+  plain,
+  alters,
+  local,
+}: Effect.Success<ReturnType<typeof replicatedState>>) => {
+  let first: string | undefined;
+  // Also one that a later statement drops again.
+  let temporary: string | undefined;
+  /**
+   * Call this before every write. Gives the number of servers that must confirm a
+   * row of the history.
+   */
+  const check = Effect.fn("Cluster.check")(
+    function* (path: string) {
+      const found = yield* inspect(path, temporary ?? [...plain][0]);
+      const now = JSON.stringify(found);
+      if (first !== undefined && first !== now)
+        return yield* fault(
+          path,
+          "The replicas changed during this run. Nothing more was sent. Check them, then run migrate apply again.",
+        );
+      if (first === undefined) yield* (yield* Database).rows("SELECT 1");
+      first = now;
+      return found.journal.length;
+    },
+    (effect, path) =>
+      Effect.catchIf(
+        effect,
+        (error): error is DatabaseError =>
+          error._tag === "DatabaseError" && serverException(error),
+        (error) =>
+          fault(
+            path,
+            error.reason === "ACCESS_DENIED"
+              ? "Clickbox cannot check the replicas. Grant SELECT on system.clusters, system.database_replicas and system.replicas."
+              : `Clickbox cannot check the replicas. If the message names a setting, allow this account to change it. ${error.cause instanceof Error ? error.cause.message.slice(0, 300) : ""}`,
+          ),
+      ),
+  );
+  /** What to check before the first statement. */
+  const start = Effect.fn("Cluster.start")(function* (pending: MigrationSteps) {
+    const step = pending.find((s) => local.has(s.path));
+    temporary = step && local.get(step.path);
+    yield* check(pending[0]!.path);
+  });
+  /** Why `migrate apply` would not send these statements. */
+  const obstacle = Effect.fn("Cluster.obstacle")(function* (
+    pending: MigrationSteps,
+  ) {
+    // The DDL log proves nothing about these, also not for a plain table.
+    const other = pending.find(
+      (s) =>
+        s.kind === "insert" ||
+        s.kind === "exchangeTables" ||
+        changesParts(s.kind),
+    );
+    if (other)
+      return {
+        path: other.path,
+        reason: `Clickbox cannot run ${other.kind === "insert" ? "INSERT" : other.kind === "exchangeTables" ? "EXCHANGE TABLES" : "MATERIALIZE or CLEAR PROJECTION"} yet in a project that has replicated tables, also not for other tables such as ${other.target}. Leave it out of the migration. ${guide}`,
+      };
+    const step = pending.find((s) => alters.has(s.path));
+    if (!step || (yield* (yield* Database).granted!(keeperGrant)))
+      return undefined;
+    return {
+      path: step.path,
+      reason: `This changes the replicated table ${step.target}, and only Keeper shows when every replica has the change. Run GRANT ${keeperGrant} TO the account that applies migrations. It can then read everything that ClickHouse keeps in Keeper. ${guide}`,
+    };
+  });
+
+  /**
+   * What each replica still lacks of the changes to this table. Both numbers of
+   * the table only grow, and the changes run in one order. So read them after the
+   * change is done somewhere: a replica that has reached them has it, whatever
+   * else somebody changes at the same time.
+   */
+  const lacking = Effect.fn("Cluster.lacking")(function* (table: string) {
+    const [found] = yield* rowsOf(
+      Schema.Struct({ root: Schema.String, members: Schema.Number }),
+    )(
+      yield* (yield* Database).rows(
+        "SELECT zookeeper_path AS root, (SELECT toUInt32(total_replicas) FROM system.database_replicas WHERE database=currentDatabase()) AS members FROM system.replicas WHERE database=currentDatabase() AND table={table:String}",
+        { table },
+      ),
+    );
+    if (!found) return yield* fault(table, "Cannot find this table in Keeper.");
+    const { root, members } = found;
+    let all: Effect.Success<ReturnType<typeof keeper>> = [];
+    const top = (name: string) =>
+      all.find((n) => n.path === root && n.name === name);
+    // A row policy could hide some, but not from this number. It can also change
+    // between the two reads.
+    const whole = () =>
+      Number(top("mutations")?.children) ===
+      all.filter((n) => n.path !== root).length;
+    for (let look = 0; look < 5 && !whole(); look++) {
+      if (look) yield* Effect.sleep("100 millis");
+      all = yield* keeper([root, root + "/mutations"]);
+    }
+    const metadata = top("metadata");
+    if (!metadata || !whole())
+      return yield* fault(
+        table,
+        `This account cannot see everything that Keeper has for ${table}. Check that no row policy hides rows of system.zookeeper.`,
+      );
+    const version = Number(metadata.version);
+    const mutation = all
+      .filter((n) => n.path !== root)
+      .reduce((last, n) => (n.name > last ? n.name : last), "");
+    return Effect.gen(function* () {
+      const paths = (yield* keeper([root + "/replicas"])).map(
+        (n) => root + "/replicas/" + n.name,
+      );
+      const values = yield* keeper(paths);
+      const missing = paths.flatMap((path) => {
+        const value = (name: string) =>
+          values.find((n) => n.path === path && n.name === name)?.value;
+        const own = Number(value("metadata_version") || NaN);
+        const replica = path.slice(path.lastIndexOf("/") + 1);
+        return !(own >= version)
+          ? [`${replica} still has an older definition of ${table}`]
+          : (value("mutation_pointer") ?? "") < mutation
+            ? [`${replica} is still changing the stored parts of ${table}`]
+            : [];
+      });
+      return paths.length < members
+        ? [...missing, `not every replica has ${table}`]
+        : missing;
+    });
+  });
+
+  /** Waits until nothing is left. Says what is, once the time is up. */
+  const wait = Effect.fn("Cluster.wait")(function* <E, R>(
+    left: Effect.Effect<readonly string[], E, R>,
+    until: number,
+  ) {
+    let told = false;
+    const start = Date.now();
+    for (;;) {
+      const found = yield* left;
+      if (!found.length) return undefined;
+      if (Date.now() >= until) return found.join(", and ");
+      if (!told && Date.now() - start > 5000) {
+        told = true;
+        yield* Console.error(
+          `Clickbox: Waiting for all replicas. Replica ${found.join(", and ")}.`,
+        );
+      }
+      yield* Effect.sleep("250 millis");
+    }
+  });
+  const open = (reason: string): Outcome => ({
+    is: "open",
+    reason:
+      reason +
+      " Nothing needs to be sent again, and no later statement was sent. Once this is solved, run migrate apply or migrate resolve, which look at Keeper again.",
+  });
+
+  /** Whether all replicas have what this ALTER changed. */
+  const arrived = Effect.fn("Cluster.arrived")(function* (
+    step: Step,
+    until: number,
+  ): Effect.fn.Return<Outcome, Unread, Database> {
+    if (!alters.has(step.path)) return { is: "done" };
+    const left = yield* wait(yield* lacking(step.target), until);
+    return left === undefined
+      ? { is: "done" }
+      : open(
+          `ClickHouse accepted this statement, but not every replica has the change. Replica ${left}. Check its log and system.replication_queue there.`,
+        );
+  });
+
+  /**
+   * What became of a statement. A good answer means that every replica has run its
+   * DDL log entry. For an ALTER, a replica can do that before it has the change.
+   */
+  const follow = Effect.fn("Cluster.follow")(function* (
+    step: Step,
+    attempt: string,
+    answered: boolean,
+    limit: number,
+  ): Effect.fn.Return<Outcome, Unread, Database> {
+    const until = Date.now() + limit;
+    if (answered) return yield* arrived(step, until);
+    for (;;) {
+      const entry = yield* inLog(step, attempt);
+      if (entry.is === "refused") return { is: "refused" };
+      if (entry.is === "missing") return { is: "missing" };
+      if (entry.is === "removed") return { is: "unclear" };
+      let left = ["the server that received it can still run it"];
+      if (entry.is === "committed") {
+        const members = first
+          ? (JSON.parse(first) as { target: string[] }).target
+          : [];
+        left = members.flatMap((name) => {
+          const status = entry.finished.get(name);
+          return status === "0"
+            ? []
+            : [
+                name.split("|").at(-1) +
+                  (status === undefined
+                    ? " has not run it yet"
+                    : ` failed to run it (${status.slice(0, 200)})`),
+              ];
+        });
+        if (members.length && !left.length) return yield* arrived(step, until);
+      }
+      if (Date.now() >= until)
+        return open(
+          `ClickHouse has this statement in its DDL log, but it is not done everywhere: ${left.join(", and ")}.`,
+        );
+      yield* Effect.sleep("500 millis");
+    }
+  });
+
+  /** The committed end of the DDL log, which the server reads from Keeper. */
+  const position = Effect.gen(function* () {
+    const rows = yield* (yield* Database).rows(
+      "SELECT toString(serverUUID()) AS server, toString(max_log_ptr) AS position FROM system.database_replicas WHERE database=currentDatabase() AND NOT is_session_expired AND zookeeper_exception=''",
+    );
+    return rows.length === 1 ? JSON.stringify(rows[0]) : undefined;
+  }).pipe(Effect.orElseSucceed(() => undefined));
+
+  /**
+   * The same right after sending it. Without an entry, an error proves that
+   * nothing ran only if the server itself refused the statement, and nothing at
+   * all was committed since. Behind a load balancer, another server could answer
+   * the second read from an older state of Keeper, so it must be the same one.
+   */
+  const outcome = Effect.fn("Cluster.outcome")(function* (
+    step: Step,
+    attempt: string,
+    error: DatabaseError | undefined,
+    before: string | undefined,
+  ) {
+    const found = yield* follow(step, attempt, !error, yield* ReplicaWait).pipe(
+      Effect.catch((cause) =>
+        Effect.gen(function* () {
+          if (!error)
+            return open(
+              `ClickHouse accepted this statement, but Clickbox could not check that every replica has the change. ${cause instanceof Error ? cause.message : ""}`,
+            );
+          // Only an ALTER needs the grant for the log. An account without it can
+          // still rely on the position below, which every commit moves.
+          const denied =
+            cause._tag === "DatabaseError" &&
+            cause.reason === "ACCESS_DENIED" &&
+            !(yield* (yield* Database).granted!(keeperGrant).pipe(
+              Effect.orElseSucceed(() => true),
+            ));
+          return { is: denied ? "missing" : "unclear" } as const;
+        }),
+      ),
+    );
+    return found.is === "missing" &&
+      error &&
+      refusal(error) &&
+      before !== undefined &&
+      before === (yield* position)
+      ? ({ is: "refused" } as const)
+      : found;
+  });
+  return { check, start, obstacle, follow, arrived, position, outcome };
+};
+export type Cluster = ReturnType<typeof make>;
+
+// Not one that says nothing about the statement, and not one of another replica.
+export const refusal = (error: DatabaseError) =>
+  serverException(error) &&
+  !/TIMEOUT|KEEPER|NETWORK|SOCKET|UNFINISHED|UNKNOWN_STATUS|ABORTED|CANCEL/.test(
+    error.reason ?? "",
+  ) &&
+  !/There was an error on /.test(
+    error.cause instanceof Error ? error.cause.message : "",
+  );
+
+export const ActiveCluster = Context.Reference<Cluster | undefined>(
+  "clickbox/ActiveCluster",
+  { defaultValue: () => undefined },
+);
+/** Runs a command that writes, for a project with or without replicated tables. */
+export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
+  steps: MigrationSteps,
+  id: string | undefined,
+  command: Effect.Effect<A, E, R>,
+) {
+  // Part of a command that already has one. It keeps the replicas of its start.
+  if (yield* ActiveCluster) return yield* command;
+  const state = yield* replicatedState(steps);
+  // Also after the last one is dropped, because the history stays shared.
+  if (!state.ever) return yield* command;
+  if (!id)
+    return yield* fault(
+      ".clickbox.json",
+      "Replicated tables need a project ID, because the history is shared. Run clickbox migrate init.",
+    );
+  const cluster = make(state);
+  const db = yield* Database;
+  return yield* command.pipe(
+    Effect.provideService(Database, db.withSettings!(settings)),
+    Effect.provideService(JournalReplicas, cluster.check),
+    Effect.provideService(SharedJournal, true),
+    Effect.provideService(ActiveCluster, cluster),
+  );
+});
+
+/** Reads the history for a command that writes nothing to the database. */
+export const readHistory = Effect.fn("Cluster.readHistory")(function* <A, E, R>(
+  steps: MigrationSteps,
+  read: Effect.Effect<A, E, R>,
+) {
+  const { ever } = yield* replicatedState(steps);
+  return yield* Effect.provideService(read, SharedJournal, ever);
+});
+
+/** Warns about what would stop `migrate apply`. False if this is another project. */
+export const adviseCluster = Effect.fn("Cluster.advise")(function* (
+  steps: MigrationSteps,
+) {
+  const state = yield* replicatedState(steps);
+  if (!state.ever) return false;
+  yield* make(state)
+    .check(steps[0]!.path)
+    .pipe(
+      Effect.timeout("8 seconds"),
+      Effect.catch((error) =>
+        Console.error(
+          "Clickbox: migrate apply would stop. " +
+            ("reason" in error && error.reason
+              ? error.reason
+              : "Could not check the replicas."),
+        ),
+      ),
+    );
+  return true;
+});

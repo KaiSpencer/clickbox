@@ -6,12 +6,13 @@ import { fault } from "./changes.ts";
 import { backfillTable, JournalName } from "./journal.ts";
 
 // A Replicated database copies table definitions to every replica, but not the
-// rows of a table without a Replicated engine. Clickbox deploys no Replicated
-// engines yet (see replicated.ts), so its tables and its journal would hold other rows on each.
+// rows of a table without a Replicated engine. This is about projects without
+// replicated tables, whose tables and journal hold other rows on each replica.
+// For the others, see cluster.ts.
 const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-databases";
 const alternative =
-  "Use a database with the Atomic engine on one server instead.";
+  "Use a database with the Atomic engine on one server, or give every table a replicated engine.";
 
 const unchecked = <A, E, R>(advice: Effect.Effect<A, E, R>) =>
   advice.pipe(
@@ -49,7 +50,7 @@ const counted = Schema.is(Schema.Tuple([Schema.Struct({ n: Schema.Number })]));
 
 // Cloud replaces every MergeTree engine with a Shared one, so its rows reach
 // all replicas. Undefined means that the server did not say what it is.
-const isCloud = Effect.gen(function* () {
+export const isCloud = Effect.gen(function* () {
   const db = yield* Database;
   const rows = yield* db.rows(
     "SELECT toUInt32(countIf(name LIKE 'Shared%MergeTree')) AS shared, toUInt32(countIf(name='MergeTree')) AS local, version() AS version FROM system.table_engines",
@@ -146,7 +147,7 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
     });
   for (const { name, target } of found) {
     let reason =
-      "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox cannot create replicated tables yet.";
+      "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and this project has only plain ones.";
     if (!target) {
       // Someone may have created these tables with a Replicated engine.
       const names = [journal, ...(jobs ? [backfillTable(journal)] : [])];

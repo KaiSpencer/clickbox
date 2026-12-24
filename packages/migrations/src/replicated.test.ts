@@ -8,6 +8,8 @@ import { storedView } from "./objects.ts";
 import {
   plainSteps,
   refuseReplicatedLive,
+  refuseReplicatedSteps,
+  replicatedState,
   withReplicated,
 } from "./replicated.ts";
 import { validateDeployment, validateReplay } from "./validate.ts";
@@ -253,13 +255,55 @@ it.effect("names a view whose hidden table is replicated", () =>
   }),
 );
 
-it.effect("refuses to deploy a replicated table", () =>
+it.effect("deploys what changes only the definition", () =>
   Effect.gen(function* () {
-    const steps = yield* parse(table("ReplicatedMergeTree"));
-    expect(yield* Effect.flip(validateDeployment(steps))).toMatchObject({
+    const steps = yield* parse(
+      table("ReplicatedMergeTree"),
+      table("MergeTree", "plain"),
+      "ALTER TABLE events ADD COLUMN note String;",
+      "ALTER TABLE plain ADD COLUMN note String;",
+      "RENAME TABLE events TO kept;",
+      "ALTER TABLE kept DROP COLUMN note;",
+      "CREATE VIEW v AS SELECT id FROM kept;",
+      "DROP TABLE plain;",
+    );
+    yield* validateDeployment(steps);
+    const { tables, plain, alters, ever } = yield* replicatedState(steps);
+    expect([...tables]).toEqual([["kept", "ReplicatedMergeTree"]]);
+    expect([...plain]).toEqual([]);
+    expect(
+      steps.flatMap((s) => (alters.has(s.path) ? [s.target] : [])),
+    ).toEqual(["events", "kept"]);
+    expect(ever).toBe(true);
+    expect(yield* Effect.flip(refuseReplicatedSteps(steps))).toMatchObject({
       reason: expect.stringMatching(
-        /^Clickbox cannot change a database with replicated tables yet, and events uses ReplicatedMergeTree\./,
+        /^This command does not support replicated tables yet, and events uses ReplicatedMergeTree\./,
       ),
     });
   }),
+);
+
+it.effect.each([
+  ["INSERT INTO events VALUES (1, 1, 1);", /^Clickbox cannot insert rows/],
+  [
+    "ALTER TABLE events MODIFY COLUMN sign Int16;",
+    /^Clickbox cannot change a column type.*rewrites/,
+  ],
+  [
+    "ALTER TABLE events ADD PROJECTION p (SELECT id ORDER BY ver); ALTER TABLE events MATERIALIZE PROJECTION p;",
+    /^Clickbox cannot run MATERIALIZE PROJECTION or CLEAR PROJECTION/,
+  ],
+] as const)(
+  "does not deploy what writes stored rows yet: %s",
+  ([sql, expected]) =>
+    Effect.gen(function* () {
+      const steps = yield* parse(
+        table("ReplicatedMergeTree"),
+        ...sql.split("; ").map((s) => s.replace(/;?$/, ";")),
+      );
+      yield* validateReplay(steps);
+      expect(yield* Effect.flip(validateDeployment(steps))).toMatchObject({
+        reason: expect.stringMatching(expected),
+      });
+    }),
 );

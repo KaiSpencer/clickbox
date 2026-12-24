@@ -42,6 +42,7 @@ import {
   awaitRewrite,
   preflight,
   provenAbsent,
+  resolveAttempt,
   asPlanned,
   checkDictionaryDrop,
   createdUuid,
@@ -82,6 +83,8 @@ import {
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 import { creates } from "./objects.ts";
+import { ActiveCluster, onCluster, readHistory } from "./cluster.ts";
+import * as Result from "effect/Result";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
   "ExecutionUncertain",
@@ -89,6 +92,8 @@ export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()
     path: Schema.String,
     attempt: Schema.String,
     cause: Schema.Unknown,
+    // What to do, if that is known.
+    reason: Schema.optional(Schema.String),
   },
 ) {}
 
@@ -181,6 +186,17 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // An approval covers the tables that existed at plan time. Refuse one
   // that was swapped in while earlier statements ran.
   const approved = live?.identities.get(step.target);
+  const cluster = live ? yield* ActiveCluster : undefined;
+  if (cluster) {
+    yield* cluster.check(step.path);
+    // Somebody else can still be changing this table.
+    const earlier = yield* cluster.arrived(step, Date.now());
+    if (earlier.is === "open")
+      return yield* new InvalidMigration({
+        path: step.path,
+        reason: `Not every replica has the earlier changes of ${step.target} yet. This statement was not sent. Check system.replication_queue on each server, then run migrate apply again.`,
+      });
+  }
   // Such a view deletes the rows of its table.
   const table =
     step.kind === "view" && step.replaces ? step.destination : step.target;
@@ -305,11 +321,20 @@ const execute = Effect.fn("Migrator.execute")(function* (
       identified && phase === "succeeded",
     );
   live?.attempts.add(attempt);
+  const position = cluster ? yield* cluster.position : undefined;
   yield* startAttempt(journal, {
     path: step.path,
     digest: step.digest,
     attempt,
-  });
+  }).pipe(
+    Effect.mapError((error) =>
+      cluster
+        ? unsent(
+            `Not every replica confirmed the start of this statement in the history. ${error.message}`,
+          )
+        : error,
+    ),
+  );
   // Without a live target, no other process can take part.
   if (step.kind === "exchangeTables" && live) {
     yield* soleAttempt(step.path, attempt, step.digest, live.attempts);
@@ -408,8 +433,20 @@ const execute = Effect.fn("Migrator.execute")(function* (
         ),
       )
     );
+  // A replica can have come since the start was recorded. Nothing can be added to
+  // the history then, so the attempt stays open.
+  if (cluster)
+    yield* cluster
+      .check(step.path)
+      .pipe(
+        Effect.mapError((error) =>
+          unsent(
+            `${error._tag === "InvalidMigration" ? error.reason : "Clickbox cannot check the replicas."} Attempt ${attempt} stays open. See https://clickbox.dev/docs/recovery#replicated-tables.`,
+          ),
+        ),
+      );
   // A durable started event blocks replay after interruption on the server.
-  const result = yield* Effect.result(
+  const sent = yield* Effect.result(
     nothing || copied
       ? Effect.void
       : sender.db.command(
@@ -419,6 +456,26 @@ const execute = Effect.fn("Migrator.execute")(function* (
           step.kind === "modifyColumn" || changesParts(step.kind),
         ),
   );
+  const shared =
+    cluster && !nothing
+      ? yield* cluster.outcome(
+          step,
+          attempt,
+          sent._tag === "Failure" ? sent.failure : undefined,
+          position,
+        )
+      : undefined;
+  if (shared?.is === "open") {
+    yield* record("unknown").pipe(Effect.ignore);
+    return yield* new ExecutionUncertain({
+      path: step.path,
+      attempt,
+      cause: sent._tag === "Failure" ? sent.failure : undefined,
+      reason: shared.reason,
+    });
+  }
+  // The DDL log can show that it ran although the answer was lost.
+  const result = shared?.is === "done" ? Result.succeed(undefined) : sent;
   // ClickHouse waits for the mutation, so a good answer means that it is done.
   // After any other one, only the mutation shows it.
   const state =
@@ -461,13 +518,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (result._tag === "Failure" && !state) {
     const error = result.failure;
     // A server exception alone does not rule out a partially executed write.
-    const grant =
-      rejectedGrant(error, step.target, step.kind === "insert") ??
-      (step.kind === "exchangeTables"
-        ? rejectedGrant(error, step.to, false)
-        : step.kind === "dictionary"
-          ? rejectedCollection(error, step.collection)
-          : undefined);
+    // With replicated tables, only this proves that nothing ran.
+    const unproven = cluster && shared?.is !== "refused";
+    const grant = unproven
+      ? undefined
+      : (rejectedGrant(error, step.target, step.kind === "insert") ??
+        (step.kind === "exchangeTables"
+          ? rejectedGrant(error, step.to, false)
+          : step.kind === "dictionary"
+            ? rejectedCollection(error, step.collection)
+            : undefined));
     if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
@@ -478,6 +538,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       });
     }
     if (
+      !unproven &&
       step.kind === "dropTable" &&
       error.reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" &&
       error.cause instanceof Error &&
@@ -497,18 +558,21 @@ const execute = Effect.fn("Migrator.execute")(function* (
       !!other &&
       serverException(error) &&
       (yield* exchangeAbsent(attempt, step, [identity, other]));
-    const refused = settingRefused(
-      singleSteps([step]).map((s) => s.kind),
-      error,
-    );
+    const refused = cluster
+      ? shared?.is === "refused"
+      : settingRefused(
+          singleSteps([step]).map((s) => s.kind),
+          error,
+        );
     if (
       refused ||
-      (live &&
+      (!cluster &&
+        live &&
         creates(step) &&
         serverException(error) &&
         (yield* createAbsent(attempt, step.target, old)) &&
         (yield* nothingCreated(step, old))) ||
-      swapRefused
+      (!cluster && swapRefused)
     ) {
       yield* record("failed");
       const history = yield* Effect.option(journal.read);
@@ -571,7 +635,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
       });
   const uncertain = Effect.mapError(
     (cause: unknown) =>
-      new ExecutionUncertain({ path: step.path, attempt, cause }),
+      new ExecutionUncertain({
+        path: step.path,
+        attempt,
+        cause,
+        ...(cluster && cause instanceof InvalidMigration
+          ? {
+              reason: `The statement ran, but Clickbox could not record that. ${cause.reason} Then run migrate resolve.`,
+            }
+          : {}),
+      }),
   );
   if (released) settled = yield* tableIdentity(released).pipe(uncertain);
   if (live && step.kind === "create")
@@ -703,6 +776,31 @@ const forSwaps = Effect.fnUntraced(function* <A, E, R>(
     Effect.provideService(ExactJournals, true),
   );
 });
+// An earlier run gave up waiting for all replicas. Look again, and send nothing.
+// One that only started can still belong to another run, so that stays blocked.
+const finishAccepted = Effect.fn("Migrator.finishAccepted")(function* (
+  root: string,
+  steps: MigrationSteps,
+) {
+  if (!(yield* ActiveCluster)) return;
+  const events = yield* (yield* MigrationJournal).read;
+  const result = plan(steps, events);
+  if (
+    result._tag === "Success" ||
+    !(result.failure instanceof UnresolvedAttempt)
+  )
+    return;
+  const { path, attempt } = result.failure;
+  if (!events.some((e) => e.attempt === attempt && e.phase === "unknown"))
+    return;
+  const settled = yield* resolveAttempt(root, attempt);
+  if (settled.rejected)
+    return yield* new InvalidMigration({
+      path,
+      reason:
+        "ClickHouse refused this statement in an earlier run and changed nothing. Correct the cause, then run migrate apply again.",
+    });
+});
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
   steps: MigrationSteps,
@@ -712,11 +810,32 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   confirm?: string,
 ) {
   const pending = yield* Effect.fromResult(plan(steps, history));
-  yield* (pending.length ? checkReplicas : adviseReplicas)({
-    project: !!id,
-    // A prerequisite is read from the history of the backfills.
-    jobs: pending.some((step) => step.requires),
-  });
+  const cluster = yield* ActiveCluster;
+  if (!cluster)
+    yield* (pending.length ? checkReplicas : adviseReplicas)({
+      project: !!id,
+      // A prerequisite is read from the history of the backfills.
+      jobs: pending.some((step) => step.requires),
+    });
+  else if (pending.length) {
+    const waits = pending.find((step) => step.requires);
+    if (waits)
+      return yield* new InvalidMigration({
+        path: waits.path,
+        reason:
+          "This migration waits for a backfill, and Clickbox cannot run backfills with replicated tables yet.",
+      });
+    const obstacle = yield* cluster.obstacle(pending);
+    if (obstacle) return yield* new InvalidMigration(obstacle);
+    yield* cluster.start(pending);
+    // This server can have got the journal since the history was read.
+    if (!history.length && (yield* (yield* MigrationJournal).read).length)
+      return yield* new InvalidMigration({
+        path: "apply",
+        reason:
+          "This server got the migration history only now. Nothing was sent. Run migrate apply again.",
+      });
+  }
   yield* checkBaseline(pending);
   const copyStop = yield* waitingRebuild(
     root,
@@ -959,6 +1078,16 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 now,
               )
             : undefined;
+          const obstacle = preview
+            ? yield* (
+                (yield* ActiveCluster)?.obstacle(pending) ??
+                Effect.succeed(undefined)
+              )
+            : undefined;
+          if (obstacle)
+            yield* Console.error(
+              `Clickbox: ${obstacle.path}: migrate apply would stop. ${obstacle.reason}`,
+            );
           const viewWarnings =
             approved?.views?.warnings ?? new Map<string, string>();
           const applied = steps.length - pending.length;
@@ -1039,17 +1168,26 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           };
         });
         return preview
-          ? forSwaps(steps, report)
+          ? onCluster(steps, id, forSwaps(steps, report))
           : Effect.flatMap(
-              Effect.flatMap(MigrationJournal, (journal) => journal.read),
+              Effect.flatMap(MigrationJournal, (journal) =>
+                readHistory(steps, journal.read),
+              ),
               report,
             );
       }),
     inspect: (root: string) => run(root, pendingSteps),
     apply: (root: string, confirm?: string) =>
       run(root, (steps, views, id) =>
-        forSwaps(steps, (history) =>
-          applyLive(root, steps, views, history, id, confirm),
+        onCluster(
+          steps,
+          id,
+          Effect.andThen(
+            finishAccepted(root, steps),
+            forSwaps(steps, (history) =>
+              applyLive(root, steps, views, history, id, confirm),
+            ),
+          ),
         ),
       ),
   };
