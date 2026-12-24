@@ -33,7 +33,9 @@ import {
 import {
   align,
   alignLive,
+  asShown,
   differences,
+  liveDifferences,
   hasIdentity,
   readSchema,
   replayed,
@@ -50,7 +52,9 @@ export {
   align,
   alignLive,
   fault,
+  asShown,
   differences,
+  liveDifferences,
   readSchema,
   replayed,
   replayReason,
@@ -690,7 +694,11 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
         if (uuid && step.kind === "renameTable") ids.set(step.to, uuid);
       }
       if (step.kind === "exchangeTables") exchange(ids, step.target, step.to);
-      if (step.kind === "dropView") replaced.delete(step.target);
+      if (step.kind === "dropView") {
+        replaced.delete(step.target);
+        // Only a view that keeps its own rows has one.
+        ids.delete(step.target);
+      }
       if (step.kind === "view" && step.replaces) {
         replaced.set(step.target, step.destination);
         ids.delete(step.destination);
@@ -745,7 +753,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
   const { expected, contracts, external } =
     known ?? (yield* expectedSchema(applied, root));
   if (contracts.length) {
-    const mismatches = differences(
+    const mismatches = yield* liveDifferences(
       contracts,
       yield* inspectAgainst(
         contracts,
@@ -784,7 +792,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     expected,
     actual,
     replacements,
-    changes: [...differences(expected, actual), ...replacements],
+    changes: [...(yield* liveDifferences(expected, actual)), ...replacements],
     // The UUIDs of the tables and dictionaries, from the read of their definitions.
     identities: live,
   };

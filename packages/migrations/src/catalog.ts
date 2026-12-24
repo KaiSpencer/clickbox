@@ -40,6 +40,7 @@ import {
   type Rendering,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
+import { withoutKeys } from "./hidden.ts";
 import { creates, objectOf, storedView } from "./objects.ts";
 
 const table = Schema.Struct({
@@ -408,16 +409,41 @@ export const align = Effect.fn("Schema.align")(function* (
   );
 });
 
+// The declared definitions as this server would show them. Nobody can see
+// whether a hidden key is the same one. Compare these, and write no key from the
+// migrations into a definition that came from a server.
+export const asShown = (
+  declared: Snapshot,
+  live: Snapshot,
+  // The names on the server of tables, and of columns as table.column, that are
+  // about to be renamed.
+  formerly: ReadonlyMap<string, string> = new Map(),
+) =>
+  Effect.forEach(declared, (t) => {
+    const from = formerly.get(t.name) ?? t.name;
+    const other = live.find(({ name }) => name === from);
+    if (!other) return Effect.succeed(t);
+    return Effect.map(
+      withoutKeys(
+        t.sql,
+        other.sql,
+        (column) => formerly.get(t.name + "." + column) ?? column,
+      ),
+      (sql) => (sql === t.sql ? t : { ...t, sql }),
+    );
+  });
+
 // Without a declared column list, a view stores the types its own server
 // inferred. These can differ from local replay for the same query. Accept
 // them only if the server still infers exactly the stored list. A list that
 // the migration declares must match as written.
 export const alignLive = Effect.fn("Schema.alignLive")(function* (
   db: Pick<DatabaseShape, "rows">,
-  expected: Snapshot,
+  declared: Snapshot,
   steps: MigrationSteps,
   actual: Snapshot,
 ) {
+  const expected = yield* asShown(declared, actual);
   const inferredList = new Set<string>();
   const partsOf = (engine: string, sql: string) =>
     engine === "View" ? ordinaryParts(sql) : viewParts(sql);
@@ -614,6 +640,9 @@ export function differences(expected: Snapshot, actual: Snapshot) {
         ];
   });
 }
+/** The same for definitions that a server returned. */
+export const liveDifferences = (expected: Snapshot, actual: Snapshot) =>
+  Effect.map(asShown(expected, actual), (shown) => differences(shown, actual));
 // Native messages can hold SQL and values. Repeat only the names they give, and
 // only from the start of a message, because a quoted query can contain text that
 // looks like another error.

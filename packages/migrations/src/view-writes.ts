@@ -428,7 +428,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   // One with its own rows cannot be created again.
   const instead = (view: MigrationSteps[number]) =>
     view.kind === "storedView"
-      ? "Clickbox cannot drop this view, because it keeps its own rows."
+      ? "This view keeps its own rows, and dropping it would delete them."
       : "Drop the view first and create it again after the swap.";
   if (using.length) {
     const live = yield* readSchema(yield* Database, new Set(swapped));

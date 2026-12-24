@@ -262,6 +262,75 @@ it.effect("stops writing once a database has a second replica", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// Each replica of such a view has a table of its own, with other rows.
+it.effect("never drops a view with its own rows on other replicas", () =>
+  Effect.gen(function* () {
+    const { migrations, dir, fs } = yield* project;
+    yield* fs.remove(migrations, { recursive: true });
+    yield* replica(0, "kept");
+    yield* send(
+      0,
+      "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id",
+      "kept",
+    );
+    yield* send(
+      0,
+      "CREATE MATERIALIZED VIEW counts (id UInt64, n UInt64) ENGINE = SummingMergeTree ORDER BY id AS SELECT id, count() AS n FROM t GROUP BY id",
+      "kept",
+    );
+    yield* send(0, "INSERT INTO t VALUES (1)", "kept");
+    const at = (command: string, failure?: RegExp, user = "default") =>
+      clickboxJson(
+        [...command.split(" "), migrations],
+        servers[0]!.replace("default", user) + "/kept",
+        failure,
+      );
+    yield* at("migrate adopt");
+    yield* at("migrate adopt --apply");
+    yield* fs.remove(join(dir, "schema/counts.sql"));
+    yield* at("migrate generate drop --drop-view counts --allow-destructive");
+    const refused =
+      /does not drop counts in a database with the Replicated engine\. Other replicas can hold rows.*drop the view yourself, then run migrate apply/;
+    for (const command of ["migrate plan", "migrate apply"])
+      yield* at(command, refused);
+
+    // An account that cannot tell whether this is Cloud, and one that cannot
+    // even see the engine of the database.
+    for (const [user, table, reason] of [
+      [
+        "guesser",
+        "table_engines",
+        /If this is ClickHouse Cloud.*table_engines/,
+      ],
+      [
+        "blind",
+        "databases",
+        /[Cc]annot see the engine of (this|the target) database/,
+      ],
+    ] as const) {
+      yield* send(0, `CREATE USER ${user} IDENTIFIED BY 'clickbox'`);
+      yield* send(0, `GRANT CURRENT GRANTS(ALL ON *.*) TO ${user}`);
+      yield* send(
+        0,
+        `CREATE ROW POLICY ${user} ON system.${table} USING name NOT IN ('MergeTree', 'kept') TO ${user}`,
+      );
+      yield* send(
+        0,
+        `CREATE ROW POLICY others_${user} ON system.${table} USING 1 TO ALL EXCEPT ${user}`,
+      );
+      for (const command of ["migrate plan", "migrate apply"])
+        yield* at(command, reason, user);
+    }
+    expect(yield* count(0, "kept.counts")).toBe(1);
+
+    yield* send(0, "DROP VIEW counts SYNC", "kept");
+    const { confirmation } = yield* at("migrate plan");
+    const { applied } = yield* at("migrate apply --confirm " + confirmation);
+    expect(applied).toHaveLength(1);
+    expect((yield* at("schema diff")).changes).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("refuses a history that is split when the target is not", () =>
   Effect.gen(function* () {
     const { migrations, dir, fs } = yield* project;
@@ -1306,6 +1375,42 @@ it.live("records existing tables, and changes made by hand", () =>
       "schema accept",
       /cannot change the type of a column in a replicated table yet/,
     );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("records on all servers that a view with its own rows is gone", () =>
+  Effect.gen(function* () {
+    const { at, dir, fs } = yield* shared("gone", "");
+    const migrations = join(dir, "migrations");
+    yield* fs.remove(migrations, { recursive: true });
+    // Only a database with one replica can have such a view.
+    yield* send(1, "DROP DATABASE gone SYNC");
+    yield* send(0, events, "gone");
+    yield* send(
+      0,
+      "CREATE MATERIALIZED VIEW counts ENGINE = SummingMergeTree ORDER BY id AS SELECT id, count() AS n FROM events GROUP BY id",
+      "gone",
+    );
+    yield* at(0, "migrate adopt");
+    yield* at(0, "migrate adopt --apply");
+    yield* replica(1, "gone");
+    yield* send(1, "SYSTEM SYNC DATABASE REPLICA gone");
+    yield* send(0, "DROP VIEW gone.counts SYNC");
+    const flags = " --drop-view counts --allow-destructive";
+    yield* at(
+      0,
+      "schema accept" + flags,
+      /looks at one server only.*migrate generate --drop-view counts/,
+    );
+    yield* fs.remove(join(dir, "schema", "counts.sql"));
+    yield* at(0, "migrate generate gone" + flags);
+    const { confirmation } = yield* at(1, "migrate plan");
+    yield* at(1, "migrate apply --confirm " + confirmation);
+    for (const server of [0, 1] as const) {
+      expect((yield* at(server, "migrate status")).pending).toBe(0);
+      expect((yield* at(server, "schema diff")).changes).toEqual([]);
+    }
+    expect(yield* sentTimes("gone", "DROP VIEW")).toBe(1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

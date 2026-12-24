@@ -6,11 +6,13 @@ import * as Schema from "effect/Schema";
 import { resolve } from "node:path";
 import {
   align,
+  asShown,
   alignLive,
   tableIds,
   definitions,
   desiredDirectory,
   differences,
+  liveDifferences,
   drift,
   fault,
   hash,
@@ -18,6 +20,7 @@ import {
   inspectSchema,
   openReplay,
   expectedFrom,
+  recordedIdentities,
   type Snapshot,
 } from "./schema.ts";
 import {
@@ -83,7 +86,8 @@ import {
   type Options,
   withKept,
 } from "./generate.ts";
-import { creates, objectOf, shownEngine } from "./objects.ts";
+import { creates, objectOf, shownEngine, storedView } from "./objects.ts";
+import { storedGone } from "./stored-drops.ts";
 
 // Local replay cannot run some live settings, such as a storage policy or one
 // from a newer server. Take those that the recorded definition lacks out of the
@@ -540,7 +544,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         options,
       )
     : steps;
-  const desired = push ? yield* replay.at(source) : accept ? actual : expected;
+  let desired = push ? yield* replay.at(source) : accept ? actual : expected;
   yield* refuseReplicatedLive(desired, shared);
   if (push) {
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
@@ -562,6 +566,35 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       ),
     );
   }
+  // Plan with what the server shows, so that a hidden key alone changes nothing.
+  // A view or dictionary with another change is created again as a whole, which
+  // needs the key from the migrations.
+  const formerly = new Map([
+    ...(options.renameTable ?? []).map((hint) => {
+      const [from = "", to = ""] = hint.split("=");
+      return [to, from] as const;
+    }),
+    ...(options.rename ?? []).map((hint) => {
+      const [, table, from = "", other = ""] =
+        /^([^.]*)\.([^=]*)=(.*)$/.exec(hint) ?? [];
+      // The new name can also have the table in front.
+      const to = other.replace(table + ".", "");
+      // Only accept compares the old definition with what the server has now.
+      return accept
+        ? ([table + "." + from, to] as const)
+        : ([table + "." + to, from] as const);
+    }),
+  ]);
+  const planned = (declared: Snapshot) =>
+    Effect.map(asShown(declared, actual, formerly), (shown) =>
+      shown.map((t, i) =>
+        objectOf(t.engine) === "table" ||
+        t.sql === actual.find(({ name }) => name === t.name)?.sql
+          ? t
+          : declared[i]!,
+      ),
+    );
+  if (!accept) desired = yield* planned(desired);
   const taken = new Map<string, string>();
   for (const { name } of differences(expected, actual)) {
     const wanted = expected.find((t) => t.name === name)?.engine;
@@ -592,7 +625,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       ),
       [],
     );
-  const current = accept ? expected : actual;
+  const current = accept ? yield* planned(expected) : actual;
   const { base: normalized, resets } =
     accept || push
       ? { base: actual, resets: [] }
@@ -605,6 +638,34 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
             }),
           ),
         );
+  // Only a migration may delete the rows of such a view.
+  for (const { name, engine } of accept ? [] : actual)
+    if (engine === storedView && !desired.some((t) => t.name === name))
+      return yield* fault(
+        name,
+        `This materialized view keeps its own rows, so ${action.replace("-", " ")} does not drop it. Use migrate generate --drop-view ${name}.`,
+      );
+  // Accepting that one is gone records that its rows are, too.
+  const recorded = accept
+    ? yield* recordedIdentities(steps, events)
+    : new Map<string, string>();
+  const stillGone = Effect.gen(function* () {
+    for (const { name, engine } of accept ? expected : []) {
+      if (engine !== storedView || actual.some((t) => t.name === name))
+        continue;
+      // This looks at one server. Every other one had rows of its own.
+      if (shared)
+        return yield* fault(
+          name,
+          `This materialized view kept its own rows on each server. schema accept looks at one server only, so it does not record that the view is gone from a project with replicated tables. Use migrate generate --drop-view ${name}, then migrate apply. It checks that every replica has run the drop, and records it without running it again.`,
+        );
+      const view = recorded.get(name);
+      if (!view)
+        return yield* fault(name, "Your migrations did not record this view.");
+      yield* storedGone(name, name, view);
+    }
+  });
+  yield* stillGone;
   // A replaced view is dropped before any edits. Verify from the state
   // immediately after that drop, without executing the old query locally.
   const rebuilt = new Set(
@@ -668,7 +729,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
   // Other targets need these views again, even if their definitions are the same.
   const restated = accept
-    ? yield* affectedReaders(expected, desired)
+    ? yield* affectedReaders(current, desired)
     : new Set<string>();
   const attempt = (declaredViews: ReadonlySet<string>) =>
     named(
@@ -934,7 +995,12 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       ) ||
       differences(
         desired,
-        yield* align(desired, yield* replay.at(latest), latest, "second"),
+        yield* align(
+          desired,
+          yield* asShown(yield* replay.at(latest), desired),
+          latest,
+          "second",
+        ),
       ).length
     )
       return yield* fault(
@@ -952,6 +1018,16 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     yield* journal.prepare;
     yield* sameDictionaries(
       `Nothing was recorded. Delete ${path} and preview again.`,
+    );
+    yield* stillGone.pipe(
+      Effect.mapError((error) =>
+        error._tag === "InvalidMigration"
+          ? fault(
+              error.path,
+              `${error.reason} Nothing was recorded. Delete ${path} and preview again.`,
+            )
+          : error,
+      ),
     );
     yield* unchanged.pipe(
       Effect.mapError((error) =>
@@ -999,7 +1075,10 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   );
   const managed = new Set([...current, ...desired].map((t) => t.name));
   if (
-    differences(desired, yield* inspectAgainst(desired, source, managed)).length
+    (yield* liveDifferences(
+      desired,
+      yield* inspectAgainst(desired, source, managed),
+    )).length
   )
     return yield* fault(
       action,

@@ -512,3 +512,15 @@ export const terminal = (attempt: string, sql: string, kind?: string) =>
         : ("failed" as const)
       : undefined,
   );
+
+// Also for a view. A row policy can hide either from system.tables, but not from
+// this. ClickHouse refuses it without SHOW TABLES.
+export const tableExists = Effect.fn("Attempt.tableExists")(function* (
+  name: string,
+) {
+  const db = yield* Database;
+  const [{ result }] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
+  )(yield* db.rows("EXISTS TABLE " + name));
+  return result === 1;
+});

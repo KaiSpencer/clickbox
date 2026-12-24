@@ -36,7 +36,7 @@ If a table was renamed outside Clickbox, restore the original name before genera
 
 ## Ordinary views
 
-`schema accept` records a changed view in the new migration, with the columns that it has on the target. It does not touch the view. The migration also replaces the views that read a changed view or a column with another type, so that other targets give them the right types. If the view, or a view that reads a changed object, returns outdated types, fix it on the target first. `accept` can also refuse a correct view whose types depend on a server setting, such as `enable_extended_results_for_datetime_functions`. Then write a migration that creates the view without a column list. If someone dropped a view, pass `--drop-view active_users` to accept that.
+`schema accept` records a changed view in the new migration, with the columns that it has on the target. It does not touch the view. The migration also replaces the views that read a changed view or a column with another type, so that other targets give them the right types. If the view, or a view that reads a changed object, returns outdated types, fix it on the target first. `accept` can also refuse a correct view whose types depend on a server setting, such as `enable_extended_results_for_datetime_functions`. Then write a migration that creates the view without a column list. If someone dropped a view, pass `--drop-view active_users` to accept that. For a materialized view that [kept its own rows](existing-database.md#drop-a-view-that-keeps-its-own-rows), this works only if its internal table is gone too.
 
 `schema restore` and `schema push` drop a changed view and create it again, together with the managed views that read it. Queries on these views fail in between. They do not use `CREATE OR REPLACE VIEW`, because it would delete a table that has taken the name. If another kind of object has the name, they stop, and you decide what to do with it.
 
@@ -61,6 +61,8 @@ In a project with [replicated tables](migration-reference.md#replicated-tables),
 **`schema diff` shows only the server that you connect to.** After an `ALTER`, a replica can show the old columns until it has caught up. A difference there can then be a delay, not drift, and a real one can be missing. Compare with another server, or look at `system.replication_queue`.
 
 `schema accept --confirm` checks this. If the project manages a replicated table, it needs `SELECT` on `system.zookeeper`. It stops if a replica does not have the current definition of a table, or if somebody changes the database while it runs. The preview only warns.
+
+It does not record that a [materialized view without a `TO` table](existing-database.md#materialized-views-without-a-to-table) is gone, because each server had its own rows of it. Use `migrate generate --drop-view` and `migrate apply`, which checks that every replica has run the drop.
 
 It refuses a column with a changed type, because `migrate apply` cannot make that change to a replicated table yet.
 
@@ -88,19 +90,7 @@ If a view migration declares no column list, its live column types may differ fr
 
 Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends a definition that has it. `accept`, `restore`, `push`, `pull` and `migrate adopt` stop and name the object. Objects that do not change are not affected. If an earlier release already used that text as a key, see [a key that became hidden](recovery.md#a-key-that-became-hidden).
 
-**Known limit: `sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` stop `migrate apply`.** On ClickHouse 26.3, 26.8 and 26.12, a table or view that uses one of them always counts as changed. `apply` creates it correctly, then fails with `Target verification failed after apply`, and later runs stop with `Managed schema drift`. Until Clickbox can compare these definitions, keep such an object out of your migrations.
-
-If you are stuck with an ordinary view, or a materialized view with a `TO` table and without `REFRESH`:
-
-1. If you have pending migrations, move them out of `migrations/`.
-2. Give each of these views another name by hand, for example `RENAME TABLE v TO v_kept`. Queries that read the view by its name fail until step 4.
-3. Record the change with `npx clickbox schema accept --allow-destructive --drop-view v`, with one `--drop-view` for each view, and repeat it with `--confirm <token>`. The new migration has a `DROP VIEW`, but `accept` does not run it on this database. Remove the view from `schema/` too.
-4. Give the view its old name back: `RENAME TABLE v_kept TO v`. Clickbox no longer manages it, and refuses to drop a column of a table that it reads until you drop the view by hand.
-5. Write the migrations from step 1 again with `npx clickbox migrate create <name>`, because they have to come after the new one.
-
-On a new database, create the view by hand after `migrate apply`.
-
-We have no tested way for a table with such a default, or for any other materialized view. Do not just remove the default. If the column is newer than some rows, those rows can lose their value.
+`sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` are the exception for new migrations: `migrate generate` and `migrate check` do see a changed key there. When Clickbox compares such an object with the server, it leaves out a key that the server hides. The rest of the definition must match. So `restore`, `push` and `accept` do not touch an object where only that key may differ, and if the reply to an `ALTER` that changes only the key is lost, `migrate resolve` cannot prove that it ran.
 
 ### Replaced tables
 
