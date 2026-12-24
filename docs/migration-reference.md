@@ -597,7 +597,7 @@ A Cloud service can route each request to a different replica.
 
 This section is about servers that you run yourself. It does not apply to ClickHouse Cloud, or to databases with the `Atomic` engine.
 
-A database with the `Replicated` engine copies table definitions to all of its replicas. It does not copy the rows of a table with a plain engine such as `MergeTree`, and Clickbox [cannot create replicated tables](#replicated-tables) yet. Rows then exist only on the replica that received the insert. The migration history has the same problem, so another replica can report that nothing was applied.
+A database with the `Replicated` engine copies table definitions to all of its replicas. It does not copy the rows of a table with a plain engine such as `MergeTree`. Rows then exist only on the replica that received the insert. The migration history has the same problem, so another replica can report that nothing was applied. If your migrations create [replicated tables](#replicated-tables), all replicas share both, and that section applies instead of this one.
 
 | Replicas | What Clickbox does |
 | --- | --- |
@@ -637,7 +637,7 @@ If several replicas hold rows, or you cannot be sure, do not remove any of them 
 
 ## Replicated tables
 
-Clickbox cannot apply migrations with replicated tables yet. It can describe such tables on servers that you run yourself, so you can keep their definitions in `schema/` and review changes to them:
+Clickbox can create and change replicated tables on servers that you run yourself, in a database with the `Replicated` engine:
 
 ```sql
 CREATE TABLE events (id UInt64, ts DateTime) ENGINE = ReplicatedMergeTree ORDER BY id;
@@ -645,18 +645,44 @@ CREATE TABLE events (id UInt64, ts DateTime) ENGINE = ReplicatedMergeTree ORDER 
 
 Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggregating`, `Collapsing` and `VersionedCollapsing` variants. Keep arguments such as the version in `ReplicatedReplacingMergeTree(ver)`, and leave out the Keeper path and the replica name. ClickHouse then chooses them, and Clickbox reads only tables that have ClickHouse's default ones, `'/clickhouse/tables/{uuid}/{shard}'` and `'{replica}'`.
 
-| Works | What it does with replicated tables |
-| --- | --- |
-| `migrate generate`, `migrate check`, `ci` and `check` | Replay them in chDB with the plain engine, because chDB has no Keeper. This tests the SQL, not the replication. `ci` also reports that the migration cannot be deployed. That is an error if Clickbox could deploy the base branch, because `migrate apply` would fail after the merge. |
-| [`clickbox dev`](dev.md) | Uses the plain engine, on its single server |
-| `migrate adopt` | Writes the definitions from a server to `schema/` and a baseline. It cannot record the baseline yet. |
+`migrate generate`, `migrate check`, `ci`, `check` and [`clickbox dev`](dev.md) replay these tables with the plain engine, because their engine has no Keeper. This tests the SQL, not the replication.
 
-These commands are refused, and change nothing:
+### Before the first apply
 
-- `migrate plan`, `migrate status` and `migrate apply`, if any migration has a replicated table
-- `migrate adopt --apply`, and `schema push`, `accept` and `restore`
-- `backfill create`, `run`, `resume` and `reverify`, and all `rebuild` commands that create or copy a table
-- `schema pull --external` for a replicated table, and commands such as `migrate generate` and `migrate plan` in a project that has one in `external/`. A view runs only on the replica that receives an insert, so it could miss rows. `check`, `ci` and `dev` accept such a table.
+- The database has the `Replicated` engine and one shard. With several replicas, every table that a migration creates needs a replicated engine, because the others would hold different rows on each server.
+- All replicas share the migration history. Clickbox creates the journal table, but not its database. Create that on every server, with the shard and replica names that your database uses, for example `CREATE DATABASE clickbox ENGINE = Replicated('/clickhouse/databases/clickbox', '{shard}', '{replica}')`.
+- Clickbox never converts a journal. If `clickbox` already is another kind of database, create one with another name and set [`journal`](configuration.md#project-configuration) to a table in it. The error of `migrate apply` prints the statement.
+- The account needs `SELECT` on `system.clusters`, `system.database_replicas` and `system.replicas`.
+- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement.
+
+**Why Clickbox reads Keeper.** ClickHouse can report an `ALTER` as done on every replica while one of them still has the old columns. Only Keeper shows when each one has the change. An application that you deploy right after `migrate apply` could otherwise fail on that server.
+
+**What the grant allows.** ClickHouse cannot limit it to one table. The account can read everything that ClickHouse keeps in Keeper, including the definitions in other `Replicated` databases with any passwords in them, and users and named collections if your servers store them there. Give it only to the account that applies migrations.
+
+### What apply does
+
+Any replica can run a command. Before each statement, Clickbox checks that all replicas of the database and of the journal are online and up to date. If one is not, or if a replica was added or removed during the run, it stops and names it. To remove a replica that no longer exists, use `SYSTEM DROP DATABASE REPLICA`.
+
+After an `ALTER`, Clickbox waits up to five minutes until every replica has the new definition and has changed its stored parts. If one does not get there, `apply` stops and says which one and what it still lacks. ClickHouse has accepted the statement, so nothing needs to be sent again. Repair the replica, then run `migrate apply` or `migrate resolve`, which only look at Keeper again. See [recovery](recovery.md#replicated-tables).
+
+Each replica loads a dictionary by itself, so its rows can differ between them until the next reload.
+
+### What does not work yet
+
+`migrate plan`, `migrate apply`, `migrate status` and `ci` refuse a migration that does one of these to a replicated table:
+
+- **`INSERT`.** Insert the rows yourself.
+- **A new column type that rewrites stored rows.** Add a column and copy the values yourself.
+- **`MATERIALIZE PROJECTION` and `CLEAR PROJECTION`.** Run the statement yourself.
+
+These commands refuse a project or database with replicated tables, and change nothing:
+
+- `migrate adopt --apply`, and `schema push`, `accept` and `restore`. `migrate adopt` can write the definitions and a baseline, but not record it.
+- `backfill create`, `run`, `resume` and `reverify`, and migrations that wait for a backfill
+- all `rebuild` commands that create or copy a table
+- `schema pull --external` for a replicated table, and commands such as `migrate generate` and `migrate plan` in a project that has one in `external/`. `check`, `ci` and `dev` accept such a table.
+
+Replicated tables in an `Atomic` database, `ON CLUSTER` and `Distributed` tables are not supported.
 
 Some definitions and changes are refused earlier, by `migrate generate`:
 

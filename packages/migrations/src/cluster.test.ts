@@ -1,0 +1,253 @@
+import { Database, DatabaseError, type DatabaseShape } from "@clickbox/core";
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import { ActiveCluster, onCluster, refusal } from "./cluster.ts";
+import { parseChanges } from "./generate.ts";
+
+const root = "/clickhouse/tables/1";
+const log = "/db/log";
+type State = {
+  // What Keeper has for the table and its two replicas.
+  readonly version: number;
+  readonly mutations?: readonly string[];
+  readonly replicas: readonly { version: number; pointer?: string }[];
+  readonly entry?: Record<string, string>;
+  readonly position?: number;
+  readonly server?: string;
+};
+// Answers with the next state each time somebody reads the table or the position.
+const keeper = (states: readonly State[]) => {
+  let reads = 0;
+  const now = () => states[Math.min(reads, states.length - 1)]!;
+  const node = (path: string, name: string, value = "", version = "0") => ({
+    path,
+    name,
+    value,
+    version,
+  });
+  const rows = (sql: string, bindings: Record<string, string | null> = {}) => {
+    if (sql.includes("formatQuerySingleLine")) return [{ sql: bindings.sql }];
+    if (sql.includes("AS log")) return [{ log }];
+    if (sql.includes("max_log_ptr")) {
+      const { position = 1, server = "one" } = now();
+      reads++;
+      return [{ server, position: String(position) }];
+    }
+    if (sql.includes("AS root")) return [{ root, members: 2 }];
+    const state = now();
+    const all = [
+      node(root, "metadata", "", String(state.version)),
+      ...(state.mutations ?? []).map((m) => node(root + "/mutations", m)),
+      ...state.replicas.flatMap(({ version, pointer = "" }, i) => [
+        node(root + "/replicas", "replica" + (i + 1)),
+        node(
+          root + "/replicas/replica" + (i + 1),
+          "metadata_version",
+          String(version),
+        ),
+        node(root + "/replicas/replica" + (i + 1), "mutation_pointer", pointer),
+      ]),
+      ...Object.entries(state.entry ?? {}).map(([name, value]) =>
+        name === "value"
+          ? node(log, "query-1", value)
+          : node(log + "/query-1", name, value),
+      ),
+    ];
+    const paths = [...sql.matchAll(/'([^']*)'/g)].map((m) => m[1]);
+    const found = all.filter((n) => paths.includes(n.path));
+    if (paths.some((p) => p!.startsWith(root + "/replicas/"))) reads++;
+    return found;
+  };
+  const db = {
+    rows: (sql: string, bindings?: Record<string, string | null>) =>
+      Effect.sync(() => rows(sql, bindings)),
+    withSettings: () => db,
+  } as unknown as DatabaseShape;
+  return Layer.succeed(Database)(db);
+};
+const alter = "ALTER TABLE events (ADD COLUMN note String)";
+const cluster = Effect.gen(function* () {
+  const steps = yield* parseChanges([
+    "CREATE TABLE events (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;",
+    "ALTER TABLE events ADD COLUMN note String;",
+  ]);
+  const active = yield* onCluster(steps, "id", ActiveCluster);
+  // As the server writes it, because nothing here formats SQL.
+  return { active: active!, step: { ...steps[1]!, sql: alter } };
+}).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+const two = (a: number, b: number) => [{ version: a }, { version: b }];
+it.live.each<readonly [string, readonly State[], RegExp | undefined]>([
+  ["both have it", [{ version: 5, replicas: two(5, 5) }], undefined],
+  [
+    "both agree on the old version",
+    [{ version: 5, replicas: two(4, 4) }],
+    /replica1 still has an older definition of events, and replica2 still/,
+  ],
+  [
+    "one is behind",
+    [{ version: 5, replicas: two(5, 4) }],
+    /Replica replica2 still has an older definition/,
+  ],
+  [
+    // Our change made version 5. The other one of 6 must not hide that.
+    "somebody else changed the table too",
+    [{ version: 6, replicas: two(6, 4) }],
+    /replica2 still has an older definition/,
+  ],
+  [
+    "one still changes its parts",
+    [
+      {
+        version: 5,
+        mutations: ["0000000001", "0000000002"],
+        replicas: [
+          { version: 5, pointer: "0000000002" },
+          { version: 5, pointer: "0000000001" },
+        ],
+      },
+    ],
+    /replica2 is still changing the stored parts/,
+  ],
+  [
+    "one has no copy of the table",
+    [{ version: 5, replicas: [{ version: 5 }] }],
+    /not every replica has events/,
+  ],
+])("a change is done when every replica has it: %s", ([, states, reason]) =>
+  Effect.gen(function* () {
+    const { active, step } = yield* cluster;
+    const found = yield* active.arrived(step, Date.now());
+    if (reason)
+      expect(found).toEqual({
+        is: "open",
+        reason: expect.stringMatching(reason),
+      });
+    else expect(found).toEqual({ is: "done" });
+  }).pipe(Effect.provide(keeper(states))),
+);
+
+const server = (reason: string, message = "Refused.") =>
+  new DatabaseError({
+    operation: "command",
+    reason,
+    cause: Object.assign(new Error(message), { code: "15", type: reason }),
+  });
+const none = { version: 1, replicas: two(1, 1) };
+const value = (sql = alter) =>
+  `version: 5\\nquery: ${sql}\\ninitiator: a\\ninitial_query_id: mine\\n`.replaceAll(
+    "\\n",
+    "\n",
+  );
+it.live.each<readonly [string, DatabaseError, State, State, string]>([
+  ["the server refused it", server("DUPLICATE_COLUMN"), none, none, "refused"],
+  [
+    "something was committed",
+    server("DUPLICATE_COLUMN"),
+    none,
+    { ...none, position: 2 },
+    "missing",
+  ],
+  [
+    "another server answered",
+    server("DUPLICATE_COLUMN"),
+    none,
+    { ...none, server: "two" },
+    "missing",
+  ],
+  [
+    "the connection broke",
+    new DatabaseError({ operation: "command", cause: new Error("reset") }),
+    none,
+    none,
+    "missing",
+  ],
+  ["it took too long", server("TIMEOUT_EXCEEDED"), none, none, "missing"],
+  ["Keeper failed", server("KEEPER_EXCEPTION"), none, none, "missing"],
+  [
+    "another replica failed",
+    server(
+      "DUPLICATE_COLUMN",
+      "There was an error on [replica2:9000]: Code 15",
+    ),
+    none,
+    none,
+    "missing",
+  ],
+  [
+    "its entry was never committed",
+    server("DUPLICATE_COLUMN"),
+    { ...none, entry: { value: value() } },
+    { ...none, entry: { value: value() } },
+    "refused",
+  ],
+])(
+  "a refusal is certain only if nothing can have run: %s",
+  ([, error, before, after, is]) =>
+    Effect.gen(function* () {
+      const { active, step } = yield* cluster;
+      const position = yield* active.position;
+      const found = yield* active.outcome(step, "mine", error, position);
+      expect(found.is).toBe(is);
+    }).pipe(Effect.provide(keeper([before, after]))),
+);
+
+it.live("looks again if it saw neither state of an entry", () =>
+  Effect.gen(function* () {
+    const { active, step } = yield* cluster;
+    let looks = 0;
+    const db = yield* Database;
+    const found = yield* active.follow(step, "mine", false, 0).pipe(
+      Effect.provideService(Database, {
+        ...db,
+        // The entry changed from try to committed during the first look.
+        rows: (sql, ...rest) =>
+          Effect.map(db.rows(sql, ...rest), (rows) =>
+            sql.includes("query-1/finished") && !looks++ ? [] : rows,
+          ),
+      }),
+    );
+    expect(looks).toBe(2);
+    // Nothing has checked the replicas here, so it is not done yet.
+    expect(found).toMatchObject({ is: "open" });
+  }).pipe(
+    Effect.provide(
+      keeper([{ ...none, entry: { value: value(), committed: "a" } }]),
+    ),
+  ),
+);
+
+it.live("does not take another statement for this one", () =>
+  Effect.gen(function* () {
+    const { active, step } = yield* cluster;
+    const look = active.follow(step, "mine", false, 0);
+    expect(yield* Effect.flip(look)).toMatchObject({
+      reason: expect.stringMatching(/another statement with the ID/),
+    });
+  }).pipe(
+    Effect.provide(
+      keeper([{ ...none, entry: { value: value("DROP TABLE events") } }]),
+    ),
+  ),
+);
+
+it.live("waits while a server can still run it", () =>
+  Effect.gen(function* () {
+    const { active, step } = yield* cluster;
+    expect(yield* active.follow(step, "mine", false, 0)).toMatchObject({
+      is: "open",
+      reason: expect.stringMatching(/can still run it/),
+    });
+  }).pipe(
+    Effect.provide(keeper([{ ...none, entry: { value: value(), try: "a" } }])),
+  ),
+);
+
+it("does not read an error without a code as an answer", () => {
+  expect(refusal(server("DUPLICATE_COLUMN"))).toBe(true);
+  expect(
+    refusal(new DatabaseError({ operation: "command", cause: "504" })),
+  ).toBe(false);
+});

@@ -56,6 +56,8 @@ import {
   type TableFunction,
 } from "./facts.ts";
 import { approval } from "./generate.ts";
+import { InvalidMigration } from "./changes.ts";
+import { ActiveCluster, type Cluster, onCluster } from "./cluster.ts";
 import { notCleaned } from "./leftovers.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { awaitsRepair, checkKeptViews } from "./target-views.ts";
@@ -2023,6 +2025,36 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   return { ...found, changes: yield* explained(found.changes) };
 });
 
+// What the DDL log says about an attempt whose answer was lost. It looks once.
+const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
+  cluster: Cluster,
+  step: MigrationSteps[number],
+  attempt: string,
+) {
+  const now = Date.now();
+  const found = yield* cluster.follow(step, attempt, false, 0).pipe(
+    // Somebody can have run it by hand. The live schema shows that below.
+    Effect.flatMap((entry) =>
+      entry.is === "missing"
+        ? Effect.map(cluster.arrived(step, now), (state) =>
+            state.is === "open" ? state : entry,
+          )
+        : Effect.succeed(entry),
+    ),
+    Effect.mapError((error) =>
+      error instanceof InvalidMigration
+        ? error
+        : fault(
+            step.path,
+            "Cannot read the DDL log in Keeper, which shows what became of this statement. Run GRANT SELECT ON system.zookeeper TO this account. No history was recorded.",
+          ),
+    ),
+  );
+  if (found.is === "open")
+    return yield* fault(step.path, found.reason + " No history was recorded.");
+  return found.is;
+});
+
 // Without this proof the attempt stays blocked.
 const dropEnded = Effect.fn("Migration.dropEnded")(function* (
   attempt: string,
@@ -2090,6 +2122,14 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
 ) {
   const steps = yield* load(root);
   const id = yield* projectId(root);
+  return yield* onCluster(steps, id, settleAttempt(root, steps, id, attempt));
+});
+const settleAttempt = Effect.fn("Migration.settle")(function* (
+  root: string,
+  steps: MigrationSteps,
+  id: string | undefined,
+  attempt: string,
+) {
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
@@ -2122,6 +2162,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
   const { rewrites, absent, idle } = yield* validateDeployment(steps);
+  const cluster = yield* ActiveCluster;
+  if (cluster) yield* cluster.check(path);
   // `migrate apply` never sends the copy of a rebuild either.
   const copied = step.kind === "insert" && !!step.copy;
   if (absent.has(path) || copied) {
@@ -2139,6 +2181,24 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   }
   const event = { attempt, path, digest: step.digest };
   const resolved = { ...event, phase: "verified" } as const;
+  let unlogged = "";
+  if (cluster) {
+    const rejected = yield* sharedOutcome(cluster, step, attempt);
+    if (rejected === "refused") {
+      const failed = { ...event, phase: "failed" } as const;
+      yield* Effect.fromResult(plan(steps, [...events, failed]));
+      yield* journal.append(failed);
+      return {
+        path,
+        attempt,
+        rejected: true,
+        pinned: pinned(events, step.digest),
+      };
+    }
+    if (rejected === "missing")
+      unlogged =
+        " The DDL log of the database has no entry for this attempt. The request may still arrive, or ClickHouse has removed the entry, because it keeps only the latest ones. Once you have ruled out the first, as the recovery guide says, run the statement yourself if the change is missing, then resolve again.";
+  }
   if (step.kind === "exchangeTables") {
     const [a, b] = attempt.split(":").slice(1);
     // Look for the statement first. If it ends in between, the UUIDs show it.
@@ -2312,10 +2372,11 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
           ? ` The request may still arrive and would then ${lateEffect(step)}. See the recovery guide before you run it yourself.`
           : "") +
         (created && !old
-          ? " A rejected CREATE can be cleared once " +
-            step.target +
-            " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."
-          : "") +
+          ? unlogged ||
+            " A rejected CREATE can be cleared once " +
+              step.target +
+              " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."
+          : unlogged) +
         " No history was recorded.",
     );
   // The definition changes first, and the files go later.

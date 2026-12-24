@@ -60,6 +60,7 @@ export const journalOrder = {
 export const journalDdl = (
   table: string,
   layout: keyof typeof journalColumns,
+  engine = "MergeTree",
 ) =>
   "CREATE TABLE IF NOT EXISTS " +
   table +
@@ -67,7 +68,9 @@ export const journalDdl = (
   journalColumns[layout]
     .map(([column, type]) => column + " " + type)
     .join(", ") +
-  ") ENGINE = MergeTree ORDER BY (" +
+  ") ENGINE = " +
+  engine +
+  " ORDER BY (" +
   journalOrder[layout].join(",") +
   ")";
 export const backfillTable = (journal: string) =>
@@ -79,6 +82,12 @@ export const backfillTable = (journal: string) =>
 export const ExactJournals = Context.Reference<boolean>(
   "clickbox/ExactJournals",
   { defaultValue: () => false },
+);
+// How many servers must confirm each row of a history that they share. Then the
+// next command reads it on any of them. cluster.ts sets it before every write.
+export const JournalReplicas = Context.Reference<{ count: number } | undefined>(
+  "clickbox/JournalReplicas",
+  { defaultValue: () => undefined },
 );
 // A row policy can hide rows of a journal without an error.
 export const checkVisible = Effect.fn("Journal.checkVisible")(function* (
@@ -214,6 +223,11 @@ function persistent(project?: string, jobs = false) {
       const db = yield* Database;
       const journal = yield* name;
       const database = journal.split(".")[0]!;
+      // cluster.ts has checked its database, which only a person can create.
+      if (yield* JournalReplicas)
+        return yield* db.command(
+          journalDdl(journal, "project", "ReplicatedMergeTree"),
+        );
       if (project && database === "clickbox")
         yield* db.command("CREATE DATABASE IF NOT EXISTS clickbox");
       else if (project) {
@@ -269,7 +283,15 @@ function persistent(project?: string, jobs = false) {
               "Missing table_ids column. Check the migration journal layout.",
             );
         }
-        return yield* db.append(journal, row);
+        const replicas = yield* JournalReplicas;
+        if (!replicas) return yield* db.append(journal, row);
+        // Without every confirmation, the row can still be there. So its outcome
+        // is unknown, and nothing may write it again.
+        return yield* db.withSettings!({
+          insert_quorum: String(replicas.count),
+          // Less than a connection that only reads waits for an answer.
+          insert_quorum_timeout: "20000",
+        }).append(journal, row);
       }),
   };
 }
