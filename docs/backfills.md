@@ -330,6 +330,8 @@ Don't run migrations on the source, the destination or the view while a job is u
 
 If such a migration starts during a run, the run can stop before it records the job as verified. It does so if the migration has not finished, or if the job sees no difference in its tables afterwards, for example because a column was dropped and added again. A migration that is missing from your checkout, or has other SQL there, also stops it. Restore its files and let it finish first. Then compare it with the columns and the view that the job uses. If it changed none of their values, run the command again: `resume`, or `reverify` if that is what stopped. It repeats only the last check and inserts nothing again. Before the job is verified, `resume` also needs the earlier schema. Otherwise start over with a new destination table and a new job. Clickbox doesn't notice a change that was made by hand and left the tables looking the same.
 
+A `reverify` stops for every migration on these tables that starts while it runs. If `status` says `verified` afterwards, the tables look the same as when the job was verified before. Their values can still be different.
+
 Adding an unused column to the source table usually leaves a job valid. If `status` reports `needs verification`, every batch had already finished and been verified, but a table has changed since. Check the change, then run the verification again.
 
 ```sh

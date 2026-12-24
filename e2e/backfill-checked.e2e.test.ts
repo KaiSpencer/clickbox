@@ -231,6 +231,31 @@ serverTests("Stored definitions of a backfill", (it) => {
       }),
   );
 
+  it.effect("stops reverify if a finished migration restored the schema", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.create(" --strategy range");
+      yield* p.job("run");
+      yield* p.migrate("add", "ALTER TABLE events ADD COLUMN extra UInt8");
+      let checked = false;
+      const slow = yield* hold(p.url, (sql) => {
+        checked ||= /^SELECT[^]* AS ok\s*$/.test(sql);
+        return checked && sql.includes(` FROM ${p.journal} WHERE project`);
+      });
+      const done = start(
+        p,
+        slow.url,
+        "backfill reverify job --ingestion-paused --json".split(" "),
+      );
+      yield* slow.waiting;
+      yield* p.migrate("drop", "ALTER TABLE events DROP COLUMN extra");
+      slow.release();
+      const output = yield* Effect.promise(() => done);
+      expect(output).toMatch(/A migration started .*: \d+_drop/);
+      expect(output).toMatch(unverified);
+    }),
+  );
+
   // One record covers all statements of the adopted schema.
   it.effect("leaves a job to reverify after an adopted schema", () =>
     Effect.gen(function* () {

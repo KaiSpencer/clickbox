@@ -10,7 +10,7 @@ import {
   type Snapshot,
 } from "../schema.ts";
 import { MigrationJournal } from "../journal.ts";
-import { newEvents, type Event } from "../plan.ts";
+import { newEvents, withoutRejections, type Event } from "../plan.ts";
 import { load, type MigrationSteps } from "../source.ts";
 import { validateDeployment, validateReplay } from "../validate.ts";
 import type { Checked } from "./ranges.ts";
@@ -263,13 +263,14 @@ export const checkMigrationsAfterRun = Effect.fn(
   },
   tables: readonly (string | undefined)[],
 ) {
-  const next = run.action === "reverify" ? "reverify" : "resume";
+  const reverify = run.action === "reverify";
+  const command = reverify ? "reverify" : "resume";
   const unverified =
     "Every batch is written, but the job is not recorded as verified.";
   const unreadable = (what: string) =>
     fault(
       name,
-      `Cannot read ${what} again. ${unverified} Check migrate status, then ${next}. That inserts nothing again.`,
+      `Cannot read ${what} again. ${unverified} Check migrate status, then ${command}. That inserts nothing again.`,
     );
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(run.id)),
@@ -302,11 +303,12 @@ export const checkMigrationsAfterRun = Effect.fn(
     (e) => own.has(key(e)) || !files.has(key(e)),
   );
   if (!affecting.length) return;
-  // Statements that this apply can still send. It stops at a migration that
-  // waits for a backfill, unless that one has begun.
-  const begun = new Set(history.map((e) => e.digest));
+  // Statements that can still follow: those of a migration that has started, and
+  // those of the next ones. Apply stops at one that waits for a backfill.
+  const running = new Set(started.map((e) => e.digest));
+  const begun = new Set(withoutRejections(history).map((e) => e.digest));
   const gate = steps.findIndex((s) => s.requires && !begun.has(s.digest));
-  const sendable = new Set(steps.slice(0, gate < 0 ? undefined : gate));
+  const next = new Set(steps.slice(0, gate < 0 ? undefined : gate));
   const phases = (names: RegExp) => history.filter((e) => names.test(e.phase));
   const done = new Set(phases(/^(succeeded|verified)$/).map(key));
   // One of these covers a whole migration.
@@ -314,24 +316,40 @@ export const checkMigrationsAfterRun = Effect.fn(
   const unfinished =
     affecting.some((e) => !files.has(key(e))) ||
     relevant.some(
-      (s) => sendable.has(s) && !whole.has(s.digest) && !done.has(key(s)),
+      (s) =>
+        (running.has(s.digest) || next.has(s)) &&
+        !whole.has(s.digest) &&
+        !done.has(key(s)),
     );
   const now = yield* run.digestNow.pipe(
     Effect.mapError(() => unreadable("the tables of this job")),
   );
   const same = now === run.digest;
-  if (!same && !unfinished) return;
+  // Verifying again costs nothing, and the tables can look the same as when the
+  // job was verified first.
+  if (!same && !unfinished && !reverify) return;
   const paths = [...new Set(affecting.map((e) => e.path))].join(", ");
   return yield* fault(
     name,
-    `A migration started while this job was running: ${paths}. ${
+    [
+      `A migration started while this job was running: ${paths}.`,
+      unverified,
+      "No copied rows are lost.",
       same
         ? "The job sees no difference in its tables, but values can differ, for example if a column was dropped and added again."
-        : "It changed the tables of this job, and Clickbox can't tell that it has finished."
-    } ${unverified} Clickbox can't tell whether earlier batches still fit, so compare the migration with the columns and the view that the job uses. If it changed none of their values, ${
-      same
-        ? next
-        : `wait until migrate status shows that it has finished, restore the earlier schema if the tables still differ, and ${next}. That`
-    } repeats only the last check and inserts nothing again. Otherwise start over with a new destination table and a new job.`,
+        : "The migration changed the tables of this job.",
+      ...(unfinished
+        ? [
+            "It may not have finished, so let it finish first and check migrate status.",
+          ]
+        : []),
+      "Clickbox can't tell whether earlier batches still fit. Compare the migration with the columns and the view that the job uses.",
+      `If it changed none of their values, ${
+        reverify || (same && !unfinished)
+          ? ""
+          : "restore the earlier schema if the tables still differ, then "
+      }${command}. That repeats only the last check and inserts nothing again.`,
+      "Otherwise start over with a new destination table and a new job.",
+    ].join(" "),
   );
 });
