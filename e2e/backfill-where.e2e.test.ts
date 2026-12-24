@@ -394,9 +394,11 @@ serverTests("Backfills of a view with WHERE", (it) => {
         if (/^SELECT[^]* AS ok\s*$/.test(sql)) checks++;
         return checks > 3 && sql.includes(` FROM ${f.journal} WHERE project`);
       });
-      const done = start(f, slow.url, [
-        ..."backfill run job --ingestion-paused --json".split(" "),
-      ]);
+      const done = start(
+        f,
+        slow.url,
+        "backfill run job --ingestion-paused --json".split(" "),
+      );
       yield* slow.waiting;
       yield* f.addMigration(
         "amount",
