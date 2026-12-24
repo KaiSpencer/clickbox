@@ -64,6 +64,20 @@ it.effect("compares a hidden numeric key as the declared one", () =>
         sql(key),
       );
     }
+    // Everything else stays as the server shows it, so these still differ.
+    const [declared, others] = [
+      "SELECT sipHash64Keyed((1, 2), s), HMAC('md5', s, 'key')",
+      [
+        "SELECT sipHash64Keyed('[HIDDEN]', id), HMAC('md5', s, 'key')",
+        "SELECT sipHash64Keyed('[HIDDEN]', '[HIDDEN]'), HMAC('md5', s, 'key')",
+        "SELECT sipHash64Keyed('[HIDDEN]', s), HMAC('md5', s, '[HIDDEN]')",
+        "SELECT sipHash128Keyed('[HIDDEN]', s), HMAC('md5', s, 'key')",
+      ],
+    ] as const;
+    for (const live of others)
+      expect(yield* withDeclaredKeys(live, declared)).toBe(
+        live.replace("Keyed('[HIDDEN]'", "Keyed((1, 2)"),
+      );
     for (const [live, declared] of [
       // Another call, and one that the server shows.
       ["SELECT sipHash64Keyed('[HIDDEN]', s)", "SELECT 1"],

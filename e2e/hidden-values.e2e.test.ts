@@ -3,6 +3,7 @@ import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { clickbox } from "./fixtures.ts";
+import { proxy } from "./proxy.ts";
 import { emptyProject, serverTests } from "./server.ts";
 
 const KEY = "a-secret-key";
@@ -193,6 +194,74 @@ serverTests("values that ClickHouse hides", (it) => {
       yield* p.addMigration("more", "ALTER TABLE d ADD COLUMN x UInt8");
       yield* p.exec(["migrate", "apply"]);
       expect(yield* changes).toEqual([]);
+
+      // The rest of the definition has to be the same.
+      for (const [text, other] of [
+        ["another argument", keyed().replace(", s)", ", 'x')")],
+        ["another function", keyed().replace("64Keyed", "128Keyed")],
+        ["another hidden value", `concat(${keyed()}, ${hmac()})`],
+      ] as const) {
+        yield* p.run(
+          view(other).replace("CREATE VIEW v", "CREATE OR REPLACE VIEW v1"),
+        );
+        const found = yield* changes;
+        expect([text, found.map((c) => c.name)]).toEqual([text, ["v1"]]);
+      }
+      yield* p.run(
+        view(keyed()).replace("CREATE VIEW v", "CREATE OR REPLACE VIEW v1"),
+      );
+      expect(yield* changes).toEqual([]);
+    }),
+  );
+
+  it.effect("a lost change of only a key is not taken for done", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const keyed = (key: number) =>
+        `toString(sipHash64Keyed((toUInt64(${key}), toUInt64(${key})), s))`;
+      yield* p.applied(table(), target, writes(keyed(987)));
+      yield* p.addMigration(
+        "key",
+        `ALTER TABLE m MODIFY QUERY SELECT id, ${keyed(988)} AS h FROM t`,
+      );
+      const { confirmation, token } = yield* p.exec(["migrate", "plan"]);
+      const lossy = yield* proxy(p.url, {
+        rules: [{ match: /^ALTER TABLE m MODIFY QUERY/, fault: "close" }],
+      });
+      yield* clickbox(
+        ["migrate", "apply", p.migrations, "--confirm", confirmation ?? token],
+        lossy.url,
+        p.cwd,
+      );
+      const { attempt } = yield* p.exec(["migrate", "status"]);
+      expect(attempt).toBeTruthy();
+      yield* p.exec(
+        ["migrate", "resolve", attempt],
+        /Cannot prove the intended change is present/,
+      );
+    }),
+  );
+
+  it.effect("push shows a definition as the server does", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const keyed = (key: number) =>
+        `toString(sipHash64Keyed((toUInt64(${key}), toUInt64(${key})), s))`;
+      const sql = (key: number, rest = "") =>
+        table(`, h String DEFAULT ${keyed(key)}${rest}`);
+      yield* p.applied(sql(987));
+      yield* p.run(
+        `ALTER TABLE t MODIFY COLUMN h String DEFAULT ${keyed(988)}`,
+      );
+      yield* p.fs.makeDirectory(join(p.dir, "schema"));
+      yield* p.file("schema/t.sql", sql(987, ", extra String"));
+      if (yield* showsMore(p.rows)) return;
+      const result = yield* p.exec(["schema", "push", ...loose]);
+      expect(result.sql).toEqual(["ALTER TABLE t ADD COLUMN extra String;"]);
+      expect(result.changes[0].before).toContain(
+        "sipHash64Keyed('[HIDDEN]', s)",
+      );
+      expect(result.changes[0].before).not.toContain("987");
     }),
   );
 

@@ -48,6 +48,9 @@ const table = Schema.Struct({
   engine: Schema.String,
   sql: Schema.String,
   columns: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+  // What the server returned, if sql has a declared key that it hides. Only this
+  // may be shown as the definition on the server.
+  shown: Schema.optional(Schema.String),
 });
 export const tables = Schema.Array(table);
 // Replacing a view gives it another UUID, so that is no identity.
@@ -55,6 +58,7 @@ export const isView = (engine: string | undefined) =>
   engine !== storedView &&
   ["view", "materialized view"].includes(objectOf(engine));
 export type Snapshot = typeof tables.Type;
+export const shownSql = (t: Snapshot[number] | undefined) => t?.shown ?? t?.sql;
 // ClickHouse keeps the rows of such a view in a table with one of these names,
 // and builds the result of a refresh in the last one.
 export const hiddenTable =
@@ -420,7 +424,7 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
   const declared = new Map(expected.map((t) => [t.name, t.sql]));
   const keyed = yield* Effect.forEach(actual, (t) =>
     withDeclaredKeys(t.sql, declared.get(t.name) ?? "").pipe(
-      Effect.map((sql) => (sql === t.sql ? t : { ...t, sql })),
+      Effect.map((sql) => (sql === t.sql ? t : { ...t, sql, shown: t.sql })),
     ),
   );
   if (keyed.every((t, i) => t === actual[i])) return aligned;

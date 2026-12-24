@@ -27,6 +27,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
 import { changesParts, classify, keptTables, singleSteps } from "./model.ts";
+import { shownSql } from "./catalog.ts";
 import { byHand, hiddenReason, hidingValues } from "./hidden.ts";
 import { dictionaryOf, usedDictionaries } from "./order.ts";
 import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
@@ -151,7 +152,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
         changes: parsed.map((s) => ({
           ...classify(s, reviewed),
           ...(instead(s) && { sql: instead(s)! }),
-          before: before.find((t) => t.name === s.target)?.sql,
+          before: shownSql(before.find((t) => t.name === s.target)),
           after: after.find(
             (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
           )?.sql,
