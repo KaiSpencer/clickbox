@@ -152,3 +152,12 @@ export const plainLookup = (node: Node, varies: (value: unknown) => boolean) =>
   // Without an alias, the name of the column contains the values.
   (!!node.alias ||
     !lookupValues(node).some((v) => isNode(v) && v.type === "QueryParameter"));
+
+/** Every lookup in a dictionary, or why Clickbox refuses it. */
+export function lookups(value: unknown): ReturnType<typeof dictionaryUse>[] {
+  if (!value || typeof value !== "object") return [];
+  return [
+    ...(isNode(value) && isLookup(value) ? [dictionaryUse(value)] : []),
+    ...Object.values(value).flatMap(lookups),
+  ];
+}

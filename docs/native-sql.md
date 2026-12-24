@@ -33,7 +33,7 @@ FROM orders
 WHERE dictHas('countries', country)
 ```
 
-`dictGet`, `dictGetOrDefault`, `dictGetOrNull`, `dictHas` and the forms with a type, such as `dictGetString`, get their types from the definition of the dictionary. Offline analysis uses an empty dictionary and never contacts the source. With a live database, the dictionary must exist there.
+`dictGet`, `dictGetOrDefault`, `dictGetOrNull`, `dictHas` and the forms with a type, such as `dictGetString`, get their types from the definition of the dictionary. Offline analysis uses an empty dictionary and never contacts the source. With a live database, the dictionary must exist there. ClickHouse converts a key to its type only when the query runs, so Clickbox does not report one that cannot be converted, such as an array for a `UInt64` key.
 
 Write the names of the dictionary and the attribute in single quotes, without the database. A parameter or an expression there is an error, because Clickbox could not know the type.
 

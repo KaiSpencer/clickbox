@@ -56,6 +56,14 @@ it.layer(platform, { excludeTestServices: true })("dictionaries", (it) => {
           "dictGetUInt32('pg', 'name', id)",
         ])
           yield* Effect.flip(analyze(`SELECT ${call} AS x FROM src`));
+        for (const sql of [
+          "SELECT dictHas('nope', id) AS x FROM src",
+          "SELECT id FROM src WHERE dictHas('nope', id)",
+          "SELECT id FROM src WHERE dictHas('src', id)",
+        ])
+          expect(yield* Effect.flip(analyze(sql)), sql).toMatchObject({
+            cause: expect.stringMatching(/^No dictionary (nope|src) exists/),
+          });
       }).pipe(Effect.provide(localAnalysis(steps)));
     }),
   );

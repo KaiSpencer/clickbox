@@ -1,8 +1,4 @@
-import {
-  dictionaryUse,
-  isLookup,
-  namedFunction,
-} from "@clickbox/core/functions";
+import { isLookup, lookups, namedFunction } from "@clickbox/core/functions";
 import { unmarked } from "@clickbox/core/exact";
 
 // What a statement depends on, read from the parser's tree. Admission decides
@@ -93,14 +89,6 @@ const plainColumns = (value: unknown): boolean => {
 export const tableTTL = "the table TTL";
 export const indexClause = (name: string) => "INDEX " + name;
 export const projectionClause = (name: string) => "PROJECTION " + name;
-/** Every lookup in a dictionary, or why Clickbox refuses it. */
-export function lookups(value: unknown): ReturnType<typeof dictionaryUse>[] {
-  if (!value || typeof value !== "object") return [];
-  return [
-    ...(isNode(value) && isLookup(value) ? [dictionaryUse(value)] : []),
-    ...Object.values(value).flatMap(lookups),
-  ];
-}
 // Clauses other than the keys that name columns. ClickHouse refuses to drop
 // such a column. It can rename one, except in a projection.
 export function columnUses(ast: unknown): readonly ColumnUse[] {

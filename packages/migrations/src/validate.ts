@@ -1,3 +1,4 @@
+import { lookups } from "@clickbox/core/functions";
 import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { hasBytes, parseExact } from "@clickbox/core/exact";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
@@ -43,7 +44,6 @@ import {
   indexClause,
   tableTTL,
   keyColumns,
-  lookups,
   names,
   outside,
   queryReads,
