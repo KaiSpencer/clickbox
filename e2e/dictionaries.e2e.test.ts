@@ -6,6 +6,7 @@ import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { cli, clickbox, clickboxJson } from "./fixtures.ts";
 import * as lookups from "../packages/migrations/test/lookup-cases.ts";
+import { load } from "../packages/migrations/src/source.ts";
 import { proxy, type Rule } from "./proxy.ts";
 import {
   baseUrl,
@@ -536,13 +537,50 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
           "early",
           "CREATE TABLE t (id UInt64, k UInt64 DEFAULT 1, x String DEFAULT dictGet('d', 'name', k)) ENGINE=MergeTree ORDER BY id",
         );
-        for (const command of ["check", "plan", "apply"])
-          yield* p.run(
-            ["migrate", command],
-            /early\/migration\.sql.*already needs the rows of the dictionary d /s,
-          );
+        const reason =
+          /early\/migration\.sql.*already needs the rows of the dictionary d /s;
+        for (const command of ["plan", "apply"])
+          yield* p.run(["migrate", command], reason);
+        // It cannot know whether the statement is applied.
+        const { warnings } = yield* p.run(["migrate", "check"]);
+        expect(warnings).toEqual([
+          {
+            path,
+            reason: expect.stringMatching(/plan refuses this statement/),
+          },
+        ]);
         expect(yield* p.phases(path)).toEqual([]);
         expect(yield* p.rows("SELECT id FROM src")).toEqual([]);
+      }),
+  );
+
+  // As after an update of Clickbox, whose newer engine finds more such keys.
+  it.effect.runIf(createUsers)(
+    "goes on after an applied lookup that needs the source",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.fs.remove(p.dir + "/schema", { recursive: true });
+        yield* p.add("d", yield* loadable(p));
+        yield* p.apply();
+        yield* p.command("INSERT INTO src VALUES (1, 'one', 1)");
+        const early =
+          "CREATE TABLE t (id UInt64, k UInt64 DEFAULT 1, x String DEFAULT dictGet('d', 'name', k)) ENGINE=MergeTree ORDER BY id";
+        yield* p.add("early", early + ";\nALTER TABLE t ADD COLUMN y UInt8");
+        yield* p.run(["migrate", "plan"], /already needs the rows/);
+        // The first statement ran, and its answer was lost.
+        yield* p.command(early);
+        const { path, digest } = (yield* load(p.migrations)).at(-2)!;
+        const attempt = crypto.randomUUID();
+        yield* p.command(
+          `INSERT INTO ${p.journal} (project, database_name, path, digest, attempt, phase) SELECT project, database_name, '${path}', '${digest}', '${attempt}', arrayJoin(['started', 'unknown']) FROM ${p.journal} WHERE phase = 'succeeded' AND database_name = currentDatabase() LIMIT 2`,
+        );
+        yield* p.run(["migrate", "plan"], /Unknown outcome/);
+        yield* p.run(["migrate", "resolve", attempt]);
+        yield* p.apply();
+        yield* p.add("later", "ALTER TABLE t ADD COLUMN z UInt8");
+        yield* p.apply();
+        yield* p.clean;
       }),
   );
 

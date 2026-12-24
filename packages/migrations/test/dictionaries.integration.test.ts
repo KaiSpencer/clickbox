@@ -8,7 +8,7 @@ import { checkDesired, generate } from "../src/generate.ts";
 import { localAnalysis } from "../src/local.ts";
 import { classify } from "../src/model.ts";
 import { review } from "../src/review.ts";
-import { openReplay } from "../src/schema.ts";
+import { earlyLookups, openReplay } from "../src/schema.ts";
 import { load } from "../src/source.ts";
 import { validateDeployment } from "../src/validate.ts";
 import { accepted, refused, seed, setup } from "./lookup-cases.ts";
@@ -411,8 +411,11 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
         "ALTER TABLE t ADD COLUMN w UInt8",
       ];
       // Without a seed, the checks of views run between the statements.
-      yield* replay.checked(yield* cases(sql, ...after));
-      yield* replay.checked(yield* cases(seed, seed, sql, seed, ...after));
+      for (const steps of [
+        yield* cases(sql, ...after),
+        yield* cases(seed, seed, sql, seed, ...after),
+      ])
+        yield* replay.checked(steps, steps);
     }).pipe(Effect.scoped),
   );
   it.effect.each(refused)("refuses %s, also after a seed", (sql) =>
@@ -427,11 +430,67 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
           expect(steps.find((s) => s.path === error.path)?.sql).toBe(sql);
         });
       const plain = yield* cases(sql);
-      yield* refuses(plain, replay.at(plain));
+      yield* refuses(plain, replay.at(plain, plain));
+      expect(yield* replay.early(plain)).toEqual(
+        new Map([["d", plain.at(-1)!.path]]),
+      );
       const seeded = yield* cases(seed, sql, seed);
-      yield* refuses(seeded, replay.checked(seeded));
-      // Only the last statement is new.
-      yield* refuses(seeded, replay.checked(seeded, seeded.slice(-1)));
+      yield* refuses(seeded, replay.checked(seeded, seeded));
+      yield* refuses(seeded, replay.checked(seeded, seeded.slice(-2)));
+      // Here it is applied, and only the last seed is new.
+      yield* replay.checked(seeded, seeded.slice(-1));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("accepts an applied lookup that needs the rows", () =>
+    Effect.gen(function* () {
+      const root = join(
+        yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped(),
+        "migrations",
+      );
+      const folded =
+        "ALTER TABLE t ADD COLUMN x String DEFAULT dictGet('d', 'name', fixed)";
+      const again = folded.replace(" x ", " z ");
+      const steps = yield* history([
+        ...setup,
+        d,
+        d.replace("DICTIONARY d", "DICTIONARY e"),
+        folded,
+        // ClickHouse loads d again for this.
+        "ALTER TABLE t ADD COLUMN y UInt8",
+        again,
+        again.replace(" z ", " w ").replace("'d'", "'e'"),
+      ]);
+      // The second time from the cache.
+      for (const _ of [1, 2])
+        for (const [applied, end, refused] of [
+          [4, 5, 4],
+          [5, 6, undefined],
+          [5, 7, undefined],
+          [5, 8, 7],
+          [8, 8, undefined],
+        ] as const)
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const replay = yield* openReplay(root);
+              yield* replay.checked(steps.slice(0, applied), []);
+              const result = yield* Effect.result(
+                replay.checked(steps.slice(0, end), steps.slice(applied, end)),
+              );
+              const failed: any =
+                result._tag === "Failure" ? result.failure : undefined;
+              expect(failed?.path, `${applied} to ${end}`).toBe(
+                refused === undefined ? undefined : steps[refused]!.path,
+              );
+              if (failed)
+                expect(failed.reason).toMatch(
+                  /already needs the rows of the dictionary/,
+                );
+            }),
+          );
+      expect(
+        (yield* earlyLookups(steps, root)).map(({ path }) => path),
+      ).toEqual([steps[4]!.path, steps[7]!.path]);
     }).pipe(Effect.scoped),
   );
 

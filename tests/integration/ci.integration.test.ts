@@ -2742,6 +2742,39 @@ CREATE MATERIALIZED VIEW mv${i} TO t${i} AS SELECT id, ${sql} AS v FROM events G
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("warns about a new lookup that needs the source", () =>
+  Effect.gen(function* () {
+    const lookup = (column: string) =>
+      `ALTER TABLE totals ADD COLUMN ${column} UInt32 DEFAULT dictGet('sizes', 'size', toUInt64(1));`;
+    const third = "migrations/20260103000000_third/migration.sql";
+    const project = yield* repository({
+      [first]:
+        events +
+        "\n" +
+        totals +
+        "\nCREATE DICTIONARY sizes (id UInt64, size UInt32) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'events')) LAYOUT(FLAT()) LIFETIME(1);",
+    });
+    yield* project.commit({ [second]: lookup("a") });
+    const { reviews } = yield* project.report(0);
+    expect(reviews).toHaveLength(1);
+    expect(reviews[0]).toMatchObject({
+      kind: "deploy",
+      subject: "totals",
+      message: expect.stringMatching(
+        /^ClickHouse already needs the rows of the dictionary sizes .* migrate plan refuses this statement if it is not applied yet\./,
+      ),
+    });
+    // Nobody can edit it once it is on main.
+    yield* project.git("checkout", "-q", "main");
+    yield* project.git("merge", "-q", "--ff-only", "feature");
+    yield* project.git("checkout", "-q", "-b", "next");
+    yield* project.commit({
+      [third]: "ALTER TABLE totals ADD COLUMN b UInt8;",
+    });
+    expect((yield* project.report(0)).reviews).toEqual([]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live("explains why it cannot start", () =>
   Effect.gen(function* () {
     const { run, root, git } = yield* repository();
