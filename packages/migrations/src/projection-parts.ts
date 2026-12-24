@@ -14,8 +14,8 @@ import type { MigrationSteps } from "./source.ts";
 import { creates } from "./objects.ts";
 
 // MATERIALIZE and CLEAR PROJECTION change no definition, so nothing but the
-// mutation shows whether one has finished. Clickbox always waits for one server only, so
-// the mutation on that server is the proof.
+// mutation shows whether one has finished. Clickbox waits for one server only, so the
+// mutation on that server is the proof. For replicated tables, see cluster.ts.
 type Step = MigrationSteps[number];
 
 const alter = Schema.is(
@@ -38,7 +38,9 @@ const alter = Schema.is(
 );
 // What a statement does, and to which projection. Parsed, because each server
 // version writes names and IF EXISTS in its own way.
-const read = Effect.fn("ProjectionParts.read")(function* (sql: string) {
+export const readParts = Effect.fn("ProjectionParts.read")(function* (
+  sql: string,
+) {
   const ast = yield* Effect.option(parseExact(sql));
   if (ast._tag === "None" || !alter(ast.value)) return undefined;
   const [command] = ast.value.command_list.children;
@@ -63,7 +65,7 @@ export const mutationsBefore = Effect.fn("ProjectionParts.before")(function* (
   step: Step,
 ) {
   const db = yield* Database;
-  const name = (yield* read(step.sql))?.name ?? "";
+  const name = (yield* readParts(step.sql))?.name ?? "";
   const found = yield* db
     .rows(
       `SELECT
@@ -130,7 +132,7 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
     .split(":")
     .find((part) => /^m\d+$/.test(part))
     ?.slice(1);
-  const wanted = yield* read(step.sql);
+  const wanted = yield* readParts(step.sql);
   const state = (state: PartsState) => state;
   if (last === undefined || !wanted) return state({ is: "unknown" });
   // The log goes first. Whatever it says has ended, the mutations below then
@@ -157,7 +159,7 @@ export const partsState = Effect.fn("ProjectionParts.state")(function* (
   const own: (typeof rows)[number][] = [];
   for (const row of rows) {
     if (BigInt(row.n) <= BigInt(last)) continue;
-    const command = yield* read(
+    const command = yield* readParts(
       "ALTER TABLE t " + row.command.replace(/^\(([^]*)\)$/, "$1"),
     );
     if (command?.name === wanted.name && command.clears === wanted.clears)

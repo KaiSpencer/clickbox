@@ -4,7 +4,13 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { ActiveCluster, onCluster, readHistory, refusal } from "./cluster.ts";
+import {
+  ActiveCluster,
+  onCluster,
+  proofOf,
+  readHistory,
+  refusal,
+} from "./cluster.ts";
 import { parseChanges } from "./generate.ts";
 import { JournalReplicas, MigrationJournal, SharedJournal } from "./journal.ts";
 import { validateDeployment } from "./validate.ts";
@@ -16,7 +22,7 @@ const log = "/db/log";
 type State = {
   // What Keeper has for the table and its two replicas.
   readonly version: number;
-  // With the version of its ALTER, such as 0000000001@5.
+  // With the version of its ALTER, such as 0000000001@5, and then its command.
   readonly mutations?: readonly string[];
   // What the log of the table says about each ALTER that it still has.
   readonly alters?: Readonly<Record<string, "0" | "1">>;
@@ -65,11 +71,11 @@ const keeper = (states: readonly State[]) => {
         String((state.mutations ?? []).length + (state.hidden ?? 0)),
       ),
       ...(state.mutations ?? []).map((m) => {
-        const [name, version = "-1"] = m.split("@");
+        const [name, version = "-1", command = "x"] = m.split("@");
         return node(
           root + "/mutations",
           name!,
-          `commands: x\nalter version: ${version}\n`,
+          `commands: ${command}\nalter version: ${version}\n`,
         );
       }),
       node(
@@ -330,6 +336,161 @@ const value = (sql = alter) =>
     "\\n",
     "\n",
   );
+const clear = "ALTER TABLE events CLEAR PROJECTION p;";
+const again = (...all: string[]) => all.map((m) => m + "@(CLEAR PROJECTION p)");
+const cleared = (state: string, ...nodes: string[]) => ({
+  value: value(state).replace("mine:v4", "mine:m2"),
+  ...Object.fromEntries(nodes.map((name) => [name, ""])),
+});
+const ran = "ALTER TABLE events (CLEAR PROJECTION p)";
+it.live.each<
+  readonly [string, State, "done" | "missing" | "refused" | RegExp, string?]
+>([
+  [
+    "both reached it",
+    {
+      version: 5,
+      mutations: again("0000000003@5"),
+      replicas: at("0000000003", "0000000003"),
+    },
+    "done",
+  ],
+  [
+    "one has not",
+    {
+      version: 5,
+      mutations: again("0000000003@5"),
+      replicas: at("0000000003", ""),
+    },
+    /replica2 is still changing the stored parts/,
+  ],
+  [
+    "one has reached the first of two",
+    {
+      version: 5,
+      mutations: again("0000000003@5", "0000000004@6"),
+      replicas: at("0000000004", "0000000003"),
+    },
+    /replica2 is still changing the stored parts/,
+  ],
+  [
+    "ClickHouse can write it in another way",
+    {
+      version: 5,
+      mutations: ["0000000003@5@(CLEAR PROJECTION IF EXISTS `p`)"],
+      replicas: at("0000000003", "0000000003"),
+    },
+    "done",
+  ],
+  ...(
+    [
+      ["it is an older one", "0000000002@5@(CLEAR PROJECTION p)"],
+      ["another projection", "0000000003@5@(CLEAR PROJECTION q)"],
+      [
+        "one partition only",
+        "0000000003@5@(CLEAR PROJECTION p IN PARTITION 1)",
+      ],
+      ["the other command", "0000000003@-1@(MATERIALIZE PROJECTION p)"],
+      [
+        "one that also does something else",
+        "0000000003@5@(CLEAR PROJECTION p), (DROP COLUMN a)",
+      ],
+      ["one that nobody can read", "0000000003@5@("],
+    ] as const
+  ).map(
+    ([name, mutation]) =>
+      [
+        name,
+        {
+          version: 5,
+          mutations: [mutation],
+          replicas: at("0000000003", "0000000003"),
+        },
+        "missing",
+      ] as const,
+  ),
+  [
+    "the log says that it ran, and it is gone",
+    {
+      version: 5,
+      entry: cleared(ran, "active", "synced", "committed"),
+      replicas: at("0000000003", ""),
+    },
+    /Keeper has no mutation of it any more/,
+  ],
+  [
+    "a server can still run it, and somebody ran it by hand",
+    {
+      version: 5,
+      entry: cleared(ran, "active", "synced", "try"),
+      mutations: again("0000000003@5"),
+      replicas: at("0000000003", "0000000003"),
+    },
+    /can still run it/,
+  ],
+  [
+    "ClickHouse refused it",
+    {
+      version: 5,
+      entry: cleared(ran, "active", "synced"),
+      replicas: at("", ""),
+    },
+    "refused",
+  ],
+  [
+    "ClickHouse refused it, and somebody ran it by hand",
+    {
+      version: 5,
+      entry: cleared(ran, "active", "synced"),
+      mutations: again("0000000003@5"),
+      replicas: at("0000000003", "0000000003"),
+    },
+    "done",
+  ],
+  [
+    "the attempt has no number",
+    {
+      version: 5,
+      mutations: again("0000000003@5"),
+      replicas: at("0000000003", "0000000003"),
+    },
+    /did not record/,
+    "mine",
+  ],
+])(
+  "any later mutation with the same command proves it: %s",
+  ([, state, wanted, attempt = "mine:m2"]) =>
+    Effect.gen(function* () {
+      const steps = yield* parseChanges([
+        "CREATE TABLE events (id UInt64, PROJECTION p (SELECT id ORDER BY id)) ENGINE = ReplicatedMergeTree ORDER BY id;",
+        clear,
+      ]);
+      const active = yield* onCluster(
+        { steps, external: [] },
+        "id",
+        ActiveCluster,
+      );
+      // As the server writes it.
+      const step = { ...steps[1]!, sql: ran };
+      const found = yield* active!.follow(step, attempt, false, 0);
+      if (typeof wanted === "string") expect(found).toEqual({ is: wanted });
+      else {
+        if (found.is !== "open") return expect(found.is).toBe("open");
+        expect(found.reason).toMatch(wanted);
+      }
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([keeper([state]), NodeServices.layer]),
+    ),
+);
+
+it("counts a type change as a rewrite unless something shows that it is not", () => {
+  const step = { kind: "modifyColumn", path: "a.sql" } as const;
+  expect(proofOf(step)).toBe("mutation");
+  expect(proofOf(step, new Set(["a.sql"]))).toBe("mutation");
+  expect(proofOf(step, new Set())).toBe("table");
+});
+
 // With an entry that shows success, this is tested on two servers.
 const gone: State = {
   version: 5,
@@ -393,6 +554,13 @@ it.live.each<readonly [string, State, RegExp | undefined, string?, string?]>([
     /only for a change of a replicated table/,
     mine,
     "ALTER TABLE events ADD COLUMN note String;",
+  ],
+  [
+    "it can run again by hand",
+    gone,
+    /can run twice, and then Clickbox can prove them/,
+    "mine:m2",
+    "ALTER TABLE events CLEAR PROJECTION old;",
   ],
   [
     "it is not a change of a table",

@@ -66,7 +66,7 @@ After each statement, `restore` and `push` wait until every server has the chang
 
 `schema accept` does not record that a [materialized view without a `TO` table](existing-database.md#materialized-views-without-a-to-table) is gone, because each server had its own rows of it. Use `migrate generate --drop-view` and `migrate apply`, which checks that every replica has run the drop.
 
-It refuses a column with a changed type, because `migrate apply` cannot make that change to a replicated table yet.
+`schema accept` can record a wider integer type of a column, with `--allow-rewrite`. Every replica must have finished changing its stored values.
 
 ## If restore or push stops halfway
 

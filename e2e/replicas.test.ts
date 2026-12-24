@@ -1206,6 +1206,11 @@ const tableInKeeper = Effect.fnUntraced(function* (name: string) {
       ),
       ([row]) => row!.version,
     ),
+    mutationsLike: (command: string) =>
+      Effect.map(
+        read(`mutations' AND position(value, '${command}') > 0`),
+        (all) => all.length,
+      ),
     mutations: (version: number) =>
       Effect.map(
         read(`mutations' AND value LIKE '%alter version: ${version}'`),
@@ -1387,6 +1392,249 @@ it.live("does not call a change done after its mutation was killed", () =>
       "CREATE TABLE events (id UInt64, date Date DEFAULT today()) ENGINE = ReplicatedMergeTree ORDER BY id TTL date + INTERVAL 1 YEAR",
     );
     yield* refused(attempt, /is not the table that the statement changed/);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("clears and builds projections on every server", () =>
+  Effect.gen(function* () {
+    const { at, migration, apply } = yield* shared("projected", events);
+    yield* at(0, "migrate apply");
+    const run = (sql: string, server: 0 | 1 = 0) =>
+      send(server, sql, "projected");
+    const second = (action: "STOP" | "START") =>
+      Effect.forEach(["MERGES", "FETCHES"], (what) =>
+        run(`SYSTEM ${action} ${what} events`, 1),
+      );
+    // Both servers have the projection, or neither has it.
+    const built = Effect.fnUntraced(function* (wanted: boolean) {
+      for (const server of [0, 1] as const)
+        expect(
+          (yield* count(
+            server,
+            "system.projection_parts WHERE database = 'projected' AND table = 'events' AND active",
+          )) > 0,
+        ).toBe(wanted);
+    });
+    const { mutationsLike } = yield* tableInKeeper("projected.events");
+    const pending = Effect.fnUntraced(function* (n: number) {
+      const status = yield* at(1, "migrate status");
+      expect(status.pending).toBe(n);
+      return status.attempt as string;
+    });
+    yield* run(
+      "INSERT INTO events SELECT number, 'a' FROM numbers(1000) SETTINGS insert_quorum = 2",
+    );
+    let day = 1;
+    const next = Effect.fnUntraced(function* (sql: string) {
+      yield* migration(
+        `202701${String(++day).padStart(2, "0")}000000_next`,
+        sql + ";\n",
+      );
+      return (yield* at(0, "migrate plan")).confirmation as string;
+    });
+    const first = yield* next(
+      "ALTER TABLE events ADD PROJECTION p (SELECT id ORDER BY old)",
+    );
+    yield* at(0, "migrate apply --confirm " + first);
+
+    const guide = /recovery#projections-of-replicated-tables/;
+    for (const [kind, builds] of [
+      ["MATERIALIZE", true],
+      ["CLEAR", false],
+    ] as const) {
+      const sql = `ALTER TABLE events ${kind} PROJECTION p`;
+      const other = `ALTER TABLE events ${builds ? "CLEAR" : "MATERIALIZE"} PROJECTION p SETTINGS mutations_sync = 2`;
+      const byHand = run(sql + " SETTINGS mutations_sync = 2", 1);
+      const sent = mutationsLike(`(${kind} PROJECTION p)`);
+
+      // The second server needs longer.
+      const token = yield* next(sql);
+      const before = yield* sent;
+      yield* second("STOP");
+      expect(yield* Effect.flip(apply(1000, "arrives", token))).toMatchObject({
+        _tag: "ExecutionUncertain",
+        reason: expect.stringMatching(/replica2 is still changing/),
+      });
+      const slow = yield* pending(1);
+      yield* at(1, "migrate resolve " + slow, /replica2 is still changing/);
+      yield* second("START");
+      yield* waitFor(at(1, "migrate resolve " + slow));
+      yield* pending(0);
+      yield* built(builds);
+      expect(yield* sent).toBe(before + 1);
+
+      // Somebody kills it, and later runs the statement by hand.
+      yield* run(other);
+      const killed = yield* next(sql);
+      yield* second("STOP");
+      expect(
+        yield* Effect.flip(
+          apply(
+            1000,
+            {
+              after: run(
+                "KILL MUTATION WHERE database = 'projected' AND NOT is_done SYNC",
+                1,
+              ),
+            },
+            killed,
+          ),
+        ),
+      ).toMatchObject({
+        _tag: "ExecutionUncertain",
+        reason: expect.stringMatching(guide),
+      });
+      yield* second("START");
+      const stopped = yield* pending(1);
+      for (const server of [0, 1] as const) {
+        yield* at(server, "migrate apply", guide);
+        yield* at(server, "migrate resolve " + stopped, guide);
+      }
+      yield* at(
+        0,
+        `migrate resolve ${stopped} --repaired`,
+        /can run twice, and then Clickbox can prove them/,
+      );
+      yield* byHand;
+      yield* at(1, "migrate resolve " + stopped);
+      yield* pending(0);
+      yield* built(builds);
+
+      // The answer is lost, and nobody knows whether the request arrived.
+      yield* run(other);
+      const missing = yield* next(sql);
+      expect(
+        yield* Effect.flip(apply(1000, "never sent", missing)),
+      ).toMatchObject({ _tag: "ExecutionUncertain" });
+      const unknown = yield* pending(1);
+      yield* at(0, "migrate resolve " + unknown, guide);
+      yield* byHand;
+      yield* at(0, "migrate apply");
+      yield* pending(0);
+      yield* built(builds);
+
+      // It did arrive. Every replica needs both, also the one by hand.
+      yield* run(other);
+      const lost = yield* next(sql);
+      const earlier = yield* sent;
+      yield* second("STOP");
+      expect(yield* Effect.flip(apply(1000, "lost", lost))).toMatchObject({
+        _tag: "ExecutionUncertain",
+        reason: expect.stringMatching(/replica2 is still changing/),
+      });
+      yield* run(sql);
+      expect(yield* sent).toBe(earlier + 2);
+      const twice = yield* pending(1);
+      yield* at(0, "migrate resolve " + twice, /Replica replica2 .*still/);
+      yield* second("START");
+      yield* waitFor(at(0, "migrate resolve " + twice));
+      yield* pending(0);
+      yield* built(builds);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("changes the type of stored values on every server", () =>
+  Effect.gen(function* () {
+    const { at, text, migration, apply } = yield* shared(
+      "widened",
+      "CREATE TABLE events (id UInt64, n UInt8) ENGINE = ReplicatedMergeTree ORDER BY id;\n",
+    );
+    yield* at(0, "migrate apply");
+    const run = (sql: string, server: 0 | 1 = 0) =>
+      send(server, sql, "widened");
+    const second = (action: "STOP" | "START") =>
+      Effect.forEach(["MERGES", "FETCHES"], (what) =>
+        run(`SYSTEM ${action} ${what} events`, 1),
+      );
+    // The query of the recovery guide.
+    const types = (server: 0 | 1) =>
+      Effect.map(
+        rows<{ type: string }>(
+          server,
+          "SELECT DISTINCT type FROM system.parts_columns WHERE database = 'widened' AND table = 'events' AND active AND column = 'n'",
+        ),
+        (found) => found.map((row) => row.type),
+      );
+    const both = Effect.fnUntraced(function* (type: string) {
+      for (const server of [0, 1] as const)
+        expect(yield* types(server)).toEqual([type]);
+    });
+    yield* run(
+      "INSERT INTO events SELECT number, 1 FROM numbers(1000) SETTINGS insert_quorum = 2",
+    );
+    const widen = Effect.fnUntraced(function* (
+      type: "UInt16" | "UInt32" | "UInt64",
+    ) {
+      yield* migration(
+        `2027${{ UInt16: "01", UInt32: "02", UInt64: "03" }[type]}01000000_widen`,
+        `ALTER TABLE events MODIFY COLUMN n ${type};\n`,
+      );
+      return (yield* at(0, "migrate plan")).confirmation as string;
+    });
+
+    // Its answer is lost while the second server still works.
+    const lost = yield* widen("UInt16");
+    yield* second("STOP");
+    expect(yield* Effect.flip(apply(1000, "lost", lost))).toMatchObject({
+      _tag: "ExecutionUncertain",
+      reason: expect.stringMatching(
+        /replica2 is still changing.*system\.mutations/,
+      ),
+    });
+    const { attempt } = yield* at(1, "migrate status");
+    yield* at(0, "migrate resolve " + attempt, /replica2 is still changing/);
+    expect(yield* types(1)).toEqual(["UInt8"]);
+    yield* second("START");
+    yield* waitFor(at(1, "migrate apply"));
+    yield* both("UInt16");
+    expect(yield* sentTimes("widened", "MODIFY COLUMN `n` UInt16")).toBe(1);
+
+    // Somebody kills it. The first server has finished, so it alone looks right.
+    const killed = yield* widen("UInt32");
+    yield* second("STOP");
+    const gone = /Keeper no longer has the mutation.*#a-stopped-change/s;
+    expect(
+      yield* Effect.flip(
+        apply(
+          1000,
+          {
+            after: run(
+              "KILL MUTATION WHERE database = 'widened' AND NOT is_done SYNC",
+              1,
+            ),
+          },
+          killed,
+        ),
+      ),
+    ).toMatchObject({
+      _tag: "ExecutionUncertain",
+      reason: expect.stringMatching(gone),
+    });
+    // Without this, it could still fetch the part that the first one has made.
+    yield* run("SYSTEM START MERGES events", 1);
+    const stopped = (yield* at(1, "migrate status")).attempt;
+    for (const server of [0, 1] as const)
+      yield* at(server, "migrate resolve " + stopped, gone);
+    expect([yield* types(0), yield* types(1)]).toEqual([
+      ["UInt32"],
+      ["UInt16"],
+    ]);
+    yield* second("START");
+    yield* run(
+      "OPTIMIZE TABLE events FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1, alter_sync = 2",
+    );
+    yield* both("UInt32");
+    yield* at(1, `migrate resolve ${stopped} --repaired`);
+    expect((yield* text(0, "migrate status")).stdout).toMatch(
+      /recorded with --repaired/,
+    );
+    expect(yield* sentTimes("widened", "MODIFY COLUMN `n` UInt32")).toBe(1);
+
+    // Without any trouble.
+    const last = yield* widen("UInt64");
+    yield* at(1, "migrate apply --confirm " + last);
+    yield* both("UInt64");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1724,7 +1972,7 @@ it.live("records existing tables, and changes made by hand", () =>
     const before = yield* files;
     const history = yield* recorded;
     yield* queue("STOP");
-    yield* run("ALTER TABLE events ADD COLUMN last UInt64");
+    yield* run("ALTER TABLE events ADD COLUMN last UInt32");
     const { stderr } = yield* text(1, "schema accept");
     expect(stderr).toMatch(/schema accept --confirm would stop\. /);
     expect(stderr).toMatch(behind);
@@ -1738,14 +1986,26 @@ it.live("records existing tables, and changes made by hand", () =>
     yield* send(1, "SYSTEM SYNC REPLICA taken.events");
     yield* clean;
 
-    // Clickbox could not apply this to another database yet.
-    yield* run("ALTER TABLE events MODIFY COLUMN extra UInt256 DEFAULT 7");
-    yield* send(1, "SYSTEM SYNC REPLICA taken.events");
+    // A new type counts once every replica has changed its parts.
+    for (const what of ["MERGES", "FETCHES"])
+      yield* send(1, `SYSTEM STOP ${what} taken.events`);
+    yield* run(
+      "INSERT INTO events (id) SELECT number FROM numbers(10) SETTINGS insert_quorum = 1",
+    );
+    yield* run(
+      "ALTER TABLE events MODIFY COLUMN last UInt64 SETTINGS mutations_sync = 1",
+    );
+    const widen = "schema accept --allow-rewrite";
+    const token = (yield* at(0, widen)).confirmation;
     yield* at(
       0,
-      "schema accept",
-      /cannot change the type of a column in a replicated table yet/,
+      `${widen} --confirm ${token}`,
+      /Not every replica .*replica2 is still changing/,
     );
+    for (const what of ["MERGES", "FETCHES"])
+      yield* send(1, `SYSTEM START ${what} taken.events`);
+    yield* waitFor(at(0, `${widen} --confirm ${token}`));
+    yield* clean;
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -2128,7 +2388,8 @@ it.live("knows what proves that every server has a change", () =>
         server,
         "SELECT name, create_table_query FROM system.tables WHERE database = 'facts' AND name NOT LIKE '.inner%' ORDER BY name",
       );
-    const { version, mutations, altered } = yield* tableInKeeper("facts.t");
+    const { version, mutations, mutationsLike, altered } =
+      yield* tableInKeeper("facts.t");
     // The second server gets these with the DDL log, not with this queue.
     yield* send(1, "SYSTEM STOP REPLICATION QUEUES facts.t");
     const start = yield* version;
@@ -2152,6 +2413,21 @@ it.live("knows what proves that every server has a change", () =>
       const mutates = proofs[kind as keyof typeof own] === "mutation";
       expect(yield* altered(now), kind).toBe(mutates ? "1" : "0");
       expect(yield* mutations(now), kind).toBe(mutates ? 1 : 0);
+    }
+    // A type change that rewrites values is the exception of proofOf.
+    yield* run("ALTER TABLE t MODIFY COLUMN n UInt128");
+    expect(yield* altered(yield* version)).toBe("1");
+    expect(yield* mutations(yield* version)).toBe(1);
+    // These can run twice, and each one has a mutation with only this command.
+    yield* run("ALTER TABLE t ADD PROJECTION p (SELECT id ORDER BY a)");
+    expect(known("command")).toEqual([
+      "materializeProjection",
+      "clearProjection",
+    ]);
+    for (const command of ["MATERIALIZE PROJECTION p", "CLEAR PROJECTION p"]) {
+      yield* run("ALTER TABLE t " + command);
+      yield* run("ALTER TABLE t " + command);
+      expect(yield* mutationsLike(command)).toBe(2);
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

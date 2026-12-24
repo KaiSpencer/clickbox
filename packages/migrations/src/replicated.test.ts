@@ -283,16 +283,22 @@ it.effect("deploys what changes only the definition", () =>
   }),
 );
 
+it.effect("deploys what rewrites the parts of a table", () =>
+  Effect.gen(function* () {
+    const steps = yield* parse(
+      table("ReplicatedMergeTree"),
+      "ALTER TABLE events MODIFY COLUMN sign Int16;",
+      "ALTER TABLE events ADD PROJECTION p (SELECT id ORDER BY ver);",
+      "ALTER TABLE events MATERIALIZE PROJECTION p;",
+      "ALTER TABLE events CLEAR PROJECTION p;",
+    );
+    const { rewrites } = yield* validateDeployment(steps);
+    expect([...rewrites]).toEqual([steps[1]!.path]);
+  }),
+);
+
 it.effect.each([
   ["INSERT INTO events VALUES (1, 1, 1);", /^Clickbox cannot insert rows/],
-  [
-    "ALTER TABLE events MODIFY COLUMN sign Int16;",
-    /^Clickbox cannot change a column type.*rewrites/,
-  ],
-  [
-    "ALTER TABLE events ADD PROJECTION p (SELECT id ORDER BY ver); ALTER TABLE events MATERIALIZE PROJECTION p;",
-    /^Clickbox cannot run MATERIALIZE PROJECTION or CLEAR PROJECTION/,
-  ],
 ] as const)(
   "does not deploy what writes stored rows yet: %s",
   ([sql, expected]) =>

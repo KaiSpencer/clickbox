@@ -343,7 +343,14 @@ const send = Effect.fn("Schema.send")(function* (
       );
     // Before anything else is sent, look at who runs the view now.
     if (step.kind === "ordinaryView")
-      yield* createdUuid(target, target, "View", sql);
+      yield* createdUuid(target, target, "View", sql).pipe(
+        Effect.mapError((error) =>
+          fault(
+            target,
+            `${error._tag === "InvalidMigration" ? error.reason : "Clickbox could not check the view after this statement. " + error.message} Of ${statements.length} statements, the first ${i + 1} ran${cluster ? " on every server" : ""}.`,
+          ),
+        ),
+      );
     if (/^drop(View|Table|Dictionary)$/.test(kind ?? ""))
       approved.delete(target);
     if (kind === "renameTable" && uuid !== undefined) {

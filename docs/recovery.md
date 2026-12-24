@@ -65,7 +65,7 @@ If a journal write is not confirmed by every replica, Clickbox stops and does no
 
 ### A stopped change of a replicated table
 
-`DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION` and a new `TTL` change the definition first. A mutation then changes the stored parts on every replica. `KILL MUTATION` removes that mutation for all of them. A replica that had not finished keeps its old parts, and nothing in Keeper shows this later. So Clickbox leaves the attempt open and sends no later statement. **Do not send the statement again.**
+`DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION`, a new `TTL` and a new column type change the definition first. A mutation then changes the stored parts on every replica. `KILL MUTATION` removes that mutation for all of them. A replica that had not finished keeps its old parts, and nothing in Keeper shows this later. So Clickbox leaves the attempt open and sends no later statement. **Do not send the statement again.**
 
 **Look for renamed columns first, whatever your statement was. `OPTIMIZE TABLE` deletes values that are still stored under an old name, and every ordinary merge does the same.** If your statement was a `RENAME COLUMN`, or if somebody can have stopped one on this table before, run `SYSTEM STOP MERGES t` on every server now. A restart starts merges again.
 
@@ -88,6 +88,13 @@ OPTIMIZE TABLE t FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_th
 
 This takes a while and needs free disk space. On engines such as `ReplacingMergeTree` it also merges rows. If it returns an error, the table is not repaired. For a dropped column, run the query above again on every server. It must return nothing. ClickHouse does not list the old files of an index or projection, so there the `OPTIMIZE TABLE` that finished without an error is what counts.
 
+**A new type of a column.** Queries already show the new type, because ClickHouse converts the old values when it reads them. Rewrite the table with the same `OPTIMIZE TABLE` statement. Then run this on every server, with the name of the column. It must return only the new type:
+
+```sql
+SELECT DISTINCT type FROM system.parts_columns
+WHERE database = currentDatabase() AND table = 't' AND active AND column = 'n';
+```
+
 **A new `TTL`,** of a table or a column. Run this once, on any server:
 
 ```sql
@@ -109,6 +116,31 @@ npx clickbox migrate resolve <attempt-id> --repaired
 This sends nothing to the table. Clickbox still checks what it can, and refuses if ClickHouse did not run the statement or can still run it, if a replica failed to run it or has an older definition, if a mutation of the table is unfinished, or if the mutation is not gone. It also refuses every other kind of attempt. `migrate status` keeps showing that a person confirmed the statement and Clickbox did not prove it. If ClickHouse has already removed the statement from its log, the new definition on every replica is enough.
 
 An attempt from a development version of Clickbox that did not record the version of the table stays open, and `--repaired` refuses it too.
+
+### Projections of replicated tables
+
+`MATERIALIZE PROJECTION` and `CLEAR PROJECTION` change no definition. Each one runs as a mutation, and Clickbox records the statement once every replica has finished it. If a replica needs longer than five minutes, the attempt stays open and the message names the replica. Run `migrate apply` again later. It only looks at Keeper. If the mutation fails, `system.mutations` on that replica shows the reason. See [a mutation that fails](#a-mutation-that-fails).
+
+If the answer was lost, or somebody stopped the mutation with `KILL MUTATION`, Keeper can have no mutation that belongs to the attempt. Then finish it by hand:
+
+1. End the CLI process, and restart every proxy between it and ClickHouse, so that the first request can no longer arrive.
+2. Run this on **every** server, with an account that sees all queries. It must return nothing. Otherwise wait until the first statement has ended:
+
+   ```sql
+   SELECT query_id, query FROM system.processes
+   WHERE query_id = '<attempt-id>' OR initial_query_id = '<attempt-id>';
+   ```
+
+3. Resolve the attempt again, because the statement can have ended well in the meantime. If it is recorded now, stop here.
+4. Run the statement of your migration once, on any server. Write it for the whole table and with no other action, because Clickbox looks for exactly that:
+
+   ```sql
+   ALTER TABLE events MATERIALIZE PROJECTION by_user SETTINGS mutations_sync = 2;
+   ```
+
+5. Run `npx clickbox migrate resolve <attempt-id>`. It records the statement once every replica has finished each mutation of this kind since the attempt.
+
+Both statements give the same result if they run twice. But if a first `CLEAR PROJECTION` still arrives late, it empties a projection that somebody has built since then. Results stay right, but queries get slower until you run `MATERIALIZE PROJECTION` again.
 
 ### Without an answer from `adopt --apply` or `accept`
 
@@ -385,6 +417,8 @@ If the connection still drops, the attempt has an unknown outcome and blocks fur
 
 A type rewrite, such as widening an integer, runs synchronously and sends nothing until it finishes. A large table can take longer than the 30 minutes above, or longer than the idle timeout of a proxy or load balancer in front of ClickHouse.
 
+For a [replicated table](#replicated-tables), `apply` waits for every replica, up to five minutes after the answer or after the connection is lost. A rewrite that takes longer leaves the attempt open. Run `migrate apply` again later. It only looks at Keeper. The rest of this section is about a table on one server.
+
 ClickHouse keeps rewriting after the client has gone, so `apply` does not give up when that connection is lost. It prints a notice and checks the server every few seconds.
 
 ```text
@@ -396,6 +430,8 @@ When every stored part holds the new type and the table has no unfinished mutati
 The attempt is left with an unknown outcome, as for any other statement, if the rewrite fails, if the statement never reached the server, or if the CLI can no longer reach it. The same applies when you stop the CLI while it waits. The rewrite carries on without it. Once it has finished, run `migrate resolve` with the attempt ID. It records a rewrite on the same evidence: the new type in every stored part, and no outstanding or failed mutations on the table.
 
 ### Projections of stored rows
+
+This section is about a table on one server. For the others, see [projections of replicated tables](#projections-of-replicated-tables).
 
 `MATERIALIZE PROJECTION` and `CLEAR PROJECTION` run as mutations and change no definition. So Clickbox looks at `system.mutations` to see whether one has finished. Each attempt records the last mutation of the table from before it, so an older one does not count.
 
@@ -426,7 +462,7 @@ If the message says that an earlier mutation fails, your statement waits for tha
 
 #### Other replicas
 
-On a replicated table, Clickbox records the statement when the replica that it is connected to is done. The others do the same work themselves. Until they have built a projection, queries on them are right but slower. To see whether they are done, run this on each of them, or use `clusterAllReplicas`:
+In a project with [replicated tables](#projections-of-replicated-tables), Clickbox waits for all replicas. On ClickHouse Cloud, it records the statement when the replica that it is connected to is done. The others do the same work themselves. Until they have built a projection, queries on them are right but slower. To see whether they are done, run this on each of them, or use `clusterAllReplicas`:
 
 ```sql
 SELECT mutation_id, create_time, command, is_done, parts_to_do FROM system.mutations

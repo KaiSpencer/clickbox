@@ -3,7 +3,6 @@ import * as Effect from "effect/Effect";
 import { effective } from "./catalog.ts";
 import { fault } from "./changes.ts";
 import { splice } from "./definition.ts";
-import { changesParts } from "./model.ts";
 import type { Snapshot } from "./schema.ts";
 import { storedView } from "./objects.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -149,12 +148,12 @@ const altersTable = (kind: string) =>
 
 /**
  * The replicated tables that exist after these steps, with their engines, the
- * other tables, and the statements that alter a replicated one. With `rewrites`,
+ * other tables, and the statements that alter a replicated one. With `deploy`,
  * also refuses what Clickbox does not deploy to a replicated table yet.
  */
 export const replicatedState = Effect.fn("Replicated.state")(function* (
   steps: MigrationSteps,
-  rewrites?: ReadonlySet<string>,
+  deploy = false,
   // The project has one in external/, so its plain tables matter too.
   beside = false,
 ) {
@@ -196,15 +195,11 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
     if (step.kind === "insert" && plain.has(step.target))
       local.set(step.path, step.target);
     if (engine && altersTable(step.kind)) alters.add(step.path);
-    if (engine && rewrites) {
+    if (engine && deploy) {
       const reason =
         step.kind === "insert"
           ? "insert rows into a replicated table yet. Leave INSERT out of the migration and insert the rows yourself"
-          : changesParts(step.kind)
-            ? "run MATERIALIZE PROJECTION or CLEAR PROJECTION on a replicated table yet. Leave it out of the migration and run it yourself"
-            : step.kind === "modifyColumn" && rewrites.has(step.path)
-              ? "change a column type of a replicated table yet if that rewrites the stored rows. Add a column with the new type and copy the values yourself"
-              : undefined;
+          : undefined;
       if (reason)
         return yield* fault(
           step.path,
