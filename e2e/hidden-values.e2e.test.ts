@@ -71,10 +71,17 @@ const project = Effect.gen(function* () {
   };
 });
 
+// Every other supported version hides these too.
+const showsMore = (rows: (sql: string) => Effect.Effect<unknown, unknown>) =>
+  Effect.map(rows("SELECT version() AS v"), (found) =>
+    /"26\.[4-7]\./.test(JSON.stringify(found)),
+  );
+
 serverTests("values that ClickHouse hides", (it) => {
-  it.effect("shows them with one text on every supported version", () =>
+  it.effect("shows them with one text, or in full on some versions", () =>
     Effect.gen(function* () {
       const { run, rows } = yield* project;
+      const shown = (yield* showsMore(rows)) ? "eh" : "";
       yield* run(
         "CREATE VIEW a (x String) AS SELECT * FROM url('http://user:PWD@127.0.0.1/x', CSV, 'x String')",
         "CREATE VIEW b (x String) AS SELECT * FROM remote('127.0.0.1', 'system', 'one', 'u', 'PWD')",
@@ -89,8 +96,103 @@ serverTests("values that ClickHouse hides", (it) => {
         "SELECT name, position(create_table_query, '[HIDDEN]') > 0 AS hides, match(create_table_query, 'PWD|987') AS shows FROM system.tables WHERE database = currentDatabase() ORDER BY name",
       );
       expect(found).toEqual(
-        [..."abcdefgh"].map((name) => ({ name, hides: 1, shows: 0 })),
+        [..."abcdefgh"].map((name) => ({
+          name,
+          hides: shown.includes(name) ? 0 : 1,
+          shows: shown.includes(name) ? 1 : 0,
+        })),
       );
+    }),
+  );
+
+  it.effect("never writes or prints the password of a dictionary", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.run(
+        "CREATE DICTIONARY h (id UInt64, x String) PRIMARY KEY id SOURCE(HTTP(URL 'http://user:PWD@127.0.0.1/x' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
+      );
+      const before = yield* p.state;
+      for (const args of [
+        ["migrate", "adopt"],
+        ["schema", "pull", "--external", "--table", "h"],
+      ]) {
+        const { exitCode, stdout, stderr } = yield* clickbox(
+          [...args, p.migrations, "--json"],
+          p.url,
+          p.cwd,
+        );
+        expect(exitCode).toBe(1);
+        expect(stdout + stderr).toContain("inline credentials");
+        expect(stdout + stderr).not.toContain("PWD");
+      }
+      expect(yield* p.state).toEqual(before);
+    }),
+  );
+
+  it.effect("an unchanged object with a key is no drift", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const keyed = (key = 987) =>
+        `toString(sipHash64Keyed((toUInt64(${key}), toUInt64(${key})), s))`;
+      const values = [
+        hmac(),
+        keyed(),
+        "hex(sipHash128Keyed((toUInt64(987), toUInt64(987)), s))",
+        "hex(sipHash128ReferenceKeyed((toUInt64(987), toUInt64(987)), s))",
+      ];
+      yield* p.applied(
+        table(values.map((v, i) => `, h${i} String DEFAULT ${v}`).join("")),
+        target,
+        ...values.flatMap((v, i) => [
+          view(v).replace("VIEW v", `VIEW v${i}`),
+          writes(v).replace("VIEW m", `VIEW m${i}`),
+        ]),
+      );
+      // Exits with 1 if there are any.
+      const changes = Effect.map(
+        clickbox(["schema", "diff", p.migrations, "--json"], p.url, p.cwd),
+        ({ stdout }) =>
+          JSON.parse(stdout).changes as { name: string; after: string }[],
+      );
+      expect(yield* changes).toEqual([]);
+
+      // Another change is still found, and then nothing takes the declared key
+      // for the one on the server.
+      yield* p.run(
+        view(keyed(988))
+          .replace("CREATE VIEW v", "CREATE OR REPLACE VIEW v1")
+          .replace("SELECT id,", "SELECT id + 1 AS id,"),
+      );
+      const [change, ...others] = yield* changes;
+      expect([change?.name, others]).toEqual(["v1", []]);
+      if (yield* showsMore(p.rows)) expect(change!.after).toContain("988");
+      else {
+        expect(change!.after).toContain("sipHash64Keyed('[HIDDEN]', s)");
+        const before = yield* p.state;
+        yield* p.refused(["v1"], ["schema", "accept", ...loose]);
+        expect(yield* p.state).toEqual(before);
+      }
+      // The migration has the key, so restore can send it.
+      const args = ["schema", "restore", ...loose];
+      const { confirmation } = yield* p.exec(args);
+      yield* p.exec([...args, "--confirm", confirmation]);
+      expect(yield* changes).toEqual([]);
+      yield* p.command("INSERT INTO t (id, s) VALUES (1, 'x')");
+      expect(
+        yield* p.rows(
+          `SELECT h = ${keyed().replace(", s)", ", 'x')")} AS same FROM v1`,
+        ),
+      ).toEqual([{ same: 1 }]);
+
+      // The first apply after this one compares everything again.
+      yield* p.addMigration(
+        "encrypted",
+        "ALTER TABLE t ADD COLUMN e String DEFAULT hex(encrypt('aes-128-ecb', s, 'a-secret-key-123'))",
+      );
+      yield* p.exec(["migrate", "apply"]);
+      yield* p.addMigration("more", "ALTER TABLE d ADD COLUMN x UInt8");
+      yield* p.exec(["migrate", "apply"]);
+      expect(yield* changes).toEqual([]);
     }),
   );
 

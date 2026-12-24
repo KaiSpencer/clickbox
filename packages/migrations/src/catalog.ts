@@ -40,6 +40,7 @@ import {
   type Rendering,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
+import { withDeclaredKeys } from "./hidden.ts";
 import { creates, objectOf, storedView } from "./objects.ts";
 
 const table = Schema.Struct({
@@ -413,6 +414,27 @@ export const align = Effect.fn("Schema.align")(function* (
 // them only if the server still infers exactly the stored list. A list that
 // the migration declares must match as written.
 export const alignLive = Effect.fn("Schema.alignLive")(function* (
+  db: Pick<DatabaseShape, "rows">,
+  expected: Snapshot,
+  steps: MigrationSteps,
+  actual: Snapshot,
+) {
+  const aligned = yield* alignTypes(db, expected, steps, actual);
+  const declared = new Map(expected.map((t) => [t.name, t.sql]));
+  const keyed = yield* Effect.forEach(actual, (t) =>
+    withDeclaredKeys(t.sql, declared.get(t.name) ?? "").pipe(
+      Effect.map((sql) => (sql === t.sql ? t : { ...t, sql })),
+    ),
+  );
+  if (keyed.every((t, i) => t === actual[i])) return aligned;
+  // Such a key can also be another one. So if anything else differs, keep the
+  // definition as the server shows it, and no command writes or sends it.
+  const same = (yield* alignTypes(db, expected, steps, keyed)).filter(
+    (t) => t.sql === declared.get(t.name),
+  );
+  return aligned.map((t) => same.find((s) => s.name === t.name) ?? t);
+});
+const alignTypes = Effect.fn("Schema.alignTypes")(function* (
   db: Pick<DatabaseShape, "rows">,
   expected: Snapshot,
   steps: MigrationSteps,

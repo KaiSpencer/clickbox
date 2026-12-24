@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import { expect, it } from "@effect/vitest";
-import { hidesValue, shownStatement } from "./hidden.ts";
+import { hidesValue, shownStatement, withDeclaredKeys } from "./hidden.ts";
 
 it.effect("finds a hidden value in any literal, whole or in part", () =>
   Effect.gen(function* () {
@@ -47,5 +47,30 @@ it.effect("prints a statement without what can hold a key", () =>
       ["SELECT 'a key", "SELECT '…'"],
     ] as const)
       expect(yield* shownStatement(sql)).toBe(shown);
+  }),
+);
+
+it.effect("compares a hidden numeric key as the declared one", () =>
+  Effect.gen(function* () {
+    const key = "(toUInt64(1), tuple([2, 3], (4))[1])";
+    for (const name of [
+      "sipHash64Keyed",
+      "sipHash128Keyed",
+      "sipHash128ReferenceKeyed",
+    ]) {
+      const sql = (k: string) =>
+        `SELECT 'é', ${name}(${k}, s, ${name}(${k})), HMAC('md5', s, '[HIDDEN]') FROM t`;
+      expect(yield* withDeclaredKeys(sql("'[HIDDEN]'"), sql(key))).toBe(
+        sql(key),
+      );
+    }
+    for (const [live, declared] of [
+      // Another call, and one that the server shows.
+      ["SELECT sipHash64Keyed('[HIDDEN]', s)", "SELECT 1"],
+      ["SELECT sipHash64Keyed((5, 6), s)", "SELECT sipHash64Keyed((1, 2), s)"],
+      // Not such a function.
+      ["SELECT HMAC('md5', s, '[HIDDEN]')", "SELECT HMAC('md5', s, 'key')"],
+    ] as const)
+      expect(yield* withDeclaredKeys(live, declared)).toBe(live);
   }),
 );
