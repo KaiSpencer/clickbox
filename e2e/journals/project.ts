@@ -109,7 +109,7 @@ export type ProjectOptions = {
   // target database name. Projects default to a private journal and null
   // writes no setting. Legacy projects ignore it and use _clickbox_migrations.
   readonly journal?: string | null | ((database: string) => string);
-  // Reuse this project UUID, so two directories describe the same project.
+  // Reuse this project ID, so two directories describe the same project.
   readonly id?: string;
   // ClickHouse settings added to the target URL as clickhouse_setting_ parameters.
   readonly settings?: Record<string, string>;

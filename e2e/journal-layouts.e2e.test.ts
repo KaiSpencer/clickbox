@@ -161,7 +161,7 @@ const lifecycle = (layout: JournalLayout) =>
         "backfill",
         yield* fails(
           ["backfill", "run", "copy", "--ingestion-paused"],
-          /project UUID is required/,
+          /project ID is required/,
         ),
       );
     } else {

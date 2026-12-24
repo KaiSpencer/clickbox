@@ -28,7 +28,7 @@ db/
       verify.sql
 ```
 
-`init` or `adopt` creates a stable project UUID in the committed `migrations/.clickbox.json`. One ordered history covers related databases. Support native `CREATE DATABASE`, qualified references and the configured default database for unqualified names. Share optional typed `clickbox.config.ts` settings across the CLI, mapper and editor.
+`init` or `adopt` creates a stable project ID in the committed `migrations/.clickbox.json`. One ordered history covers related databases. Support native `CREATE DATABASE`, qualified references and the configured default database for unqualified names. Share optional typed `clickbox.config.ts` settings across the CLI, mapper and editor.
 
 Developers can write migrations directly or maintain a desired schema in native SQL. Discover schema files recursively and order objects by dependency. File moves alone produce no DDL. Migration order, by contrast, is explicit. Use UTC timestamp directories and either a single `migration.sql` by default or numbered SQL files. Reject mixed layouts, duplicate prefixes and malformed entries before dispatch.
 
@@ -151,7 +151,7 @@ Reject invalid source and dependency cycles before writing. At a runtime failure
 
 ## Execution and recovery
 
-Use a configurable append-only journal defaulting to `clickbox.migrations`. Scope reads and writes by project UUID. Each event includes format version, migration and statement identity, digests, attempt ID, ClickHouse query ID, phase and timestamp. Record duration and a sanitized error code when available. Resolve attempts by identity and explicit transitions. Do not rely on timestamp order or background table merges for uniqueness.
+Use a configurable append-only journal defaulting to `clickbox.migrations`. Scope reads and writes by project ID. Each event includes format version, migration and statement identity, digests, attempt ID, ClickHouse query ID, phase and timestamp. Record duration and a sanitized error code when available. Resolve attempts by identity and explicit transitions. Do not rely on timestamp order or background table merges for uniqueness.
 
 | Observed state | Runner action |
 | --- | --- |

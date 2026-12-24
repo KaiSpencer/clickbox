@@ -946,7 +946,7 @@ export const waitingRebuild = Effect.fn("Rebuild.waiting")(function* (
   const rebuilds = rebuildsIn(steps).filter((r) => pending.includes(r.swap));
   if (!rebuilds.length) return undefined;
   if (!id)
-    return yield* fault(rebuilds[0]!.copy.path, "A project UUID is required.");
+    return yield* fault(rebuilds[0]!.copy.path, "A project ID is required.");
   const history = yield* jobJournal(id).read;
   for (const r of rebuilds) {
     // Without its UUID, no command could settle or restart the copy.
@@ -1283,7 +1283,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
   options: RebuildOptions,
 ) {
   const id = yield* projectId(root);
-  if (!id) return yield* fault(table, "A project UUID is required.");
+  if (!id) return yield* fault(table, "A project ID is required.");
   if (["run", "resume", "restart"].includes(action))
     yield* checkReplicas({ project: true, jobs: true });
   const journal = jobJournal(id);

@@ -728,7 +728,7 @@ export const gate = Effect.fn("Backfill.gate")(function* (
   const gated = pending.filter((s) => s.requires);
   if (!gated.length) return;
   if (!id)
-    return yield* fault(root, "Backfill prerequisites require a project UUID.");
+    return yield* fault(root, "Backfill prerequisites require a project ID.");
   const events = yield* jobJournal(id).read;
   let blocker;
   for (const step of gated) {
@@ -875,7 +875,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
 ) {
   const job = yield* readJob(root, name);
   const id = yield* projectId(root);
-  if (!id) return yield* fault(name, "A project UUID is required.");
+  if (!id) return yield* fault(name, "A project ID is required.");
   // resolve only settles an earlier run. So does pause, unless there is none.
   if (["run", "resume", "reverify"].includes(action))
     yield* checkReplicas({ project: true, jobs: true });
