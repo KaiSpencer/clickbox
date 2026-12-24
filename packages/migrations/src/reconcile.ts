@@ -825,6 +825,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     );
   let drops: MigrationSteps = [];
   let others: Effect.Success<ReturnType<typeof reviewDictionaries>>;
+  if (cluster && !verified.sql.length) yield* cluster.advise(steps, []);
   if (verified.sql.length) {
     const parsed = yield* Effect.scoped(parseChanges(verified.sql));
     yield* Effect.gen(function* () {

@@ -979,6 +979,10 @@ it.live("lets a view read only rows that all servers have", () =>
       "schema accept --confirm " + JSON.parse(accept.stdout).confirmation,
     );
     expect((yield* at(1, "schema diff")).changes).toEqual([]);
+    // Also without anything to accept.
+    expect((yield* text(1, "schema accept")).stderr).toContain(
+      "View of_each reads theirs, which has 3",
+    );
     yield* leave("theirs");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

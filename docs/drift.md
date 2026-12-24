@@ -60,7 +60,7 @@ In a project with [replicated tables](migration-reference.md#replicated-tables),
 
 **`schema diff` shows only the server that you connect to.** After an `ALTER`, a replica can show the old columns until it has caught up. A difference there can then be a delay, not drift, and a real one can be missing. Compare with another server, or look at `system.replication_queue`.
 
-`schema accept --confirm` checks this. It needs `SELECT` on `system.zookeeper`, and stops if a replica does not have the current definition of a table, or if somebody changes the database while it runs. The preview only warns.
+`schema accept --confirm` checks this. If the project manages a replicated table, it needs `SELECT` on `system.zookeeper`. It stops if a replica does not have the current definition of a table, or if somebody changes the database while it runs. The preview only warns.
 
 It refuses a column with a changed type, because `migrate apply` cannot make that change to a replicated table yet.
 

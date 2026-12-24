@@ -491,7 +491,7 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   for (const step of steps)
     if (step.kind === "view" && step.replaces && !tables.has(step.destination))
       return yield* missing(step.target, step.destination);
-  // Adoption can describe replicated tables. Only recording them is refused.
+  // Whether the tables are replicated matters only to `adopt --apply`.
   const views = yield* plainSteps(steps).pipe(
     Effect.flatMap(validateDeployment),
     Effect.mapError((error) => {
