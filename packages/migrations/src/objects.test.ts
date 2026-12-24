@@ -1,7 +1,7 @@
 import { classifyMigration } from "@clickbox/core/lexer";
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
-import { createdBy, creates, objectOf } from "./objects.ts";
+import { createdBy, creates, objectOf, shownEngine } from "./objects.ts";
 
 it.effect.each([
   ["CREATE TABLE t (id UInt8) ENGINE = Memory", "table", ""],
@@ -34,3 +34,8 @@ it.effect.each([
     if (engine !== undefined) expect(objectOf(engine)).toBe(object);
   }),
 );
+
+it("messages never show the engine that only Clickbox knows", () => {
+  expect(shownEngine("StoredView")).toBe("MaterializedView");
+  expect(shownEngine("Memory")).toBe("Memory");
+});

@@ -1,5 +1,6 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { clickbox, clickboxJson } from "./fixtures.ts";
 import {
@@ -20,6 +21,16 @@ const view =
   "CREATE MATERIALIZED VIEW counts ENGINE = SummingMergeTree ORDER BY c AS SELECT c, sum(n) AS total FROM t GROUP BY c";
 // A name of the hidden table, in any form.
 const hiddenName = /inner_id|\.inner/;
+
+// It must show no column and no query.
+const mismatch =
+  /^(\{"error":")?counts: The columns of this materialized view differ from those of its internal table\. Compare and repair them on the target, then try again: https:\S+-different-columns/;
+// The queries in the steps of that section.
+const documented = Effect.promise(async () => {
+  const docs = await readFile("docs/existing-database.md", "utf8");
+  const section = docs.split("### If the view and its internal")[1]!;
+  return [...section.matchAll(/```sql\n([^]*?)```/g)].map(([, sql]) => sql!);
+});
 
 // A database that Clickbox has not seen, with the given objects.
 const existing = Effect.fn("StoredViews.existing")(function* (
@@ -173,7 +184,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
   );
 
   // Someone can change the hidden table. The view does not follow until its
-  // query is set again, and adoption says so only where it works.
+  // query is set again, as the docs explain.
   const other = (hidden: string) => ({
     "a new column": `ALTER TABLE ${hidden} ADD COLUMN extra UInt8`,
     "a new column in between": `ALTER TABLE ${hidden} ADD COLUMN extra UInt8 AFTER c`,
@@ -195,11 +206,21 @@ serverTests("Materialized views that keep their own rows", (it) => {
         ]);
         expect({ exitCode, stdout }).toMatchObject({ exitCode: 1 });
         const { error } = JSON.parse(stdout) as { error: string };
-        expect(error).toMatch(
-          /^counts: The view has the columns .*ALTER TABLE counts MODIFY QUERY with/,
+        expect(error).toMatch(mismatch);
+        const [compare, query] = yield* documented;
+        const columns = (yield* project.rows(compare!)) as {
+          in_view: number;
+          name: string;
+          type: string;
+        }[];
+        const [inView, inTable] = [1, 0].map((view) =>
+          columns
+            .filter((c) => Number(c.in_view) === view)
+            .map((c) => c.name + " " + c.type),
         );
-        const [, select] = /(SELECT as_select .*?) returns/.exec(error)!;
-        const [current] = yield* project.rows(select!);
+        expect(inView).toEqual(["c String", "total UInt64"]);
+        expect(inTable).not.toEqual(inView);
+        const [current] = yield* project.rows(query!);
         const { as_select } = current as { as_select: string };
         const parts = project.rows(
           `SELECT name, toString(modification_time) AS at FROM system.parts WHERE database = currentDatabase() AND active AND concat('\`', table, '\`') = '${hidden}'`,
@@ -238,7 +259,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
         ["schema", "diff"],
         ["migrate", "plan"],
       ])
-        yield* project.exec(command, /counts: The view has .*total Float64/);
+        yield* project.exec(command, mismatch);
       yield* project.command(query);
       expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
     }),
@@ -260,7 +281,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
       expect(stdout).toContain("merge_with_ttl_timeout = 7200");
     }),
   );
-  it.effect("prints no statement for a name that it would have to quote", () =>
+  it.effect("refuses a name that it does not support first", () =>
     Effect.gen(function* () {
       const project = yield* existing([
         table,
@@ -274,7 +295,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
       );
       const { stdout } = yield* project.output(["migrate", "adopt"]);
       expect(stdout).toContain("daily-counts (MaterializedView): Unsupported");
-      expect(stdout).not.toContain("MODIFY QUERY");
+      expect(stdout).not.toContain("internal table");
     }),
   );
   it.effect("shows no part of the query", () =>
@@ -286,8 +307,22 @@ serverTests("Materialized views that keep their own rows", (it) => {
       yield* project.command(`ALTER TABLE ${hidden} ADD COLUMN extra UInt8`);
       const { exitCode, stdout } = yield* project.output(["migrate", "adopt"]);
       expect(exitCode).toBe(1);
-      expect(stdout).toMatch(/counts: The view has .*MODIFY QUERY with/);
+      expect(stdout).toMatch(/counts: The columns of this/);
       expect(stdout).not.toContain("sentinel");
+      // ClickHouse names the second column after its expression.
+      const named = yield* existing([
+        table,
+        "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY c AS SELECT c, if(sleep(0), c, 'sentinel') FROM t",
+      ]);
+      const plain = yield* named.output(["migrate", "adopt"]);
+      expect(plain.stdout).toMatch(/counts: .*sleep/);
+      expect(plain.stdout).not.toContain("sentinel");
+      yield* named.command(
+        `ALTER TABLE ${yield* named.hidden} ADD COLUMN extra UInt8`,
+      );
+      const differs = yield* named.output(["migrate", "adopt"]);
+      expect(differs.stdout).toMatch(mismatch);
+      expect(differs.stdout).not.toContain("sentinel");
       // Also if it takes the place of the one in the baseline.
       const other = yield* existing();
       yield* other.exec(["migrate", "adopt"]);
@@ -299,7 +334,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
       expect(applied.stdout).not.toContain("sentinel");
     }),
   );
-  it.effect("prints no fix for a column that is gone", () =>
+  it.effect("has no fix for a column that is gone, as the docs say", () =>
     Effect.gen(function* () {
       const project = yield* existing();
       const hidden = yield* project.hidden;
@@ -308,8 +343,14 @@ serverTests("Materialized views that keep their own rows", (it) => {
         project.output(["migrate", "adopt"]),
         ({ stdout }) => JSON.parse(stdout) as { error: string },
       );
-      expect(error).toMatch(/^counts: The view has the columns .*total/);
-      expect(error).not.toContain("MODIFY QUERY");
+      expect(error).toMatch(mismatch);
+      const [, read] = yield* documented;
+      const [current] = yield* project.rows(read!);
+      yield* Effect.flip(
+        project.command(
+          `ALTER TABLE counts MODIFY QUERY ${(current as { as_select: string }).as_select}`,
+        ),
+      );
     }),
   );
 

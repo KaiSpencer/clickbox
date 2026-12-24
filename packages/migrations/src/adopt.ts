@@ -176,7 +176,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         row.name,
         "This materialized view has no explicit TO table. Clickbox supports that only in a database that gives views a UUID, such as one with the Atomic engine. Select other objects with --table.",
       );
-    // Another name is refused below, and a statement would have to quote it.
+    // Any other name is refused below.
     if (stored && hiddenRow && /^[a-z_]\w*$/i.test(row.name))
       yield* sameColumns(
         row.name,

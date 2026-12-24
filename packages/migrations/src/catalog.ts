@@ -77,27 +77,21 @@ export const hiddenOf = <T extends Row>(view: Row, rows: readonly T[]) =>
   );
 /**
  * Someone can change the columns of the hidden table, and the view then keeps the
- * old ones. No definition has both, so say what differs instead of comparing one.
+ * old ones. No definition has both, so stop instead of comparing one. Never show
+ * the query or the columns: nothing has checked the query yet, it can hold a
+ * password, and ClickHouse names a column without an alias after its expression.
  */
-export const sameColumns = Effect.fn("Schema.sameColumns")(function* (
+export const sameColumns = (
   view: string,
   shown: Snapshot[number]["columns"],
   stored: Snapshot[number]["columns"],
-) {
-  if (JSON.stringify(shown) === JSON.stringify(stored)) return;
-  const list = (columns: typeof shown) =>
-    columns.map(([name, type]) => name + " " + type).join(", ");
-  // ClickHouse then reads the columns of the hidden table again. It refuses that
-  // if the query returns one that is gone. Never print the query: it can hold a
-  // password, and nothing has checked it yet.
-  const fix = shown.every(([name]) => stored.some(([other]) => other === name))
-    ? `ALTER TABLE ${view} MODIFY QUERY with the query that the view has now gives it the columns of that table and changes no rows, but queries that read the view get the other columns. SELECT as_select FROM system.tables WHERE database = currentDatabase() AND name = '${view}' returns that query. Review it, run the statement on the target and try again.`
-    : "A statement cannot bring them in line. Repair the view on the target.";
-  return yield* fault(
-    view,
-    `The view has the columns ${list(shown)}, but the table that holds its rows has ${list(stored)}. ${fix}`,
-  );
-});
+) =>
+  JSON.stringify(shown) === JSON.stringify(stored)
+    ? Effect.void
+    : fault(
+        view,
+        "The columns of this materialized view differ from those of its internal table. Compare and repair them on the target, then try again: https://clickbox.dev/docs/existing-database#if-the-view-and-its-internal-table-have-different-columns",
+      );
 /**
  * A materialized view without a TO table as it really is, or nothing for any
  * other object. Its own definition misses changes to the hidden table.

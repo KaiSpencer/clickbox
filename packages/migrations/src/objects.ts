@@ -84,6 +84,10 @@ export const destinationOf = (view: CreateView) =>
  */
 export const storedView = "StoredView";
 
+/** The name that ClickHouse has for an engine of a snapshot, for messages. */
+export const shownEngine = (engine: string) =>
+  engine === storedView ? "MaterializedView" : engine;
+
 /** The object that has this engine, in a snapshot or a list of managed objects. */
 export const objectOf = (engine: string | undefined): ObjectKind =>
   engine === "MaterializedView" || engine === storedView

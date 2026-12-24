@@ -71,9 +71,45 @@ What Clickbox refuses:
 
 To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
 
-If someone changed the columns of the internal table, the view still has the old ones. Adoption and later commands such as `schema diff` then stop and name both lists. If `ALTER TABLE … MODIFY QUERY` with the unchanged query of the view brings both in line without changing rows, the message says so and how to read that query. It never shows the query itself.
-
 To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
+
+### If the view and its internal table have different columns
+
+If someone changed the columns of the internal table, the view still has the old ones. Adoption and later commands such as `schema diff` then stop and name the view. They show neither the columns nor the query, because both can contain values from the query. The output of these steps can contain them too, so check it before you share it.
+
+Run the steps on the target, with the name of your view instead of `counts`.
+
+1. Compare the columns:
+
+   ```sql
+   SELECT position, table = 'counts' AS in_view, name, type
+   FROM system.columns
+   WHERE database = currentDatabase()
+     AND (table = 'counts' OR table = (
+       SELECT concat('.inner_id.', toString(uuid))
+       FROM system.tables
+       WHERE database = currentDatabase() AND name = 'counts'
+     ))
+   ORDER BY position, in_view
+   ```
+
+2. Read the query of the view:
+
+   ```sql
+   SELECT as_select
+   FROM system.tables
+   WHERE database = currentDatabase() AND name = 'counts'
+   ```
+
+3. If the internal table has every column of the view, set the same query again:
+
+   ```sql
+   ALTER TABLE counts MODIFY QUERY <the query from step 2>
+   ```
+
+   The view then has the columns of the internal table. This works for columns that were added, moved or given another type. The stored rows stay as they are, and only rows that arrive later go through the query again. Queries that read the view get the other columns.
+
+If a column of the view is gone from the internal table, ClickHouse refuses that statement. Create a new view with `TO` instead.
 
 ## Dictionaries
 

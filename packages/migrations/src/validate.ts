@@ -383,6 +383,8 @@ const storedView = Schema.is(
     }),
   }),
 );
+const outsideDatabase = (external: string) =>
+  "Migrations cannot reach outside their database: " + external + ".";
 const keepsRows = (view: string) =>
   `${view} is a materialized view that keeps its own rows. Clickbox can read it and check it for drift, but not change or drop it.`;
 
@@ -1734,6 +1736,8 @@ const validate = Effect.fn("Migration.validate")(function* (
       )
         return refused;
       if (storedView(ast)) {
+        // The name of a column can contain an expression of the query.
+        if (external) return outsideDatabase(external);
         const columns = declaredState(
           ast.columns_list.columns.children,
           yield* editorTokens(step.sql),
@@ -1920,9 +1924,7 @@ const validate = Effect.fn("Migration.validate")(function* (
     // Admission names unsupported clauses first. Whatever it accepts must also
     // stay inside the database, because replay runs it in this process.
     const allowed =
-      verdict === true && external
-        ? "Migrations cannot reach outside their database: " + external + "."
-        : verdict;
+      verdict === true && external ? outsideDatabase(external) : verdict;
     if (allowed !== true)
       return yield* new InvalidMigration({
         path: step.path,
