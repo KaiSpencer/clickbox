@@ -347,7 +347,7 @@ it.effect.each<readonly [string, string]>([
   ],
   [
     view(
-      "SELECT x FROM s JOIN (SELECT dictGet('d', 'a', x) AS x FROM r) USING x",
+      "SELECT x FROM s JOIN (SELECT x, dictGet('d', 'a', x) AS y FROM r) USING x",
     ),
     "No dictionary d exists at this point. Clickbox supports dictGet and dictHas only for a dictionary that an earlier migration creates.",
   ],

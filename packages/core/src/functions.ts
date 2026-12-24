@@ -118,7 +118,9 @@ export function unclearLookups(tree: unknown, computed: Iterable<string> = []) {
     // A name can have several parts, and each can contain a dot.
     if (value.type === "Identifier" && typeof value.name === "string")
       return ![...taken].some((t) => `.${value.name}.`.includes(`.${t}.`));
-    if (value.type !== "Function") return false;
+    // A lambda with a name can replace a function.
+    if (value.type !== "Function" || taken.has(String(value.name)))
+      return false;
     const values = list(value.arguments);
     return (
       values.some(isColumn) &&

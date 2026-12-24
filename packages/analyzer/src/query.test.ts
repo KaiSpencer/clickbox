@@ -182,6 +182,13 @@ it.effect("does not promise a type that a stored row decides", () =>
             dynamic,
           ] as const,
       ),
+      ...["toUInt64", "tuple"].map(
+        (name) =>
+          [
+            `WITH i -> 1 AS ${name} SELECT upper(dictGet('d', 'name', ${name}(id))) AS x FROM t`,
+            true,
+          ] as const,
+      ),
       // Only the key counts, not the default.
       [
         "SELECT upper(dictGetOrDefault('d', 'name', 1, code)) AS x FROM t",

@@ -1602,10 +1602,8 @@ const validate = Effect.fn("Migration.validate")(function* (
                 step.column +
                 " must be a quoted String or an in-range integer literal on a matching type."
               );
-            if (step.dataType !== "String")
-              value = BigInt(
-                valueTokens.map((t) => t.text).join(""),
-              ).toString();
+            value = valueTokens.map((t) => t.text).join("");
+            if (step.dataType !== "String") value = BigInt(value).toString();
             replaced();
           }
           if (previous.type !== step.dataType) {

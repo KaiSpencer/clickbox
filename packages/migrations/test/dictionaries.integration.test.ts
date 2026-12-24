@@ -264,6 +264,24 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
         ],
       ] as const,
   ),
+  ...[
+    ["later", [], "It cannot have a default of its own."],
+    ["for a while", ["ALTER TABLE t MODIFY COLUMN code REMOVE DEFAULT"], true],
+  ].map(
+    ([when, steps, result]) =>
+      [
+        `the key of a default gets one ${when}`,
+        [
+          src,
+          d,
+          "CREATE TABLE t (id UInt64, code String) ENGINE=MergeTree ORDER BY id",
+          "ALTER TABLE t MODIFY COLUMN code String DEFAULT '1'",
+          ...(steps as string[]),
+          byName.replace("id)", "toUInt64(code))"),
+        ],
+        result as true | string,
+      ] as const,
+  ),
   ...(["ALIAS", "MATERIALIZED"] as const).map(
     (kind) =>
       [
