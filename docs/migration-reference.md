@@ -475,6 +475,8 @@ Clickbox refuses to drop a dictionary that a default or a view in your migration
 
 If another dictionary appears after the plan, `apply` stops before its first statement, or right before the `DROP DICTIONARY` if it appears later. Review `migrate plan` again.
 
+**Changes while `apply` runs.** The check right before the statement skips the tables and views from your migrations, because `apply` compared them with the migrations before its first statement. So do not change them by hand during a run. If someone does, and the changed object uses what the dictionary loses, Clickbox still sends the statement. `apply` then ends with "Target verification failed after apply". Until you repair the object, queries on it or inserts can fail, and rows that are inserted in between can store other values. Run `clickbox schema diff` to see what changed, and [`clickbox schema restore`](drift.md#dictionaries) to bring back the definitions from your migrations. This also applies when you [replace a dictionary](#replace-a-dictionary).
+
 To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on `*.*` and `SELECT` on `system.dictionaries`. Without these, `plan` says that there can be more. Clickbox also never sees queries in applications or on other servers.
 
 **Not supported yet.** Clickbox refuses these and names them where it can:
