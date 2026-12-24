@@ -52,6 +52,23 @@ const project = Effect.fnUntraced(function* (...objects: string[]) {
   };
 });
 
+// Creates a dictionary that ClickHouse can load. It connects as its own user, and
+// only one without a password works.
+const loaded = Effect.fnUntraced(function* (
+  p: Effect.Success<ReturnType<typeof project>>,
+) {
+  const admin = yield* connect(baseUrl());
+  const user = userName();
+  const query = (sql: string) =>
+    Effect.promise(() => admin.command({ query: sql }));
+  yield* Effect.acquireRelease(
+    query(`CREATE USER ${user} IDENTIFIED WITH no_password`),
+    () => query(`DROP USER IF EXISTS ${user}`),
+  );
+  yield* p.command(`GRANT SELECT ON ${p.database}.src TO ${user}`);
+  yield* p.command(dictionary("src").replace("TABLE", `USER '${user}' TABLE`));
+});
+
 serverTests("Adopting dictionaries", (it) => {
   it.effect("adopts one with what it reads and what uses it", () =>
     Effect.gen(function* () {
@@ -89,25 +106,7 @@ serverTests("Adopting dictionaries", (it) => {
   it.effect("adopts a default with a constant key", () =>
     Effect.gen(function* () {
       const p = yield* project(table("src"));
-      // ClickHouse loads the dictionary for this, and it connects as its own
-      // user. Only one without a password works.
-      const admin = yield* connect(baseUrl());
-      const user = userName();
-      yield* Effect.acquireRelease(
-        Effect.promise(() =>
-          admin.command({
-            query: `CREATE USER ${user} IDENTIFIED WITH no_password`,
-          }),
-        ),
-        () =>
-          Effect.promise(() =>
-            admin.command({ query: `DROP USER IF EXISTS ${user}` }),
-          ),
-      );
-      yield* p.command(`GRANT SELECT ON ${p.database}.src TO ${user}`);
-      yield* p.command(
-        dictionary("src").replace("TABLE", `USER '${user}' TABLE`),
-      );
+      yield* loaded(p);
       yield* p.command(
         table("t", "id UInt64, x String DEFAULT dictGet('d', 'name', 1)"),
       );
@@ -172,6 +171,18 @@ serverTests("Adopting dictionaries", (it) => {
     }),
   );
 
+  it.effect("does not take a table that reads one for a dictionary", () =>
+    Effect.gen(function* () {
+      const p = yield* project(table("src"));
+      yield* loaded(p);
+      yield* p.command(
+        `CREATE TABLE x (id UInt64, name String) ENGINE=Dictionary('${p.database}.d')`,
+      );
+      yield* p.adopt([], /x \(table with ENGINE = Dictionary\): Unsupported/);
+      expect((yield* p.adopt(["src", "d"])).objects).toEqual(["src", "d"]);
+    }),
+  );
+
   it.effect("does not show one that only a target can have", () =>
     Effect.gen(function* () {
       const p = yield* project(table("src"), dictionary("src"));
@@ -181,7 +192,9 @@ serverTests("Adopting dictionaries", (it) => {
       );
       yield* p.adopt();
       yield* p.command(empty.replace("CREATE", "CREATE OR REPLACE"));
-      const refused = /d: This dictionary has inline credentials, or something/;
+      // Nothing comes after the reason, such as the definition.
+      const refused =
+        /"d: This dictionary has inline credentials, [^"{}]* with --table\."\}\s*$/;
       yield* p.run(["migrate", "adopt", "--apply"], refused);
       yield* p.fs.remove(p.dir + "/schema", { recursive: true });
       yield* p.fs.remove(p.migrations, { recursive: true });

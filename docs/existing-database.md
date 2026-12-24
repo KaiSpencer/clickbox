@@ -23,7 +23,7 @@ Use the same committed baseline and project ID in every environment, and pause s
 | Target | Command | Result |
 | --- | --- | --- |
 | Existing database that matches the baseline | `npx clickbox migrate adopt --apply` | Verifies the recorded objects and records the baseline without running its DDL |
-| Empty database | `npx clickbox migrate apply` | Creates the tables and views, then runs later migrations |
+| Empty database | `npx clickbox migrate apply` | Creates the objects, then runs later migrations. Refuses a [dictionary lookup with a constant key](#dictionaries). |
 | Missing or mismatched objects | `npx clickbox migrate adopt --apply` | Stops before recording anything. Reconcile the differences, then try again. |
 
 After recording, use `migrate status` and `migrate apply` as usual. Objects outside the baseline stay unmanaged. If a baseline object already exists on a target that has not recorded the baseline, `plan` and `apply` stop before creating the others.

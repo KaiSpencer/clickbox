@@ -123,6 +123,14 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       skipped.push(row.name);
       continue;
     }
+    // A table can have this engine too, to read a dictionary as a table.
+    if (
+      row.engine === "Dictionary" &&
+      /^CREATE TABLE\b/.test(row.create_table_query)
+    ) {
+      unsupported.push(row.name + " (table with ENGINE = Dictionary)");
+      continue;
+    }
     const hidden = reject(
       row.name,
       "This dictionary has inline credentials, or something else that Clickbox does not support, so its definition is not shown. To adopt it, put its address and credentials in a named collection on the server, create it again with that collection, and adopt again. Otherwise select other objects with --table.",
