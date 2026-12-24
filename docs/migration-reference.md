@@ -12,7 +12,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
 - **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
-- **Dictionaries.** `CREATE DICTIONARY` and `DROP DICTIONARY`, in a migration or in `schema/`. See [dictionaries](#dictionaries).
+- **Dictionaries.** `CREATE DICTIONARY` in a migration or in `schema/`, and `DROP DICTIONARY` in a migration. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 

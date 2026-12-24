@@ -223,6 +223,8 @@ const aroundDictionaries = Effect.fn("Schema.aroundDictionaries")(function* (
   before: Snapshot,
   after: Snapshot,
   edits: readonly Edits[],
+  // The old name of each renamed table. Its edits have that name.
+  formerly: ReadonlyMap<string, string>,
 ) {
   const isNew = (name: string, tables: Snapshot, others: Snapshot) =>
     tables.some((t) => t.name === name && t.engine === "Dictionary") &&
@@ -238,7 +240,7 @@ const aroundDictionaries = Effect.fn("Schema.aroundDictionaries")(function* (
     ) as [string, string];
     if (created(name)) {
       const source = yield* dictionarySource(is);
-      if (source) first.get(name)!.add(source);
+      if (source) first.get(name)!.add(formerly.get(source) ?? source);
       continue;
     }
     if (dropped(name)) {
@@ -360,7 +362,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
   const hints = new Set(options.rename);
   const warnings: string[] = [];
   const renames = new Map<string, string>(),
-    destinations = new Set<string>();
+    destinations = new Set<string>(),
+    formerly = new Map<string, string>();
   const deletions = new Set(options.dropTable);
   const requeried = new Set<string>();
   const retired = new Set(options.dropView);
@@ -402,6 +405,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       return yield* fault(hint, "Invalid or conflicting table rename.");
     renames.set(from, to);
     destinations.add(to);
+    formerly.set(to, from);
   }
   for (const previous of before) {
     const next = after.find((t) => t.name === previous.name);
@@ -1168,6 +1172,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       name,
       sql: edits.slice(at, starts[i + 1]?.at),
     })),
+    formerly,
   );
   const first = options.views === "first";
   const sql = [

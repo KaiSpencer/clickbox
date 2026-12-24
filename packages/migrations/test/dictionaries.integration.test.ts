@@ -829,6 +829,45 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("creates a dictionary after its table is renamed", () =>
+    Effect.gen(function* () {
+      const o2 = o.replace("x String", "name String");
+      const p = yield* saved([src, o2, d, using("d", "z")], {});
+      const files = {
+        dst: src.replace(" src ", " dst "),
+        o: o2,
+        e: reading("e", "dst"),
+      };
+      const options = {
+        renameTable: ["src=dst"],
+        dropDictionary: ["d"],
+        noRename: true,
+        destructive: true,
+      };
+      const z = using("f", "z").replace("x String", "y String");
+      yield* p.schema({
+        ...files,
+        z,
+        a: using("e", "a"),
+        f: reading("f", "o"),
+      });
+      expect(yield* p.plan(options)).toEqual([
+        "CREATE DICTIONARY f",
+        "ALTER TABLE z DROP COLUMN x",
+        "ALTER TABLE z ADD COLUMN y",
+        "DROP DICTIONARY d",
+        "RENAME TABLE src TO dst;",
+        "CREATE DICTIONARY e",
+        "CREATE TABLE a",
+      ]);
+      // d has to go before the rename, and z needs e before that.
+      yield* p.schema({ ...files, z: z.replace("'f'", "'e'") });
+      expect(yield* p.fails(p.plan(options))).toMatch(
+        /Clickbox cannot put these changes in an order that works/,
+      );
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("replaces one dictionary by another with a new name", () =>
     Effect.gen(function* () {
       const mv2 = mv.replace("SELECT", "SELECT id,");
