@@ -123,6 +123,13 @@ const additions = Effect.fn("Schema.additions")(function* (
   );
   for (const { kind, target, sql } of single(statements)) {
     const columns = known.get(target);
+    // A later statement can drop this view, so it is not always in the result.
+    if (
+      kind === "ordinaryView" &&
+      !columns &&
+      !added.some(({ table }) => table === target)
+    )
+      added.push({ table: target });
     if (!columns) continue;
     if (kind === "addIndex" || kind === "addProjection") {
       const part = kind === "addIndex" ? "index" : "projection";
@@ -143,6 +150,34 @@ const additions = Effect.fn("Schema.additions")(function* (
     columns.push(...storedColumns(ast));
   }
   return added;
+});
+
+/**
+ * These statements as `clickbox dev` sends them: without IF NOT EXISTS wherever
+ * they create a table or view that the definitions did not have. ClickHouse then
+ * refuses a name that somebody took after the plan was made. It would silently
+ * keep their table, and a refreshable view could delete its rows.
+ */
+const createOnly = Effect.fn("Schema.createOnly")(function* (
+  statements: Planned,
+  from: Snapshot,
+) {
+  const objects = new Set(from.map(({ name }) => name));
+  return yield* Effect.forEach(
+    statements,
+    Effect.fnUntraced(function* ({ kind, target, sql }) {
+      if (kind === "dropView") objects.delete(target);
+      if (!/^(create|view|ordinaryView)$/.test(kind) || objects.has(target))
+        return sql;
+      objects.add(target);
+      const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
+      const word = (i: number) => tokens[i]?.text.toUpperCase();
+      const i = word(1) === "MATERIALIZED" ? 3 : 2;
+      return word(i) === "IF" && word(i + 1) === "NOT"
+        ? splice(sql, [tokens[i]!.begin, tokens[i + 3]!.begin], "")
+        : sql;
+    }),
+  );
 });
 
 /**
@@ -245,12 +280,17 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       };
     const replaced = yield* replacedIn(to);
     const created = result.changes.filter((change) => change.kind === "view");
-    const statements = result.changes.map(({ kind, target, sql }) => {
-      const last = wanted.findLast((step) => step.target === target);
-      // A migration makes a new view wait for its schedule. Here it runs at
-      // once, as it does when the whole database is created.
-      return kind === "view" && last?.kind === "view" ? last.sql : sql;
-    });
+    const statements = yield* createOnly(
+      result.changes.map((change) => {
+        const last = wanted.findLast((step) => step.target === change.target);
+        // A migration makes a new view wait for its schedule. Here it runs at
+        // once, as it does when the whole database is created.
+        return change.kind === "view" && last?.kind === "view"
+          ? { ...change, sql: last.sql }
+          : change;
+      }),
+      from,
+    );
     return {
       safe: true as const,
       adds: yield* additions(result.changes, from, to),
@@ -314,6 +354,7 @@ type Kind = SingleStep["kind"];
 const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   create: true,
   view: true,
+  ordinaryView: true,
   insert: true,
   // These keep or remove a row as a whole. Others combine the columns of several
   // rows, so SummingMergeTree deletes a row whose only number is a new 0.
@@ -347,9 +388,8 @@ const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   exchangeTables: false,
   dropTable: false,
   dropColumn: false,
+  // Except for an ordinary view, which holds nothing.
   dropView: false,
-  // It holds no rows, but its name can belong to a table of the user by now.
-  ordinaryView: false,
   // A dictionary holds no rows either. A finer rule can come later.
   dictionary: false,
   dropDictionary: false,
@@ -358,7 +398,11 @@ type Reviewed = Effect.Success<ReturnType<typeof validateReplay>>;
 /** The kind of the first action that is not known to leave every row. */
 const riskyKind = (step: MigrationSteps[number], reviewed: Reviewed) => {
   const { actions, ...whole } = classify(step, reviewed);
-  if (!actions && reviewed.absent.has(step.path)) return undefined;
+  if (
+    !actions &&
+    (reviewed.absent.has(step.path) || reviewed.ordinary.has(step.path))
+  )
+    return undefined;
   const engine = reviewed.engines.get(step.path) ?? "";
   return (actions ?? [whole]).find(({ kind, dataImpact }) => {
     const keeps = keepsRows[kind as Kind];
@@ -379,7 +423,7 @@ const why = (kind: string, sql: string) =>
   `this ${label(kind)} ${
     kind === "dropView"
       ? "removes a view"
-      : kind === "ordinaryView" || /dictionary$/i.test(kind)
+      : /dictionary$/i.test(kind)
         ? "runs only in a new database"
         : kind.endsWith("Setting")
           ? "can change which rows the table keeps"
@@ -435,7 +479,8 @@ const edit = Effect.fn("Schema.edit")(function* (
  * migration, however the files divide it.
  *
  * A table with IF NOT EXISTS could be older in a deployment. Here nothing runs
- * if the user made a table of that name, so it is new, unless it is in the list.
+ * if the user made a table of that name, and ClickHouse refuses one that comes
+ * later. So the table is new, unless it is in the list.
  */
 const placed = Effect.fn("Schema.placed")(function* (
   steps: MigrationSteps,
@@ -467,7 +512,7 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
 
 /**
  * How a disposable database that was built from one list of statements gets to
- * another. Only new statements at the end run, and as they are written. Nobody
+ * another. Only new statements at the end run, as `createOnly` has them. Nobody
  * can tell from the tables what an earlier statement did to the rows, so any
  * other difference needs a reset.
  */
@@ -541,8 +586,12 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         sent.map((step) => classify(step)),
         from,
       ),
-      statements: sent.map((step) => step.sql),
-      views: [],
+      statements: (yield* createOnly(planned, from)).filter(
+        (_, i) => !needless(fresh[i]!),
+      ),
+      views: sent
+        .filter((step) => reviewed.ordinary.has(step.at))
+        .map((step) => step.target),
       notes: [...new Set(notes)],
     };
   },

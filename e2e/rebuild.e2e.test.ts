@@ -1154,7 +1154,12 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild("resolve", [], /Cannot prove INSERT outcome/);
       const older = yield* connect(p.url);
       yield* Effect.promise(() =>
-        older.command({ query: OLD_COPY, query_id: attempt }),
+        older.command({
+          query: OLD_COPY,
+          query_id: attempt,
+          // As 0.9.0 did. Otherwise ClickHouse 26.10 and later queue the insert.
+          clickhouse_settings: { async_insert: 0, wait_end_of_query: 1 },
+        }),
       );
       yield* p.command("SYSTEM FLUSH LOGS query_log");
       yield* p.rebuild("resolve");

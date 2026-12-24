@@ -290,7 +290,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
 | The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
 | The error says that a migration has run or started since the backfill began | The batch was not sent. Wait for the migration, then run the job again. If the migration changed or swapped one of the job's tables, first check that the job still copies what you want. It starts from the beginning if it has copied nothing yet. |
-| The error says that a migration ran in the meantime | Every batch is written, but the job is not verified. If the migration has nothing to do with the job, `resume`, or `reverify` if that is what stopped. Otherwise see [After a schema change](#after-a-schema-change). |
+| The error says that a migration ran in the meantime | Every batch is written, but the job is not verified. If the migration has nothing to do with the job, check `status`: `reverify` if it says `needs verification`, and `resume` if not. Otherwise see [After a schema change](#after-a-schema-change). |
 | The error says that another run is or was working on the backfill | The batch was not sent, so no rows are written twice. Make sure that no other run is active, then check `status`. If the job is not verified, run it again. Two runs that only check the same batches do no harm, because a check only reads. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | A batch is slow although the source has a projection for its query | Jobs don't use projections, because one can hold days from before the time zone changed. |
@@ -328,22 +328,36 @@ Some migrations are only safe after the backfill, such as dropping an old column
 
 Don't run migrations on the source, the destination or the view while a job is unfinished, also while it is paused. Batches before and after the change could then follow different values.
 
-If any migration runs while `run`, `resume` or `reverify` is working, also one on other tables, the command stops before it records the job as verified. If the migration didn't change the tables or the view of the job, `resume` repeats only the checks and inserts nothing again. The same goes for `reverify` if that is what stopped.
+If any migration runs while `run`, `resume` or `reverify` is working, also one on other tables, the command stops before it records the job as verified. If the migration didn't change the tables or the view of the job, `resume` repeats only the checks and inserts nothing again. If `status` says `needs verification`, use `reverify` instead.
 
-If it did change them, Clickbox can't tell whether earlier batches still fit. For example, a column that was dropped and added again looks the same but has other values. Compare the migration with the columns and the view that the job uses. If it changed their values, start over with a new destination table and a new job. If it only changed the schema, restore the earlier one, then `resume`.
+If it did change them, Clickbox can't tell whether earlier batches still fit. For example, a column that was dropped and added again looks the same but has other values. Compare the migration with the columns and the view that the job uses. If it changed their values, start over with a new destination table and a new job. If it only changed the schema, check `status`. `needs verification` means that every batch was copied and checked, so [`reverify`](#verify-a-job-after-its-schema-changed) can finish the job. If the job is blocked, restore the earlier schema, then `resume`.
 
 Clickbox doesn't notice a migration between two runs of a job, or a change made by hand, that left the tables looking the same. It also misses a migration that began before the run and continues only after the last check. If a migration changed the schema and changed it back, `status` can still say `verified` from before, although values changed.
 
-Adding an unused column to the source table usually leaves a job valid. If `status` reports `needs verification`, every batch had already finished and been verified, but a table has changed since. Check the change, then run the verification again.
+### Verify a job after its schema changed
+
+Adding an unused column to the source table usually leaves a job valid. If `status` reports `needs verification`, every batch had already finished and been checked, but a table has changed since. Check the change, then run the verification again.
 
 ```sh
 npx clickbox backfill reverify daily_counts --ingestion-paused
 npx clickbox migrate apply
 ```
 
-`reverify` never inserts rows. It can't approve an uncertain batch, a different range, changed job SQL or a recreated table. It also can't tell whether earlier batches used other values, for example of a column that was dropped and added again. A new job with a new destination table is then the safe way. If the schema changes before the job is first verified, restore the original schema before you resume.
+`reverify` never inserts rows. It can't approve an uncertain batch, a different range, changed job SQL or a recreated table. It also can't tell whether earlier batches used other values, for example of a column that was dropped and added again. A new job with a new destination table is then the safe way.
 
-`reverify` proves that the destination still matches the job's own SQL. It doesn't compare the current view with the job. If the view's query changed, new rows can follow another rule than the copied ones, even though `reverify` passes.
+If the job as a whole was never verified before the change, `reverify` is stricter. It stops and names the reason if:
+
+- the view or the destination changed,
+- a source column that the job uses, also through a default or an alias, is gone or has another type, default or TTL, or a new column has a name that the job uses,
+- anything else in the source changed, such as an index or a setting,
+- a column that the job uses was added again with a default that can give other values each time, such as `now()`,
+- the job has no [`checked` definitions](#if-a-definition-changes).
+
+Restore the earlier definition and check `status` again, or start over with a new destination table and a new job. If you restore the original schema, one `resume` finishes the job, even after a `reverify`. If the schema changed before every batch was copied and checked, the job is blocked until you restore the original schema.
+
+Upgrade Clickbox everywhere, including CI, before you use `reverify` on such a job. Version 0.9.0 and earlier then report `Inconsistent journal` for it, and migrations that wait for the job stay blocked there.
+
+For a job that was verified before, `reverify` proves that the destination still matches the job's own SQL. It doesn't compare the current view with the job. If the view's query changed, new rows can follow another rule than the copied ones, even though `reverify` passes.
 
 ### If a definition changes
 
@@ -352,10 +366,11 @@ npx clickbox migrate apply
 | When | What is compared |
 | --- | --- |
 | Before the first batch | The source, the destination and the view |
-| After the first batch, until the job is verified | The view. A change to a table already blocks the job if it can affect the copied rows. |
+| After the first batch, until the job is verified | The view. A change to a table that can affect the copied rows already stops the job. |
+| `reverify` of a job that was never verified | The view, the destination and [the source, except columns that the job doesn't use](#verify-a-job-after-its-schema-changed). For a used column, its type, default and TTL count, but not its codec or comment. |
 | Just before the job is recorded as verified | The view, in case it changed during a long run. Clickbox also looks for [migrations that ran in the meantime](#after-a-schema-change). |
 
-Any change counts, even a comment or a new column that the job doesn't use.
+Otherwise any change counts, even a comment or a new column that the job doesn't use.
 
 - **Before the first batch,** delete the job's directory and create the job again. If you edited the job, you can compare it with the new definitions yourself and remove `checked` from `backfill.json`. You then accept the risk that the job copies wrong rows. A job for a [view with `WHERE`](#views-with-where) needs `checked`, so create it again.
 - **After a batch,** restore the view that the job was created for and `resume`. Otherwise inspect the destination and start over with an empty table and a new job. Don't remove `checked` to get past the error: some rows would then follow the old query and some the new one. Don't edit the definitions in it either, because Clickbox can only compare what they say.
@@ -382,7 +397,7 @@ If the counts differ, the error says which of these applies:
 - **An index holds wrong values,** from a stopped cleanup or from before a new time zone. Rewrite the table as described in [A stopped cleanup](recovery.md#a-stopped-cleanup), which also builds its indexes again. Then run the job again or `resume`. If the final check fails after that, some batches missed rows. Then [fill a new destination](#fill-a-new-destination).
 - **The rows were stored under another time zone,** and the partition key or the sorting key still uses it. [Copy the source](#copy-the-source) for the backfill. `clickbox rebuild` can't do this if the source is partitioned by a time: its check of a batch looks for the rows under their old partition and stops.
 
-**If `reverify` stops,** don't empty the destination. The job was verified earlier, so the table can have newer rows. [Compare it with the source](#check-a-job-from-version-080-or-earlier), and [fill a new destination](#fill-a-new-destination) if rows are missing.
+**If `reverify` stops,** don't empty the destination. The view may have added newer rows to it. [Compare it with the source](#check-a-job-from-version-080-or-earlier), and [fill a new destination](#fill-a-new-destination) if rows are missing.
 
 ### Queries that Clickbox can't check
 

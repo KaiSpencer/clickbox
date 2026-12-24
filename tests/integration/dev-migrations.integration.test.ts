@@ -2,7 +2,10 @@ import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import { join } from "node:path";
-import { migrationChanges } from "../../packages/migrations/src/desired.ts";
+import {
+  inPlaceChanges,
+  migrationChanges,
+} from "../../packages/migrations/src/desired.ts";
 import {
   settled,
   sourceOf,
@@ -230,7 +233,7 @@ type Keeps = boolean | string[];
 const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: Keeps]> = {
   create: ["CREATE TABLE n (id UInt64) ENGINE = Memory", true],
   view: [view.replace(" v ", " n "), true],
-  ordinaryView: ["CREATE OR REPLACE VIEW o AS SELECT 2 AS x", false],
+  ordinaryView: ["CREATE OR REPLACE VIEW o AS SELECT 2 AS x", true],
   insert: [insert, true],
   addColumn: [add, ["MergeTree", "ReplacingMergeTree"]],
   addIndex: ["ALTER TABLE events ADD INDEX j id TYPE minmax", true],
@@ -325,10 +328,12 @@ it.live.each(mergeTrees)(
             : { safe, reasons: [expect.stringContaining(": this ")] },
         );
       }
-      for (const sql of ["CREATE VIEW n AS SELECT 1 AS x", "DROP VIEW o"])
-        expect(yield* changes(before, [...before, sql]), sql).toMatchObject({
-          safe: false,
-        });
+      const gone = "DROP VIEW o";
+      expect(yield* changes(before, [...before, gone])).toMatchObject({
+        safe: true,
+        statements: [gone],
+        views: ["o"],
+      });
       // These change nothing, so an older file must not stop them either.
       const again = [
         "ALTER TABLE events ADD PROJECTION IF NOT EXISTS p (SELECT id ORDER BY a)",
@@ -525,7 +530,8 @@ it.live("the history keeps the source of a dictionary", () =>
       `CREATE DICTIONARY ${name} (id UInt64) PRIMARY KEY id SOURCE(POSTGRESQL(NAME users TABLE 'users')) LAYOUT(HASHED()) LIFETIME(300)`;
     const { migrations } = yield* project({
       [first]: [events, create("kept"), create("gone")].join(";"),
-      [second + "/migration.sql"]: "DROP DICTIONARY gone",
+      [second + "/migration.sql"]:
+        "DROP DICTIONARY gone; CREATE VIEW gone AS SELECT 1 AS x",
     });
     const wanted = yield* desired(migrations, "migrations").pipe(
       using(take(migrations, "migrations")),
@@ -535,9 +541,10 @@ it.live("the history keeps the source of a dictionary", () =>
         { sql: events + ";" },
         { sql: create("kept") + ";" },
         { sql: create("gone") },
-        { sql: "DROP DICTIONARY gone" },
+        { sql: "DROP DICTIONARY gone;" },
+        { sql: "CREATE VIEW gone AS SELECT 1 AS x" },
       ],
-      objects: 2,
+      objects: 3,
       tables: ["events"],
       notes: [],
       remarks: [
@@ -704,6 +711,375 @@ it.live(
       }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   20_000,
+);
+
+it.live(
+  "an ordinary view is only replaced or dropped if it is still the same",
+  () =>
+    Effect.gen(function* () {
+      const old = "CREATE VIEW o AS SELECT id FROM events";
+      const replace = "CREATE OR REPLACE VIEW o AS SELECT a FROM events";
+      const drop = "DROP VIEW o";
+      const mine = { name: "o", engine: "MergeTree", uuid: "mine" };
+      const others = { name: "o", engine: "View", uuid: "others" };
+      const made = steps(events, old);
+      const begin = Effect.fnUntraced(function* (...fresh: string[]) {
+        const found = yield* devServer("/project", made, (_, answer) =>
+          answer(),
+        );
+        found.objects.push({ name: "o", engine: "View", uuid: "ours" });
+        const run = apply(
+          found.server,
+          {
+            statements: steps(events, old, ...fresh),
+            notes: [],
+            tables: [],
+            source: "migrations",
+          },
+          "keep",
+          () => true,
+        ).pipe(connected(found.server));
+        return { ...found, run };
+      });
+      for (const [fresh, after] of [
+        [[replace], ["o"]],
+        [[drop], []],
+        // Each statement expects what the one before it left.
+        [[replace, replace.replace("a FROM", "1 FROM"), drop], []],
+        [[drop, old], ["o"]],
+      ] as const) {
+        const { run, objects, history } = yield* begin(...fresh);
+        expect(yield* run, fresh.join()).toMatchObject({ is: "altered" });
+        expect(objects.map((o) => o.name)).toEqual(after);
+        // The same format as in 0.9.0.
+        expect(history.at(-1)!.statements).toBe(
+          JSON.stringify(steps(events, old, ...fresh)),
+        );
+      }
+      // Something else of the user has the name, so nothing runs at all.
+      for (const sql of [replace, drop])
+        for (const engine of ["MergeTree", "MaterializedView", "Dictionary"]) {
+          const { run, objects, writes } = yield* begin(sql);
+          objects.splice(0, 1, { ...mine, engine });
+          expect(yield* run).toMatchObject({
+            is: "risky",
+            reasons: [expect.stringMatching(/^o: .*not an ordinary view/)],
+          });
+          expect(writes).toEqual([]);
+          expect(objects).toEqual([{ ...mine, engine }]);
+        }
+      // It takes the name after the plan was made.
+      for (const sql of [replace, drop])
+        for (const late of [mine, others]) {
+          const { run, objects, history, reads } = yield* begin(sql);
+          reads.on = () => {
+            if (history.length > 1) objects.splice(0, 1, late);
+          };
+          expect(yield* run).toMatchObject({
+            is: "risky",
+            reasons: [expect.stringContaining("not the view that was planned")],
+          });
+          expect(objects).toEqual([late]);
+          // The database is as it was, and complete.
+          expect(history.at(-1)).toMatchObject({
+            phase: "applied",
+            statements: JSON.stringify(made),
+          });
+        }
+      // The same with only another kind.
+      for (const sql of [replace, drop]) {
+        const { run, objects, history, reads } = yield* begin(sql);
+        const late = { ...mine, uuid: "ours" };
+        reads.on = () => {
+          if (history.length > 1) objects.splice(0, 1, late);
+        };
+        expect(yield* run).toMatchObject({ is: "risky" });
+        expect(objects).toEqual([late]);
+      }
+      // A view of the user belongs to the definitions if it was there before the
+      // change was saved. It holds no rows.
+      for (const [fresh, after] of [
+        [[replace], 1],
+        [[drop], 0],
+        [[add, drop], 0],
+      ] as const) {
+        const { run, objects } = yield* begin(...fresh);
+        objects.splice(0, 1, others);
+        expect(yield* run).toMatchObject({ is: "altered" });
+        expect(objects).not.toContain(others);
+        expect(objects.length).toBe(after);
+      }
+      // What was dropped by hand is not dropped again, because somebody can
+      // create another view with the name in the meantime.
+      for (const fresh of [[drop], [add, drop]]) {
+        const { run, objects, history, reads } = yield* begin(...fresh);
+        objects.splice(0);
+        reads.on = () => {
+          if (history.length > 1) objects.splice(0, 1, others);
+        };
+        expect(yield* run).toMatchObject({
+          is: "altered",
+          statements: fresh.slice(0, -1),
+          notes: ["o: not dropped, because it is already gone."],
+        });
+        reads.on = undefined;
+        if (fresh.length > 1) expect(objects).toEqual([others]);
+        expect(history.at(-1)!.phase).toBe("applied");
+      }
+      // A new index in a table that takes the name later hides nothing.
+      const later = yield* begin(
+        insert,
+        drop,
+        totals.replace("totals", "o"),
+        "ALTER TABLE o ADD INDEX i id TYPE minmax",
+      );
+      later.objects.splice(0, 1, mine);
+      expect(yield* later.run).toMatchObject({
+        is: "risky",
+        reasons: [expect.stringMatching(/^o: .*not an ordinary view/)],
+      });
+      expect(later.writes).toEqual([]);
+      // The user's own view has the name of a new one, even of a short-lived one.
+      for (const create of [
+        "CREATE VIEW n AS SELECT 1 AS x",
+        "CREATE VIEW IF NOT EXISTS n AS SELECT 1 AS x",
+        "CREATE OR REPLACE VIEW n AS SELECT 1 AS x",
+      ])
+        for (const fresh of [[create], [create, "DROP VIEW n"]]) {
+          const { run, columns, objects, writes } = yield* begin(...fresh);
+          objects.push({ ...others, name: "n" });
+          // Only its name is listed, as for a view with parameters.
+          columns.push({ table: "n", name: "", type: "" });
+          expect(yield* run, fresh.join()).toMatchObject({
+            is: "risky",
+            reasons: [expect.stringMatching(/^n: this already exists here/)],
+          });
+          expect(writes).toEqual([]);
+        }
+      // It was renamed away only while the names were compared.
+      for (const engine of ["View", "MergeTree"]) {
+        const { run, objects } = yield* begin(
+          "CREATE OR REPLACE VIEW n AS SELECT 1 AS x",
+        );
+        const late = { name: "n", engine, uuid: "late" };
+        objects.push(late);
+        expect(yield* run).toMatchObject({ is: "risky" });
+        expect(objects).toContain(late);
+      }
+      // A table takes the name right after the view was created.
+      const swapped = yield* begin(replace, add);
+      swapped.reads.on = () => {
+        if (swapped.writes.includes("CREATE OR"))
+          swapped.objects.splice(0, 1, mine);
+      };
+      expect(String(yield* Effect.flip(swapped.run))).toContain(
+        "o is not an ordinary view after this statement",
+      );
+      expect(swapped.writes).not.toContain("ALTER TABLE");
+      expect(swapped.history.at(-1)!.phase).toBe("creating");
+      // Something else has run by then.
+      const { run, objects, history, reads } = yield* begin(add, replace);
+      reads.on = () => {
+        if (history.length > 1) objects.splice(0, 1, mine);
+      };
+      expect(String(yield* Effect.flip(run))).toContain(
+        "not the view that was planned",
+      );
+      expect(objects).toEqual([mine]);
+      expect(history.at(-1)!.phase).toBe("creating");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live(
+  "a new table or view is sent without IF NOT EXISTS",
+  () =>
+    Effect.gen(function* () {
+      const table = events.replace(
+        "a String",
+        "a String, INDEX i id TYPE minmax",
+      );
+      const old = "CREATE VIEW o AS SELECT id FROM events";
+      const maybe = "CREATE TABLE IF NOT EXISTS o (id UInt64) ENGINE = Memory";
+      const alter = "ALTER TABLE events ADD ";
+      for (const [fresh, sent] of [
+        [[maybe], [maybe.replace("IF NOT EXISTS ", "")]],
+        [
+          [
+            "create table /* a */ if not exists /* b */ o (id UInt8) engine=Memory",
+          ],
+          ["create table /* a */ o (id UInt8) engine=Memory"],
+        ],
+        // The second one changes nothing, as the definitions say.
+        [
+          [maybe, maybe],
+          [maybe.replace("IF NOT EXISTS ", ""), maybe],
+        ],
+        [
+          [totals, view.replace("VIEW", "VIEW IF NOT EXISTS")],
+          [totals, view],
+        ],
+        [
+          ["CREATE VIEW IF NOT EXISTS n AS SELECT 1 AS x"],
+          ["CREATE VIEW n AS SELECT 1 AS x"],
+        ],
+        // These hold no rows, and the definitions can have the name already.
+        [
+          [
+            alter +
+              "COLUMN IF NOT EXISTS a String, ADD INDEX IF NOT EXISTS i id TYPE minmax",
+          ],
+          [
+            alter +
+              "COLUMN IF NOT EXISTS a String, ADD INDEX IF NOT EXISTS i id TYPE minmax",
+          ],
+        ],
+      ] as const)
+        expect(
+          yield* changes([table], [table, ...fresh]),
+          fresh.join(),
+        ).toMatchObject({ safe: true, statements: sent });
+      // The name of a dropped view is free. Its columns say nothing about the
+      // table, which has this one already.
+      const rest = [
+        "ALTER TABLE o ADD COLUMN IF NOT EXISTS id UInt64",
+        "ALTER TABLE o ADD COLUMN IF NOT EXISTS x UInt64",
+      ];
+      const kept = maybe.replace("Memory", "MergeTree ORDER BY id");
+      expect(
+        yield* changes(
+          [table, old],
+          [table, old, "DROP VIEW o", kept, ...rest],
+        ),
+      ).toMatchObject({
+        statements: [
+          "DROP VIEW o",
+          kept.replace("IF NOT EXISTS ", ""),
+          ...rest,
+        ],
+      });
+      // A refused CREATE changed nothing, because none can also copy rows.
+      for (const copies of [
+        "CREATE TABLE c ENGINE = Memory AS SELECT id FROM events",
+        view.replace(" AS ", " POPULATE AS "),
+        view.replace("TO totals", "ENGINE = Memory POPULATE"),
+      ])
+        expect(
+          yield* changes([table, totals], [table, totals, copies]),
+          copies,
+        ).toMatchObject({ safe: false });
+      // The same with schema/, where a new view is sent as written.
+      const at = (...list: string[]) =>
+        list.map((sql, i) => ({ path: `../schema/${i}.sql`, sql }));
+      expect(
+        yield* inPlaceChanges(
+          at(events, totals),
+          at(events, totals, view.replace("VIEW", "VIEW IF NOT EXISTS")),
+        ),
+      ).toMatchObject({ safe: true, statements: [view] });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live("an INSERT that fails is never taken for a refused name", () =>
+  Effect.gen(function* () {
+    const { server, history, fail } = yield* devServer(
+      "/project",
+      steps(events),
+      (_, answer) => answer(),
+    );
+    // A view can throw this after the table has stored the rows.
+    fail(
+      "events",
+      "Code: 57. DB::Exception: The customer already exists. (TABLE_ALREADY_EXISTS)",
+    );
+    const error = yield* apply(
+      server,
+      {
+        statements: steps(events, insert),
+        notes: [],
+        tables: [],
+        source: "migrations",
+      },
+      "keep",
+      () => true,
+    ).pipe(connected(server), Effect.flip);
+    expect(String(error)).toContain("The database is incomplete.");
+    expect(String(error)).not.toContain("A reset deletes it too");
+    // So a restart does not send it again.
+    expect(history.at(-1)!.phase).toBe("creating");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live(
+  "a table that takes a name at any moment of a change is never used",
+  () =>
+    Effect.gen(function* () {
+      const old = "CREATE VIEW o AS SELECT id FROM events";
+      const drop = "DROP VIEW o";
+      const maybe =
+        "CREATE TABLE IF NOT EXISTS o (id UInt64) ENGINE = MergeTree ORDER BY id";
+      const refresh =
+        "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events";
+      for (const [byHand, fresh] of [
+        // The user has dropped the view already, so its DROP is not sent.
+        [true, [drop, maybe, refresh]],
+        [false, [drop, maybe, refresh]],
+        [false, [drop, insert, maybe, refresh]],
+      ] as const) {
+        const seen = new Set<string>();
+        for (let moment = 1; ; moment++) {
+          const { server, objects, history, reads, writes } = yield* devServer(
+            "/project",
+            steps(events, old),
+            (_, answer) => answer(),
+          );
+          if (!byHand) objects.push({ name: "o", engine: "View", uuid: "v" });
+          const mine = { name: "o", engine: "MergeTree", uuid: "mine" };
+          let count = 0;
+          reads.on = () => {
+            if (++count >= moment && !objects.some((o) => o.name === "o"))
+              objects.push(mine);
+          };
+          const exit = yield* apply(
+            server,
+            {
+              statements: steps(events, old, ...fresh),
+              notes: [],
+              tables: [],
+              source: "migrations",
+            },
+            "keep",
+            () => true,
+          ).pipe(connected(server), Effect.exit);
+          reads.on = undefined;
+          if (!objects.includes(mine)) {
+            // It came too late, because our own table has the name.
+            expect(exit).toMatchObject({ value: { is: "altered" } });
+            expect(history.at(-1)!.statements).toBe(
+              JSON.stringify(steps(events, old, ...fresh)),
+            );
+            break;
+          }
+          expect(writes).not.toContain("CREATE MATERIALIZED");
+          if (exit._tag === "Success") {
+            // Nothing has run, and the history says so.
+            expect(exit.value).toMatchObject({ is: "risky" });
+            expect(history.at(-1)).toMatchObject({
+              phase: "applied",
+              statements: JSON.stringify(steps(events, old)),
+            });
+            seen.add("refused");
+          } else {
+            expect(String(exit.cause)).toContain("A reset deletes it too");
+            expect(history.at(-1)!.phase).toBe("creating");
+            seen.add("unfinished");
+          }
+        }
+        expect([...seen]).toEqual([byHand ? "refused" : "unfinished"]);
+      }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000,
 );
 
 it.live(

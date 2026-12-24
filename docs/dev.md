@@ -37,9 +37,18 @@ A new materialized view only processes rows that arrive after it, unless it has 
 
 If you made a table, column, index or projection in the local database yourself and then add it to a definition, Clickbox names it and changes nothing. To continue without a reset, remove or rename it and restart `clickbox dev`. If you changed the type of a column yourself, the same happens when a definition gives that column another default. To continue without a reset, change the type back, which can change values that do not fit it.
 
+An ordinary view with the name of one in your definitions belongs to the definitions. If you replaced it yourself, the next change to it replaces or drops yours, which loses its query but no rows.
+
 If you replaced a table yourself with one of another engine, or gave it a `TTL` with `GROUP BY`, a new column or a change of a projection in that table is refused in the same way. To continue without a reset, undo that and restart `clickbox dev`.
 
 `clickbox dev` writes no migrations. When the definitions are ready, run [`npx clickbox migrate generate <name>`](migrations.md#generate-a-migration).
+
+### If a name is taken during a change
+
+If a table or view is new in your definitions, `clickbox dev` leaves `IF NOT EXISTS` out when it creates it. So if you give that name to a table or view of your own while a change runs, ClickHouse refuses the statement instead of using yours.
+
+- **It was the first statement:** nothing has changed. Remove or rename yours and restart `clickbox dev`.
+- **Earlier statements already ran:** the database is incomplete and needs a [reset](#reset-the-database), which also deletes what you created. To keep it, first copy or move it to another database, such as with `CREATE DATABASE kept` and `RENAME TABLE name TO kept.name`.
 
 ## Use only migrations
 
@@ -49,8 +58,8 @@ A reset loses the rows that your application wrote. Put rows that should survive
 
 | Your change | What happens |
 | --- | --- |
-| New statements at the end that only add something, such as a column, a table, a materialized view or rows, in a new migration or in the one you are writing | They run at once, as written. An `INSERT` runs once. The same goes for a new query in a materialized view, and for dropping an index or a projection. Some engines need a reset for a column or a projection, as [described above](#change-the-schema). |
-| A new statement at the end that creates, replaces or drops an ordinary view, creates or drops a dictionary, drops a table, column or materialized view, renames, swaps or rewrites something, or changes the type or default of a column, a `TTL` or a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
+| New statements at the end that only add something, such as a column, a table, a view or rows, in a new migration or in the one you are writing | They run at once, as written, except that a new table or view is created [without `IF NOT EXISTS`](#if-a-name-is-taken-during-a-change). An `INSERT` runs once. The same goes for a new query in a view, and for dropping an ordinary view, an index or a projection. Some engines need a reset for a column or a projection, as [described above](#change-the-schema). |
+| A new statement at the end that creates or drops a dictionary, drops a table, column or materialized view, renames, swaps or rewrites something, or changes the type or default of a column, a `TTL` or a table setting | Nothing changes, and Clickbox offers a reset. This holds even if the tables would look the same afterwards. |
 | A statement that already ran is edited, removed or moved, or a new one comes before it | Nothing changes. Clickbox names the file and the statement and offers a reset. To keep your rows, undo the edit and add the change as a new statement at the end. |
 | Only comments, spaces or line breaks change | Nothing happens. |
 

@@ -1,6 +1,6 @@
 import { replayBatches } from "./replay.ts";
 import { byRevision, type Event } from "./plan.ts";
-import { fault } from "./changes.ts";
+import { fault, type InvalidMigration } from "./changes.ts";
 import { Database } from "@clickbox/core";
 import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { hasLookup } from "@clickbox/core/functions";
@@ -17,7 +17,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
-import { exchange } from "./model.ts";
+import { batchKey, exchange } from "./model.ts";
 import { creationOrder } from "./order.ts";
 import {
   checkExchange,
@@ -175,11 +175,14 @@ const checkReplay = Effect.fn("Schema.checkReplay")(function* (
   yield* checkOwnership(external, steps);
   return yield* validateReplay([...external, ...steps]);
 });
+/** Why a statement that needs the rows of a dictionary cannot be applied. */
+export const needsRows = (dictionary: string) =>
+  `ClickHouse already needs the rows of the dictionary ${dictionary} to run this statement, so it would fail while the source is down, and a row could decide a type. The key of a dictGet or dictHas here is the same for every row. Use a key that depends on the row, and not a constant, a column whose default is a constant, or an ALIAS of one.`;
 const replayStep = Effect.fn("Schema.replayStep")(function* (
   step: MigrationSteps[number],
   dictionaries: Map<string, string> = new Map(),
-  // Whether to refuse a statement that already needs the rows of a dictionary.
-  probe = false,
+  // Gets each dictionary whose rows the statement already needs.
+  needed?: (dictionary: string) => Effect.Effect<void, InvalidMigration>,
 ) {
   const db = yield* Database;
   // Also a dictionary whose state is not known.
@@ -203,7 +206,7 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
       ),
     );
   // Describing a query in an earlier check can load one too.
-  if (probe)
+  if (needed)
     for (const { sql } of yield* loaded)
       yield* db.command(sql.replace(/^CREATE/, "CREATE OR REPLACE"));
   // A replay must not run on a schedule. STOP VIEWS stops only existing views.
@@ -222,12 +225,7 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
           fault(step.path, "Schema replay failed: " + replayReason(e)),
         ),
       );
-  const [read] = probe ? yield* loaded : [];
-  if (read)
-    return yield* fault(
-      step.path,
-      `ClickHouse already needs the rows of the dictionary ${read.name} to run this statement, so it would fail while the source is down, and a row could decide a type. The key of a dictGet or dictHas here is the same for every row. Use a key that depends on the row, and not a constant, a column whose default is a constant, or an ALIAS of one.`,
-    );
+  if (needed) for (const { name } of yield* loaded) yield* needed(name);
   if (step.kind !== "dictionary") return;
   // A seed can need the dictionary, and a replay must not contact its source. So
   // keep the exact definition, and an empty dictionary in its place.
@@ -302,6 +300,10 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     sources: SourceColumns;
     // The definition of each dictionary, by name.
     dictionaries: Map<string, string>;
+    // The dictionaries whose rows an applied statement already needed.
+    exempt: Set<string>;
+    // The first statement that did, for each of them.
+    early: { dictionary: string; path: string }[];
     state?: Snapshot;
   };
   let engine: Engine | undefined;
@@ -335,6 +337,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       done: [],
       sources: new Map(),
       dictionaries: new Map(),
+      exempt: new Set(),
+      early: [],
     });
   });
   const run = Effect.fn("Schema.reconstruct")(function* (
@@ -345,6 +349,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     created: MigrationSteps = [],
     // A view must be able to write right after each MODIFY QUERY here.
     unapplied: MigrationSteps = [],
+    // These must not need the rows of a dictionary. An applied statement cannot
+    // be edited any more, and a newer engine can find that it needs some.
+    fresh: MigrationSteps = [],
   ) {
     const edges = yield* checkReplay(external, steps);
     if (created.length && edges.unmet) return yield* edges.unmet;
@@ -362,6 +369,14 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     const probe =
       replay.length === ddl.length &&
       steps.some((s) => s.kind === "dictionary");
+    // Nobody can edit the rest of a migration once a part of it is applied.
+    const pending = new Set(fresh.map((s) => s.path));
+    const begun = new Set(
+      steps.filter((s) => !pending.has(s.path)).map((s) => batchKey(s.path)),
+    );
+    const refused = new Set(
+      probe ? [...pending].filter((path) => !begun.has(batchKey(path))) : [],
+    );
     let current: Engine = engine ?? (yield* start());
     const frozen = viewChecks(steps, [...created, ...unapplied]);
     const queries = new Set(
@@ -371,7 +386,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     );
     const continues =
       current.done.length <= replay.length &&
-      !current.done.some((s) => queries.has(s.path) || frozen.has(s.path)) &&
+      !current.done.some(
+        (s) => queries.has(s.path) || frozen.has(s.path) || refused.has(s.path),
+      ) &&
       current.done.every((s, i) => s.sql.trim() === replay[i]!.sql.trim());
     if (
       !views.length &&
@@ -395,6 +412,9 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
                 : []),
               ...(frozen.size
                 ? [{ frozen: ddl.map((s) => frozen.has(s.path)) }]
+                : []),
+              ...(refused.size
+                ? [{ refused: ddl.map((s) => refused.has(s.path)) }]
                 : []),
             ]),
           )
@@ -432,8 +452,25 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
             ? defined.find((s) => s.path === step.path)
             : undefined,
           queries.has(step.path) ? edges : undefined,
-          replayStep(step, current.dictionaries, probe),
+          replayStep(
+            step,
+            current.dictionaries,
+            probe
+              ? (dictionary) => {
+                  // Each later ALTER of a table loads it again, also one that
+                  // has nothing to do with the lookup.
+                  if (current.exempt.has(dictionary)) return Effect.void;
+                  if (refused.has(step.path))
+                    return Effect.fail(fault(step.path, needsRows(dictionary)));
+                  current.exempt.add(dictionary);
+                  current.early.push({ dictionary, path: step.path });
+                  return Effect.void;
+                }
+              : undefined,
+          ),
         );
+        // No default uses it any more, or ClickHouse would refuse the drop.
+        if (step.kind === "dropDictionary") current.exempt.delete(step.target);
         yield* recordSources(step, edges, current.sources);
         if (frozen.has(step.path)) yield* outdated(step.path);
       }
@@ -460,18 +497,19 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   });
   return {
     at: (steps: MigrationSteps, unapplied: MigrationSteps = []) =>
-      run(steps, [], unapplied),
+      run(steps, [], unapplied, unapplied),
     // Also runs the seeds and checks the views among the created steps. What a
     // new seed does can depend on the rows of earlier ones, so run those too.
     // One of them can fail, in a view that a created step drops. Its outcome is
     // already known, so leave the earlier seeds out then.
     checked: (
       steps: MigrationSteps,
-      created: MigrationSteps = steps,
-      unapplied = created === steps
-        ? uncertainQueries(steps, external.length > 0)
-        : created,
+      known?: MigrationSteps,
+      unapplied = known ?? uncertainQueries(steps, external.length > 0),
     ) => {
+      const created = known ?? steps;
+      // Without them, nothing tells which statements are applied.
+      const fresh = known ? unapplied : [];
       const paths = new Set(created.map((s) => s.path));
       const seeds = created.some((s) => s.kind === "insert")
         ? steps.filter((s) => s.kind === "insert" && !paths.has(s.path))
@@ -479,22 +517,27 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       const probed =
         steps.some((s) => s.kind === "dictionary") &&
         created.some((s) => s.kind === "insert")
-          ? run(steps)
+          ? run(steps, [], [], fresh)
           : Effect.void;
       return Effect.andThen(
         probed,
-        run(steps, [...seeds, ...created], unapplied),
+        run(steps, [...seeds, ...created], unapplied, fresh),
       ).pipe(
         Effect.catchIf(
           (error) =>
             error._tag === "InvalidMigration" &&
             seeds.some((s) => s.path === error.path),
-          () => run(steps, created, unapplied),
+          () => run(steps, created, unapplied, fresh),
         ),
       );
     },
     contracts,
     external,
+    /** The first statement that needs the rows of each dictionary. */
+    early: Effect.fnUntraced(function* (steps: MigrationSteps) {
+      yield* run(steps);
+      return engine?.early ?? [];
+    }),
   };
 });
 
@@ -506,6 +549,18 @@ export const reconstruct = Effect.fn("Schema.reconstructOnce")(function* (
 ) {
   const replay = yield* openReplay(root, cacheRoot !== undefined);
   return yield* replay.at(steps, unapplied);
+}, Effect.scoped);
+// Warnings for offline checks, which cannot know what is applied.
+export const earlyLookups = Effect.fn("Schema.earlyLookups")(function* (
+  steps: MigrationSteps,
+  root: string,
+) {
+  // A cached schema does not have them.
+  const replay = yield* openReplay(root, false);
+  return (yield* replay.early(steps)).map(({ dictionary, path }) => ({
+    path,
+    reason: `${needsRows(dictionary)} migrate plan refuses this statement if it is not applied yet.`,
+  }));
 }, Effect.scoped);
 // The same, for a schema that is about to be used.
 export const reconstructChecked = Effect.fn("Schema.reconstructChecked")(

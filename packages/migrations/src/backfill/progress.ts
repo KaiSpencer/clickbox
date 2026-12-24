@@ -154,11 +154,14 @@ export function reduceBatches(
         details.some((b) => b.phase !== "verified")))
   )
     return blocked();
+  // Then only the check of the whole range is missing.
+  const written =
+    details.length > 0 && details.every((b) => b.phase === "verified");
   const again = events.filter((e) => e.path.startsWith("reverified/"));
   if (
     again.some(
       (e) =>
-        !final ||
+        !written ||
         e.phase !== "verified" ||
         e.path !== "reverified/" + e.digest ||
         !e.digest.startsWith(revision + ":" + identity + ":"),
@@ -167,12 +170,13 @@ export function reduceBatches(
   )
     return blocked();
   if (digest !== original) {
-    if (!final)
+    if (!written)
       return blocked(
         "Schema changed before verification. Restore the original schema.",
       );
     if (!again.some((e) => e.digest === digest))
       return result("needs verification");
+    return result("verified");
   }
   if (final) return result("verified");
   if (details.some((b) => b.phase === "uncertain"))
