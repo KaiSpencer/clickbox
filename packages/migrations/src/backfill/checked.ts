@@ -1,3 +1,4 @@
+import type { Database } from "@clickbox/core";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import { definedViews } from "../definition.ts";
@@ -8,7 +9,9 @@ import {
   openReplay,
   type Snapshot,
 } from "../schema.ts";
-import type { MigrationSteps } from "../source.ts";
+import { MigrationJournal } from "../journal.ts";
+import { newEvents, type Event } from "../plan.ts";
+import { load, type MigrationSteps } from "../source.ts";
 import { validateDeployment, validateReplay } from "../validate.ts";
 import type { Checked } from "./ranges.ts";
 
@@ -240,3 +243,70 @@ export const checkViewAfterRun = Effect.fn("Backfill.checkViewAfterRun")(
       );
   },
 );
+
+// A migration can drop a column and add it back with the same definition. The
+// tables then look the same, but rows that were copied before have other values.
+// If the tables differ, the job needs verification anyway.
+export const checkMigrationsAfterRun = Effect.fn(
+  "Backfill.checkMigrationsAfterRun",
+)(function* (
+  name: string,
+  run: {
+    readonly id: string;
+    readonly root: string;
+    readonly action: string;
+    readonly migrationEvents: readonly Event[];
+    readonly digest: string;
+    /** The digest of the tables as they are now. */
+    readonly digestNow: Effect.Effect<string, unknown, Database>;
+  },
+  tables: readonly (string | undefined)[],
+) {
+  const next = run.action === "reverify" ? "reverify" : "resume";
+  const unverified =
+    "Every batch is written, but the job is not recorded as verified.";
+  const migrations = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(run.id)),
+  );
+  const history = yield* Effect.result(migrations.read);
+  if (history._tag === "Failure")
+    return yield* fault(
+      name,
+      `Cannot read the migration journal again. ${unverified} Check migrate status, then ${next}. That inserts nothing again.`,
+    );
+  const started = newEvents(
+    history.success,
+    new Set(run.migrationEvents.map((e) => e.attempt)),
+  );
+  if (!started.length) return;
+  // The files can have changed since the run began. A migration that is not
+  // among them could have changed anything.
+  const steps = yield* load(run.root).pipe(
+    Effect.orElseSucceed((): MigrationSteps => []),
+  );
+  const elsewhere = new Set(
+    steps
+      .filter(
+        (s) =>
+          !tables.includes(s.target) && !("to" in s && tables.includes(s.to)),
+      )
+      .map((s) => s.path),
+  );
+  const paths = new Set(
+    started.map((e) => e.path).filter((path) => !elsewhere.has(path)),
+  );
+  if (!paths.size) return;
+  const now = yield* run.digestNow.pipe(
+    Effect.mapError(() =>
+      fault(
+        name,
+        `Cannot read the tables of this job again. ${unverified} Check migrate status, then ${next}. That inserts nothing again.`,
+      ),
+    ),
+  );
+  if (now !== run.digest) return;
+  return yield* fault(
+    name,
+    `A migration started while this job was running: ${[...paths].join(", ")}. The job sees no difference in its tables, but values can differ, for example if a column was dropped and added again. ${unverified} Clickbox can't tell whether earlier batches still fit, so compare the migration with the columns and the view that the job uses. If it changed none of their values, ${next} repeats only the last check and inserts nothing again. Otherwise start over with a new destination table and a new job.`,
+  );
+});

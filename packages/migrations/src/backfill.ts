@@ -64,7 +64,11 @@ import {
   unclear,
 } from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
-import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
+import {
+  checkMigrationsAfterRun,
+  checkViewAfterRun,
+  compareDefinitions,
+} from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
 export {
   loadDefinition,
@@ -964,6 +968,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     return yield* executeBatches(prepared, {
       id,
       digest: yield* fingerprint(prepared, objects),
+      digestNow: fingerprint(prepared),
       records,
       pauses,
       resumes,
@@ -1196,6 +1201,11 @@ const runAction = Effect.fn("Backfill.action")(function* (
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, destination, expected, applied);
+  yield* checkMigrationsAfterRun(
+    name,
+    { id, root, action, migrationEvents, digest, digestNow: fingerprint(job) },
+    [source, destination, view],
+  );
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     crypto.randomUUID(),

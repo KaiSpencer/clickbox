@@ -27,7 +27,11 @@ import {
   rowsOf,
   stateOf,
 } from "./visible.ts";
-import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
+import {
+  checkMigrationsAfterRun,
+  checkViewAfterRun,
+  compareDefinitions,
+} from "./checked.ts";
 import { parseFilter } from "./filter.ts";
 import { checkFilterColumns } from "./scaffold.ts";
 import {
@@ -49,6 +53,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   context: {
     id: string;
     digest: string;
+    digestNow: Effect.Effect<string, unknown, Database>;
     records: Event[];
     pauses: number;
     resumes: number;
@@ -512,6 +517,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, spec.destination, expected, applied);
   yield* sameZone;
+  yield* checkMigrationsAfterRun(name, context, [
+    spec.source,
+    spec.destination,
+    view,
+  ]);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     "verified",

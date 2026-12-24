@@ -2,6 +2,8 @@ import { Effect, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
 import { run, cli } from "./fixtures.ts";
+import { hold, start } from "./hold.ts";
+import { proxy } from "./proxy.ts";
 import { database, fixture, serverTests } from "./server.ts";
 
 const counts = `CREATE TABLE counts (id UInt32, n UInt64) ENGINE = MergeTree ORDER BY id;
@@ -144,6 +146,150 @@ serverTests("Stored definitions of a backfill", (it) => {
         );
         yield* command(query("count()"));
         expect((yield* job("resume")).state).toBe("verified");
+      }),
+  );
+
+  const insert = /^INSERT INTO `?counts/;
+  const command = "backfill run job --ingestion-paused --json".split(" ");
+  // Runs the job, and `change` between the start of its insert and the insert.
+  const runWith = <E, R>(
+    p: Effect.Success<typeof project>,
+    change: Effect.Effect<unknown, E, R>,
+  ) =>
+    Effect.gen(function* () {
+      const slow = yield* hold(p.url, (sql) => insert.test(sql));
+      const done = start(p, slow.url, command);
+      yield* slow.waiting;
+      yield* change;
+      slow.release();
+      return yield* Effect.promise(() => done);
+    });
+  const again = (table: string, column: string) =>
+    `ALTER TABLE ${table} ADD COLUMN ${column} UInt8;\nALTER TABLE ${table} DROP COLUMN ${column}`;
+  const unverified =
+    /Every batch is written, but the job is not recorded as verified/;
+
+  it.effect.each(
+    formats.flatMap(([label, format]) =>
+      (
+        [
+          ["source", again("events", "extra")],
+          ["destination", again("counts", "extra")],
+          ["view", query("count()")],
+        ] as const
+      ).map(([object, sql]) => [label, object, format, sql] as const),
+    ),
+  )(
+    "does not verify a job %s if a migration left its %s looking the same",
+    ([, , format, sql]) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.create(format);
+        const output = yield* runWith(p, p.migrate("same", sql));
+        expect(output).toMatch(/A migration started .*: \d+_same/);
+        expect(output).toMatch(unverified);
+        const written = yield* p.rows("SELECT * FROM counts ORDER BY id");
+        expect(written).toHaveLength(3);
+        expect(yield* p.job("resume")).toMatchObject({ state: "verified" });
+        expect(yield* p.rows("SELECT * FROM counts ORDER BY id")).toEqual(
+          written,
+        );
+      }),
+  );
+
+  it.effect.each(formats)(
+    "leaves a job %s to reverify if a table differs after the run",
+    ([, format]) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.create(format);
+        const output = yield* runWith(
+          p,
+          p.migrate(
+            "both",
+            again("events", "extra") +
+              ";\nALTER TABLE events ADD COLUMN other UInt8",
+          ),
+        );
+        // Without a version, the job only knows the columns that it uses.
+        if (!format) {
+          expect(output).toMatch(unverified);
+          expect(yield* p.job("resume")).toMatchObject({ state: "verified" });
+          return;
+        }
+        expect(JSON.parse(output)).toMatchObject({ state: "verified" });
+        expect(yield* p.exec(["backfill", "status", "job"])).toMatchObject({
+          state: "needs verification",
+        });
+        expect(yield* p.job("reverify")).toMatchObject({ state: "verified" });
+      }),
+  );
+
+  it.effect.each(formats)(
+    "verifies a job %s after migrations that can't affect it, if it knows them",
+    ([, format]) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.create(format);
+        const other = "CREATE TABLE other (id UInt8) ENGINE = Memory";
+        const change = Effect.gen(function* () {
+          yield* p.migrate("other", other);
+          const waits = yield* p.addMigration("waits", again("events", "x"));
+          yield* p.fs.writeFileString(
+            join(p.migrations, waits, "requires.json"),
+            '{"backfill":"job"}',
+          );
+          yield* apply(p.exec, /backfill/);
+        });
+        expect(JSON.parse(yield* runWith(p, change))).toMatchObject({
+          state: "verified",
+        });
+        yield* apply(p.exec);
+        expect((yield* p.exec(["migrate", "status"])).pending).toBe(0);
+      }),
+  );
+
+  it.effect.each(formats)(
+    "does not verify a job %s after a migration that is not in the checkout",
+    ([, format]) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.create(format);
+        const change = Effect.gen(function* () {
+          const id = yield* p.migrate(
+            "other",
+            "CREATE TABLE other (id UInt8) ENGINE = Memory",
+          );
+          yield* p.fs.remove(join(p.migrations, id), { recursive: true });
+        });
+        const output = yield* runWith(p, change);
+        expect(output).toMatch(/A migration started .*: \d+_other/);
+        expect(output).toMatch(unverified);
+      }),
+  );
+
+  it.effect.each(formats)(
+    "does not verify a job %s if it can't read the migrations again",
+    ([, format]) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.create(format);
+        let written = false;
+        const { url } = yield* proxy(p.url, {
+          rules: [
+            {
+              match: ({ sql }) => {
+                written ||= insert.test(sql);
+                return written && sql.includes(` FROM ${p.journal} WHERE`);
+              },
+              fault: { status: 500 },
+            },
+          ],
+        });
+        const output = yield* Effect.promise(() => start(p, url, command));
+        expect(output).toMatch(/Cannot read the migration journal again/);
+        expect(output).toMatch(unverified);
+        expect(yield* p.job("resume")).toMatchObject({ state: "verified" });
       }),
   );
 
