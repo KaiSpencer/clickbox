@@ -262,7 +262,7 @@ live("a view with a key that fails for another reason keeps that reason", () =>
     );
     const error = yield* Effect.flip(checkDesired(p.root, yield* load(p.root)));
     expect(String((error as Error).message)).toMatch(
-      /View w cannot be read after this migration: UNKNOWN_IDENTIFIER\. Drop the view/,
+      /View w cannot be read after this migration: UNKNOWN_IDENTIFIER s\. Drop the view in this migration, or replace it with CREATE OR REPLACE VIEW\.$/,
     );
   }),
 );
