@@ -16,6 +16,7 @@ import { batchKey, rebuildsIn, waits } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { quoteIdentifier, quoteString } from "./view-writes.ts";
+import { creates } from "./objects.ts";
 
 type Columns = Snapshot[number]["columns"];
 type View = Pick<Snapshot[number], "name" | "sql">;
@@ -45,9 +46,7 @@ const keptReaders = Effect.fn("Schema.keptReaders")(function* (
     const changed =
       step.kind === "renameTable"
         ? step.to
-        : step.kind === "ordinaryView" ||
-            step.kind === "create" ||
-            retyped.has(step.path)
+        : creates(step, "table", "view") || retyped.has(step.path)
           ? step.target
           : undefined;
     if (changed === undefined) continue;

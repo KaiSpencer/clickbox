@@ -6,6 +6,7 @@ import { InvalidMigration } from "./changes.ts";
 import { emptyDictionary, localView, misreadView } from "./definition.ts";
 import { viewClauses } from "./rejection.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates } from "./objects.ts";
 
 const replicated = Schema.is(
   Schema.Struct({
@@ -29,7 +30,7 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
   const adaptations: string[] = [];
   const local: MigrationSteps = [];
   for (const step of steps) {
-    if (step.kind === "view") {
+    if (creates(step, "materialized view")) {
       // This removes clauses. Keep the ones that validation has to refuse.
       const accepted = yield* parseSql(step.sql).pipe(
         Effect.flatMap((ast) =>
