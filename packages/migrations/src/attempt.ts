@@ -242,7 +242,7 @@ const sqlHash = (sql: string) =>
 export const insertAttempt = (sql: string) =>
   crypto.randomUUID() + ":" + sqlHash(sql);
 // An insert that writes only while its table has the recorded UUID. Version
-// 0.10.0 and older sent the copy of a rebuild without that condition and this mark.
+// 0.9.0 and older sent the copy of a rebuild without that condition and this mark.
 const bound = ":bound";
 export const boundAttempt = (sql: string) => insertAttempt(sql) + bound;
 export const isBound = (event: Event) => event.attempt.endsWith(bound);
