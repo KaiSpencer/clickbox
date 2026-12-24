@@ -83,6 +83,21 @@ live("keeps an old table apart from schema/, next to a dictionary", () =>
     ]);
   }),
 );
+live("keeps an old table whose default uses a dictionary", () =>
+  Effect.gen(function* () {
+    const using = (sql: string) =>
+      sql.replace("upper('x')", "dictGet('d', 'name', toUInt64(id))");
+    const d = dictionary("d", "names");
+    const p = yield* project([names, d, using(EVENTS)].join(";\n"), {
+      events: using(change(byTenant)),
+      names,
+      d,
+    });
+    yield* p.create();
+    expect(yield* checkDesired(p.root, yield* load(p.root))).toBe(true);
+    expect(yield* p.rest()).toEqual([]);
+  }),
+);
 live("refuses a table that a dictionary reads, until it is dropped", () =>
   Effect.gen(function* () {
     const d = dictionary("d", "events");

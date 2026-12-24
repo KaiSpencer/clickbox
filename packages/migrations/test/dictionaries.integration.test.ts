@@ -4,6 +4,7 @@ import { classifyMigration } from "@clickbox/core/lexer";
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem, Layer } from "effect";
+import { changes } from "../src/changes.ts";
 import { checkDesired, generate } from "../src/generate.ts";
 import { localAnalysis } from "../src/local.ts";
 import { classify } from "../src/model.ts";
@@ -766,6 +767,62 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
         "ALTER TABLE src ADD COLUMN m",
         "ALTER TABLE t ADD COLUMN m",
       ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("orders changes through several dictionaries", () =>
+    Effect.gen(function* () {
+      const plain = (name: string) => t.replace(" t ", ` ${name} `);
+      const p = yield* saved(
+        [
+          ...[plain("b"), src, o.replace("x String", "name String"), d],
+          using("d", "z"),
+          "CREATE VIEW v AS SELECT dictGet('d', 'name', id) AS x FROM o",
+        ],
+        {},
+      );
+      const files = {
+        b: using("e", "b").replace("'name'", "'code'"),
+        o: o.replace("x String", "name String"),
+        src: src.replace("name String", "code String"),
+        z: using("f", "z").replace("x String", "y String"),
+        v: "CREATE VIEW v AS SELECT id FROM o",
+        e: reading("e", "src", "code"),
+      };
+      const options = {
+        dropDictionary: ["d"],
+        destructive: true,
+        noRename: true,
+      };
+      yield* p.schema({ ...files, f: reading("f", "o") });
+      expect(yield* p.plan(options)).toEqual([
+        "DROP VIEW v",
+        "CREATE DICTIONARY f",
+        "ALTER TABLE z DROP COLUMN x",
+        "ALTER TABLE z ADD COLUMN y",
+        "DROP DICTIONARY d",
+        "ALTER TABLE src DROP COLUMN name",
+        "ALTER TABLE src ADD COLUMN code",
+        "CREATE DICTIONARY e",
+        "ALTER TABLE b ADD COLUMN x",
+        "CREATE VIEW v",
+      ]);
+      // Now z would have to change both before src and after it.
+      yield* p.schema({
+        ...files,
+        z: files.z.replace("'name'", "'code'"),
+        f: reading("f", "src", "code"),
+      });
+      expect(yield* p.fails(p.plan(options))).toMatch(
+        /src.*: Clickbox cannot put these changes in an order that works/,
+      );
+      // No caller of this can drop one that nobody named.
+      const steps = yield* history([src, d]);
+      const replay = yield* openReplay();
+      const before = yield* replay.at(steps);
+      expect(yield* p.fails(changes(before, before.slice(1), {}))).toMatch(
+        /Refusing automatic dictionary deletion/,
+      );
     }).pipe(Effect.scoped),
   );
 
