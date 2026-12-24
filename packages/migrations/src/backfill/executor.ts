@@ -6,8 +6,8 @@ import {
   checkMigrationsAfterRun,
   checkOtherRuns,
   insertOutcome,
+  sendBatch,
   startAttempt,
-  stoppedBy,
 } from "../attempt.ts";
 import {
   consistent,
@@ -15,7 +15,7 @@ import {
   backfillTable,
   jobJournal,
 } from "../journal.ts";
-import { rejectedGrant, type Event } from "../plan.ts";
+import type { Event } from "../plan.ts";
 import type { MigrationSteps } from "../source.ts";
 import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
@@ -405,23 +405,10 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       if (!checked)
         yield* checkMigrations(id, context.migrationEvents, journal, event);
       checked = true;
-      const grant = yield* db.command(job.sql, attempt, bindings).pipe(
-        Effect.as(undefined),
-        Effect.catch((error) => {
-          const grant = rejectedGrant(error, spec.destination, true);
-          return grant === undefined
-            ? Effect.fail(error)
-            : Effect.succeed(grant);
-        }),
-        Effect.tap((grant) =>
-          save(
-            path,
-            grant ? "failed" : "succeeded",
-            attempt,
-            performance.now() - start,
-          ),
-        ),
-        Effect.mapError((error) =>
+      const grant = yield* sendBatch(
+        { sql: job.sql, attempt, target: spec.destination, params: bindings },
+        (phase) => save(path, phase, attempt, performance.now() - start),
+        (stopped) =>
           fault(
             name,
             "Unknown outcome for batch " +
@@ -429,9 +416,8 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
               " (" +
               attempt +
               "). Automatic retry blocked." +
-              stoppedBy(error),
+              stopped,
           ),
-        ),
       );
       if (grant)
         return yield* fault(
