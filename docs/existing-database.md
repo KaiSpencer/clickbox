@@ -62,16 +62,36 @@ What Clickbox refuses:
 
 - Creating it in another database. `migrate plan` and `apply` stop there if your baseline has such a view. `clickbox dev` can create it in its own local database.
 - Changing, renaming or dropping the view, and inserting into it.
-- Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself.
+- Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself. If someone dropped the view and created it again with the same definition, `schema accept` works: it records the new UUID, as for [a replaced table](drift.md#replaced-tables). The rows of the old view are gone.
 - Dropping or renaming its source table, or changing a column that it reads.
 - Using it in a dictionary, another materialized view or a [backfill](backfills.md).
 - Adopting one with `REFRESH`, or in a database with the `Ordinary` engine.
 
-**A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. If your database has one, adoption stops and names it.
+**A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. Adoption stops and names such a view if it is among the objects that you adopt. It does not look at views in other databases, or at those that you leave out with `--table`.
 
 To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
 
+**Keep the old view for now, and do not drop it on the server.** Clickbox cannot record yet that it is gone. `migrate plan` and `apply` would stop with drift until you create the view again and [accept its new identity](drift.md#replaced-tables).
+
 To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
+
+### If the internal table was replaced
+
+The view knows its internal table by UUID. If someone swapped that table with another one, or dropped it and created one with the same name, reads of the view and inserts into its source fail. Adoption and commands such as `schema diff` then stop and name the view. Run these steps on the target, with the name of your view instead of `counts`.
+
+1. Get the UUID that the view expects. It is the one after `TO INNER UUID`:
+
+   ```sql
+   SHOW CREATE TABLE counts SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1
+   ```
+
+2. Look for the original table with that UUID:
+
+   ```sql
+   SELECT database, name FROM system.tables WHERE uuid = '<uuid>'
+   ```
+
+3. If it exists, swap it back with `EXCHANGE TABLES`. If it was dropped, its rows are gone. Drop the view and create it again, then [accept its new identity](drift.md#replaced-tables).
 
 ### If the view and its internal table have different columns
 

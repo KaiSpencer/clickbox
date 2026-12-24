@@ -457,6 +457,54 @@ serverTests("Materialized views that keep their own rows", (it) => {
       );
     }),
   );
+  it.effect("stops when another table took the place of its own", () =>
+    Effect.gen(function* () {
+      const replaced =
+        /counts: Something replaced the internal table of this materialized view/;
+      const project = yield* adopted();
+      const hidden = yield* project.hidden;
+      yield* project.command(`CREATE TABLE other AS ${hidden}`);
+      yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
+      for (const action of ["diff", "accept", "restore"])
+        yield* project.exec(["schema", action], replaced);
+      // The way back in the docs.
+      const [row] = yield* project.rows(
+        "SELECT extract(create_table_query, 'TO INNER UUID ''([^'']+)') AS uuid FROM system.tables WHERE database = currentDatabase() AND name = 'counts' SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1",
+      );
+      expect(
+        yield* project.rows(
+          `SELECT name FROM system.tables WHERE uuid = '${(row as { uuid: string }).uuid}'`,
+        ),
+      ).toEqual([{ name: "other" }]);
+      yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+    }),
+  );
+  it.effect("does not adopt a view whose own table was replaced", () =>
+    Effect.gen(function* () {
+      const project = yield* existing();
+      const hidden = yield* project.hidden;
+      yield* project.command(`CREATE TABLE other AS ${hidden}`);
+      yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
+      yield* project.command("DROP TABLE other SYNC");
+      yield* project.exec(
+        ["migrate", "adopt"],
+        /counts: Something replaced the internal table/,
+      );
+    }),
+  );
+  it.effect("accepts the identity of the same view created again", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      yield* project.command("DROP VIEW counts SYNC");
+      yield* project.command(view);
+      const accept = ["schema", "accept"];
+      const { confirmation } = yield* project.exec(accept);
+      yield* project.exec([...accept, "--confirm", confirmation]);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
   it.effect.skipIf(!createUsers)(
     "stops for an account that sees only the view",
     () =>

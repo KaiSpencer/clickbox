@@ -164,7 +164,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         row.create_table_query
     )
       return yield* hidden;
-    const stored = yield* storedDefinition(row, described);
+    const stored = yield* storedDefinition(db, row, described);
     const hiddenRow = hiddenOf(row, described);
     if (row.engine === "MaterializedView" && !stored && hiddenRow)
       return yield* reject(
