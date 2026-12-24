@@ -551,11 +551,10 @@ const make = (
       );
     const version = Number(metadata.version);
     const known = all.filter((n) => n.path !== root);
+    const by = (n: { readonly value: string }) =>
+      Number(/^alter version: (-?\d+)$/m.exec(n.value)?.[1]);
     const needed = own
-      ? known.filter((n) => {
-          const of = Number(/^alter version: (-?\d+)$/m.exec(n.value)?.[1]);
-          return of > own.since && of <= version;
-        })
+      ? known.filter((n) => by(n) > own.since && by(n) <= version)
       : known;
     const mutation = needed.reduce(
       (last, n) => (n.name > last ? n.name : last),
@@ -566,17 +565,16 @@ const make = (
     let late: readonly string[] = [];
     if (own) {
       const entries = yield* rowsOf(
-        Schema.Struct({ version: Schema.String, mutates: Schema.String }),
+        Schema.Struct({ altered: Schema.String, mutates: Schema.String }),
       )(
         yield* (yield* Database).rows(
-          `SELECT extract(value,'\\nalter\\nalter_version\\n(\\d+)\\n') AS version, extract(value,'\\nalter\\nalter_version\\n\\d+\\nhave_mutation\\n(\\d+)\\n') AS mutates FROM system.zookeeper WHERE path=${literal(root + "/log")} AND version!=''`,
+          `SELECT extract(value,'\\nalter\\nalter_version\\n(\\d+)\\n') AS altered, extract(value,'\\nalter\\nalter_version\\n\\d+\\nhave_mutation\\n(\\d+)\\n') AS mutates FROM system.zookeeper WHERE path=${literal(root + "/log")} AND altered!=''`,
         ),
       );
       const quiet = singleSteps([own.step]).every((s) => neverMutates[s.kind]);
       for (let v = own.since + 1; v <= version; v++) {
-        if (needed.some((n) => n.value.includes(`\nalter version: ${v}`)))
-          continue;
-        const entry = entries.find((e) => e.version === String(v));
+        if (needed.some((n) => by(n) === v)) continue;
+        const entry = entries.find((e) => e.altered === String(v));
         if (entry ? entry.mutates !== "0" : !quiet) gone = true;
       }
     }
@@ -928,6 +926,8 @@ const make = (
     arrived,
     position,
     versionBefore,
+    /** Whether a step changes the definition of a replicated table. */
+    changes: (step: Step) => alters.has(step.path),
     repaired,
     outcome,
   };

@@ -2313,6 +2313,15 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
         "--repaired is only for projects with replicated tables. No history was recorded.",
       );
     yield* recordsTables(path);
+    // Before the rest, which looks at whatever has this name now.
+    if (
+      cluster.changes(step) &&
+      !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
+    )
+      return yield* fault(
+        path,
+        `--repaired does not fit this attempt, because ${step.target} is not the table that the statement changed. No history was recorded.`,
+      );
     yield* cluster.repaired(step, attempt);
   }
   // `migrate apply` never sends the copy of a rebuild either.
@@ -2390,7 +2399,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   if (
     step.kind !== "renameTable" &&
     step.kind !== "exchangeTables" &&
-    altersInPlace(step.kind) &&
+    (altersInPlace(step.kind) || cluster?.changes(step)) &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
   )
     return yield* fault(

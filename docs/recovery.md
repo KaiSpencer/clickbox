@@ -67,7 +67,9 @@ If a journal write is not confirmed by every replica, Clickbox stops and does no
 
 `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION` and a new `TTL` change the definition first. A mutation then changes the stored parts on every replica. `KILL MUTATION` removes that mutation for all of them. A replica that had not finished keeps its old parts, and nothing in Keeper shows this later. So Clickbox leaves the attempt open and sends no later statement. **Do not send the statement again.**
 
-**Look for renamed columns first, whatever your statement was. `OPTIMIZE TABLE` deletes values that are still stored under an old name, and every ordinary merge does the same.** If your statement was a `RENAME COLUMN`, or if somebody can have stopped one on this table before, run `SYSTEM STOP MERGES t` on every server now. A restart starts merges again. Then run this on **every** server, with an account that has no row policy on the system tables:
+**Look for renamed columns first, whatever your statement was. `OPTIMIZE TABLE` deletes values that are still stored under an old name, and every ordinary merge does the same.** If your statement was a `RENAME COLUMN`, or if somebody can have stopped one on this table before, run `SYSTEM STOP MERGES t` on every server now. A restart starts merges again.
+
+Next, make sure that every replica is online and has the new definition. A replica that lags behind still lists the old name in its columns, so the query below would not show it. Run `DESCRIBE TABLE t` on each server, and wait until the change of your statement is there on all of them. Then run this on **every** server, with an account that has no row policy on the system tables:
 
 ```sql
 SELECT DISTINCT column FROM system.parts_columns
@@ -76,7 +78,7 @@ WHERE database = currentDatabase() AND table = 't' AND active AND column NOT IN 
 );
 ```
 
-Find out for each column in the result whether it was dropped or renamed. If one was renamed, continue with "A renamed column" below, and do not run `OPTIMIZE TABLE`. Otherwise run `SYSTEM START MERGES t` on every server, and make sure that each replica is online and that `system.mutations` has no unfinished mutation of the table.
+Find out for each column in the result whether it was dropped or renamed. If one was renamed, continue with "A renamed column" below, and do not run `OPTIMIZE TABLE`. Otherwise run `SYSTEM START MERGES t` on every server, and make sure on each of them that `system.mutations` has no unfinished mutation of the table.
 
 **A dropped column, index or projection.** Rewrite the table once, on any server. `alter_sync = 2` waits for all replicas:
 

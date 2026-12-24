@@ -49,8 +49,8 @@ const keeper = (states: readonly State[]) => {
       return [{ server, position: String(position) }];
     }
     if (sql.includes("have_mutation"))
-      return Object.entries(now().alters ?? {}).map(([version, mutates]) => ({
-        version,
+      return Object.entries(now().alters ?? {}).map(([altered, mutates]) => ({
+        altered,
         mutates,
       }));
     if (sql.includes("AS root")) return [{ root, members: 2 }];
@@ -218,6 +218,27 @@ it.live.each<
       },
     ],
     /Keeper no longer has the mutation.*KILL MUTATION.*#a-stopped-change/,
+  ],
+  [
+    "it is gone, and a later one has a version that starts with the same digit",
+    drop,
+    [
+      {
+        version: 10,
+        alters: {
+          1: "1",
+          ...Object.fromEntries([2, 3, 4, 5, 6, 7, 8, 9].map((v) => [v, "0"])),
+          10: "1",
+        },
+        mutations: ["0000000002@10"],
+        replicas: [
+          { version: 10, pointer: "0000000002" },
+          { version: 10, pointer: "0000000002" },
+        ],
+      },
+    ],
+    /Keeper no longer has the mutation/,
+    "mine:v0",
   ],
   [
     "it is gone, and one is behind",

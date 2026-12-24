@@ -253,7 +253,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const copied = !!live && step.kind === "insert" && !!step.copy;
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
-    live && altersInPlace(step.kind)
+    live && (altersInPlace(step.kind) || cluster?.changes(step))
       ? yield* provenIdentity(step.target, seen.get(step.target))
       : undefined;
   // The two tables of a swap, in the order of their names before it.

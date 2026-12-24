@@ -791,7 +791,11 @@ CREATE TABLE brief (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
 `,
     );
     for (const server of [0, 1] as const)
-      yield* send(server, "CREATE USER applier IDENTIFIED BY 'clickbox'");
+      yield* send(
+        server,
+        // A name in WHERE then means the column, not what SELECT calls the same.
+        "CREATE USER applier IDENTIFIED BY 'clickbox' SETTINGS prefer_column_name_to_alias = 1",
+      );
     for (const server of [0, 1] as const)
       for (const grant of [
         "ALL ON applied.*",
@@ -1384,6 +1388,14 @@ it.live("does not call a change done after its mutation was killed", () =>
     yield* run("INSERT INTO events (id) SETTINGS insert_quorum = 2 VALUES (1)");
     for (const server of [0, 1] as const)
       expect(yield* undefinedColumns(server)).toEqual(["day"]);
+
+    // A new table with this name proves nothing about the old one.
+    const { attempt } = yield* at(0, "migrate status");
+    yield* run("DROP TABLE events SYNC");
+    yield* run(
+      "CREATE TABLE events (id UInt64, date Date DEFAULT today()) ENGINE = ReplicatedMergeTree ORDER BY id TTL date + INTERVAL 1 YEAR",
+    );
+    yield* refused(attempt, /is not the table that the statement changed/);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
