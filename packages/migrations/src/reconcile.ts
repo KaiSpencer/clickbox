@@ -75,6 +75,7 @@ import {
   type Options,
   withKept,
 } from "./generate.ts";
+import { creates, objectOf } from "./objects.ts";
 
 // Whether a view writes to a table of its own choice. Any other view stores its
 // rows in an inner table.
@@ -234,7 +235,7 @@ const send = Effect.fn("Schema.send")(function* (
         );
         return db;
       }
-      if (step.kind === "create" || step.kind === "view") {
+      if (creates(step, "table", "materialized view")) {
         yield* asPlanned(step, undefined);
         return db;
       }
@@ -306,7 +307,7 @@ const neededColumns = Effect.fn("Schema.neededColumns")(function* (
   replayAt: Effect.Success<ReturnType<typeof openReplay>>["at"],
 ) {
   const objects = yield* creationOrder(
-    desired.filter((t) => t.engine !== "MaterializedView"),
+    desired.filter((t) => objectOf(t.engine) !== "materialized view"),
     ordered,
   );
   const steps = yield* Effect.scoped(parseChanges(objects.map((t) => t.sql)));
@@ -535,7 +536,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       source,
       source.filter(
         (s) =>
-          /^(view|modifyQuery|modifyRefresh)$/.test(s.kind) &&
+          (creates(s, "materialized view") ||
+            /^modify(Query|Refresh)$/.test(s.kind)) &&
           desired.find((t) => t.name === s.target)?.sql !==
             actual.find((t) => t.name === s.target)?.sql,
       ),
@@ -562,7 +564,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         (t) =>
           !accept &&
           !push &&
-          t.engine === "MaterializedView" &&
+          objectOf(t.engine) === "materialized view" &&
           desired.some(
             (d) =>
               d.name === t.name && d.engine === t.engine && d.sql !== t.sql,

@@ -80,6 +80,7 @@ import {
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
+import { creates } from "./objects.ts";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
   "ExecutionUncertain",
@@ -485,7 +486,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     if (
       refused ||
       (live &&
-        /^(create|view|ordinaryView|dictionary)$/.test(step.kind) &&
+        creates(step) &&
         serverException(error) &&
         (yield* createAbsent(attempt, step.target, old)) &&
         (yield* nothingCreated(step, old))) ||
@@ -583,7 +584,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   yield* record("succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
-  if ((step.kind === "ordinaryView" || step.kind === "dictionary") && live)
+  if (creates(step, "view", "dictionary") && live)
     live.identities.set(
       step.target,
       yield* createdUuid(

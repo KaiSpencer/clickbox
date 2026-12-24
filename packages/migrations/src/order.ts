@@ -3,11 +3,12 @@ import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { dictionaryUses, type DictionaryUses, queryReads } from "./facts.ts";
+import { objectOf, type ObjectKind } from "./objects.ts";
 
 type Definition = {
   readonly name: string;
   readonly sql: string;
-  readonly kind: "table" | "dictionary" | "view" | "materialized view";
+  readonly kind: ObjectKind;
 };
 
 /** How creationOrder reads an object that has its engine. */
@@ -18,14 +19,7 @@ export const ordered = (object: {
 }): Definition => ({
   name: object.name,
   sql: object.sql,
-  kind:
-    object.engine === "MaterializedView"
-      ? "materialized view"
-      : object.engine === "View"
-        ? "view"
-        : object.engine === "Dictionary"
-          ? "dictionary"
-          : "table",
+  kind: objectOf(object.engine),
 });
 
 /** The attributes that a definition looks up, by dictionary. */
