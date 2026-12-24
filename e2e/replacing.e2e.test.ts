@@ -764,8 +764,10 @@ serverTests("Managed views that replace their table", (it) => {
         );
         yield* exec(apply);
         expect((yield* project.exec(["schema", "diff"])).changes).toEqual([]);
-        // The user cannot be dropped while the view runs as them.
-        yield* project.command("DROP VIEW v");
+        // The user cannot be dropped while the view runs as them. Without SYNC,
+        // that lasts until no query uses the view, such as one of another test
+        // that reads system.tables.
+        yield* project.command("DROP VIEW v SYNC");
       }),
   );
 });

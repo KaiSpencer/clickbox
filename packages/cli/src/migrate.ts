@@ -257,6 +257,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     "rename-table",
     "drop-table",
     "drop-view",
+    "drop-dictionary",
     "allow-rewrite",
     "no-rename",
     "rename",
@@ -264,8 +265,8 @@ const execute = Effect.fn("CLI.execute")(function* (
     "preserve-history",
   ];
   const commands: Record<string, string[]> = {
-    generate: [...generation, "drop-dictionary", "preview"],
-    revert: [...generation, "drop-dictionary", "preview"],
+    generate: [...generation, "preview"],
+    revert: [...generation, "preview"],
     adopt: values.apply ? ["apply"] : ["table"],
     apply: ["confirm"],
     rebase: ["confirm"],
@@ -741,6 +742,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         renameTable: values["rename-table"],
         dropTable: values["drop-table"],
         dropView: values["drop-view"],
+        dropDictionary: values["drop-dictionary"],
         rewrite: values["allow-rewrite"],
         destructive: values["allow-destructive"],
         preserve: values["preserve-history"],

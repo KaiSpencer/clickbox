@@ -40,6 +40,18 @@ If a table was renamed outside Clickbox, restore the original name before genera
 
 `schema restore` and `schema push` drop a changed view and create it again, together with the managed views that read it. Queries on these views fail in between. They do not use `CREATE OR REPLACE VIEW`, because it would delete a table that has taken the name. If another kind of object has the name, they stop, and you decide what to do with it.
 
+## Dictionaries
+
+`schema accept` records a changed dictionary as `CREATE OR REPLACE DICTIONARY` in the new migration, with the definition that it has on the target. It does not touch the dictionary. If someone dropped it, pass `--drop-dictionary countries` to accept that. The usual rules apply to the new definition: it can only read a table from your migrations, and must still have what your defaults and views use.
+
+`schema restore` and `schema push` replace a changed dictionary in one step, so its name always exists. It then has to load again, and the next query or insert that uses it fails if the source is down. If the new definition lacks something that the live one has, such as an attribute, both commands look for uses outside your migrations and list other dictionaries, as [`migrate plan` does](migration-reference.md#dictionaries). They look again right before the statement.
+
+Some definitions need your decision first:
+
+- **Inline credentials, or something else that Clickbox does not support.** No command shows, records or replaces this dictionary, because the only copy of a password could be lost. To keep it, put its address and credentials in a [named collection](https://clickhouse.com/docs/operations/named-collections), create it again with that collection and run `schema accept`. Otherwise replace it yourself with the statement in the message.
+- **A table that your migrations do not have, or a column that the table on the target does not have.** `restore` and `push` show the statement to run yourself, and `accept` refuses the definition.
+- **A table or a view with the name of the dictionary.** All three commands stop. Find out who created it.
+
 ## If restore or push stops halfway
 
 These two commands keep no record of their statements. Right before each statement that changes or drops something, they check that the object is still the one from the preview. A short moment remains between the check and the statement. If a statement fails, no later one is sent, and the message says how many ran.
