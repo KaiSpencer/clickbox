@@ -99,6 +99,38 @@ it.effect("needs the names of a dictionary and an attribute", () =>
   }),
 );
 
+it.effect("does not promise a type behind a name for a parameter", () =>
+  Effect.gen(function* () {
+    const k = "tupleElement(([1], [NULL]), 1 + {i:UInt8} % 2)";
+    for (const [sql, dynamic] of [
+      ...["k", "upper(k)", "dictGet('d', 'name', k)"].flatMap((x) => [
+        [`SELECT ${x} AS x FROM t ARRAY JOIN ${k} AS k`, true] as const,
+        [`SELECT ${x} AS x FROM t WHERE (${k} AS k) = [1]`, true] as const,
+        [`SELECT ${x} AS x FROM (SELECT ${k} AS k)`, true] as const,
+      ]),
+      [`SELECT * FROM t ARRAY JOIN ${k} AS k`, true],
+      [`SELECT q AS x FROM t ARRAY JOIN ${k} AS k ARRAY JOIN [k] AS q`, true],
+      ["SELECT {i:UInt8} AS k, tupleElement((1, 'x'), k) AS x", true],
+      [
+        "SELECT tupleElement((1, 'x'), k) AS x FROM (SELECT {i:UInt8} AS k)",
+        true,
+      ],
+      // Scopes are not told apart, so only the name counts.
+      ["SELECT id FROM (SELECT {id:UInt64} AS id)", true],
+      ["SELECT {i:UInt8} AS k, id FROM t ORDER BY k", undefined],
+      [`SELECT id FROM t ARRAY JOIN ${k} AS k WHERE k = 1`, undefined],
+      [
+        "SELECT id, k FROM t ARRAY JOIN [1, 2] AS k WHERE k = {i:UInt8}",
+        undefined,
+      ],
+    ] as const)
+      expect(
+        ((yield* inspect(sql))() as { dynamic?: boolean }).dynamic,
+        sql,
+      ).toBe(dynamic);
+  }),
+);
+
 it.effect("does not promise a type that a stored row decides", () =>
   Effect.gen(function* () {
     const zone = "dictGet('d', 'zone', 1)";
