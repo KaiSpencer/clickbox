@@ -2,6 +2,7 @@ import * as Effect from "effect/Effect";
 import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import {
+  asShown,
   exact,
   isView,
   effective,
@@ -325,12 +326,16 @@ const outdatedNow = Effect.fn("Schema.outdatedNow")(function* (
     const view = proposed.find((t) => t.name === name);
     const wanted = view && (yield* ordinaryParts(view.sql));
     const live = yield* ordinaryParts(sql);
+    // The target can hide a key that the query needs.
+    const [shown] = view ? yield* asShown([view], [{ ...view, sql }]) : [];
+    const same = shown && (yield* ordinaryParts(shown.sql));
     // Only describe SQL that was replayed. Another query is drift, and so are
     // other columns.
     if (
       !wanted ||
       !live ||
-      !(yield* sameViewQuery(wanted, live, exact)) ||
+      !same ||
+      !(yield* sameViewQuery(same, live, exact)) ||
       columns.length !== view.columns.length ||
       columns.some(([column], i) => column !== view.columns[i]![0])
     )

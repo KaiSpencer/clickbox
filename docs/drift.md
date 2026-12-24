@@ -78,19 +78,7 @@ If a view migration declares no column list, its live column types may differ fr
 
 Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends a definition that has it. `accept`, `restore`, `push`, `pull` and `migrate adopt` stop and name the object. Objects that do not change are not affected. If an earlier release already used that text as a key, see [a key that became hidden](recovery.md#a-key-that-became-hidden).
 
-**Known limit: `sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` stop `migrate apply`.** On ClickHouse 26.3, 26.8 and 26.12, a table or view that uses one of them always counts as changed. `apply` creates it correctly, then fails with `Target verification failed after apply`, and later runs stop with `Managed schema drift`. Until Clickbox can compare these definitions, keep such an object out of your migrations.
-
-If you are stuck with an ordinary view, or a materialized view with a `TO` table and without `REFRESH`:
-
-1. If you have pending migrations, move them out of `migrations/`.
-2. Give each of these views another name by hand, for example `RENAME TABLE v TO v_kept`. Queries that read the view by its name fail until step 4.
-3. Record the change with `npx clickbox schema accept --allow-destructive --drop-view v`, with one `--drop-view` for each view, and repeat it with `--confirm <token>`. The new migration has a `DROP VIEW`, but `accept` does not run it on this database. Remove the view from `schema/` too.
-4. Give the view its old name back: `RENAME TABLE v_kept TO v`. Clickbox no longer manages it, and refuses to drop a column of a table that it reads until you drop the view by hand.
-5. Write the migrations from step 1 again with `npx clickbox migrate create <name>`, because they have to come after the new one.
-
-On a new database, create the view by hand after `migrate apply`.
-
-We have no tested way for a table with such a default, or for any other materialized view. Do not just remove the default. If the column is newer than some rows, those rows can lose their value.
+`sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` are the exception for new migrations: `migrate generate` and `migrate check` do see a changed key there. When Clickbox compares such an object with the server, it leaves out a key that the server hides. The rest of the definition must match. So `restore`, `push` and `accept` do not touch an object where only that key may differ, and if the reply to an `ALTER` that changes only the key is lost, `migrate resolve` cannot prove that it ran.
 
 ### Replaced tables
 
