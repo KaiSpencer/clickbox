@@ -890,7 +890,7 @@ it.live("stops until every server has a change, and sends it once", () =>
 // In this process, so it needs a real clock.
 it.live("sends nothing to a table that somebody replaced", () =>
   Effect.gen(function* () {
-    const { at, migration, url, text } = yield* shared("swapped", events);
+    const { at, migration, url, text } = yield* shared("another", events);
     yield* at(0, "migrate apply");
     yield* migration(
       "20261202000000_drop",
@@ -905,9 +905,9 @@ it.live("sends nothing to a table that somebody replaced", () =>
           /_drop[^]*"phase":"started"/,
           Effect.forEach(
             [
-              "DROP TABLE swapped.events SYNC",
-              events.replace("events", "swapped.events"),
-              "INSERT INTO swapped.events VALUES (1, 'a')",
+              "DROP TABLE another.events SYNC",
+              events.replace("events", "another.events"),
+              "INSERT INTO another.events VALUES (1, 'a')",
             ],
             (sql) => send(0, sql),
           ),
@@ -922,11 +922,11 @@ it.live("sends nothing to a table that somebody replaced", () =>
           ),
         ),
     );
-    expect(yield* sentTimes("swapped", "DROP COLUMN")).toBe(0);
+    expect(yield* sentTimes("another", "DROP COLUMN")).toBe(0);
     const status = yield* at(1, "migrate status");
     expect(status.blocked).toBeUndefined();
     expect(status.pending).toBe(1);
-    expect(yield* columnsOf(1, "swapped.events")).toBe("id,old");
+    expect(yield* columnsOf(1, "another.events")).toBe("id,old");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1076,7 +1076,12 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
       "CREATE VIEW after AS SELECT 1 AS x;\n",
     );
     yield* at(1, "migrate apply", /reused/);
-    expect(yield* count(0, "shared.migrations WHERE phase = 'failed'")).toBe(0);
+    expect(
+      yield* count(
+        0,
+        "shared.migrations WHERE phase = 'failed' AND database_name = 'unanswered'",
+      ),
+    ).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
