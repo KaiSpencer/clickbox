@@ -132,7 +132,7 @@ const replaceWith = (
     ? `Run clickbox rebuild create ${name}, which writes the migration.`
     : byHand;
 
-const kindOf = (engine: string) =>
+export const kindOf = (engine: string) =>
   engine === "View"
     ? "an ordinary view"
     : engine === "MaterializedView"

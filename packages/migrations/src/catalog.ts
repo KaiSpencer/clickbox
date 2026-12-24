@@ -117,7 +117,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
       row.database,
       row.engine,
     );
-    if (row.uuid && hasIdentity(engine)) identities?.set(row.name, row.uuid);
+    if (row.uuid && !isView(engine)) identities?.set(row.name, row.uuid);
     result.push({
       name: row.name,
       engine,

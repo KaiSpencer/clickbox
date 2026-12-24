@@ -314,7 +314,7 @@ clickbox migrate <command> [directory] [--json]
 | `--rename-table old=new` | `generate` | Rename a table |
 | `--drop-table name` | `generate` | Drop a table. Needs `--allow-destructive`. |
 | `--drop-view name` | `generate`, `revert` | Drop a view that is no longer defined. A materialized view also needs `--allow-destructive`. |
-| `--drop-dictionary name` | `generate`, `revert` | Drop a dictionary that is no longer defined |
+| `--drop-dictionary name` | `generate`, `revert`, `schema` commands | Drop a dictionary that is no longer defined |
 | `--allow-rewrite` | `generate` | Permit a change that rewrites stored data, such as widening an integer |
 | `--allow-destructive` | `generate`, `revert`, schema writes | Permit a change that loses stored data |
 | `--preserve-history` | `generate` | Accept that existing results stay as they are when an incremental view changes |
@@ -338,7 +338,7 @@ clickbox schema pull --external --table <name>
 | `push` | Apply desired SQL directly to a disposable target, bypassing history |
 | `pull --external` | Save a read-only definition of a table you do not manage |
 
-`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and `--allow-destructive` where required. They take the same `--rename`, `--drop-table` and `--drop-view` options as `migrate generate`. See [fix schema drift](drift.md).
+`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and `--allow-destructive` where required. They take the same `--rename`, `--drop-table`, `--drop-view` and `--drop-dictionary` options as `migrate generate`. See [fix schema drift](drift.md).
 
 ## backfill
 
