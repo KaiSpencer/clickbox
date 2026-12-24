@@ -24,6 +24,7 @@
     "./adapt": "./src/adapt.ts",
     "./catalog": "./src/catalog.ts",
     "./model": "./src/model.ts",
+    "./objects": "./src/objects.ts",
     "./review": "./src/review.ts",
     "./state-type": "./src/state-type.ts"
   },

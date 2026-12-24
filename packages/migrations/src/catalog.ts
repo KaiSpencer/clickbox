@@ -37,6 +37,7 @@ import {
   type Rendering,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates, objectOf } from "./objects.ts";
 
 const table = Schema.Struct({
   name: Schema.String,
@@ -47,11 +48,11 @@ const table = Schema.Struct({
 export const tables = Schema.Array(table);
 // Replacing a view gives it another UUID, so that is no identity.
 export const isView = (engine: string | undefined) =>
-  engine === "MaterializedView" || engine === "View";
+  ["view", "materialized view"].includes(objectOf(engine));
 export type Snapshot = typeof tables.Type;
 // Nothing is stored in either, so a new one with the same definition is as good.
 export const hasIdentity = (engine: string | undefined) =>
-  !isView(engine) && engine !== "Dictionary";
+  objectOf(engine) === "table";
 // The definition of a dictionary as it may be shown and compared. A server can
 // be set to show passwords, and what it hides differs by version. So this keeps
 // only what a migration could contain.
@@ -184,9 +185,9 @@ const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
 ) {
   const clauses = new Map<string, string>();
   for (const step of steps) {
-    if (step.kind === "view" || step.kind === "dropView")
+    if (creates(step, "materialized view") || step.kind === "dropView")
       clauses.delete(step.target);
-    if (step.kind !== "view") continue;
+    if (!creates(step, "materialized view")) continue;
     const declared = (yield* viewParts(step.sql))?.security;
     if (declared || step.refresh) clauses.set(step.target, declared ?? "");
   }
@@ -248,9 +249,9 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
         if (!names.delete(name)) names.add(name);
     // Only these declare types, which a version can belong to.
     if (
-      !["create", "addColumn", "view", "ordinaryView", "modifyQuery"].includes(
-        step.kind,
-      )
+      !creates(step, "table", "view", "materialized view") &&
+      step.kind !== "addColumn" &&
+      step.kind !== "modifyQuery"
     )
       continue;
     if (yield* namesStateVersion(step.sql)) names.add(step.target);
@@ -322,8 +323,8 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
   const partsOf = (engine: string, sql: string) =>
     engine === "View" ? ordinaryParts(sql) : viewParts(sql);
   for (const step of yield* definedViews(steps))
-    if (step.kind === "view" || step.kind === "ordinaryView") {
-      const engine = step.kind === "view" ? "MaterializedView" : "View";
+    if (creates(step, "view", "materialized view")) {
+      const engine = creates(step, "view") ? "View" : "MaterializedView";
       if ((yield* partsOf(engine, step.sql))?.columns.length === 0)
         inferredList.add(step.target);
       else inferredList.delete(step.target);

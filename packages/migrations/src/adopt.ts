@@ -33,6 +33,7 @@ import {
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { engines, validateDeployment } from "./validate.ts";
+import { creates, objectOf } from "./objects.ts";
 
 const metadata = Schema.decodeUnknownEffect(
   Schema.Array(
@@ -196,7 +197,9 @@ const checkReplaced = Effect.fn("Adopt.checkReplaced")(function* (
   const views = yield* replacingViews(
     objects.filter((o) => !isView(o.engine)).map((o) => o.name),
     new Set(
-      objects.filter((o) => o.engine === "MaterializedView").map((o) => o.name),
+      objects
+        .filter((o) => objectOf(o.engine) === "materialized view")
+        .map((o) => o.name),
     ),
   );
   for (const [table, view] of views)
@@ -419,11 +422,7 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
       return yield* reject(e.target, "Cannot adopt an external table.");
   for (const [i, step] of steps.entries()) {
     const object = objects[i];
-    if (
-      !object ||
-      step.target !== object.name ||
-      !/^(create|view|ordinaryView|dictionary)$/.test(step.kind)
-    )
+    if (!object || step.target !== object.name || !creates(step))
       return yield* reject(step.path, "Unexpected object in exported DDL.");
     for (const dep of views.ordinary.get(step.path)?.reads?.tables ?? [])
       if (!readable.has(dep)) return yield* missing(step.target, dep);
