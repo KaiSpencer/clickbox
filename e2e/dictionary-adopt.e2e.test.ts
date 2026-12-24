@@ -193,7 +193,7 @@ serverTests("Adopting dictionaries", (it) => {
       yield* p.adopt();
       yield* p.command(empty.replace("CREATE", "CREATE OR REPLACE"));
       // Nothing comes after the reason, such as the definition. Only a server
-      // that is newer than the tested versions adds a warning.
+      // outside the tested range adds a warning.
       const refused =
         /"d: This dictionary has inline credentials, [^"{}]* with --table\."\}\s*(?:Clickbox: ClickHouse [\d.]+ is outside the tested range [\d.]+–[\d.]+\. Continuing\.\s*)?$/;
       yield* p.run(["migrate", "adopt", "--apply"], refused);

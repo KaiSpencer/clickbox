@@ -18,8 +18,11 @@ export const start = (
     env: { ...process.env, CLICKBOX_URL: url },
   });
   let output = "";
-  for (const stream of only ? [child[only]] : [child.stdout, child.stderr])
-    stream.on("data", (chunk) => (output += chunk));
+  child.stdout.on("data", (chunk) => (output += chunk));
+  // Read stderr in any case, because a full pipe would block the process.
+  child.stderr.on("data", (chunk) => {
+    if (!only) output += chunk;
+  });
   return new Promise<string>((done) => child.on("close", () => done(output)));
 };
 export type At = (sql: string, started: boolean) => boolean;
