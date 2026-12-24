@@ -5,6 +5,7 @@ import { keyFunctions } from "@clickbox/core/functions";
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { cli, clickbox, clickboxJson } from "./fixtures.ts";
+import * as lookups from "../packages/migrations/test/lookup-cases.ts";
 import { proxy, type Rule } from "./proxy.ts";
 import {
   baseUrl,
@@ -443,10 +444,9 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
     }),
   );
 
-  it.effect("runs no lookup early for a key that Clickbox accepts", () =>
+  it.effect("decides no type with a key that typed queries accept", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      yield* p.command(d);
       yield* p.command(
         "CREATE TABLE t (id UInt64, code String, stored UInt64 MATERIALIZED 1, written UInt64 DEFAULT 1, computed UInt64 ALIAS 1) ENGINE=MergeTree ORDER BY id",
       );
@@ -465,16 +465,6 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
                 : Effect.fail(error),
             ),
           );
-      const loaded = Effect.map(
-        p.rows(
-          "SELECT status FROM system.dictionaries WHERE database = currentDatabase() AND name = 'd'",
-        ),
-        ([row]) => (row as { status: string }).status !== "NOT_LOADED",
-      );
-      const view = (key: string, from: string) =>
-        p.command(
-          `CREATE OR REPLACE VIEW v AS SELECT dictHas('d', toUInt64(toString(${key}))) AS x FROM ${from}`,
-        );
       const calls = keyFunctions.flatMap((name) =>
         name === "CAST"
           ? ["String", "Nullable(UInt8)", "Enum8('a' = 1)"].map(
@@ -497,15 +487,86 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       ] as const) {
         for (const analyzer of [0, 1])
           expect(yield* folded(key, from, analyzer), key + from).toBe(false);
-        yield* view(key, from);
-        expect(yield* loaded, key + from).toBe(false);
       }
-      // ClickHouse does run these early, so Clickbox refuses them.
+      // ClickHouse does run these early, so such a key makes the row type dynamic.
       expect(yield* folded("computed", "t", 0)).toBe(true);
       for (const key of ["if(1, 1, id)", "toTypeName(id)"])
         expect(yield* folded(key, "t", 1), key).toBe(true);
-      yield* Effect.exit(view("computed", "t"));
-      expect(yield* loaded).toBe(true);
+    }),
+  );
+
+  // The replay decides this with the embedded version, for every server.
+  it.effect("runs the same lookups early as the replay", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command("DROP TABLE src");
+      for (const sql of lookups.setup) yield* p.command(sql);
+      for (const [cases, early] of [
+        [lookups.accepted, false],
+        [lookups.refused, true],
+      ] as const)
+        for (const sql of cases) {
+          yield* p.command(d);
+          yield* p.command("CREATE TABLE copy AS t");
+          // The source can refuse the user, so this can fail.
+          yield* Effect.exit(p.command(sql.replace("TABLE t ", "TABLE copy ")));
+          const [{ status }] = (yield* p.rows(
+            "SELECT status FROM system.dictionaries WHERE database = currentDatabase()",
+          )) as [{ status: string }];
+          expect(status !== "NOT_LOADED", sql).toBe(early);
+          yield* p.command("DROP VIEW IF EXISTS v");
+          yield* p.command("DROP TABLE copy SYNC");
+          yield* p.command("DROP DICTIONARY d");
+        }
+    }),
+  );
+
+  it.effect(
+    "refuses a lookup that would need the source, before it sends",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.fs.remove(p.dir + "/schema", { recursive: true });
+        yield* p.add("d", d);
+        yield* p.apply();
+        yield* p.add(
+          "seed",
+          "INSERT INTO src (id, name, n) VALUES (1, 'a', 1)",
+        );
+        const path = yield* p.add(
+          "early",
+          "CREATE TABLE t (id UInt64, k UInt64 DEFAULT 1, x String DEFAULT dictGet('d', 'name', k)) ENGINE=MergeTree ORDER BY id",
+        );
+        for (const command of ["check", "plan", "apply"])
+          yield* p.run(
+            ["migrate", command],
+            /early\/migration\.sql.*already needs the rows of the dictionary d /s,
+          );
+        expect(yield* p.phases(path)).toEqual([]);
+        expect(yield* p.rows("SELECT id FROM src")).toEqual([]);
+      }),
+  );
+
+  // As if this server had looked a value up that decides the type.
+  it.effect("stops if a new column has another type than in the replay", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.add(
+        "x",
+        "CREATE TABLE t (id UInt64, x UInt8 DEFAULT dictHas('d', id)) ENGINE=MergeTree ORDER BY id",
+      );
+      const server = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^CREATE TABLE t /,
+            fault: { rewrite: (sql) => sql.replace("x UInt8", "x UInt16") },
+          },
+        ],
+      });
+      yield* p.apply(/Target verification failed after apply/, server.url);
+      yield* p.run(["migrate", "plan"], /Managed schema drift/);
     }),
   );
 

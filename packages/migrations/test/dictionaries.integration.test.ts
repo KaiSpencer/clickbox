@@ -11,6 +11,7 @@ import { review } from "../src/review.ts";
 import { openReplay } from "../src/schema.ts";
 import { load } from "../src/source.ts";
 import { validateDeployment } from "../src/validate.ts";
+import { accepted, refused, seed, setup } from "./lookup-cases.ts";
 
 const history = (statements: readonly string[]) =>
   Effect.forEach(statements, (sql, i) =>
@@ -219,16 +220,6 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
       ["the key", "dictGet('d', 'id', id)", "no attribute id."],
       ["an identifier", "dictGet(d, 'name', id)", "in single quotes"],
       ["a database", "dictGet('app.d', 'name', id)", "without the name of"],
-      [
-        "a constant key",
-        "dictGet('d', 'name', 1)",
-        "needs a column as its key here",
-      ],
-      [
-        "another key",
-        "dictGet('d', 'name', if(1, 1, id))",
-        "For any other key, add",
-      ],
     ] as const
   ).flatMap(([what, call, reason]) =>
     [
@@ -238,81 +229,6 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
       (sql) =>
         [`${what} in ${sql.slice(0, 11)}`, [src, d, t, sql], reason] as const,
     ),
-  ),
-  // ClickHouse replaces these columns by their expression.
-  ...["ALIAS", "DEFAULT", "MATERIALIZED", "EPHEMERAL"].flatMap(
-    (kind) =>
-      [
-        [
-          `the key of a default is ${kind}`,
-          [
-            src,
-            d,
-            `CREATE TABLE t (id UInt64, k UInt64 ${kind} 1) ENGINE=MergeTree ORDER BY id`,
-            byName.replace("id)", "k)"),
-          ],
-          "It cannot have a default of its own.",
-        ],
-        [
-          `the same in one CREATE TABLE, ${kind}`,
-          [
-            src,
-            d,
-            `CREATE TABLE t (id UInt64, k UInt64 ${kind} 1, x String DEFAULT dictGet('d', 'name', k)) ENGINE=MergeTree ORDER BY id`,
-          ],
-          "It cannot have a default of its own.",
-        ],
-      ] as const,
-  ),
-  ...[
-    ["later", [], "It cannot have a default of its own."],
-    ["for a while", ["ALTER TABLE t MODIFY COLUMN code REMOVE DEFAULT"], true],
-  ].map(
-    ([when, steps, result]) =>
-      [
-        `the key of a default gets one ${when}`,
-        [
-          src,
-          d,
-          "CREATE TABLE t (id UInt64, code String) ENGINE=MergeTree ORDER BY id",
-          "ALTER TABLE t MODIFY COLUMN code String DEFAULT '1'",
-          ...(steps as string[]),
-          byName.replace("id)", "toUInt64(code))"),
-        ],
-        result as true | string,
-      ] as const,
-  ),
-  // The order inside one ALTER TABLE does not matter to ClickHouse.
-  ...[
-    [", MODIFY COLUMN n UInt64 DEFAULT 1", "t.n cannot get a default"],
-    ["; ALTER TABLE t MODIFY COLUMN n UInt64 DEFAULT 1", "t.n cannot get a"],
-    [", ADD COLUMN y UInt64 DEFAULT 1", true],
-    [", ADD COLUMN k UInt64 ALIAS 1", "t.k cannot get a default", "k"],
-  ].map(
-    ([then, result, key = "n"]) =>
-      [
-        `a default on the key after the lookup: ${then}`,
-        [
-          src,
-          d,
-          "CREATE TABLE t (id UInt64, n UInt64) ENGINE=MergeTree ORDER BY id",
-          ...(byName.replace("id)", `${key})`) + then).split("; "),
-        ],
-        result as true | string,
-      ] as const,
-  ),
-  ...(["ALIAS", "MATERIALIZED"] as const).map(
-    (kind) =>
-      [
-        `the key in a view is ${kind}`,
-        [
-          src,
-          d,
-          `CREATE TABLE t (id UInt64, k UInt64 ${kind} cityHash64(id)) ENGINE=MergeTree ORDER BY id`,
-          "CREATE VIEW v AS SELECT dictGet('d', 'name', t.k) AS x FROM t",
-        ],
-        kind === "ALIAS" ? "It cannot be an ALIAS column." : true,
-      ] as const,
   ),
   [
     "a default that uses a dictionary of its own table",
@@ -464,6 +380,41 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       );
       const shown = state.map((t) => t.sql).join();
       expect(shown.match(/dictGet\('d', 'name', id\)/g)).toHaveLength(2);
+    }).pipe(Effect.scoped),
+  );
+
+  const cases = (...after: string[]) => history([...setup, d, ...after]);
+  const refusal =
+    /^ClickHouse already needs the rows of the dictionary d to run this/;
+  it.effect.each(accepted)("accepts %s, also with rows", (sql) =>
+    Effect.gen(function* () {
+      const replay = yield* openReplay();
+      const after = [
+        "ALTER TABLE t ADD COLUMN z UInt8",
+        "ALTER TABLE t ADD COLUMN w UInt8",
+      ];
+      // Without a seed, the checks of views run between the statements.
+      yield* replay.checked(yield* cases(sql, ...after));
+      yield* replay.checked(yield* cases(seed, seed, sql, seed, ...after));
+    }).pipe(Effect.scoped),
+  );
+  it.effect.each(refused)("refuses %s, also after a seed", (sql) =>
+    Effect.gen(function* () {
+      const replay = yield* openReplay();
+      const refuses = (
+        steps: Effect.Success<ReturnType<typeof cases>>,
+        run: Effect.Effect<unknown, any, any>,
+      ) =>
+        Effect.map(Effect.flip(run), (error) => {
+          expect(error.reason).toMatch(refusal);
+          expect(steps.find((s) => s.path === error.path)?.sql).toBe(sql);
+        });
+      const plain = yield* cases(sql);
+      yield* refuses(plain, replay.at(plain));
+      const seeded = yield* cases(seed, sql, seed);
+      yield* refuses(seeded, replay.checked(seeded));
+      // Only the last statement is new.
+      yield* refuses(seeded, replay.checked(seeded, seeded.slice(-1)));
     }).pipe(Effect.scoped),
   );
 

@@ -92,22 +92,17 @@ const computesKey = new RegExp(`^(${keyFunctions.join("|")})$`, "i");
  * a constant key already to work out the types of a query, so a type can depend
  * on a stored row, as in toDateTime(0, dictGet('d', 'zone', 1)). It also drops
  * columns, as in if(1, 1, id). So this accepts only what it knows, and no name
- * that the statement gives to something else or that is in `computed`.
+ * that the statement gives to something else.
  */
-export function unclearLookups(tree: unknown, computed: Iterable<string> = []) {
-  const taken = new Set(computed);
+export function unclearLookups(tree: unknown) {
+  const taken = new Set<string>();
   const collect = (value: unknown, parent?: unknown, parameter = false) => {
     if (!value || typeof value !== "object") return;
-    const { type, name, alias, default_expression } = value as Node;
+    const { type, name, alias } = value as Node;
     // The alias of a table is not a value.
     if (alias && !(isNode(parent) && parent.type === "TableExpression"))
       taken.add(String(alias));
-    if (
-      type === "Identifier"
-        ? parameter
-        : type === "ColumnDeclaration" && default_expression
-    )
-      taken.add(String(name));
+    if (parameter && type === "Identifier") taken.add(String(name));
     if (name === "lambda")
       collect(list((value as Node).arguments)[0], value, true);
     for (const child of Object.values(value)) collect(child, value, parameter);

@@ -2,6 +2,7 @@ import { replayBatches } from "./replay.ts";
 import { byRevision, type Event } from "./plan.ts";
 import { fault } from "./changes.ts";
 import { Database } from "@clickbox/core";
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { hasLookup } from "@clickbox/core/functions";
 import { parseSql } from "@clickbox/core/parser";
 import { createHash } from "node:crypto";
@@ -177,8 +178,34 @@ const checkReplay = Effect.fn("Schema.checkReplay")(function* (
 const replayStep = Effect.fn("Schema.replayStep")(function* (
   step: MigrationSteps[number],
   dictionaries: Map<string, string> = new Map(),
+  // Whether to refuse a statement that already needs the rows of a dictionary.
+  probe = false,
 ) {
   const db = yield* Database;
+  // Also a dictionary whose state is not known.
+  const loaded = db
+    .rows(
+      `SELECT name, ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database = currentDatabase() AND engine = 'Dictionary' AND name NOT IN (SELECT name FROM system.dictionaries WHERE database = currentDatabase() AND status = 'NOT_LOADED') ORDER BY name`,
+    )
+    .pipe(
+      Effect.flatMap(
+        Schema.decodeUnknownEffect(
+          Schema.Array(
+            Schema.Struct({ name: Schema.String, sql: DefinitionText }),
+          ),
+        ),
+      ),
+      Effect.mapError(() =>
+        fault(
+          step.path,
+          "Schema replay cannot read the state of dictionaries.",
+        ),
+      ),
+    );
+  // Describing a query in an earlier check can load one too.
+  if (probe)
+    for (const { sql } of yield* loaded)
+      yield* db.command(sql.replace(/^CREATE/, "CREATE OR REPLACE"));
   // A replay must not run on a schedule. STOP VIEWS stops only existing views.
   const statements =
     step.kind === "view"
@@ -195,6 +222,12 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
           fault(step.path, "Schema replay failed: " + replayReason(e)),
         ),
       );
+  const [read] = probe ? yield* loaded : [];
+  if (read)
+    return yield* fault(
+      step.path,
+      `ClickHouse already needs the rows of the dictionary ${read.name} to run this statement, so it would fail while the source is down, and a row could decide a type. The key of a dictGet or dictHas here is the same for every row. Use a key that depends on the row, and not a constant, a column whose default is a constant, or an ALIAS of one.`,
+    );
   if (step.kind !== "dictionary") return;
   // A seed can need the dictionary, and a replay must not contact its source. So
   // keep the exact definition, and an empty dictionary in its place.
@@ -324,6 +357,11 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     );
     // An empty history has no schema. Contracts still have to replay.
     if (!replay.length && !external.length) return [];
+    // With rows, a merge could load a dictionary during any statement. So
+    // `checked` replays without the seeds first.
+    const probe =
+      replay.length === ddl.length &&
+      steps.some((s) => s.kind === "dictionary");
     let current: Engine = engine ?? (yield* start());
     const frozen = viewChecks(steps, [...created, ...unapplied]);
     const queries = new Set(
@@ -347,7 +385,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
         ? yield* snapshotCache(
             root,
             hash([
-              "schema-v6",
+              "schema-v7",
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),
@@ -394,7 +432,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
             ? defined.find((s) => s.path === step.path)
             : undefined,
           queries.has(step.path) ? edges : undefined,
-          replayStep(step, current.dictionaries),
+          replayStep(step, current.dictionaries, probe),
         );
         yield* recordSources(step, edges, current.sources);
         if (frozen.has(step.path)) yield* outdated(step.path);
@@ -438,7 +476,15 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       const seeds = created.some((s) => s.kind === "insert")
         ? steps.filter((s) => s.kind === "insert" && !paths.has(s.path))
         : [];
-      return run(steps, [...seeds, ...created], unapplied).pipe(
+      const probed =
+        steps.some((s) => s.kind === "dictionary") &&
+        created.some((s) => s.kind === "insert")
+          ? run(steps)
+          : Effect.void;
+      return Effect.andThen(
+        probed,
+        run(steps, [...seeds, ...created], unapplied),
+      ).pipe(
         Effect.catchIf(
           (error) =>
             error._tag === "InvalidMigration" &&
