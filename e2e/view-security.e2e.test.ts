@@ -11,6 +11,7 @@ import {
   fixture,
   role,
   serverTests,
+  since,
 } from "./server.ts";
 
 const REPLACE = /^CREATE OR REPLACE VIEW/;
@@ -726,6 +727,9 @@ serverTests("who runs a materialized view", (it) => {
       Effect.gen(function* () {
         const p = yield* feeding;
         yield* p.migrate(materialized(""));
+        // 26.3 stores a view without its list of names, so there `apply`
+        // reports a difference for any view with one.
+        const keepsNames = yield* since(p.rows, "26.8");
         for (const clause of [
           'DEFINER = "de\\x66ault" SQL SECURITY DEFINER',
           "(id) DEFINER = default SQL SECURITY DEFINER",
@@ -741,6 +745,7 @@ serverTests("who runs a materialized view", (it) => {
           const plan = yield* deployer(["migrate", "plan"]);
           expect(plan.statements.at(-1).warning).toContain(says);
           yield* deployer(["migrate", "apply"], RegExp(says + ".*--confirm"));
+          if (clause.startsWith("(") && !keepsNames) continue;
           // Who has the grant can still apply it.
           yield* p.apply();
           yield* p.clean;
