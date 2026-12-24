@@ -9,14 +9,19 @@ type Token = {
 };
 export type Dictionary = {
   readonly name: string;
+  // Whether it is CREATE OR REPLACE.
+  readonly replace: boolean;
   // The table of this database that it reads, if the source is ClickHouse.
   readonly table?: string;
   // The named collection of its source.
   readonly collection?: string;
   // The columns that it reads there.
   readonly columns: readonly string[];
-  // The names that dictGet can ask for: all except the key and the range.
-  readonly attributes: readonly string[];
+  // What dictGet can ask for, with the types: all except the key and the range.
+  readonly attributes: ReadonlyMap<string, string>;
+  // What a lookup has to give: the kind of layout and the types of the key and
+  // of the range.
+  readonly key: string;
   // The tokens from SOURCE to its closing parenthesis.
   readonly source: readonly [from: number, to: number];
 };
@@ -44,6 +49,9 @@ const layouts =
 const otherLayouts =
   /^((COMPLEX_KEY_)?(SSD_)?CACHE|(COMPLEX_KEY_)?DIRECT|REGEXP_TREE|POLYGON(_SIMPLE|_INDEX_(EACH|CELL))?)$/;
 
+// These take the same kind of key.
+const sameKey = /^(FLAT|(SPARSE_)?HASHED|HASHED_ARRAY)$/;
+
 const statement = "CREATE DICTIONARY";
 const plainName = /^[a-z_]\w*$/i;
 
@@ -57,15 +65,20 @@ class Refused {
 /**
  * What a dictionary is and reads, or why it is refused. The reason holds no part
  * of the statement except names from the lists above. A server also writes the
- * database before the name, so allow that for a live definition.
+ * database before the name, and a replay uses SOURCE(NULL()), so allow those for a
+ * live definition. ClickHouse keeps
+ * a type as it was written, such as INT for Int32, so give the types of the
+ * columns to compare two definitions.
  */
 export function readDictionary(
   tokens: readonly Token[],
   live = false,
+  types?: ReadonlyMap<string, string>,
 ): Dictionary | { readonly refused: string } {
   let i = 0;
   let clause = "the start";
   const keys = new Set<string>();
+  const ranges = new Set<string>();
   const word = (at = i) =>
     tokens[at]?.word ? tokens[at].text.toUpperCase() : "";
   const refuse = (reason: string): never => {
@@ -97,8 +110,13 @@ export function readDictionary(
   };
   const type = () => {
     if (!word()) unreadable();
-    i++;
-    if (!at("(")) return;
+    const from = i++;
+    const read = () =>
+      tokens
+        .slice(from, i)
+        .map((t) => t.text)
+        .join(" ");
+    if (!at("(")) return read();
     let depth = 0;
     do {
       const token = tokens[i];
@@ -113,6 +131,7 @@ export function readDictionary(
         unreadable();
       i++;
     } while (depth);
+    return read();
   };
   const literal = () => {
     if (at("[")) {
@@ -130,6 +149,12 @@ export function readDictionary(
     const from = i++;
     expect("(");
     const kind = word();
+    // Clickbox itself creates these for a replay. They hold nothing.
+    if (live && kind === "NULL") {
+      i++;
+      for (const text of ["(", ")", ")"]) expect(text);
+      return { from, to: i, columns: [] };
+    }
     const allowed = Object.hasOwn(sources, kind) ? sources[kind]! : undefined;
     if (!allowed)
       return refuse(
@@ -204,6 +229,8 @@ export function readDictionary(
       i++;
     }
     expect(")");
+    const [, complex = "", plain = ""] = /^(COMPLEX_KEY_)?(.*)$/.exec(kind)!;
+    return complex + (sameKey.test(plain) ? "" : plain);
   };
   const readLifetime = () => {
     i++;
@@ -228,10 +255,11 @@ export function readDictionary(
 
   try {
     expect("CREATE");
-    if (word() === "OR")
-      refuse(
-        "CREATE OR REPLACE DICTIONARY is not supported yet. Use DROP DICTIONARY and then CREATE DICTIONARY.",
-      );
+    const replace = word() === "OR";
+    if (replace) {
+      i++;
+      expect("REPLACE");
+    }
     expect("DICTIONARY");
     if (word() === "IF" && word(i + 1) === "NOT")
       refuse(
@@ -247,10 +275,11 @@ export function readDictionary(
       refuse("Write the name of the dictionary without quotes.");
     clause = "the columns";
     expect("(");
-    const attributes: string[] = [];
+    const columns = new Map<string, string>();
     do {
-      attributes.push(name());
-      type();
+      const column = name();
+      const written = type();
+      columns.set(column, types?.get(column) ?? written);
       for (;;) {
         const option = word();
         if (option === "DEFAULT") {
@@ -264,6 +293,7 @@ export function readDictionary(
     } while (at(",") && i++);
     expect(")");
     let source: ReturnType<typeof readSource> | undefined;
+    let layout = "";
     const seen = new Set<string>();
     while (i < tokens.length && !at(";")) {
       const next = word();
@@ -277,14 +307,14 @@ export function readDictionary(
       clause = next === "PRIMARY" ? "PRIMARY KEY" : next;
       if (next === "PRIMARY") readKey();
       if (next === "SOURCE") source = readSource();
-      if (next === "LAYOUT") readLayout();
+      if (next === "LAYOUT") layout = readLayout();
       if (next === "LIFETIME") readLifetime();
       if (next === "RANGE") {
         i++;
         expect("(");
         while (word() === "MIN" || word() === "MAX") {
           i++;
-          keys.add(name());
+          ranges.add(name());
         }
         expect(")");
       }
@@ -305,11 +335,24 @@ export function readDictionary(
       );
     return {
       name: target,
+      replace,
       ...(source.table !== undefined && { table: source.table }),
       ...(source.collection !== undefined && { collection: source.collection }),
       columns:
-        source.table === undefined ? [] : [...attributes, ...source.columns],
-      attributes: attributes.filter((name) => !keys.has(name)),
+        source.table === undefined
+          ? []
+          : [...columns.keys(), ...source.columns],
+      attributes: new Map(
+        [...columns].filter(([name]) => !keys.has(name) && !ranges.has(name)),
+      ),
+      key: [
+        layout,
+        // ClickHouse reads a simple key as UInt64, whatever its type says.
+        /^(RANGE_HASHED)?$/.test(layout)
+          ? "UInt64" + ", UInt64".repeat(keys.size - 1)
+          : typesOf(columns)(keys),
+        typesOf(columns)(ranges),
+      ].join(";"),
       source: [source.from, source.to],
     };
   } catch (error) {
@@ -317,6 +360,26 @@ export function readDictionary(
     throw error;
   }
 }
+
+const typesOf =
+  (columns: ReadonlyMap<string, string>) => (names: ReadonlySet<string>) =>
+    [...names].map((name) => columns.get(name) ?? "").join(", ");
+
+type Lookups = Pick<Dictionary, "attributes" | "key">;
+/**
+ * What a new definition takes from those who use the old one: the attributes that
+ * it does not have, or has with another type, and whether the key is another one.
+ */
+export const takenAway = (before: Lookups, after: Lookups) => ({
+  key: before.key !== after.key,
+  attributes: new Map(
+    [...before.attributes].flatMap(([name, type]) =>
+      after.attributes.get(name) === type
+        ? []
+        : [[name, { was: type, is: after.attributes.get(name) }] as const],
+    ),
+  ),
+});
 
 /**
  * Whether a statement that is not CREATE DICTIONARY has the source of one, for

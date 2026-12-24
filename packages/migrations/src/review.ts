@@ -8,7 +8,7 @@ function warning(step: SingleStep, reviewed: Reviewed) {
   const ordinary = reviewed.ordinary.get(path);
   const unseen = [...(reviewed.unseen.get(path) ?? [])];
   if (kind === "dictionary")
-    return `Clickbox has not contacted the source. To test it after applying, run SYSTEM RELOAD DICTIONARY ${step.target}.`;
+    return `${reviewed.replacedDictionaries.has(path) ? "ClickHouse has to load the dictionary again. While its source is down, inserts and queries that use it fail. Stored rows keep the values that were looked up when they were inserted. " : ""}Clickbox has not contacted the source. To test it after applying, run SYSTEM RELOAD DICTIONARY ${step.target}.`;
   if (kind === "dropDictionary" && !reviewed.absent.has(path))
     return "Queries that use the dictionary fail until it exists again.";
   return reviewed.absent.has(path)

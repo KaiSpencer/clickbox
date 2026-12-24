@@ -15,7 +15,9 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
-import { batchKey, exchange } from "./model.ts";
+import { batchKey, exchange, type ReplacedDictionary } from "./model.ts";
+import { readDictionary, takenAway } from "@clickbox/core/dictionary";
+import { editorTokens } from "@clickbox/core/lexer";
 import { creationOrder, usedDictionaries } from "./order.ts";
 import {
   checkExchange,
@@ -133,7 +135,7 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
     steps.filter((s) => s.kind === "dictionary").map((s) => s.target),
   );
   for (const s of steps) {
-    for (const name of yield* usedDictionaries(s.sql))
+    for (const name of (yield* usedDictionaries(s.sql)).keys())
       if (!dictionaries.has(name))
         return yield* fault(
           s.path,
@@ -183,11 +185,48 @@ const checkReplay = Effect.fn("Schema.checkReplay")(function* (
 /** Why a statement that needs the rows of a dictionary cannot be applied. */
 export const needsRows = (dictionary: string) =>
   `ClickHouse already needs the rows of the dictionary ${dictionary} to run this statement, so it would fail while the source is down, and a row could decide a type. The key of a dictGet or dictHas here is the same for every row. Use a key that depends on the row, and not a constant, a column whose default is a constant, or an ALIAS of one.`;
+// ClickHouse accepts every replacement, and then inserts and queries fail or find
+// other rows. So compare both definitions, with the types that ClickHouse reads.
+const checkReplaced = Effect.fn("Schema.checkReplaced")(function* (
+  step: MigrationSteps[number],
+  before: Pick<Snapshot[number], "sql" | "columns">,
+  after: Pick<Snapshot[number], "sql" | "columns">,
+  users: ReplacedDictionary["users"],
+) {
+  const read = ({ sql, columns }: typeof before) =>
+    Effect.map(editorTokens(sql), (tokens) =>
+      readDictionary(tokens, true, new Map(columns)),
+    );
+  const [old, current] = [yield* read(before), yield* read(after)];
+  if ("refused" in old || "refused" in current)
+    return yield* fault(
+      step.path,
+      `Cannot compare the two definitions of ${step.target}. Use DROP DICTIONARY and CREATE DICTIONARY.`,
+    );
+  const taken = takenAway(old, current);
+  for (const { by, attributes } of users) {
+    const name = [...attributes].find((a) => taken.attributes.has(a));
+    const { was, is } = taken.attributes.get(name ?? "") ?? {};
+    const reason = taken.key
+      ? "the new definition has another key, range or kind of layout, so the lookup could fail or find another row"
+      : name === undefined
+        ? undefined
+        : is === undefined
+          ? `the new definition has no attribute ${name}, so inserts or queries there would fail`
+          : `its attribute ${name} changes from ${was} to ${is}, so inserts or queries there could fail`;
+    if (reason)
+      return yield* fault(
+        step.path,
+        `Dictionary ${step.target} is used by ${by}, and ${reason}. Remove that use in an earlier statement, and add it again after this one.`,
+      );
+  }
+});
 const replayStep = Effect.fn("Schema.replayStep")(function* (
   step: MigrationSteps[number],
   dictionaries: Map<string, string> = new Map(),
   // Gets each dictionary whose rows the statement already needs.
   needed?: (dictionary: string) => Effect.Effect<void, InvalidMigration>,
+  replaced?: ReplacedDictionary,
 ) {
   const db = yield* Database;
   // Also a dictionary whose state is not known.
@@ -214,6 +253,7 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
   if (needed)
     for (const { sql } of yield* loaded)
       yield* db.command(sql.replace(/^CREATE/, "CREATE OR REPLACE"));
+  const [old] = replaced ? yield* readSchema(db, new Set([step.target])) : [];
   // A replay must not run on a schedule. STOP VIEWS stops only existing views.
   const statements =
     step.kind === "view"
@@ -235,8 +275,16 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
   // A seed can need the dictionary, and a replay must not contact its source. So
   // keep the exact definition, and an empty dictionary in its place.
   const [exact] = yield* readSchema(db, new Set([step.target]));
+  if (replaced)
+    yield* checkReplaced(
+      step,
+      { ...old!, sql: dictionaries.get(step.target)! },
+      exact!,
+      replaced.users,
+    );
   dictionaries.set(step.target, exact!.sql);
-  yield* db.command(`DROP DICTIONARY ${step.target}`);
+  // ClickHouse refuses to drop one that a default uses.
+  if (!step.replace) yield* db.command(`DROP DICTIONARY ${step.target}`);
   yield* db.command(yield* emptyDictionary(step.sql));
 });
 
@@ -476,9 +524,11 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
                   return Effect.void;
                 }
               : undefined,
+            edges.replacedDictionaries.get(step.path),
           ),
         );
-        // No default uses it any more, or ClickHouse would refuse the drop.
+        // No default uses it any more, or ClickHouse would refuse the drop. After
+        // a replacement they still do, and need the rows of the new one.
         if (step.kind === "dropDictionary") current.exempt.delete(step.target);
         yield* recordSources(step, edges, current.sources);
         if (frozen.has(step.path)) yield* outdated(step.path);

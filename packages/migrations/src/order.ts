@@ -1,9 +1,8 @@
 import { readDictionary } from "@clickbox/core/dictionary";
-import { lookups } from "@clickbox/core/functions";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
-import { queryReads } from "./facts.ts";
+import { dictionaryUses, type DictionaryUses, queryReads } from "./facts.ts";
 
 type Definition = {
   readonly name: string;
@@ -29,30 +28,28 @@ export const ordered = (object: {
           : "table",
 });
 
-/** The dictionaries that a definition looks something up in. */
+/** The attributes that a definition looks up, by dictionary. */
 export const usedDictionaries = (sql: string) =>
   parseSql(sql).pipe(
-    Effect.map(
-      (ast) =>
-        new Set(
-          lookups(ast).flatMap((use) =>
-            typeof use === "string" ? [] : [use.dictionary],
-          ),
-        ),
-    ),
+    Effect.map(dictionaryUses),
     // Replay reports a definition that does not parse.
-    Effect.orElseSucceed(() => new Set<string>()),
+    Effect.orElseSucceed((): DictionaryUses => new Map()),
   );
 
-/** The table of the same database that a dictionary reads, if any. */
-export const dictionarySource = (sql: string) =>
+export const dictionaryOf = (
+  sql: string,
+  types?: ReadonlyMap<string, string>,
+) =>
   editorTokens(sql).pipe(
     Effect.map((tokens) => {
-      const read = readDictionary(tokens);
-      return "refused" in read ? undefined : read.table;
+      const read = readDictionary(tokens, false, types);
+      return "refused" in read ? undefined : read;
     }),
     Effect.orElseSucceed(() => undefined),
   );
+/** The table of the same database that a dictionary reads, if any. */
+export const dictionarySource = (sql: string) =>
+  Effect.map(dictionaryOf(sql), (read) => read?.table);
 
 /**
  * The order in which to create objects of one database: tables and
@@ -105,7 +102,7 @@ export const creationOrder = Effect.fn("Schema.creationOrder")(function* <T>(
           const source = named.get((yield* dictionarySource(item.sql)) ?? "");
           if (source) yield* place(source);
         } else
-          for (const name of yield* usedDictionaries(item.sql)) {
+          for (const name of (yield* usedDictionaries(item.sql)).keys()) {
             const used = dictionaries.get(name);
             if (used) yield* place(used);
           }

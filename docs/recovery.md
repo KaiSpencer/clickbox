@@ -18,7 +18,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | The server rejects `MODIFY SETTING` because it does not know a setting, or cannot change it | The attempt is recorded as failed, because ClickHouse checks settings before it changes the table | As above. |
 | The response to `DROP VIEW` is lost, for a view that [replaces its table](migration-reference.md#views-that-replace-their-table) | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>`. It records the statement when the view is gone and the query has ended. This needs `SELECT` on `system.processes`, or on `system.query_log` after the log flushes. |
 | The response to `EXCHANGE TABLES` is lost | The attempt stays blocked | See [recover from a lost table swap](#recover-from-a-lost-table-swap). Do not run the statement again before you check, because a second swap undoes the first. |
-| The response to `CREATE OR REPLACE VIEW` is lost | The attempt stays blocked | See [recover from a lost view replacement](#recover-from-a-lost-view-replacement). |
+| The response to `CREATE OR REPLACE VIEW` or `CREATE OR REPLACE DICTIONARY` is lost | The attempt stays blocked | See [recover from a lost view replacement](#recover-from-a-lost-view-replacement). |
 | A rejected `CREATE` left an uncertain attempt | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` with the original files after the query log flushes. It records the rejection when `system.query_log` holds the exception and the object is absent. |
 | The response to `MATERIALIZE PROJECTION` or `CLEAR PROJECTION` is lost | `apply` watches the mutation and continues when it is done | If the attempt stays blocked, see [projections of stored rows](#projections-of-stored-rows). |
 | The response to `CREATE DICTIONARY` or `DROP DICTIONARY` is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>`. It records the statement when the target has the dictionary with the same definition, or no longer has it. |
@@ -71,6 +71,8 @@ If the view is new in this migration and does not exist, the attempt also stays 
 In the blocked cases, do not run the statement yourself until you have ruled out that the first request can still arrive. A request that arrives later puts this version of the view back, or deletes a table that has taken its name by then. Follow the first four steps for [a lost table swap](#recover-from-a-lost-table-swap). After that, run `EXISTS TABLE` and `SHOW CREATE TABLE` for the name. If it has the old view, or nothing if the view is new, run the statement from the migration once and resolve the attempt again. If it has anything else, do not run the statement.
 
 If you cannot rule it out, leave the attempt blocked, and do not create a table with the name of the view.
+
+**`CREATE OR REPLACE DICTIONARY`** works the same way, with one difference: ClickHouse refuses to replace a table or a view with a dictionary. So a late request can only put this version of the dictionary back, or replace another dictionary with this name.
 
 ## A stopped cleanup
 
