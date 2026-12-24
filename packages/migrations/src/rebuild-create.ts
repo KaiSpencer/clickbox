@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { safely } from "./backfill.ts";
 import { InvalidMigration } from "./changes.ts";
-import { isView } from "./catalog.ts";
+import { isView, withoutDictionaries } from "./catalog.ts";
 import { readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
@@ -149,7 +149,8 @@ const usedNames = (steps: MigrationSteps) => {
   return singleSteps(steps).flatMap((step) =>
     step.kind === "renameTable"
       ? [step.to]
-      : /^(create|view|ordinaryView)$/.test(step.kind) && !fresh.has(step.path)
+      : /^(create|view|ordinaryView|dictionary)$/.test(step.kind) &&
+          !fresh.has(step.path)
         ? [step.target]
         : [],
   );
@@ -240,6 +241,18 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       return yield* fault(
         table,
         "This is a view. Only a table can be rebuilt.",
+      );
+    // Validation would name a statement that nobody has seen yet.
+    const reader = history.findLast(
+      (s) =>
+        s.kind === "dictionary" &&
+        s.source === table &&
+        current.some((t) => t.name === s.target && t.engine === "Dictionary"),
+    );
+    if (reader)
+      return yield* fault(
+        table,
+        `Dictionary ${reader.target} reads this table. Drop it in a migration before the rebuild, and create it again in one after the swap. Queries that use it fail in between.`,
       );
     if (from.sql === to.sql)
       return yield* fault(
@@ -351,7 +364,10 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         ? [{ view, ...edge }]
         : [],
     );
-    const others = differences(wanted, current).filter((d) => d.name !== table);
+    // schema/ cannot have dictionaries.
+    const others = differences(wanted, withoutDictionaries(current)).filter(
+      (d) => d.name !== table,
+    );
     return {
       rebuild,
       steps,

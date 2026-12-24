@@ -348,7 +348,7 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   );
   const desired = yield* withKept(saved, history, current);
   const delta = differences(
-current,
+    current,
     yield* reconstruct(desired, useCache ? root : undefined, root),
   );
   if (delta.length)

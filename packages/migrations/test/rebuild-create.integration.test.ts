@@ -64,6 +64,59 @@ const live = (
     timeout,
   );
 
+const names =
+  "CREATE TABLE names (id UInt64, name String) ENGINE = MergeTree ORDER BY id";
+const dictionary = (name: string, source: string) =>
+  `CREATE DICTIONARY ${name} (id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE '${source}')) LAYOUT(HASHED()) LIFETIME(300)`;
+live("keeps a dictionary and an old table apart from schema/", () =>
+  Effect.gen(function* () {
+    const p = yield* project(
+      [EVENTS, names, dictionary("d", "names")].join(";\n"),
+      { events: change(byTenant), names },
+    );
+    const { notes, old } = yield* p.create();
+    expect(notes).toEqual([]);
+    expect(yield* checkDesired(p.root, yield* load(p.root))).toBe(true);
+    expect(yield* p.rest()).toEqual([]);
+    expect(yield* p.rest({ dropTable: [old], destructive: true })).toEqual([
+      `DROP TABLE ${old};`,
+    ]);
+  }),
+);
+live("refuses a table that a dictionary reads, until it is dropped", () =>
+  Effect.gen(function* () {
+    const d = dictionary("d", "events");
+    const p = yield* project([EVENTS, d].join(";\n"), {
+      events: change(byTenant),
+    });
+    const error = yield* Effect.flip(p.create());
+    expect(String(error)).toMatch(
+      /Dictionary d reads this table\. Drop it in a migration before the rebuild/,
+    );
+    yield* createMigration(p.root, "drop", "DROP DICTIONARY d;\n");
+    const { old } = yield* p.create();
+    yield* createMigration(p.root, "again", d + ";\n");
+    expect(yield* checkDesired(p.root, yield* load(p.root))).toBe(true);
+    expect(yield* p.rest()).toEqual([]);
+    expect(old).toMatch(/^events_old_/);
+  }),
+);
+live("does not reuse the name of a dictionary that is gone", () =>
+  Effect.gen(function* () {
+    const p = yield* project(
+      [
+        EVENTS,
+        names,
+        dictionary("events_new", "names"),
+        "DROP DICTIONARY events_new",
+      ].join(";\n"),
+      { events: change(byTenant), names },
+    );
+    const { sql } = yield* p.create();
+    expect(sql[0]).toMatch(/^CREATE TABLE events_new_\d{14} /);
+  }),
+);
+
 live("keeps everything that the new layout does not change", () =>
   Effect.gen(function* () {
     const p = yield* project(EVENTS, {
