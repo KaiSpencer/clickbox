@@ -414,7 +414,7 @@ serverTests("Rebuild", (it) => {
       }),
   );
 
-  // An insert of version 0.10.0 or older could write to the next table.
+  // An insert of version 0.9.0 or older could write to the next table.
   it.effect("keeps a copy closed until its older insert is settled", () =>
     Effect.gen(function* () {
       const p = yield* created();
