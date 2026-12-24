@@ -677,7 +677,7 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 - A server that joined just now can lack part of the history. Commands that read the history, such as `migrate status` and `migrate apply`, then wait up to five seconds and stop with an error, until that server has all of it.
 - Clickbox never converts a journal. If `clickbox` already is another kind of database, create one with another name and set [`journal`](configuration.md#project-configuration) to a table in it. The error of `migrate apply` prints the statement.
 - The account needs `SELECT` on `system.clusters`, `system.database_replicas` and `system.replicas`.
-- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate adopt --apply` and `schema accept --confirm` need it too, if the project manages a replicated table. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement. We recommend it even if you do not use `ALTER`, because fewer attempts then stay blocked after an error or a lost answer.
+- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate adopt --apply`, and `schema accept`, `restore` and `push` with `--confirm`, need it too, if the project manages a replicated table. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement. We recommend it even if you do not use `ALTER`, because fewer attempts then stay blocked after an error or a lost answer.
 
 **Why Clickbox reads Keeper.** ClickHouse can report an `ALTER` as done on every replica while one of them still has the old columns. Only Keeper shows when each one has the change. An application that you deploy right after `migrate apply` could otherwise fail on that server.
 
@@ -716,11 +716,10 @@ In such a project, `migrate apply` does not send `INSERT`, `EXCHANGE TABLES` and
 
 These commands refuse a project or database with replicated tables, also if the only one is in `external/`, and change nothing. They still do after the last one is dropped, because the migration history stays shared:
 
-- `schema push` and `schema restore`
 - all `backfill` commands except `status`, and migrations that wait for a backfill
 - all `rebuild` commands that create or copy a table
 
-`schema accept` works, except for a column with a new type. See [drift with replicated tables](drift.md#replicated-tables).
+`schema accept`, `schema restore` and `schema push` work, except for a column with a new type. `restore` and `push` also refuse the statements in the list above. See [drift with replicated tables](drift.md#replicated-tables).
 
 Replicated tables in an `Atomic` database, `ON CLUSTER` and `Distributed` tables are not supported.
 

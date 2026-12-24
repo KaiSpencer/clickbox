@@ -312,12 +312,9 @@ it.live.each<
       ActiveCluster,
     );
     const found = yield* active!.arrived(steps[1]!, Date.now(), attempt);
-    if (reason)
-      expect(found).toEqual({
-        is: "open",
-        reason: expect.stringMatching(reason),
-      });
-    else expect(found).toEqual({ is: "done" });
+    if (!reason) return expect(found).toEqual({ is: "done" });
+    if (found.is !== "open") return expect(found.is).toBe("open");
+    expect(found.reason + (found.next ?? "")).toMatch(reason);
   }).pipe(Effect.scoped, Effect.provide([keeper(states), NodeServices.layer])),
 );
 
@@ -556,6 +553,91 @@ it.live("looks again if it saw neither state of an entry", () =>
   ),
 );
 
+const setting = "ALTER TABLE events (MODIFY SETTING max_parts_in_total = 1)";
+// Its answer was lost, for example. Only the DDL log can prove a changed setting.
+it.live.each<readonly [string, string | undefined, RegExp | undefined]>([
+  ["every server ran it", "0", undefined],
+  ["one refused it", "115|Unknown", /replica2 failed to run it \(115/],
+  ["one has not run it yet", undefined, /replica2 has not run it yet/],
+])("a changed setting is done when the log says so: %s", ([, status, reason]) =>
+  Effect.gen(function* () {
+    const { active } = yield* cluster;
+    const db = yield* Database;
+    const answers: readonly (readonly [string, readonly object[]])[] = [
+      [
+        "FROM system.databases",
+        [{ name: "clickbox", engine: "Replicated", target: 1 }],
+      ],
+      ["SELECT engine FROM", []],
+      [
+        "FROM system.clusters",
+        ["replica1", "replica2"].map((replica) => ({
+          shard: "1",
+          replica,
+          address: replica + ":9000",
+          active: 1,
+          lag: 0,
+        })),
+      ],
+      ["AS n FROM system.database_replicas", [{ n: 2, root: "/db" }]],
+      [
+        "FROM system.table_engines",
+        [{ shared: 0, local: 1, version: "26.8.1.1" }],
+      ],
+    ];
+    const known: DatabaseShape = {
+      ...db,
+      rows: (query, ...rest) => {
+        const found = answers.find(([part]) => query.includes(part));
+        if (found) return Effect.succeed(found[1] as never);
+        return Effect.map(db.rows(query, ...rest), (rows) =>
+          query.includes("/finished")
+            ? [
+                ...rows,
+                ...[
+                  ["1|replica1", "0"],
+                  ["1|replica2", status],
+                ].flatMap(([name, value]) =>
+                  value === undefined
+                    ? []
+                    : [
+                        {
+                          path: log + "/query-1/finished",
+                          name,
+                          value,
+                          version: "0",
+                          children: "0",
+                        },
+                      ],
+                ),
+              ]
+            : rows,
+        );
+      },
+    };
+    const step = { path: "schema-restore", target: "events", sql: setting };
+    const found = yield* Effect.andThen(
+      active.check("schema-restore"),
+      active.follow(step, mine, false, 0),
+    ).pipe(Effect.provideService(Database, known));
+    if (reason)
+      expect(found).toEqual({
+        is: "open",
+        reason: expect.stringMatching(reason),
+      });
+    else expect(found).toEqual({ is: "done" });
+  }).pipe(
+    Effect.provide(
+      keeper([
+        {
+          ...none,
+          entry: { value: value(setting), committed: "a" },
+        },
+      ]),
+    ),
+  ),
+);
+
 it.live("does not call a change done if mutations are hidden", () =>
   Effect.gen(function* () {
     const { active, step } = yield* cluster;
@@ -694,11 +776,12 @@ const healthy = (replicas: string[], journal = replicas) => {
             return members.map((replica) => ({
               shard: "1",
               replica,
+              address: replica + ":9000",
               active: 1,
               lag: 0,
             }));
           return sql.includes("AS n FROM system.database_replicas")
-            ? [{ n: members.length }]
+            ? [{ n: members.length, root: "/" + (database ?? "app") }]
             : [];
         }),
       withSettings: (more: Record<string, string>) =>
