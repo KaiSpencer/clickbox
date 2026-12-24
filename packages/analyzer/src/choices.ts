@@ -1,11 +1,9 @@
+import { isNode, type Node } from "@clickbox/core/tree";
 import { definition, type Definition, type Fields } from "clickbox/sql";
 
-type Node = Record<string, unknown>;
 // As ClickHouse text. `null` is a missing value.
 export type Choice = Record<string, string | null>;
 
-const isNode = (value: unknown): value is Node =>
-  !!value && typeof value === "object" && !Array.isArray(value);
 const args = (node: Node): unknown[] =>
   isNode(node.arguments) && Array.isArray(node.arguments.children)
     ? node.arguments.children
