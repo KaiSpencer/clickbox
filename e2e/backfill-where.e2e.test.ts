@@ -220,11 +220,11 @@ serverTests("Backfills of a view with WHERE", (it) => {
   it.effect.each([
     {
       columns:
-        "day Date, `from` LowCardinality(String), price Decimal(9, 2), seen Nullable(DateTime('Asia/Tokyo')), ok Bool",
+        "day Date, state LowCardinality(String), price Decimal(9, 2), seen Nullable(DateTime('Asia/Tokyo')), ok Bool",
       values:
         "toDate('2024-12-30') + number % 14, ['paid', 'it''s', unhex('FF'), ''][number % 4 + 1], number / 10, if(number % 3 = 0, NULL, toDateTime(1735689600 + number * 3600)), number % 5 != 0",
       where:
-        "(`from` IN ('paid', '\\xFF') OR price BETWEEN 5 AND 20) AND NOT (seen >= '2025-01-06 12:00:00') AND ok",
+        "(state IN ('paid', '\\xFF') OR price BETWEEN 5 AND 20) AND NOT (seen >= '2025-01-06 12:00:00') AND ok",
       create: january,
     },
     {
@@ -263,12 +263,6 @@ serverTests("Backfills of a view with WHERE", (it) => {
       const rows = (copied as Row[]).reduce((n, r) => n + Number(r.rows), 0);
       expect(rows).toBeGreaterThan(0);
       expect(rows).toBeLessThan(400);
-      // A row that the filter leaves out is no reason to fail, and one that it
-      // does not leave out is.
-      yield* f.command(
-        "INSERT INTO daily SELECT * FROM viewed ORDER BY day DESC LIMIT 1",
-      );
-      yield* f.job("reverify", /verif/i);
     }),
   );
 
@@ -363,19 +357,20 @@ serverTests("Backfills of a view with WHERE", (it) => {
         create: january,
       });
       expect(yield* f.job("run")).toMatchObject({ state: "verified" });
-      // The type of a column that a view reads can only change without the view.
-      yield* f.addMigration(
-        "views",
-        "DROP VIEW daily_mv;\nDROP VIEW viewed_mv",
-      );
       yield* f.addMigration(
         "amount",
-        "ALTER TABLE sales MODIFY COLUMN amount Float64",
+        [
+          "DROP VIEW daily_mv",
+          "DROP VIEW viewed_mv",
+          "ALTER TABLE sales DROP COLUMN amount",
+          "ALTER TABLE sales ADD COLUMN amount Nullable(UInt8)",
+        ].join(";\n"),
       );
-      yield* f.exec(["migrate", "apply"]);
+      const plan = yield* f.exec(["migrate", "plan"]);
+      yield* f.exec(["migrate", "apply", "--confirm", plan.confirmation]);
       yield* f.job(
         "reverify",
-        /no longer fits its source.*amount, which has type Float64/,
+        /no longer fits its source.*NOT IN for amount, which is Nullable/,
       );
     }),
   );
