@@ -339,7 +339,8 @@ test("dictionaries are created without their source", async () => {
     .filter((name) => !name.startsWith("."))
     .sort();
   const generated = join(project.root, "migrations", made!);
-  const text = await readFile(join(generated, "migration.sql"), "utf8");
+  const [file] = await readdir(generated);
+  const text = await readFile(join(generated, file!), "utf8");
   expect(text).toContain("ADD COLUMN");
   expect(text).not.toMatch(/DICTIONARY|NULL\(/);
   expect(await readFile(join(project.root, first), "utf8")).toBe(before);
