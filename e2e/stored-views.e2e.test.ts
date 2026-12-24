@@ -483,6 +483,13 @@ serverTests("Materialized views that keep their own rows", (it) => {
       yield* project.command(
         `UNDROP TABLE ${project.database}.other UUID '${uuid}'`,
       );
+      yield* project.command("DETACH TABLE other PERMANENTLY");
+      expect(
+        yield* project.rows(
+          `SELECT table FROM system.detached_tables WHERE uuid = '${uuid}'`,
+        ),
+      ).toEqual([{ table: "other" }]);
+      yield* project.command("ATTACH TABLE other");
       yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
       expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
       expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
@@ -504,12 +511,23 @@ serverTests("Materialized views that keep their own rows", (it) => {
   it.effect("accepts the identity of the same view created again", () =>
     Effect.gen(function* () {
       const project = yield* adopted();
-      yield* project.command("DROP VIEW counts SYNC");
+      const hidden = yield* project.hidden;
+      yield* project.command("DROP VIEW counts");
+      // The way in the docs to keep the rows.
+      const [old] = yield* project.rows(
+        "SELECT table, uuid FROM system.dropped_tables WHERE database = currentDatabase() AND table LIKE '.inner_id.%'",
+      );
+      const { table: name, uuid } = old as { table: string; uuid: string };
+      const kept = `\`${project.database}\`.\`${name}\``;
+      yield* project.command(`UNDROP TABLE ${kept} UUID '${uuid}'`);
       yield* project.command(view);
+      yield* project.command(`INSERT INTO counts SELECT * FROM ${kept}`);
+      expect(hidden).toContain(name);
       const accept = ["schema", "accept"];
       const { confirmation } = yield* project.exec(accept);
       yield* project.exec([...accept, "--confirm", confirmation]);
       expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
     }),
   );
   it.effect.skipIf(!createUsers)(
