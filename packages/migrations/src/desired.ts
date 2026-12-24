@@ -2,7 +2,12 @@ import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
-import { declaredViews, replacedIn, splice } from "./definition.ts";
+import {
+  declaredViews,
+  invokerViews,
+  replacedIn,
+  splice,
+} from "./definition.ts";
 import {
   declaredColumns,
   declaredParts,
@@ -293,6 +298,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         // A new query in a view leaves the stored results as they are.
         preserve: true,
         declaredViews: yield* declaredViews(wanted),
+        invokerViews: yield* invokerViews(wanted),
         dropTable: gone
           .filter((t) => objectOf(t.engine) === "table")
           .map((t) => t.name),

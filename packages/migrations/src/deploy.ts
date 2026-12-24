@@ -31,7 +31,9 @@ import {
   differences,
   liveDifferences,
 } from "./schema.ts";
-import { definedViews, replacedBy } from "./definition.ts";
+import { definedViews, ordinaryParts, replacedBy } from "./definition.ts";
+import { driftNote } from "./view-security.ts";
+import { checkDefiners } from "./view-rights.ts";
 import {
   checkReplacingViews,
   checkReplacedTables,
@@ -343,6 +345,8 @@ export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
   path: string,
   name: string,
   engine: "View" | "MaterializedView" | "Dictionary",
+  // The statement, if it decides who runs an ordinary view.
+  sql?: string,
 ) {
   const [found] = yield* namedNow(name);
   if (found?.engine !== engine)
@@ -350,6 +354,16 @@ export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
       path,
       `${name} is not ${{ View: "an ordinary view", MaterializedView: "a materialized view", Dictionary: "a dictionary" }[engine]} after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
     );
+  if (sql !== undefined) {
+    const [wanted, runs] = yield* Effect.forEach([sql, found.sql], (text) =>
+      Effect.map(ordinaryParts(text), (parts) => parts?.runs),
+    );
+    if (wanted !== runs)
+      return yield* fault(
+        path,
+        `ClickHouse created ${name} with ${runs ?? "a definition in which Clickbox cannot read who runs it"} instead of ${wanted}. A setting of the server or somebody else did that. No later statement was sent. Inspect schema diff.`,
+      );
+  }
   return found.uuid;
 });
 export const tableIdentity = (name: string) =>
@@ -1846,6 +1860,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     )
       return yield* missing;
   }
+  yield* checkDefiners(pending);
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
   const unsupported = pending.find((s) => s.kind === "storedView");
@@ -2000,12 +2015,16 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   );
   if (changes.length) {
     const cause = (yield* explained(changes)).find((c) => c.view);
+    const security = changes.flatMap((c) =>
+      "runs" in c && c.runs ? [" " + driftNote(c.name, c.runs)] : [],
+    );
     return yield* fault(
       [...new Set(changes.map((c) => c.name))].join(", "),
       "Managed schema drift. Run clickbox schema diff before deploying." +
         (cause
           ? ` View ${cause.view} replaces ${cause.name} on every refresh. Drop that view, then review schema accept.`
-          : ""),
+          : "") +
+        security.join(""),
     );
   }
   for (const step of drops)

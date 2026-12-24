@@ -28,6 +28,7 @@ import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
 import { hiddenWarnings } from "@clickbox/migrations/hidden";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
+import { driftNote } from "@clickbox/migrations/view-security";
 import { adviseCluster } from "@clickbox/migrations/cluster";
 import { adviseReplicas } from "@clickbox/migrations/replicas";
 import { adopt, pullExternal } from "@clickbox/migrations/adopt";
@@ -817,6 +818,7 @@ const execute = Effect.fn("CLI.execute")(function* (
               (c.before ?? "") +
               "\n+ " +
               (c.after ?? "") +
+              ("runs" in c && c.runs ? "\n" + driftNote(c.name, c.runs) : "") +
               (c.view
                 ? "\nView " + c.view + " replaces this table on every refresh."
                 : ""),

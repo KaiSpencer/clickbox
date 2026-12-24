@@ -432,7 +432,6 @@ export function ordinaryClauses(
   const query = node(ast);
   if (query.database) found.add("database qualifier", text(query.database));
   if (query.has_uuid) found.add("UUID");
-  if (query.sql_security) found.add("DEFINER and SQL SECURITY on a view");
   if (query.format_ast) found.add("FORMAT");
   if (query.aliases_list) found.add("column names without types");
   const { columns, ...others } = node(query.columns_list);

@@ -32,12 +32,15 @@ import {
 } from "./facts.ts";
 import {
   emptyView,
+  invoker,
   ordinaryParts,
+  withSecurity,
   readSettings,
   replacedIn,
   viewParts,
   withoutColumns,
 } from "./definition.ts";
+import { securityNote } from "./view-security.ts";
 import {
   creationOrder,
   dictionaryOf,
@@ -105,6 +108,8 @@ export type Options = {
   declaredViews?: ReadonlySet<string>;
   // Ordinary views to drop and create, never with CREATE OR REPLACE VIEW.
   recreatedViews?: ReadonlySet<string>;
+  // Ordinary views whose definitions say SQL SECURITY INVOKER.
+  invokerViews?: ReadonlySet<string>;
   // Ordinary views to replace even if their definition stays the same.
   restatedViews?: ReadonlySet<string>;
   preview?: boolean;
@@ -357,6 +362,7 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
   after: Snapshot,
   touched: readonly Touched[],
   declared: ReadonlySet<string>,
+  stated: ReadonlySet<string>,
   recreated: ReadonlySet<string>,
   restated: ReadonlySet<string>,
   // Whether it uses something that goes away before the views are replaced.
@@ -408,14 +414,26 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
     const { name } = view;
     if (previous?.sql === view.sql && !readers.has(name) && !dropped.has(name))
       continue;
-    const sql = declared.has(name) ? view.sql : yield* withoutColumns(view.sql);
-    const replaces = previous && !dropped.has(name);
-    views.push(replaces ? sql.replace(/^CREATE /, "CREATE OR REPLACE ") : sql);
-    if (!replaces) continue;
     const [was, is] = yield* Effect.all([
-      ordinaryParts(previous.sql),
+      previous ? ordinaryParts(previous.sql) : Effect.succeed(undefined),
       ordinaryParts(view.sql),
     ]);
+    // A statement that takes a clause away has to say so.
+    const explicit =
+      is?.runs === invoker &&
+      (stated.has(name) || (was && was.runs !== invoker));
+    const full = explicit ? yield* withSecurity(view.sql, invoker) : view.sql;
+    const sql = declared.has(name) ? full : yield* withoutColumns(full);
+    const replaces = previous && !dropped.has(name);
+    views.push(replaces ? sql.replace(/^CREATE /, "CREATE OR REPLACE ") : sql);
+    const security = securityNote(
+      name,
+      was && (was.runs ?? "a clause that Clickbox cannot read"),
+      is?.runs ?? invoker,
+      (yield* readsOf(view)).tables,
+    );
+    if (security) warnings.push(name + ": " + security);
+    if (!replaces) continue;
     warnings.push(
       name +
         (was?.select !== is?.select
@@ -1240,6 +1258,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     after,
     touched,
     options.declaredViews ?? new Set(),
+    options.invokerViews ?? new Set(),
     options.recreatedViews ?? new Set(),
     options.restatedViews ?? new Set(),
     (uses) =>
