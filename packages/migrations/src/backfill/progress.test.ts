@@ -136,6 +136,37 @@ test("requires a matching full-range check for each new schema and blocks change
   rows.push(rows.at(-1)!);
   expect(replay("job:id:new").state).toBe("blocked");
 });
+test("needs verification once every batch is checked and the schema changed", () => {
+  const again: Event = {
+    attempt: "next",
+    path: "reverified/job:id:new",
+    digest: "job:id:new",
+    phase: "verified",
+  };
+  const only = [batches[1]!];
+  const rows = [start, done, check].map((e) => ({
+    ...e,
+    path: e.path.replace("1", "0"),
+  }));
+  const state = (events: Event[], digest: string, all = only) =>
+    reduceBatches(events, digest, all).state;
+  expect(state(rows, start.digest)).toBe("paused");
+  expect(state(rows, "job:id:new")).toBe("needs verification");
+  expect(state(rows, "job:changed:new")).toBe("blocked");
+  // Another batch is missing, or this one has not passed its check.
+  expect(state(rows, "job:id:new", batches)).toBe("blocked");
+  expect(state(rows.slice(0, 2), "job:id:new")).toBe("blocked");
+  expect(state([], "job:id:new", [])).toBe("pending");
+  const verified = [...rows, again];
+  expect(state(verified, "job:id:new")).toBe("verified");
+  expect(state(verified, "job:id:newer")).toBe("needs verification");
+  // Nothing has compared the whole range with the first schema.
+  expect(state(verified, start.digest)).toBe("paused");
+  expect(state(verified, "job:id:new", batches)).toBe("blocked");
+  const named = verified.map((e) => ({ ...e, path: "job/" + e.path }));
+  expect(unfinished(named)).toEqual([]);
+  expect(unfinished(named.slice(0, 3))).toEqual(["job"]);
+});
 test("reports ETA only for visible work, using actual parallelism and complete estimates", () => {
   const details: Detail[] = [
     { ...batches[0]!, index: 0, phase: "verified", durationMs: 1000 },
