@@ -5,12 +5,13 @@ import {
   hiddenTable,
   isMaterialized,
   isView,
+  sameColumns,
   shownDictionary,
   storedDefinition,
   storedView,
 } from "./catalog.ts";
 import { kindOf } from "./changes.ts";
-import { storedParts, withoutColumns } from "./definition.ts";
+import { withoutColumns } from "./definition.ts";
 import { drift, hash, openReplay, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
 import {
@@ -70,37 +71,17 @@ const reject = (path: string, reason: string) =>
 
 const columnsOf = Effect.fn("Adopt.columnsOf")(function* (table: string) {
   const db = yield* Database;
-  return yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ name: DefinitionName, type: DefinitionText })),
+  const rows = yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({ column: Schema.Tuple([DefinitionName, DefinitionText]) }),
+    ),
   )(
     yield* db.rows(
-      `SELECT ${definitionText("c.name")} AS name, ${definitionText("c.type")} AS type FROM system.columns AS c WHERE database = currentDatabase() AND table = {table:String} ORDER BY position`,
+      `SELECT (${definitionText("c.name")}, ${definitionText("c.type")}) AS column FROM system.columns AS c WHERE database = currentDatabase() AND table = {table:String} ORDER BY position`,
       { table },
     ),
   );
-});
-// Someone can change the columns of the hidden table. The view then still has
-// the old ones, and a new view with this definition would have the others.
-const sameColumns = Effect.fn("Adopt.sameColumns")(function* (
-  view: string,
-  hidden: string,
-  definition: string,
-) {
-  const [shown, stored] = [yield* columnsOf(view), yield* columnsOf(hidden)];
-  if (JSON.stringify(shown) === JSON.stringify(stored)) return;
-  const list = (columns: typeof shown) =>
-    columns.map(({ name, type }) => name + " " + type).join(", ");
-  const parts = yield* storedParts(definition);
-  // ClickHouse then reads the columns of the hidden table again. It refuses that
-  // if the query returns one that is gone.
-  const fix =
-    parts && shown.every(({ name }) => stored.some((c) => c.name === name))
-      ? `This gives the view the columns of that table and changes no rows, but queries that read the view get the other columns. Review it, run it on the target and adopt again.\nALTER TABLE ${view} MODIFY QUERY ${parts.select};`
-      : "The view cannot be read like this. Repair it or select other objects with --table.";
-  return yield* reject(
-    view,
-    `The view has the columns ${list(shown)}, but the table that holds its rows has ${list(stored)}. ${fix}`,
-  );
+  return rows.map(({ column }) => column);
 });
 
 const inspect = Effect.fn("Adopt.inspect")(function* (
@@ -196,8 +177,14 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         row.name,
         "This materialized view has no explicit TO table. Clickbox supports that only in a database that gives views a UUID, such as one with the Atomic engine. Select other objects with --table.",
       );
-    if (stored && hiddenRow)
-      yield* sameColumns(row.name, hiddenRow.name, stored);
+    // Another name is refused below, and a statement would have to quote it.
+    if (stored && hiddenRow && /^[a-z_]\w*$/i.test(row.name))
+      yield* sameColumns(
+        row.name,
+        stored,
+        yield* columnsOf(row.name),
+        yield* columnsOf(hiddenRow.name),
+      );
     const { sql, engine } = stored
       ? { sql: stored, engine: storedView }
       : yield* portable(row.create_table_query, row.database, row.engine);

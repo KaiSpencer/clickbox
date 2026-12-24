@@ -67,11 +67,11 @@ What Clickbox refuses:
 - Using it in a dictionary, another materialized view or a [backfill](backfills.md).
 - Adopting one with `REFRESH`, or in a database with the `Ordinary` engine.
 
-**A materialized view that reads such a view never runs.** ClickHouse creates it without an error, but does not run it when rows arrive. If your database has one, adoption stops and names it.
+**A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. If your database has one, adoption stops and names it.
 
 To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
 
-If someone changed the columns of the internal table, the view still has the old ones, and adoption stops. It prints an `ALTER TABLE … MODIFY QUERY` statement if that brings both in line without changing rows. Review it, run it yourself and adopt again.
+If someone changed the columns of the internal table, the view still has the old ones. Adoption and later commands such as `schema diff` then stop and name both lists. Clickbox prints an `ALTER TABLE … MODIFY QUERY` statement if that brings both in line without changing rows. Review it, run it yourself and try again.
 
 To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
 

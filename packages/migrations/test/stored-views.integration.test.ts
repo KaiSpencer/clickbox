@@ -70,6 +70,14 @@ it.live.each<readonly [string, readonly string[], true | string | RegExp]>([
     "never runs a view for the rows of m",
   ],
   [
+    "a view that reads it on a schedule",
+    [
+      u,
+      "CREATE MATERIALIZED VIEW w REFRESH EVERY 1 DAY APPEND TO u AS SELECT id FROM m",
+    ],
+    "w uses m, a materialized view that keeps its own rows.",
+  ],
+  [
     "a view that joins it",
     [
       u,

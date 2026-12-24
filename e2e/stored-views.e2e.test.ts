@@ -231,6 +231,62 @@ serverTests("Materialized views that keep their own rows", (it) => {
         expect(yield* empty.run(["schema", "diff"])).toEqual({ changes: [] });
       }),
     );
+  it.effect("finds a view with other columns than its table", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const hidden = yield* project.hidden;
+      const query =
+        "ALTER TABLE counts MODIFY QUERY SELECT c, sum(n) AS total FROM t GROUP BY c";
+      // Afterwards the table is as adopted, and only the view is not.
+      for (const sql of [
+        `ALTER TABLE ${hidden} MODIFY COLUMN total Float64`,
+        query,
+        `ALTER TABLE ${hidden} MODIFY COLUMN total UInt64`,
+      ])
+        yield* project.command(sql);
+      for (const command of [
+        ["schema", "diff"],
+        ["migrate", "plan"],
+      ])
+        yield* project.exec(command, /counts: The view has .*total Float64/);
+      yield* project.command(query);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
+  it.effect("takes no other table for the one with the rows", () =>
+    Effect.gen(function* () {
+      const project = yield* existing();
+      const hidden = yield* project.hidden;
+      yield* project.command(`CREATE TABLE \`.inner.counts\` AS ${hidden}`);
+      expect((yield* project.exec(["migrate", "adopt"])).skipped).toEqual([
+        ".inner.counts",
+      ]);
+      yield* project.exec(["migrate", "adopt", "--apply"]);
+      yield* project.command(
+        `ALTER TABLE ${hidden} MODIFY SETTING merge_with_ttl_timeout = 7200`,
+      );
+      const { exitCode, stdout } = yield* project.output(["schema", "diff"]);
+      expect(exitCode).toBe(1);
+      expect(stdout).toContain("merge_with_ttl_timeout = 7200");
+    }),
+  );
+  it.effect("prints no statement for a name that it would have to quote", () =>
+    Effect.gen(function* () {
+      const project = yield* existing([
+        table,
+        view.replace("counts", "`daily-counts`"),
+      ]);
+      const [row] = yield* project.rows(
+        "SELECT concat('`', name, '`') AS hidden FROM system.tables WHERE database = currentDatabase() AND startsWith(name, '.inner_id.')",
+      );
+      yield* project.command(
+        `ALTER TABLE ${(row as { hidden: string }).hidden} ADD COLUMN extra UInt8`,
+      );
+      const { stdout } = yield* project.output(["migrate", "adopt"]);
+      expect(stdout).toContain("daily-counts (MaterializedView): Unsupported");
+      expect(stdout).not.toContain("MODIFY QUERY");
+    }),
+  );
   it.effect("prints no fix for a column that is gone", () =>
     Effect.gen(function* () {
       const project = yield* existing();

@@ -73,10 +73,39 @@ type Row = {
 };
 /** The table with the rows of a view, if this account can see it. */
 export const hiddenOf = <T extends Row>(view: Row, rows: readonly T[]) =>
+  // Only a view without a UUID uses its own name. Another table can have that one.
   rows.find(
     ({ name }) =>
-      name === ".inner_id." + view.uuid || name === ".inner." + view.name,
+      name ===
+      (/^[0-]*$/.test(view.uuid ?? "")
+        ? ".inner." + view.name
+        : ".inner_id." + view.uuid),
   );
+/**
+ * Someone can change the columns of the hidden table, and the view then keeps the
+ * old ones. No definition has both, so say what differs instead of comparing one.
+ */
+export const sameColumns = Effect.fn("Schema.sameColumns")(function* (
+  view: string,
+  definition: string,
+  shown: Snapshot[number]["columns"],
+  stored: Snapshot[number]["columns"],
+) {
+  if (JSON.stringify(shown) === JSON.stringify(stored)) return;
+  const list = (columns: typeof shown) =>
+    columns.map(([name, type]) => name + " " + type).join(", ");
+  const parts = yield* storedParts(definition);
+  // ClickHouse then reads the columns of the hidden table again. It refuses that
+  // if the query returns one that is gone.
+  const fix =
+    parts && shown.every(([name]) => stored.some(([other]) => other === name))
+      ? `This gives the view the columns of that table and changes no rows, but queries that read the view get the other columns. Review it, run it on the target and try again.\nALTER TABLE ${view} MODIFY QUERY ${parts.select};`
+      : "A statement cannot bring them in line. Repair the view on the target.";
+  return yield* fault(
+    view,
+    `The view has the columns ${list(shown)}, but the table that holds its rows has ${list(stored)}. ${fix}`,
+  );
+});
 /**
  * A materialized view without a TO table as it really is, or nothing for any
  * other object. Its own definition misses changes to the hidden table.
@@ -161,6 +190,13 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         "Missing definition. Verify metadata privileges.",
       );
     const stored = yield* storedDefinition(row, rows);
+    if (stored)
+      yield* sameColumns(
+        row.name,
+        stored,
+        row.columns,
+        hiddenOf(row, rows)?.columns ?? [],
+      );
     const { sql, engine } = stored
       ? { sql: stored, engine: storedView }
       : yield* portable(

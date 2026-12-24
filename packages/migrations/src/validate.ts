@@ -1766,7 +1766,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         (t) => activeViews.has(t),
       );
       if (nested && storedViews.has(nested))
-        return nested === source
+        // One with REFRESH runs on its schedule.
+        return nested === source && !("refresh" in step && step.refresh)
           ? `${step.target} reads ${nested}, a materialized view that keeps its own rows. ClickHouse accepts this without an error, but never runs a view for the rows of ${nested}.`
           : `${step.target} uses ${nested}, a materialized view that keeps its own rows. Clickbox does not support that in another materialized view.`;
       if (nested)
