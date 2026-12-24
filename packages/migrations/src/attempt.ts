@@ -243,9 +243,15 @@ const sqlHash = (sql: string) =>
 export const insertAttempt = (sql: string) =>
   crypto.randomUUID() + ":" + sqlHash(sql);
 
+// The query log can leave out the settings (log_query_settings) or the counters
+// (log_profile_events), so a missing value proves nothing. An insert was written
+// if it was not queued, or if it waited. Clickbox always sends async_insert.
+const loggedWrite =
+  "(notEmpty(ProfileEvents) AND ProfileEvents['AsyncInsertQuery']=0 OR Settings['async_insert']!='' AND Settings['wait_for_async_insert']!='0')";
 const loggedSql = "startsWith(lower(hex(SHA256(query))),{hash:String})";
 // A local log can prove a positive result. Absence, access errors, partial
-// execution, duplicate terminal records and replica lag prove nothing.
+// execution, duplicate terminal records and replica lag prove nothing. Neither
+// does an insert that was queued without waiting, as older versions could send.
 export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
   attempt: string,
   target: string,
@@ -259,7 +265,7 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     return yield* fault(attempt, "INSERT is still running.");
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String})) AND ${loggedSql}) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String})) AND ${loggedWrite} AND ${loggedSql}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
       // The attempts of ordinary backfills and seeds have no hash.
       { attempt, target, hash: attempt.split(":")[1] ?? "" },

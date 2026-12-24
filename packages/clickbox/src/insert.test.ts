@@ -227,7 +227,7 @@ test("groups on the server only when asked and always waits for the flush", asyn
         .clickhouse_settings,
   );
   for (const plain of settings.slice(0, 2)) {
-    expect(plain).toMatchObject({ async_insert: 0 });
+    expect(plain).toMatchObject({ async_insert: 0, wait_for_async_insert: 1 });
     expect(plain).not.toHaveProperty("insert_deduplication_token");
   }
   for (const grouped of settings.slice(2))
