@@ -184,7 +184,7 @@ Restart your editor tooling after changing either variable.
 
 Authorize the column before you pass it in. Any column in scope that the account can read may be selected. The parameter cannot name a function, as in `arrayMap({f:Identifier}, xs)`.
 
-A computed projection that depends on a parameter can also have a variable name or type, so its rows are `Record<string, unknown>` too. This includes a projection that uses a name `WITH` gives to a parameter. Using that name only in `WHERE` or `ORDER BY` keeps the exact row type. For a precise name, alias it, as in `{id:UInt64} AS id`. To describe a query at runtime with specific samples, call `describe(client, query, undefined, samples)`, or `db.describe(query, samples)` with Effect.
+A computed projection that depends on a parameter can also have a variable name or type, so its rows are `Record<string, unknown>` too. This includes a projection that uses a name the query gives to a parameter, or to an expression with one, in `WITH`, `ARRAY JOIN`, `WHERE` or a subquery. The name of a column counts too, if the query also uses it for such an expression. Using that name only in `WHERE` or `ORDER BY` keeps the exact row type. For a precise name, alias it, as in `{id:UInt64} AS id`. To describe a query at runtime with specific samples, call `describe(client, query, undefined, samples)`, or `db.describe(query, samples)` with Effect.
 
 ## Catch schema drift
 

@@ -1,9 +1,9 @@
 import { dirname, join } from "node:path";
 import { platform } from "@clickbox/core/platform";
 import { classifyMigration } from "@clickbox/core/lexer";
-import { AnalysisEngine } from "@clickbox/core";
+import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
-import { Effect, FileSystem } from "effect";
+import { Effect, FileSystem, Layer } from "effect";
 import { checkDesired, generate } from "../src/generate.ts";
 import { localAnalysis } from "../src/local.ts";
 import { classify } from "../src/model.ts";
@@ -432,6 +432,44 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       yield* refuses(seeded, replay.checked(seeded));
       // Only the last statement is new.
       yield* refuses(seeded, replay.checked(seeded, seeded.slice(-1)));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("stops if it cannot tell which dictionaries are loaded", () =>
+    Effect.gen(function* () {
+      const { chdb } = Database;
+      const failure = new DatabaseError({ operation: "query", cause: "" });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          Database.chdb = chdb;
+        }),
+      );
+      const steps = yield* cases(byName);
+      // Before and after the last of the four statements.
+      for (const failing of [7, 8]) {
+        let reads = 0;
+        Database.chdb = Layer.effect(Database)(
+          Effect.map(Database, (db) => ({
+            ...db,
+            rows: (sql, bindings) =>
+              Effect.suspend(() =>
+                sql.includes("system.dictionaries") && ++reads === failing
+                  ? Effect.fail(failure)
+                  : db.rows(sql, bindings),
+              ),
+          })),
+        ).pipe(Layer.provide(chdb));
+        const error = yield* Effect.flip(
+          Effect.scoped(
+            Effect.flatMap(openReplay(), (replay) => replay.at(steps)),
+          ),
+        );
+        expect(reads).toBe(failing);
+        expect(error).toMatchObject({
+          path: steps.at(-1)!.path,
+          reason: "Schema replay cannot read the state of dictionaries.",
+        });
+      }
     }).pipe(Effect.scoped),
   );
 

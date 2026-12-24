@@ -182,7 +182,7 @@ export function bindEnums(sql: string, tree: unknown) {
   return enums.length ? compileBindings(sql, Object.fromEntries(enums)) : sql;
 }
 
-// Whether a node uses a name that WITH gives to a parameter, or to anything
+// Whether a node uses a name that the query gives to a parameter, or to anything
 // calculated from one. Scopes can hide some of these names, and those only make
 // the row type less exact.
 function namedParameters(
@@ -217,11 +217,11 @@ function namedParameters(
           : uses(child, direct),
     );
   }
-  function collect(value: unknown, inWith: boolean) {
+  function collect(value: unknown) {
     if (!value || typeof value !== "object") return;
     const { alias } = value as { alias?: unknown };
     if (typeof alias === "string") {
-      if (inWith && uses(value, true)) names.add(alias);
+      if (uses(value, true)) names.add(alias);
       aliased.push([alias, value]);
     }
     if (kind(value) === "WithElement")
@@ -234,13 +234,12 @@ function namedParameters(
       const { subquery, table_function } = value as Record<string, unknown>;
       for (const source of [subquery, table_function])
         if (source && typeof source === "object")
-          Object.values(source).forEach((child) => collect(child, false));
+          Object.values(source).forEach(collect);
       return;
     }
-    for (const [key, child] of Object.entries(value))
-      collect(child, kind(value) === "SelectQuery" ? key === "with" : inWith);
+    Object.values(value).forEach(collect);
   }
-  collect(tree, false);
+  collect(tree);
   let size;
   do {
     size = names.size + tables.size;
@@ -355,7 +354,9 @@ export function inspectRead(
         ) &&
         (
           item.tables as { children?: { array_join?: unknown }[] }
-        )?.children?.some((source) => usesNamed(source.array_join))
+        )?.children?.some(
+          ({ array_join }) => depends(array_join) || usesNamed(array_join),
+        )
       )
         dynamic = true;
       for (const column of list?.children ?? []) {
