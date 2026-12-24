@@ -38,6 +38,7 @@ This is about [replicated tables](migration-reference.md#replicated-tables) on y
 | --- | --- | --- |
 | Every replica ran the statement and has the change | Recorded as done | Run `migrate apply` for the rest. |
 | ClickHouse accepted it, but a replica still lacks the change | The attempt stays open, and no later statement is sent | Look at `system.replication_queue` and `system.mutations` on the replica that the message names. Once it has caught up, run `migrate apply` again. |
+| ClickHouse accepted it, but the mutation that changes the stored parts is gone | The attempt stays open, also after later mutations have finished | See [a stopped change](#a-stopped-change-of-a-replicated-table). |
 | A replica failed to run it | The attempt stays open | Read the error in the message. Repair the replica, then resolve again. |
 | The server that received it can still run it | The attempt stays open | Resolve again later. After a crash, this can take half a minute. |
 | ClickHouse did not run it, and never will | Recorded as failed | Correct the cause and run `migrate apply` again. |
@@ -61,6 +62,51 @@ clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABL
 ```
 
 If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
+
+### A stopped change of a replicated table
+
+`DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION` and a new `TTL` change the definition first. A mutation then changes the stored parts on every replica. `KILL MUTATION` removes that mutation for all of them. A replica that had not finished keeps its old parts, and nothing in Keeper shows this later. So Clickbox leaves the attempt open and sends no later statement. **Do not send the statement again.**
+
+**Look for renamed columns first, whatever your statement was. `OPTIMIZE TABLE` deletes values that are still stored under an old name, and every ordinary merge does the same.** If your statement was a `RENAME COLUMN`, or if somebody can have stopped one on this table before, run `SYSTEM STOP MERGES t` on every server now. A restart starts merges again.
+
+Next, make sure that every replica is online and has the new definition. A replica that lags behind still lists the old name in its columns, so the query below would not show it. Run `DESCRIBE TABLE t` on each server, and wait until the change of your statement is there on all of them. Then run this on **every** server, with an account that has no row policy on the system tables:
+
+```sql
+SELECT DISTINCT column FROM system.parts_columns
+WHERE database = currentDatabase() AND table = 't' AND active AND column NOT IN (
+  SELECT name FROM system.columns WHERE database = currentDatabase() AND table = 't'
+);
+```
+
+Find out for each column in the result whether it was dropped or renamed. If one was renamed, continue with "A renamed column" below, and do not run `OPTIMIZE TABLE`. Otherwise run `SYSTEM START MERGES t` on every server, and make sure on each of them that `system.mutations` has no unfinished mutation of the table.
+
+**A dropped column, index or projection.** Rewrite the table once, on any server. `alter_sync = 2` waits for all replicas:
+
+```sql
+OPTIMIZE TABLE t FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1, alter_sync = 2;
+```
+
+This takes a while and needs free disk space. On engines such as `ReplacingMergeTree` it also merges rows. If it returns an error, the table is not repaired. For a dropped column, run the query above again on every server. It must return nothing. ClickHouse does not list the old files of an index or projection, so there the `OPTIMIZE TABLE` that finished without an error is what counts.
+
+**A new `TTL`,** of a table or a column. Run this once, on any server:
+
+```sql
+ALTER TABLE t MATERIALIZE TTL SETTINGS mutations_sync = 2;
+```
+
+It must finish without an error. Like the change itself, it can delete rows or values that have expired.
+
+**A renamed column.** Keep merges stopped on every server, pause writes and make a backup. The values under the old name can be the only copy. Clickbox has no tested steps to repair this on a replicated table, and the copy under [a stopped cleanup](#a-stopped-cleanup) is only for a table on one server. Restore the table from a backup, or work out a copy that fits its engine. The table is repaired when the query above no longer returns the old name on any server and you have compared the values.
+
+**Then record the statement.** Only a person can know that every replica is repaired, so say so with `--repaired`:
+
+```sh
+npx clickbox migrate resolve <attempt-id> --repaired
+```
+
+This sends nothing to the table. Clickbox still checks what it can, and refuses if ClickHouse did not run the statement or can still run it, if a replica failed to run it or has an older definition, if a mutation of the table is unfinished, or if the mutation is not gone. It also refuses every other kind of attempt. `migrate status` keeps showing that a person confirmed the statement and Clickbox did not prove it. If ClickHouse has already removed the statement from its log, the new definition on every replica is enough.
+
+An attempt from a development version of Clickbox that did not record the version of the table stays open, and `--repaired` refuses it too.
 
 ### Without an answer from `adopt --apply` or `accept`
 

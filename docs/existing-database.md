@@ -20,7 +20,7 @@ The export includes a baseline, which is a migration that describes the schema y
 
 Use the same committed baseline and project ID in every environment, and pause schema changes while you verify a target.
 
-**With replicated tables**, run `migrate adopt --apply` once, on any server, because all of them share the history. First set up [what `migrate apply` needs](migration-reference.md#before-the-first-apply), including `SELECT` on `system.zookeeper`. Clickbox records the baseline only if every replica has the current definition of each table. `migrate adopt` works without all that, and warns about what is missing.
+**With replicated tables**, run `migrate adopt --apply` once, on any server, because all of them share the history. First set up [what `migrate apply` needs](migration-reference.md#before-the-first-apply), including `SELECT` on `system.zookeeper`. Clickbox records the baseline only if every replica has the current definition of each table. It cannot notice a replica that kept old parts because somebody stopped an earlier change with `KILL MUTATION`. If that can have happened, [check every replica](recovery.md#a-stopped-change-of-a-replicated-table) first. `migrate adopt` works without all that, and warns about what is missing.
 
 | Target | Command | Result |
 | --- | --- | --- |

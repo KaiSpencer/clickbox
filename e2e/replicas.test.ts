@@ -5,11 +5,18 @@ import { createClient } from "@clickhouse/client";
 import { afterAll, beforeAll, expect } from "vitest";
 import { it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { ConfigProvider, Effect, FileSystem, Layer, Schedule } from "effect";
+import {
+  ConfigProvider,
+  Effect,
+  Fiber,
+  FileSystem,
+  Layer,
+  Schedule,
+} from "effect";
 import { Database, DatabaseError, type DatabaseShape } from "@clickbox/core";
 import { Migrator } from "@clickbox/migrations";
 import { adopt } from "@clickbox/migrations/adopt";
-import { ReplicaWait } from "@clickbox/migrations/cluster";
+import { neverMutates, ReplicaWait } from "@clickbox/migrations/cluster";
 import { JournalName } from "@clickbox/migrations/journal";
 import range from "../compatibility.json" with { type: "json" };
 import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
@@ -784,7 +791,11 @@ CREATE TABLE brief (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
 `,
     );
     for (const server of [0, 1] as const)
-      yield* send(server, "CREATE USER applier IDENTIFIED BY 'clickbox'");
+      yield* send(
+        server,
+        // A name in WHERE then means the column, not what SELECT calls the same.
+        "CREATE USER applier IDENTIFIED BY 'clickbox' SETTINGS prefer_column_name_to_alias = 1",
+      );
     for (const server of [0, 1] as const)
       for (const grant of [
         "ALL ON applied.*",
@@ -1133,6 +1144,318 @@ it.live("stops until every server has a change, and sends it once", () =>
     yield* waitFor(at(1, "migrate resolve " + open));
     expect((yield* at(0, "migrate status")).pending).toBe(0);
     expect(yield* sentTimes("late", "DROP COLUMN old")).toBe(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// What Clickbox reads in Keeper about the ALTERs of a table.
+const tableInKeeper = Effect.fnUntraced(function* (name: string) {
+  const [database, table] = name.split(".");
+  const [found] = yield* rows<{ path: string }>(
+    0,
+    `SELECT zookeeper_path AS path FROM system.replicas WHERE database = '${database}' AND table = '${table}'`,
+  );
+  const read = (sql: string) =>
+    rows<{ value: string }>(
+      0,
+      `SELECT value FROM system.zookeeper WHERE path = '${found!.path}/${sql}`,
+    );
+  return {
+    version: Effect.map(
+      rows<{ version: number }>(
+        0,
+        `SELECT version FROM system.zookeeper WHERE path = '${found!.path}' AND name = 'metadata'`,
+      ),
+      ([row]) => row!.version,
+    ),
+    mutations: (version: number) =>
+      Effect.map(
+        read(`mutations' AND value LIKE '%alter version: ${version}'`),
+        (all) => all.length,
+      ),
+    altered: (version: number) =>
+      Effect.map(
+        read(
+          `log' AND value LIKE '%\\nalter\\nalter_version\\n${version}\\n%'`,
+        ),
+        ([row]) => /have_mutation\n(\d)/.exec(row?.value ?? "")?.[1],
+      ),
+  };
+});
+
+// Each ClickHouse version has to agree with the list.
+it.live("knows which changes of a table have a mutation", () =>
+  Effect.gen(function* () {
+    yield* shared("mutating", "");
+    const run = (sql: string) => send(0, sql, "mutating");
+    yield* run(
+      "CREATE TABLE t (id UInt64, a String, n UInt64, d Date) ENGINE = ReplicatedMergeTree ORDER BY id",
+    );
+    yield* run("INSERT INTO t VALUES (1, 'a', 1, today())");
+    const { version, mutations, altered } = yield* tableInKeeper("mutating.t");
+    // In this order, so that each one has something to change.
+    for (const [kind, sql] of [
+      ["addColumn", "ADD COLUMN b String"],
+      ["renameColumn", "RENAME COLUMN b TO c"],
+      ["dropColumn", "DROP COLUMN c"],
+      ["modifyColumn", "MODIFY COLUMN a String DEFAULT 'z'"],
+      ["modifyCodec", "MODIFY COLUMN a CODEC(ZSTD(1))"],
+      ["modifyColumnTTL", "MODIFY COLUMN n TTL d + INTERVAL 1 YEAR"],
+      ["removeColumnTTL", "MODIFY COLUMN n REMOVE TTL"],
+      ["modifyTTL", "MODIFY TTL d + INTERVAL 1 YEAR"],
+      ["removeTTL", "REMOVE TTL"],
+      ["addIndex", "ADD INDEX i a TYPE minmax GRANULARITY 1"],
+      ["dropIndex", "DROP INDEX i"],
+      ["addProjection", "ADD PROJECTION p (SELECT id ORDER BY a)"],
+      ["dropProjection", "DROP PROJECTION p"],
+    ] as const) {
+      const before = yield* version;
+      yield* run("ALTER TABLE t " + sql);
+      const now = yield* version;
+      expect(now, kind).toBe(before + 1);
+      const never = neverMutates[kind];
+      expect(yield* altered(now), kind).toBe(never ? "0" : "1");
+      expect(yield* mutations(now), kind).toBe(never ? 0 : 1);
+    }
+    const last = yield* version;
+    for (const [kind, sql] of [
+      ["modifySetting", "MODIFY SETTING max_parts_in_total = 5000"],
+      ["resetSetting", "RESET SETTING max_parts_in_total"],
+      ["modifyComment", "MODIFY COMMENT 'x'"],
+      ["commentColumn", "COMMENT COLUMN a 'y'"],
+    ] as const) {
+      yield* run("ALTER TABLE t " + sql);
+      expect(neverMutates[kind]).toBe(true);
+      expect(yield* version, kind).toBe(last);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("does not call a change done after its mutation was killed", () =>
+  Effect.gen(function* () {
+    const { at, text, migration, apply } = yield* shared("killed", events);
+    yield* at(0, "migrate apply");
+    const run = (sql: string, server: 0 | 1 = 0) => send(server, sql, "killed");
+    const merges = (server: 0 | 1, action: "STOP" | "START") =>
+      Effect.forEach(["MERGES", "FETCHES"], (what) =>
+        run(`SYSTEM ${action} ${what} events`, server),
+      );
+    const kill = (server: 0 | 1) =>
+      run(
+        "KILL MUTATION WHERE database = 'killed' AND table = 'events' SYNC",
+        server,
+      );
+    // The query of the recovery guide.
+    const undefinedColumns = (server: 0 | 1) =>
+      Effect.map(
+        rows<{ column: string }>(
+          server,
+          `SELECT DISTINCT column FROM system.parts_columns
+          WHERE database = 'killed' AND table = 'events' AND active AND column NOT IN (
+            SELECT name FROM system.columns WHERE database = 'killed' AND table = 'events'
+          )`,
+        ),
+        (found) => found.map((row) => row.column),
+      );
+    const gone =
+      /Keeper no longer has the mutation.*recovery#a-stopped-change-of-a-replicated-table/s;
+    // Neither command records it, also after a later mutation that every replica
+    // has finished.
+    const blocked = Effect.fnUntraced(function* () {
+      const { attempt } = yield* at(0, "migrate status");
+      yield* run("ALTER TABLE events DELETE WHERE id = 1000000");
+      yield* run("SYSTEM SYNC REPLICA events");
+      yield* run("SYSTEM SYNC REPLICA events", 1);
+      for (const server of [0, 1] as const) {
+        yield* at(server, "migrate apply", gone);
+        yield* at(server, "migrate resolve " + attempt, gone);
+      }
+      return attempt as string;
+    });
+    // What the guide says for parts with old files.
+    const rewrite = run(
+      "OPTIMIZE TABLE events FINAL SETTINGS optimize_skip_merged_partitions = 0, optimize_throw_if_noop = 1, alter_sync = 2",
+    );
+    const repaired = Effect.fnUntraced(function* (attempt: string) {
+      yield* at(1, `migrate resolve ${attempt} --repaired`);
+      expect((yield* at(0, "migrate status")).pending).toBe(0);
+      expect((yield* text(1, "migrate status")).stdout).toMatch(
+        /recorded with --repaired/,
+      );
+    });
+    const refused = (attempt: string, reason: RegExp) =>
+      at(0, `migrate resolve ${attempt} --repaired`, reason);
+
+    // The other server has not finished it.
+    yield* run(
+      "INSERT INTO events SELECT number, 'a' FROM numbers(1000) SETTINGS insert_quorum = 2",
+    );
+    yield* migration(
+      "20261202000000_drop",
+      "ALTER TABLE events DROP COLUMN old;\n",
+    );
+    const plan = Effect.map(
+      at(0, "migrate plan"),
+      (found) => found.confirmation as string,
+    );
+    yield* merges(1, "STOP");
+    const first = yield* Effect.flip(
+      apply(1500, { after: kill(1) }, yield* plan),
+    );
+    expect(first).toMatchObject({
+      _tag: "ExecutionUncertain",
+      reason: expect.stringMatching(gone),
+    });
+    expect(first).toMatchObject({
+      reason: expect.stringMatching(/Look at replica2 first/),
+    });
+    expect(yield* undefinedColumns(1)).toEqual(["old"]);
+    yield* merges(1, "START");
+    const dropped = yield* blocked();
+    yield* rewrite;
+    for (const server of [0, 1] as const)
+      expect(yield* undefinedColumns(server)).toEqual([]);
+    yield* repaired(dropped);
+    expect(yield* sentTimes("killed", "DROP COLUMN old")).toBe(1);
+
+    // The server that got the statement has not finished it either. The log of
+    // the database says that both have, and the parts have the final names.
+    const stopHere = Effect.fnUntraced(function* () {
+      for (const server of [0, 1] as const) yield* merges(server, "STOP");
+      const token = yield* plan;
+      const running = yield* Effect.forkChild(
+        Effect.flip(apply(1500, "arrives", token)),
+      );
+      yield* waitFor(
+        count(
+          0,
+          "system.mutations WHERE database = 'killed' AND table = 'events' AND NOT is_done",
+        ).pipe(Effect.filterOrFail((n) => n === 1)),
+      );
+      yield* kill(0);
+      const error = yield* Fiber.join(running);
+      expect(error).toMatchObject({
+        _tag: "ExecutionUncertain",
+        reason: expect.stringMatching(gone),
+      });
+      for (const server of [0, 1] as const) yield* merges(server, "START");
+    });
+    yield* migration(
+      "20261203000000_index",
+      "ALTER TABLE events ADD COLUMN day Date DEFAULT today();\nALTER TABLE events ADD INDEX by_id id TYPE minmax GRANULARITY 1;\n",
+    );
+    yield* at(0, "migrate apply");
+    yield* run(
+      "INSERT INTO events (id) SELECT number FROM numbers(1000) SETTINGS insert_quorum = 2",
+    );
+    yield* rewrite;
+    yield* migration(
+      "20261204000000_drop",
+      "ALTER TABLE events DROP INDEX by_id;\n",
+    );
+    yield* stopHere();
+    const index = yield* blocked();
+    yield* rewrite;
+    yield* repaired(index);
+
+    yield* migration(
+      "20261205000000_ttl",
+      "ALTER TABLE events MODIFY TTL day + INTERVAL 1 YEAR;\n",
+    );
+    yield* stopHere();
+    const ttl = yield* blocked();
+    // An unfinished mutation refuses it.
+    yield* merges(1, "STOP");
+    yield* run(
+      "ALTER TABLE events MATERIALIZE TTL SETTINGS mutations_sync = 1",
+    );
+    yield* refused(ttl, /replica2 is still changing the stored parts/);
+    yield* merges(1, "START");
+    yield* run(
+      "ALTER TABLE events MATERIALIZE TTL SETTINGS mutations_sync = 2",
+    );
+    yield* repaired(ttl);
+
+    // While its values are only stored under the old name, no merge may run.
+    yield* migration(
+      "20261206000000_rename",
+      "ALTER TABLE events RENAME COLUMN day TO date;\n",
+    );
+    yield* stopHere();
+    for (const server of [0, 1] as const) {
+      yield* run("SYSTEM STOP MERGES events", server);
+      expect(yield* undefinedColumns(server)).toEqual(["day"]);
+    }
+    yield* run("INSERT INTO events (id) SETTINGS insert_quorum = 2 VALUES (1)");
+    for (const server of [0, 1] as const)
+      expect(yield* undefinedColumns(server)).toEqual(["day"]);
+
+    // A new table with this name proves nothing about the old one.
+    const { attempt } = yield* at(0, "migrate status");
+    yield* run("DROP TABLE events SYNC");
+    yield* run(
+      "CREATE TABLE events (id UInt64, date Date DEFAULT today()) ENGINE = ReplicatedMergeTree ORDER BY id TTL date + INTERVAL 1 YEAR",
+    );
+    yield* refused(attempt, /is not the table that the statement changed/);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("refuses --repaired for every other attempt", () =>
+  Effect.gen(function* () {
+    const { at, migration, apply } = yield* shared("unrepaired", events);
+    yield* at(0, "migrate apply");
+    const refused = Effect.fnUntraced(function* (reason: RegExp) {
+      const { attempt } = yield* at(0, "migrate status");
+      yield* at(1, `migrate resolve ${attempt} --repaired`, reason);
+      expect((yield* at(0, "migrate status")).attempt).toBe(attempt);
+      return attempt as string;
+    });
+    const queue = (action: "STOP" | "START") =>
+      send(1, `SYSTEM ${action} REPLICATION QUEUES unrepaired.events`);
+    const other = /only for a change of a replicated table that also changes/;
+    // A change without a mutation.
+    yield* migration(
+      "20261202000000_note",
+      "ALTER TABLE events ADD COLUMN note String;\n",
+    );
+    yield* queue("STOP");
+    yield* Effect.flip(apply(1000));
+    yield* refused(other);
+    yield* queue("START");
+    yield* waitFor(at(0, "migrate apply"));
+    // One whose mutation is still there.
+    yield* migration(
+      "20261203000000_drop",
+      "ALTER TABLE events DROP COLUMN old;\n",
+    );
+    yield* send(
+      0,
+      "INSERT INTO unrepaired.events (id) SETTINGS insert_quorum = 2 VALUES (1)",
+    );
+    const { confirmation } = yield* at(0, "migrate plan");
+    for (const what of ["MERGES", "FETCHES"])
+      yield* send(1, `SYSTEM STOP ${what} unrepaired.events`);
+    yield* Effect.flip(apply(1000, "arrives", confirmation));
+    yield* refused(/replica2 is still changing the stored parts/);
+    for (const what of ["MERGES", "FETCHES"])
+      yield* send(1, `SYSTEM START ${what} unrepaired.events`);
+    yield* send(1, "SYSTEM SYNC REPLICA unrepaired.events");
+    const { attempt } = yield* at(0, "migrate status");
+    yield* waitFor(
+      at(
+        1,
+        `migrate resolve ${attempt} --repaired`,
+        /Keeper still shows what happened to its mutation/,
+      ),
+    );
+    yield* at(0, "migrate apply");
+    // One that never arrived.
+    yield* migration(
+      "20261204000000_drop",
+      "ALTER TABLE events DROP COLUMN note;\n",
+    );
+    const next = yield* at(0, "migrate plan");
+    yield* Effect.flip(apply(1000, "never sent", next.confirmation));
+    yield* refused(/Keeper still shows what happened to its mutation/);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
