@@ -58,7 +58,12 @@ import {
 } from "./facts.ts";
 import { approval } from "./generate.ts";
 import { InvalidMigration } from "./changes.ts";
-import { ActiveCluster, type Cluster, onCluster } from "./cluster.ts";
+import {
+  ActiveCluster,
+  type Cluster,
+  onCluster,
+  waitedForAll,
+} from "./cluster.ts";
 import { notCleaned } from "./leftovers.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { awaitsRepair, checkKeptViews } from "./target-views.ts";
@@ -2032,14 +2037,18 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
   step: MigrationSteps[number],
   attempt: string,
 ) {
-  // The query log of this server can also show it, as this exact statement with
-  // this ID. Its replicas have caught up with the DDL log by now.
-  const ended = (yield* terminal(attempt, step.sql)) === "finished";
-  const found = yield* (
-    ended
-      ? cluster.arrived(step, Date.now())
-      : cluster.follow(step, attempt, false, 0)
-  ).pipe(
+  const found = yield* cluster.follow(step, attempt, false, 0).pipe(
+    Effect.flatMap((entry) =>
+      // Without an entry, the query log of this server can prove it, if it
+      // shows that this exact statement finished and waited for all replicas.
+      entry.is !== "missing" && entry.is !== "unclear"
+        ? Effect.succeed(entry)
+        : Effect.flatMap(terminal(attempt, step.sql, waitedForAll), (ended) =>
+            ended === "finished"
+              ? cluster.arrived(step, Date.now())
+              : Effect.succeed(entry),
+          ),
+    ),
     Effect.mapError((error) =>
       error instanceof InvalidMigration
         ? error

@@ -504,8 +504,8 @@ const logged = Schema.is(
   ]),
 );
 /** How this exact statement ended, if the query log has it. */
-export const terminal = (attempt: string, sql: string) =>
-  Effect.map(records(attempt, sql), (rows: unknown) =>
+export const terminal = (attempt: string, sql: string, kind?: string) =>
+  Effect.map(records(attempt, sql, kind), (rows: unknown) =>
     logged(rows) && rows[0].matches === 1
       ? rows[0].type === "QueryFinish"
         ? ("finished" as const)

@@ -1,5 +1,4 @@
 import { Database, type DatabaseError } from "@clickbox/core";
-import { editorTokens } from "@clickbox/core/lexer";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -7,7 +6,6 @@ import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
 import { fault, type InvalidMigration } from "./changes.ts";
 import { JournalName, JournalReplicas } from "./journal.ts";
-import { createdBy } from "./objects.ts";
 import { isCloud } from "./replicas.ts";
 import { replicatedState } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -47,52 +45,15 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
   );
 });
 
-// ClickHouse logs a CREATE with a UUID after the name, the database before the
-// names in a query, and the columns of a view. Anything else must be equal.
-const sameCreate = Effect.fn("Cluster.sameCreate")(function* (
-  sql: string,
-  logged: string,
-  database: string,
-) {
-  const words = Effect.fnUntraced(function* (text: string) {
-    const all = (yield* editorTokens(text).pipe(
-      Effect.orElseSucceed(() => []),
-    )).map((t) => t.text.replace(/^([`"])(\w+)\1$/, "$2"));
-    return all.filter(
-      (word, i) =>
-        !(word === database && all[i + 1] === ".") &&
-        !(word === "." && all[i - 1] === database),
-    );
-  });
-  const own = yield* words(sql);
-  const theirs = yield* words(logged.replace(/ UUID '[0-9a-f-]{36}'/, ""));
-  const at = theirs.findIndex((word, i) => word !== own[i]);
-  if (
-    theirs[at] === "(" &&
-    /^CREATE (OR REPLACE |MATERIALIZED )?VIEW/.test(sql)
-  ) {
-    let depth = 0;
-    const end = theirs.findIndex((word, i) => {
-      if (i < at) return false;
-      if (word === "(") depth++;
-      return word === ")" && !--depth;
-    });
-    theirs.splice(at, end - at + 1);
-  }
-  return own.length > 0 && own.join(" ") === theirs.join(" ");
-});
-
 // What the log of a Replicated database says about one statement.
 const inLog = Effect.fn("Cluster.inLog")(function* (
   step: Step,
   attempt: string,
 ) {
   const db = yield* Database;
-  const [database] = yield* rowsOf(
-    Schema.Struct({ log: Schema.String, name: Schema.String }),
-  )(
+  const [database] = yield* rowsOf(Schema.Struct({ log: Schema.String }))(
     yield* db.rows(
-      "SELECT concat(zookeeper_path,'/log') AS log, database AS name FROM system.database_replicas WHERE database=currentDatabase()",
+      "SELECT concat(zookeeper_path,'/log') AS log FROM system.database_replicas WHERE database=currentDatabase()",
     ),
   );
   if (!database) return yield* fault(step.path, "Cannot find the DDL log.");
@@ -114,11 +75,13 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
     /\\(.)/g,
     (_, c: string) => ({ n: "\n", t: "\t", r: "\r" })[c] ?? c,
   );
-  const same =
-    logged === sql ||
-    (createdBy(step.kind) !== undefined &&
-      (yield* sameCreate(sql, logged, database.name)));
-  if (entries.length > 1 || !same)
+  // Only Clickbox sends this random ID, and only once, so it identifies the
+  // statement. The kind and the name are a check against mistakes. The text of a
+  // logged CREATE is not ours: the server adds a UUID, and columns to a view.
+  const head = logged.startsWith("CREATE ")
+    ? logged.split(" UUID '")[0]!
+    : logged.split(" ", 3).join(" ");
+  if (entries.length > 1 || !(sql + " ").startsWith(head + " "))
     return yield* fault(
       step.path,
       "The DDL log has another statement with the ID of this attempt, so Clickbox cannot tell what happened to it.",
@@ -290,9 +253,12 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
 // Settings of the account could hide a replica that failed, or not wait at all.
 const settings = {
   distributed_ddl_output_mode: "throw",
-  distributed_ddl_task_timeout: "180",
+  // Not the default, because the query log leaves those out.
+  distributed_ddl_task_timeout: "181",
   alter_sync: "1",
 };
+/** Whether a row of the query log shows that the statement waited for all replicas. */
+export const waitedForAll = `Settings['distributed_ddl_task_timeout']='${settings.distributed_ddl_task_timeout}' AND Settings['distributed_ddl_output_mode'] IN ('','throw')`;
 type Unread = InvalidMigration | DatabaseError | Schema.SchemaError;
 type Outcome =
   // "missing" has no entry in the DDL log. "unclear" has one that proves nothing.

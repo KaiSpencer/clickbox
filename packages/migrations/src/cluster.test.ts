@@ -30,7 +30,7 @@ const keeper = (states: readonly State[]) => {
   });
   const rows = (sql: string, bindings: Record<string, string | null> = {}) => {
     if (sql.includes("formatQuerySingleLine")) return [{ sql: bindings.sql }];
-    if (sql.includes("AS log")) return [{ log, name: "app" }];
+    if (sql.includes("AS log")) return [{ log }];
     if (sql.includes("max_log_ptr")) {
       const { position = 1, server = "one" } = now();
       reads++;
@@ -263,52 +263,35 @@ it("does not read an error without a code as an answer", () => {
 });
 
 const uuid = " UUID '5d35e543-2b33-496e-bff5-db729f701d30'";
+// A server adds the UUID, the columns of a view and the database.
 it.live.each<readonly [string, string, boolean]>([
-  // As servers log them.
   [
     "CREATE VIEW notes AS SELECT id FROM u",
     `CREATE VIEW notes${uuid} (\`id\` UInt64) AS SELECT id FROM app.u`,
     true,
   ],
   [
-    "CREATE MATERIALIZED VIEW notes TO d AS SELECT id FROM u",
-    `CREATE MATERIALIZED VIEW notes${uuid} TO app.d (\`id\` Decimal(9, 2)) AS SELECT id FROM app.u`,
-    true,
-  ],
-  [
-    "CREATE TABLE notes (`id` UInt64) ENGINE = ReplicatedMergeTree ORDER BY id",
-    `CREATE TABLE notes${uuid} (\`id\` UInt64) ENGINE = ReplicatedMergeTree ORDER BY id`,
+    "CREATE TABLE notes (id UInt64) ENGINE = Log",
+    `CREATE TABLE notes${uuid} (id UInt64) ENGINE = Log`,
     true,
   ],
   [
     "CREATE VIEW notes AS SELECT 1",
-    `CREATE VIEW notes${uuid} (\`1\` UInt8) AS SELECT 2`,
+    `CREATE VIEW note${uuid} (\`1\` UInt8) AS SELECT 1`,
     false,
   ],
   [
-    "CREATE VIEW notes AS SELECT id FROM u",
-    `CREATE VIEW notes${uuid} (\`id\` UInt64) AS SELECT id FROM other.u`,
+    "CREATE VIEW notes AS SELECT 1",
+    `CREATE TABLE notes${uuid} (id UInt64) ENGINE = Log`,
     false,
   ],
-  [
-    "CREATE TABLE notes (`id` UInt64) ENGINE = ReplicatedMergeTree ORDER BY id",
-    `CREATE TABLE notes${uuid} (\`id\` UInt32) ENGINE = ReplicatedMergeTree ORDER BY id`,
-    false,
-  ],
-])("matches all of a logged CREATE: %s", ([sql, logged, same]) =>
+  ["DROP VIEW notes", "DROP VIEW notes", true],
+  ["DROP VIEW notes", "DROP VIEW note", false],
+])("checks the kind and the name: %s, logged as %s", ([sql, logged, same]) =>
   Effect.gen(function* () {
     const { active, step } = yield* cluster;
     const found = yield* Effect.result(
-      active.follow(
-        {
-          ...step,
-          kind: sql.includes("TABLE") ? "create" : "ordinaryView",
-          sql,
-        } as typeof step,
-        "mine",
-        false,
-        0,
-      ),
+      active.follow({ ...step, sql }, "mine", false, 0),
     ).pipe(
       Effect.provide(
         keeper([

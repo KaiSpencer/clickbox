@@ -587,7 +587,7 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
     // Applies in this process, where a test can lose an answer.
     apply: (
       wait: number,
-      answer: "arrives" | "lost" | "never sent" = "arrives",
+      answer: "arrives" | "lost" | "never sent" | { other: string } = "arrives",
       token?: string,
       user?: string,
     ) =>
@@ -600,9 +600,15 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
             // Only a statement of a migration has an ID.
             id === undefined || answer === "arrives"
               ? db.command(sql, id, ...rest)
-              : (answer === "lost"
-                  ? Effect.exit(db.command(sql, id, ...rest))
-                  : Effect.void
+              : (answer === "never sent"
+                  ? Effect.void
+                  : Effect.exit(
+                      db.command(
+                        answer === "lost" ? sql : answer.other,
+                        id,
+                        ...rest,
+                      ),
+                    )
                 ).pipe(
                   Effect.andThen(
                     Effect.fail(
@@ -723,6 +729,8 @@ ALTER TABLE events ADD COLUMN old UInt64;
 ALTER TABLE events MODIFY TTL toDateTime(id) + INTERVAL 200 YEAR;
 RENAME TABLE brief TO kept;
 CREATE DICTIONARY names (id UInt64, n UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'totals')) LAYOUT(FLAT()) LIFETIME(0);
+CREATE OR REPLACE DICTIONARY names (id UInt64, n UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'totals')) LAYOUT(HASHED()) LIFETIME(0);
+CREATE MATERIALIZED VIEW hourly REFRESH EVERY 1 SECOND APPEND TO totals AS SELECT id, 0 AS n FROM events;
 DROP VIEW to_totals;
 DROP TABLE kept;
 `,
@@ -740,12 +748,32 @@ DROP TABLE kept;
       yield* send(server, "GRANT SELECT ON system.zookeeper TO applier");
     // The plan is from the other server. All of them share its approval.
     const second = yield* at(0, apply, undefined, "applier");
-    expect(second.applied).toHaveLength(13);
+    expect(second.applied).toHaveLength(15);
     for (const server of [0, 1] as const) {
       expect(yield* columnsOf(server, "applied.events")).toBe("id,note,old");
       expect((yield* at(server, "migrate status")).pending).toBe(0);
       expect((yield* at(server, "schema diff")).changes).toEqual([]);
     }
+
+    // The proof after a lost answer needs exactly one log entry for each attempt.
+    // The server must not use the ID for anything else, also not for a refresh.
+    yield* waitFor(
+      count(
+        0,
+        "system.view_refreshes WHERE database = 'applied' AND last_success_time IS NOT NULL",
+      ).pipe(Effect.filterOrFail((n) => n > 0)),
+    );
+    const logged = yield* rows<{ id: string; n: number }>(
+      0,
+      "SELECT extract(value, 'initial_query_id: ([^\\n]*)') AS id, toUInt32(count()) AS n FROM system.zookeeper WHERE path = '/clickbox/applied/log' AND value LIKE '%query: %' GROUP BY id",
+    );
+    const attempts = yield* rows<{ attempt: string }>(
+      0,
+      "SELECT DISTINCT attempt FROM shared.migrations WHERE phase = 'succeeded'",
+    );
+    expect(attempts).toHaveLength(20);
+    for (const { attempt } of attempts)
+      expect(logged.filter((e) => e.id === attempt)).toMatchObject([{ n: 1 }]);
 
     // A plain table would hold other rows on each server.
     yield* migration(
@@ -839,7 +867,7 @@ CREATE OR REPLACE VIEW both AS SELECT id, 'it''s' AS x FROM events;
 CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'sums')) LAYOUT(FLAT()) LIFETIME(MIN 0 MAX 10);
 `,
     );
-    // The DDL log shows that these ran, in the words of the server.
+    // The DDL log shows that these ran.
     const { confirmation } = yield* at(0, "migrate plan");
     expect(yield* apply(20_000, "lost", confirmation)).toHaveLength(6);
     expect(yield* sentTimes("unanswered", "CREATE TABLE events")).toBe(1);
@@ -863,14 +891,22 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     yield* at(1, "migrate resolve " + attempt, nothing);
     yield* at(0, "migrate apply", nothing);
     // Runs with an ID of its own, or with the one of an attempt.
-    const under = (query: string, id: string) =>
+    const under = (query: string, id: string, settings = {}) =>
       Effect.tryPromise(async () => {
         const client = createClient({
           url: servers[0]!,
           database: "unanswered",
         });
         try {
-          await client.command({ query, query_id: id });
+          await client.command({
+            query,
+            query_id: id,
+            clickhouse_settings: {
+              // What the CLI sends.
+              distributed_ddl_task_timeout: "181",
+              ...settings,
+            },
+          });
         } finally {
           await client.close();
         }
@@ -884,48 +920,87 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     yield* under(view, attempt);
     // ClickHouse removes old entries. Then only the server that got the request
     // can prove it, with its query log.
-    const [entry] = yield* rows<{ name: string }>(
-      0,
-      `SELECT name FROM system.zookeeper WHERE path = '/clickbox/unanswered/log' AND position(value, 'initial_query_id: ${attempt}') > 0`,
-    );
-    yield* Effect.promise(() =>
-      compose(
-        "exec",
-        "replica1",
-        "clickhouse",
-        "keeper-client",
-        "--port=9181",
-        `--query=rmr '/clickbox/unanswered/log/${entry!.name}'`,
-      ),
-    );
+    const removeEntry = Effect.fnUntraced(function* (id: string) {
+      const [entry] = yield* rows<{ name: string }>(
+        0,
+        `SELECT name FROM system.zookeeper WHERE path = '/clickbox/unanswered/log' AND position(value, 'initial_query_id: ${id}') > 0`,
+      );
+      yield* Effect.promise(() =>
+        compose(
+          "exec",
+          "replica1",
+          "clickhouse",
+          "keeper-client",
+          "--port=9181",
+          `--query=rmr '/clickbox/unanswered/log/${entry!.name}'`,
+        ),
+      );
+    });
+    yield* removeEntry(attempt);
     yield* send(0, "SYSTEM FLUSH LOGS");
     yield* at(1, "migrate resolve " + attempt, nothing);
     yield* at(0, "migrate resolve " + attempt);
     expect((yield* at(0, "migrate status")).pending).toBe(0);
 
-    // Another statement with the same ID proves nothing, also not one with the
-    // same name.
-    for (const [name, other] of [
-      ["first", "CREATE VIEW other AS SELECT 1 AS x"],
-      ["second", "CREATE VIEW second AS SELECT 2 AS x"],
-    ] as const) {
+    // Only Clickbox sends its IDs. These are mistakes that it still notices.
+    for (const [index, [name, other, failure]] of [
+      [
+        "first",
+        "CREATE VIEW other AS SELECT 1 AS x",
+        /another statement with the ID/,
+      ],
+      // Without its entry, this proves nothing, because it did not wait.
+      ["early", "CREATE VIEW early AS SELECT 1 AS x", nothing],
+      // Nor does this, because the query log does not say whether it waited.
+      ["hidden", "CREATE VIEW hidden AS SELECT 1 AS x", nothing],
+      [
+        "second",
+        "CREATE VIEW second AS SELECT 2 AS x",
+        /Cannot prove the intended change/,
+      ],
+    ].entries() as ArrayIterator<[number, [string, string, RegExp]]>) {
       yield* migration(
-        `2026120${name === "first" ? 4 : 5}000000_${name}`,
+        `2026120${index + 4}000000_${name}`,
         `CREATE VIEW ${name} AS SELECT 1 AS x;\n`,
       );
       yield* Effect.flip(apply(1000, "never sent"));
       const open = (yield* at(0, "migrate status")).attempt;
-      yield* under(other, open);
-      yield* at(0, "migrate resolve " + open, /another statement with the ID/);
-      if (name === "second") continue;
+      yield* under(
+        other,
+        open,
+        name === "early"
+          ? { distributed_ddl_task_timeout: "0" }
+          : { log_query_settings: name === "hidden" ? 0 : 1 },
+      );
+      if (failure === nothing) {
+        yield* removeEntry(open);
+        yield* send(0, "SYSTEM FLUSH LOGS");
+      }
+      yield* at(0, "migrate resolve " + open, failure);
       // Leave the history as if this one had never been there.
-      yield* send(0, "DROP VIEW unanswered.other");
+      yield* send(0, `DROP VIEW unanswered.${other.split(" ")[2]}`);
       yield* send(
         0,
         `ALTER TABLE shared.migrations DELETE WHERE attempt = '${open}' SETTINGS mutations_sync = 2`,
       );
       yield* at(0, "migrate apply");
     }
+    // If somebody uses the ID for another query during a run, the log cannot
+    // tell. The check at the end does, and so does the next run.
+    yield* migration(
+      "20261210000000_reused",
+      "CREATE VIEW reused AS SELECT 1 AS x;\n",
+    );
+    const other = "CREATE VIEW reused AS SELECT 2 AS x";
+    expect(yield* Effect.flip(apply(20_000, { other }))).toMatchObject({
+      reason: expect.stringMatching(/Target verification failed after apply/),
+    });
+    yield* at(1, "schema diff", /"name":"reused","change":"changed"/);
+    yield* migration(
+      "20261211000000_after",
+      "CREATE VIEW after AS SELECT 1 AS x;\n",
+    );
+    yield* at(1, "migrate apply", /reused/);
     expect(yield* count(0, "shared.migrations WHERE phase = 'failed'")).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

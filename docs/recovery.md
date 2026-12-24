@@ -44,15 +44,14 @@ This is about [replicated tables](migration-reference.md#replicated-tables) on y
 
 A log without an entry does not prove that the request never arrived. It can still be on its way, or ClickHouse has removed the entry, because it keeps only the latest ones (`logs_to_keep`, 1,000 by default).
 
-1. Run `migrate resolve` on each server. The server that got the request can still have it in `system.query_log`, after the log flushes. A finished query with this ID and this exact statement proves that it ran. This needs `SELECT` on `system.query_log`.
+1. Run `migrate resolve` on each server. The server that got the request can still have it in `system.query_log`, after the log flushes. A finished query with this ID and this exact statement proves that it ran. This needs `SELECT` on `system.query_log`. The log must also show the settings of the query, so it proves nothing with `log_query_settings = 0`.
 2. If no server has a record, look at the schema. **If the change is there, leave the attempt blocked and do not undo it.** Somebody else can have made it, or the request itself, and undoing it could delete rows that arrived since.
-3. If the change is not there, first rule out that the request can still arrive, with the first three steps for [a lost table swap](#recover-from-a-lost-table-swap). Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, and resolve the attempt again:
+3. **If the statement removes, renames or replaces something, leave the attempt blocked**, unless you can show that the object is still the original one and that nothing in it is newer than the attempt. This is about `DROP`, `RENAME`, `CREATE OR REPLACE`, and `ALTER` with `DROP`, `RENAME` or `MODIFY`. The statement can have run already, and somebody can have created something new with the same name since. Running it again would delete that.
+4. If the statement only adds something that is not there, such as a table or a column, first rule out that the request can still arrive, with the first three steps for [a lost table swap](#recover-from-a-lost-table-swap). Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, and resolve the attempt again:
 
 ```sh
 clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABLE events ADD COLUMN note String'
 ```
-
-Do not run a `CREATE OR REPLACE` this way if you are not sure what has the name now, because it replaces that.
 
 If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
 
