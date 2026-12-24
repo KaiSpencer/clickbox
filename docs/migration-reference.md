@@ -151,7 +151,7 @@ A swap and a backfill that overlap also look for each other before they change a
 - an older version of Clickbox, which does not look for the other side, so use the same version everywhere
 - a backfill of a project with another ID that uses the same database
 
-Some settings of a ClickHouse user, such as `read_overflow_mode = 'break'` or `additional_table_filters`, leave out rows without an error. With a part of the history, an applied statement would look pending. So the query for the history also returns the values of the settings that it ran with. If one could hide rows, Clickbox reads again with only that setting changed. If the server does not allow the change, or the setting `filter` removes the answer, the command stops before it sends or records anything, and names the setting to correct for that user. `limit` has no effect on the history.
+Some settings of a ClickHouse user, such as `limit` or `result_overflow_mode = 'break'`, cut results short without an error, and these checks could then miss something. While a swap is pending, `migrate plan` and `migrate apply` set safe values for them. If the server doesn't allow that, both commands stop before the first statement, and the error names the values to set for your user.
 
 **Where it works.** The database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The deploying account needs `SELECT`, `INSERT`, `CREATE TABLE` and `DROP TABLE` on both names.
 
@@ -635,6 +635,6 @@ Clickbox supports the journal layouts created by published releases. It never al
 
 Clickbox compares the visible row count across all projects with `system.tables.total_rows` before reading migration or backfill history. A mismatch after a second check or missing totals stops the command. Check for row policies and concurrent writes. This check cannot detect a policy that currently hides no rows.
 
-Some settings of a ClickHouse user, such as `limit`, `offset` or `read_overflow_mode = 'break'`, cut a result short without an error. With a part of the history, an applied statement would look pending. So Clickbox changes these settings when it reads the history, but only if they could cut it. If the server does not allow the change, the command stops before it sends or records anything, and names the setting to correct for that user.
+Some settings of a ClickHouse user, such as `read_overflow_mode = 'break'` or `additional_table_filters`, leave out rows without an error. With a part of the history, an applied statement would look pending. So the query for the history also returns the values of the settings that it ran with. If one could hide rows, Clickbox reads again with only that setting changed. If the server does not allow the change, or the setting `filter` removes the answer, the command stops before it sends or records anything, and names the setting to correct for that user. `limit` has no effect on the history.
 
 To store the journal somewhere other than `clickbox.migrations`, see [configuration](configuration.md#project-configuration).
