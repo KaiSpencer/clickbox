@@ -25,6 +25,8 @@ export const inspect = Effect.fn("Impact.inspect")(function* (
     yield* readSchema(
       { rows: (query, bindings) => db.rows(query, bindings ?? {}) },
       names,
+      // A request cannot hold the names of some thousand tables.
+      false,
     ),
     steps,
   );

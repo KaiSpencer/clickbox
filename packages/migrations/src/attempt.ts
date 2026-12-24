@@ -17,6 +17,7 @@ import {
   isZone,
   newAttempts,
   newEvents,
+  rejectedGrant,
   withoutRejections,
 } from "./plan.ts";
 
@@ -42,6 +43,35 @@ export const startAttempt = Effect.fn("Attempt.start")(function* (
           yield* journal.append({ ...event, phase: "failed" });
       }).pipe(Effect.ignore),
     ),
+  );
+});
+
+// Sends the insert of a batch whose start is recorded, and records how it ended.
+// Returns the missing grant if ClickHouse refused it. After any other error, also
+// one while recording, the outcome is unknown. Then nothing may send it again.
+export const sendBatch = Effect.fn("Attempt.sendBatch")(function* <
+  E extends Failed,
+  R,
+>(
+  insert: {
+    readonly sql: string;
+    readonly attempt: string;
+    readonly target: string;
+    readonly params?: Record<string, string>;
+  },
+  record: (phase: "failed" | "succeeded") => Effect.Effect<unknown, E, R>,
+  unknown: (stopped: string) => ReturnType<typeof fault>,
+) {
+  const db = yield* Database;
+  return yield* db.command(insert.sql, insert.attempt, insert.params).pipe(
+    Effect.as(undefined),
+    // Only a recognised rejection proves that the batch wrote nothing.
+    Effect.catch((error) => {
+      const grant = rejectedGrant(error, insert.target, true);
+      return grant === undefined ? Effect.fail(error) : Effect.succeed(grant);
+    }),
+    Effect.tap((grant) => record(grant ? "failed" : "succeeded")),
+    Effect.mapError((error) => unknown(stoppedBy(error))),
   );
 });
 
