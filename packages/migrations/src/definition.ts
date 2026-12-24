@@ -417,50 +417,29 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   };
 });
 
-// Each value that a query gives a setting, with its place.
-const settingValues = Effect.fn("Definition.settingValues")(function* (
+// A query without its own values for enable_global_with_statement.
+export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
   select: string,
-  setting: string,
 ) {
   const tokens = yield* editorTokens(select);
-  const values: { at: readonly [number, number]; text: string }[] = [];
+  const values: (readonly [number, number])[] = [];
   for (const [start, token] of tokens.entries()) {
     if (upper(token) !== "SETTINGS") continue;
     // SETTINGS a = 1, b = -1
     for (let i = start + 1; tokens[i + 1]?.text === "=";) {
       const signed = /^[-+]$/.test(tokens[i + 2]?.text ?? "");
       const value = tokens[signed ? i + 3 : i + 2];
-      if (value && tokens[i]!.text.replace(/^([`"])(.*)\1$/, "$2") === setting)
-        values.push({
-          at: [tokens[i + 2]!.begin, value.end],
-          text: value.text,
-        });
+      if (
+        value &&
+        /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text)
+      )
+        values.push([tokens[i + 2]!.begin, value.end]);
       i += signed ? 4 : 3;
       if (tokens[i]?.text !== ",") break;
       i++;
     }
   }
-  return values;
-});
-
-// A query without its own values for enable_global_with_statement.
-export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
-  select: string,
-) {
-  const values = yield* settingValues(select, "enable_global_with_statement");
-  return values.reduceRight((query, { at }) => splice(query, at, "1"), select);
-});
-
-// ClickHouse 21.2 turned enable_global_with_statement on. With an older value
-// for compatibility, some servers turn it off again inside the query, whatever
-// the query around it sets. Unclear values count as older.
-export const hidesOuterWith = Effect.fn("Definition.hidesOuterWith")(function* (
-  select: string,
-) {
-  return (yield* settingValues(select, "compatibility")).some(({ text }) => {
-    const [, major, minor] = /^'(\d+)\.(\d+)(?:\.\d+)*'$/.exec(text) ?? [];
-    return !(Number(major) * 100 + Number(minor) >= 2102);
-  });
+  return values.reduceRight((query, at) => splice(query, at, "1"), select);
 });
 
 // The same view, with the columns that ClickHouse infers from its query.

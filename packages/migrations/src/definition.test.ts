@@ -19,7 +19,6 @@ import {
   settingNames,
   viewParts,
   withGlobalWith,
-  hidesOuterWith,
   withoutInjected,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -770,22 +769,5 @@ it.effect.each([
 ] as const)("only changes the setting in %s", ([query, expected]) =>
   Effect.gen(function* () {
     expect(yield* withGlobalWith(query)).toBe(expected);
-  }),
-);
-
-it.effect.each([
-  ["SELECT 1 SETTINGS compatibility = '20.1'", true],
-  ["SELECT 1 SETTINGS max_threads = 2, `compatibility` = '21.1.3.4'", true],
-  ["SELECT x FROM (SELECT 1 AS x SETTINGS compatibility = '20.12')", true],
-  ["SELECT 1 SETTINGS compatibility = 'old'", true],
-  ["SELECT 1 SETTINGS compatibility = 20.1", true],
-  ["SELECT 1 SETTINGS compatibility = '21.2'", false],
-  ["SELECT 1 SETTINGS compatibility = '21.10'", false],
-  ["SELECT 1 SETTINGS compatibility = '24.8'", false],
-  ["SELECT 1 SETTINGS max_threads = 2", false],
-  ["SELECT compatibility = '20.1' FROM t", false],
-] as const)("knows whether %s hides an outer WITH", ([query, hides]) =>
-  Effect.gen(function* () {
-    expect(yield* hidesOuterWith(query)).toBe(hides);
   }),
 );

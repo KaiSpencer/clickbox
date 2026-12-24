@@ -10,6 +10,7 @@ import {
   commentOf,
   declaredColumns,
   hasScalarSubquery,
+  hidesOuterWith,
   keyColumns,
   outside,
   queryReads,
@@ -547,5 +548,30 @@ it.effect.each([
 ] as const)("finds a subquery that gives one value in %s", ([sql, found]) =>
   Effect.gen(function* () {
     expect(hasScalarSubquery(yield* parseSql(sql))).toBe(found);
+  }),
+);
+
+it.effect.each([
+  ["SELECT 1 SETTINGS compatibility = '20.1'", true],
+  ["SELECT 1 SETTINGS max_threads = 2, `compatibility` = '21.1.3.4'", true],
+  ["SELECT 1 SETTINGS join_use_nulls, compatibility = '20.1'", true],
+  [
+    "SELECT 1 SETTINGS additional_table_filters = {'v': '1'}, compatibility = '20.1'",
+    true,
+  ],
+  ["SELECT x FROM (SELECT 1 AS x SETTINGS compatibility = '20.102')", true],
+  ["WITH v AS (SELECT 1 SETTINGS compatibility = '9.9') SELECT 1", true],
+  ["SELECT 1 UNION ALL SELECT 2 SETTINGS compatibility = '20.12'", true],
+  ["SELECT 1 SETTINGS compatibility = 'old'", true],
+  ["SELECT 1 SETTINGS compatibility = 24.8", true],
+  ["SELECT 1 SETTINGS compatibility = '21.2'", false],
+  ["SELECT 1 SETTINGS compatibility = '21.10'", false],
+  ["SELECT 1 SETTINGS compatibility = '24\\x2e8'", false],
+  ["SELECT 1 SETTINGS compatibility = DEFAULT", false],
+  ["SELECT 1 SETTINGS max_threads = 2", false],
+  ["SELECT compatibility = '20.1' FROM t", false],
+] as const)("knows whether %s hides an outer WITH", ([sql, hides]) =>
+  Effect.gen(function* () {
+    expect(hidesOuterWith(yield* parseSql(sql))).toBe(hides);
   }),
 );
