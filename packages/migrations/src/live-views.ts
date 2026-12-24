@@ -29,6 +29,18 @@ export const destinationView = Schema.is(
     ),
   }),
 );
+// Whether a view writes to a table of its own choice. Any other view stores its
+// rows in an inner table.
+export const namesTarget = Schema.is(
+  Schema.Struct({
+    targets: Schema.Struct({
+      targets: Schema.Tuple([
+        Schema.Struct({ table_name: Schema.NonEmptyString }),
+      ]),
+    }),
+  }),
+);
+
 export const viewRows = Schema.decodeUnknownEffect(
   Schema.Array(
     Schema.Struct({

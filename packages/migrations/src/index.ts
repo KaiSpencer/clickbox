@@ -345,7 +345,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     live &&
     (step.kind === "ordinaryView" ||
       (step.kind === "dictionary" && step.replace) ||
-      ((step.kind === "dropView" || step.kind === "dropDictionary") &&
+      (/^drop(View|Dictionary|Table|Column)$|^alter$/.test(step.kind) &&
         !nothing))
   )
     yield* (
@@ -364,11 +364,18 @@ const execute = Effect.fn("Migrator.execute")(function* (
                 approved,
                 live.ordinary.has(step.path) ? "View" : "MaterializedView",
               )
-            : asPlanned(
-                step,
-                step.kind === "dropDictionary" ? approved : old,
-                step.kind === "ordinaryView" ? "View" : "Dictionary",
-              ),
+            : step.kind === "ordinaryView" ||
+                step.kind === "dictionary" ||
+                step.kind === "dropDictionary"
+              ? asPlanned(
+                  step,
+                  step.kind === "dropDictionary" ? approved : old,
+                  step.kind === "ordinaryView" ? "View" : "Dictionary",
+                )
+              : // Again, because writing to the journal takes time.
+                Effect.flatMap(tableUuid(step.target), (uuid) =>
+                  unchanged(step.target, uuid),
+                ),
         ),
         Effect.catch((error) =>
           Effect.gen(function* () {
@@ -585,13 +592,17 @@ const execute = Effect.fn("Migrator.execute")(function* (
   yield* record("succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
-  if (creates(step, "view", "dictionary") && live)
+  if (creates(step, "view", "materialized view", "dictionary") && live)
     live.identities.set(
       step.target,
       yield* createdUuid(
         step.path,
         step.target,
-        step.kind === "dictionary" ? "Dictionary" : "View",
+        step.kind === "dictionary"
+          ? "Dictionary"
+          : step.kind === "ordinaryView"
+            ? "View"
+            : "MaterializedView",
       ),
     );
   if (step.kind === "view" && step.replaces) {
