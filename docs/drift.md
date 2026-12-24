@@ -56,13 +56,15 @@ Some definitions need your decision first:
 
 ## Replicated tables
 
-In a project with [replicated tables](migration-reference.md#replicated-tables), `schema accept` works, and `schema restore` and `schema push` do not yet. All servers share the history, so accept a change once, on any of them.
+In a project with [replicated tables](migration-reference.md#replicated-tables), `schema accept`, `schema restore` and `schema push` work from any server. All servers share the history, so accept a change once. ClickHouse also runs each statement of `restore` and `push` on every server.
 
 **`schema diff` shows only the server that you connect to.** After an `ALTER`, a replica can show the old columns until it has caught up. A difference there can then be a delay, not drift, and a real one can be missing. Compare with another server, or look at `system.replication_queue`.
 
-`schema accept --confirm` checks this. If the project manages a replicated table, it needs `SELECT` on `system.zookeeper`. It stops if a replica does not have the current definition of a table, or if somebody changes the database while it runs. The preview only warns. It cannot notice a replica that kept old parts because somebody stopped an earlier change with `KILL MUTATION`. If that can have happened, [check every replica](recovery.md#a-stopped-change-of-a-replicated-table) first.
+With `--confirm`, these three commands check this. If the project manages a replicated table, they need `SELECT` on `system.zookeeper`. They stop if a replica does not have the current definition of a table, or if somebody changes the database while they read it. The previews only warn. They cannot notice a replica that kept old parts because somebody stopped an earlier change with `KILL MUTATION`. If that can have happened, [check every replica](recovery.md#a-stopped-change-of-a-replicated-table) first.
 
-It does not record that a [materialized view without a `TO` table](existing-database.md#materialized-views-without-a-to-table) is gone, because each server had its own rows of it. Use `migrate generate --drop-view` and `migrate apply`, which checks that every replica has run the drop.
+After each statement, `restore` and `push` wait until every server has the change. Their approval also covers the set of replicas, so preview again after you add or remove a server. Before the first migration, `push` can tell two environments apart only if their Keeper paths or host names differ, so check `CLICKBOX_URL` before you confirm. They refuse a view that reads a table with a replica outside the database, because that view would miss rows. They also refuse a new table without a replicated engine if the database has several replicas.
+
+`schema accept` does not record that a [materialized view without a `TO` table](existing-database.md#materialized-views-without-a-to-table) is gone, because each server had its own rows of it. Use `migrate generate --drop-view` and `migrate apply`, which checks that every replica has run the drop.
 
 It refuses a column with a changed type, because `migrate apply` cannot make that change to a replicated table yet.
 
@@ -75,6 +77,23 @@ If the response to a statement is lost, nobody knows yet whether it ran. Clickbo
 1. Look for the ID in `system.processes`. While it is there, the statement is running.
 2. Then look in `system.query_log` on the server that ran it. A `QueryFinish` row means that it succeeded. If you find no row, the request may still arrive, so do not run the command again yet.
 3. When you know that it has ended, run `schema diff` and preview the command again. The preview starts from what the target has then.
+
+### Check each server after a stop
+
+With [replicated tables](#replicated-tables), a statement can be done on one server and not yet on another. The message then says how many statements ran on every server, and what is known about the last one. If it names a replica that has not run the statement yet, do not send the statement yourself: that replica still has it in its queue. Find out why it is behind.
+
+1. Look up the query ID in the DDL log of the database, on any server. Put in its Keeper path, which `SELECT zookeeper_path FROM system.database_replicas WHERE database = currentDatabase()` shows:
+
+   ```sql
+   SELECT name, value, numChildren FROM system.zookeeper
+   WHERE path = '<zookeeper path>/log' AND value LIKE '%<query ID>%'
+   ```
+
+2. If there is a row, look at `path = '<zookeeper path>/log/<name>'` in the same table. With `try`, the first server still works on the statement, so look again later. ClickHouse refused the statement, and it never runs, only if you see `active` and `synced` but neither `try` nor `committed`, twice in a row, and the number of rows equals `numChildren` from step 1. Anything else without `committed` shows nothing: the entry can be old, or a row policy can hide a part of it.
+3. With `committed`, `path = '<zookeeper path>/log/<name>/finished'` has a row for each server that has run the statement. The value `0` means that it succeeded there. Any other value is the error. Wait until every server is listed.
+4. If there is no row, the request may still arrive, or ClickHouse has already removed the old entry. Look in `system.processes` and `system.query_log` on every server that can have received the request, as described above. Do not run the command again until you know that it has ended.
+5. For a changed column, index, projection or `TTL`, a server can have run the statement and still show the old definition. Check that `system.replication_queue` on each server has no `ALTER_METADATA` or `MUTATE_PART` entry for the table. If the message says that Keeper no longer has the mutation, `schema diff` can show no difference although a replica still has old parts. [Check and repair every replica](recovery.md#a-stopped-change-of-a-replicated-table) first. `restore` and `push` keep no history, so there is nothing to record after that.
+6. Then run `schema diff` on each server. Once they agree, preview the command again. It sends only what is still missing. If `push` has already created an object that no migration has, it stops and names it, so write a migration for the rest or drop that object first.
 
 ## What counts as drift
 

@@ -6,7 +6,7 @@ import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
 import { fault, type InvalidMigration } from "./changes.ts";
 import { JournalName, JournalReplicas, SharedJournal } from "./journal.ts";
-import { changesParts, singleSteps, type SingleStep } from "./model.ts";
+import { singleSteps, type SingleStep } from "./model.ts";
 import { isCloud } from "./replicas.ts";
 import { isReplicated, replicatedState } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -17,55 +17,68 @@ import type { ViewEdges } from "./validate.ts";
 // of them can answer. The reasons are in docs/contributing/migration-design.md.
 
 type Step = MigrationSteps[number];
+// A reset of `schema push` has no kind.
+type Sent = Pick<Step, "path" | "target" | "sql"> & {
+  readonly kind?: Step["kind"] | undefined;
+};
+const kindsOf = (step: Sent) =>
+  step.kind === undefined ? [] : singleSteps([step as Step]).map((s) => s.kind);
 const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-tables";
 const keeperGrant = "SELECT ON system.zookeeper";
 
 /**
- * Whether a change of a table never has a mutation. This counts only once
- * ClickHouse has removed the log entry that says so. A two-server test checks it
- * on each ClickHouse version. If you are not sure about a new kind, use false:
- * the attempt then stays open.
+ * What proves that every server has a change. Each statement is an entry of the
+ * DDL log, and each server marks there that it has run it. "log" needs only that:
+ * the server then has the new definition. "table" are those that a server can call
+ * done while its replication queue still holds the change. They move the version
+ * of the table in Keeper, and every replica must reach it. "mutation" also change
+ * the stored parts, and every replica must have finished that mutation. If you are
+ * not sure about a new kind, use "mutation": a change then stays open if nothing
+ * shows whether there was one. Without a proof, Clickbox does not send the statement. Two-server tests check
+ * this list on each ClickHouse version.
  */
-export const neverMutates = {
-  addColumn: true,
-  addIndex: true,
-  addProjection: true,
-  commentColumn: true,
-  modifyCodec: true,
-  // Clickbox refuses one that rewrites rows.
-  modifyColumn: true,
-  modifyComment: true,
-  modifySetting: true,
-  removeColumnTTL: true,
-  removeTTL: true,
-  resetSetting: true,
-  dropColumn: false,
-  renameColumn: false,
-  dropIndex: false,
-  dropProjection: false,
-  modifyColumnTTL: false,
-  modifyTTL: false,
-  materializeProjection: false,
-  clearProjection: false,
-  // These do not change a table.
-  create: false,
-  view: false,
-  storedView: false,
-  ordinaryView: false,
-  dictionary: false,
-  insert: false,
-  renameTable: false,
-  exchangeTables: false,
-  dropTable: false,
-  dropView: false,
-  dropDictionary: false,
-  modifyQuery: false,
-  modifyRefresh: false,
-} as const satisfies { readonly [K in SingleStep["kind"]]: boolean };
+export const proofs = {
+  create: "log",
+  view: "log",
+  storedView: "log",
+  ordinaryView: "log",
+  dictionary: "log",
+  renameTable: "log",
+  dropTable: "log",
+  dropView: "log",
+  dropDictionary: "log",
+  modifyQuery: "log",
+  modifyRefresh: "log",
+  modifySetting: "log",
+  resetSetting: "log",
+  modifyComment: "log",
+  commentColumn: "log",
+  addColumn: "table",
+  dropColumn: "mutation",
+  modifyColumn: "table",
+  renameColumn: "mutation",
+  modifyCodec: "table",
+  modifyColumnTTL: "mutation",
+  removeColumnTTL: "table",
+  modifyTTL: "mutation",
+  removeTTL: "table",
+  addIndex: "table",
+  dropIndex: "mutation",
+  addProjection: "table",
+  dropProjection: "mutation",
+  // The DDL log proves nothing about these, also not for a plain table.
+  insert: undefined,
+  exchangeTables: undefined,
+  materializeProjection: undefined,
+  clearProjection: undefined,
+} as const satisfies {
+  readonly [K in SingleStep["kind"]]: "log" | "table" | "mutation" | undefined;
+};
 const unnamed =
-  "Do not send the statement again, and leave the attempt as it is. No released version of Clickbox can have made it.";
-const repair =
+  " Do not send the statement again, and leave the attempt as it is. No released version of Clickbox can have made it.";
+/** What to check after somebody stopped a mutation. */
+export const repair =
   "https://clickbox.dev/docs/recovery#a-stopped-change-of-a-replicated-table";
 
 /** How long to wait for all replicas to have a change. Then the attempt stays open. */
@@ -97,7 +110,7 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
 
 // What the log of a Replicated database says about one statement.
 const inLog = Effect.fn("Cluster.inLog")(function* (
-  step: Step,
+  step: Sent,
   attempt: string,
 ) {
   const db = yield* Database;
@@ -171,6 +184,7 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
 const member = Schema.Struct({
   shard: Schema.String,
   replica: Schema.String,
+  address: Schema.String,
   active: Schema.Number,
   lag: Schema.Number,
 });
@@ -184,17 +198,19 @@ const replicasOf = Effect.fn("Cluster.replicas")(function* (
     const members = yield* rowsOf(member)(
       yield* db.rows(
         // A configured cluster can have the same name, but no such replicas.
-        "SELECT database_shard_name AS shard, database_replica_name AS replica, toUInt8(ifNull(is_active,0)) AS active, toUInt32(least(ifNull(replication_lag,1),1)) AS lag FROM system.clusters WHERE cluster={database:String} AND database_replica_name!='' ORDER BY shard, replica",
+        "SELECT database_shard_name AS shard, database_replica_name AS replica, concat(host_name,':',toString(port)) AS address, toUInt8(ifNull(is_active,0)) AS active, toUInt32(least(ifNull(replication_lag,1),1)) AS lag FROM system.clusters WHERE cluster={database:String} AND database_replica_name!='' ORDER BY shard, replica",
         { database },
       ),
     );
-    const [total] = yield* rowsOf(Schema.Struct({ n: Schema.Number }))(
+    const [total] = yield* rowsOf(
+      Schema.Struct({ n: Schema.Number, root: Schema.String }),
+    )(
       yield* db.rows(
-        "SELECT toUInt32(total_replicas) AS n FROM system.database_replicas WHERE database={database:String}",
+        "SELECT zookeeper_path AS root, toUInt32(total_replicas) AS n FROM system.database_replicas WHERE database={database:String}",
         { database },
       ),
     );
-    if (!total?.n || total.n !== members.length)
+    if (!total?.n || !total.root || total.n !== members.length)
       return yield* fault(
         path,
         `Clickbox cannot see all replicas of ${database}. Check that the server can reach Keeper, and that no row policy hides rows of system.clusters or system.database_replicas.`,
@@ -211,7 +227,13 @@ const replicasOf = Effect.fn("Cluster.replicas")(function* (
         `Replica ${down.map((m) => m.replica).join(", ")} of ${database} is offline. Start it again. If it no longer exists, remove it with SYSTEM DROP DATABASE REPLICA. Then try again.`,
       );
     const behind = members.filter((m) => m.lag);
-    if (!behind.length) return members.map((m) => m.shard + "|" + m.replica);
+    if (!behind.length)
+      return {
+        names: members.map((m) => m.shard + "|" + m.replica),
+        // The same from every server. Two environments differ if their hosts or
+        // Keeper paths have different names.
+        place: [total.root, ...members.map((m) => m.address)],
+      };
     // Another statement can be on its way.
     if (tries === 20)
       return yield* fault(
@@ -270,14 +292,14 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
       path,
       `All replicas must share the migration history, and ${tables.length ? journal : `the database ${home}`} is not replicated. Clickbox never converts a journal. Create a database for a new one on every server, with the shard and replica names that ${target.name} uses: ${create(home + "_replicated")}. Then set journal to "${home}_replicated.${name}" in clickbox.config.ts. ${guide}`,
     );
-  const members = yield* replicasOf(target.name, path);
+  const { names: members, place } = yield* replicasOf(target.name, path);
   if (members.length > 1 && plain !== undefined)
     return yield* fault(
       path,
       `${plain} has no replicated engine, and ${target.name} has ${members.length} replicas, so each would hold other rows. Give it an engine such as ReplicatedMergeTree. A materialized view needs TO with such a table. ${guide}`,
     );
   const keepers =
-    home === target.name ? members : yield* replicasOf(home, path);
+    home === target.name ? members : (yield* replicasOf(home, path)).names;
   // With another path in Keeper, a server would have a history of its own.
   const without = members.filter((m) => !keepers.includes(m));
   if (without.length)
@@ -309,7 +331,7 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
         `Not every replica of ${journal} works. Check system.replicas on each server, then try again.`,
       );
   }
-  return { target: members, journal: keepers };
+  return { target: members, journal: keepers, place };
 });
 
 // Settings of the account could hide a replica that failed, or not wait at all.
@@ -326,7 +348,12 @@ type Outcome =
   // "missing" has no entry in the DDL log. "unclear" has one that proves nothing.
   | { readonly is: "done" | "refused" | "missing" | "unclear" }
   // It ran or can still run. Nothing may send it again.
-  | { readonly is: "open"; readonly reason: string };
+  | {
+      readonly is: "open";
+      readonly reason: string;
+      // What to do. Without it, look again later.
+      readonly next?: string;
+    };
 
 /** What decides how the commands treat a project. */
 export type Project = {
@@ -351,12 +378,7 @@ export const isShared = (project: Project) =>
   Effect.map(stateOf(project), (state) => state.ever);
 
 const make = (
-  {
-    tables: managed,
-    plain,
-    alters,
-    local,
-  }: Effect.Success<ReturnType<typeof stateOf>>,
+  state: Effect.Success<ReturnType<typeof stateOf>>,
   views: Project["views"],
 ) => {
   let first: string | undefined;
@@ -368,7 +390,7 @@ const make = (
    */
   const check = Effect.fn("Cluster.check")(
     function* (path: string) {
-      const found = yield* inspect(path, temporary ?? [...plain][0]);
+      const found = yield* inspect(path, temporary ?? [...state.plain][0]);
       const now = JSON.stringify(found);
       if (first !== undefined && first !== now)
         return yield* fault(
@@ -404,9 +426,8 @@ const make = (
   const checkSources = Effect.fn("Cluster.sources")(function* (
     step: Step,
     now: ReadonlyMap<string, string | undefined> = new Map(),
-    known: Project["views"] = views,
   ) {
-    const edges = known?.get(step.path);
+    const edges = views?.get(step.path);
     // This changes only when the view runs.
     if (!edges || step.kind === "modifyRefresh") return;
     const tables = edges.sources.flatMap((name) => {
@@ -451,14 +472,19 @@ const make = (
         now.set(target, undefined);
     }
   });
-  /**
-   * Warns about views, also those that exist, for `migrate plan`. `accept` passes
-   * `known`, because it adds statements to those of the project.
-   */
+  /** For a command that makes statements of its own. `steps` also has those. */
+  const extend = Effect.fn("Cluster.extend")(function* (
+    steps: MigrationSteps,
+    known: Project["views"],
+  ) {
+    state = yield* replicatedState(steps, undefined, true);
+    views = known;
+  });
+  /** Warns about views, also those that exist, and says what would stop. */
   const advise = Effect.fn("Cluster.advise")(function* (
     steps: MigrationSteps,
     pending: MigrationSteps,
-    known: Project["views"] = views,
+    command = "migrate apply",
   ) {
     const applied = steps.slice(0, steps.length - pending.length);
     // Also one that a pending statement drops or changes: its table can already
@@ -466,7 +492,7 @@ const make = (
     const existing = new Map<string, Step>();
     for (const step of applied) {
       if (step.kind === "dropView") existing.delete(step.target);
-      else if (known?.has(step.path) && step.kind !== "modifyRefresh")
+      else if (views?.has(step.path) && step.kind !== "modifyRefresh")
         existing.set(step.target, step);
     }
     const warn = (prefix: string) =>
@@ -476,33 +502,33 @@ const make = (
         ),
       );
     for (const step of existing.values())
-      yield* checkSources(step, undefined, known).pipe(warn(""));
-    yield* checkAll(pending).pipe(warn("migrate apply would stop. "));
+      yield* checkSources(step).pipe(warn(""));
+    yield* checkAll(pending).pipe(warn(command + " would stop. "));
+  });
+  /** Whether these statements would make a table that each server has alone. */
+  const checkPlain = Effect.fn("Cluster.checkPlain")(function* (
+    pending: MigrationSteps,
+  ) {
+    const step = pending.find((s) => state.local.has(s.path));
+    temporary = step && state.local.get(step.path);
+    yield* check(pending[0]!.path);
   });
   /** What to check before the first statement. */
   const start = Effect.fn("Cluster.start")(function* (pending: MigrationSteps) {
-    const step = pending.find((s) => local.has(s.path));
-    temporary = step && local.get(step.path);
-    yield* check(pending[0]!.path);
+    yield* checkPlain(pending);
     yield* checkAll(pending);
   });
-  /** Why `migrate apply` would not send these statements. */
+  /** Why Clickbox would not send these statements. */
   const obstacle = Effect.fn("Cluster.obstacle")(function* (
     pending: MigrationSteps,
   ) {
-    // The DDL log proves nothing about these, also not for a plain table.
-    const other = pending.find(
-      (s) =>
-        s.kind === "insert" ||
-        s.kind === "exchangeTables" ||
-        changesParts(s.kind),
-    );
+    const other = singleSteps(pending).find((s) => !proofs[s.kind]);
     if (other)
       return {
         path: other.path,
         reason: `Clickbox cannot run ${other.kind === "insert" ? "INSERT" : other.kind === "exchangeTables" ? "EXCHANGE TABLES" : "MATERIALIZE or CLEAR PROJECTION"} yet in a project that has replicated tables, also not for other tables such as ${other.target}. Leave it out of the migration. ${guide}`,
       };
-    const step = pending.find((s) => alters.has(s.path));
+    const step = pending.find((s) => state.alters.has(s.path));
     if (!step || (yield* (yield* Database).granted!(keeperGrant)))
       return undefined;
     return {
@@ -519,7 +545,7 @@ const make = (
    */
   const lacking = Effect.fn("Cluster.lacking")(function* (
     table: string,
-    own?: { readonly since: number; readonly step: Step },
+    own?: { readonly since: number; readonly step: Sent },
   ) {
     const [found] = yield* rowsOf(
       Schema.Struct({ root: Schema.String, members: Schema.Number }),
@@ -571,7 +597,10 @@ const make = (
           `SELECT extract(value,'\\nalter\\nalter_version\\n(\\d+)\\n') AS altered, extract(value,'\\nalter\\nalter_version\\n\\d+\\nhave_mutation\\n(\\d+)\\n') AS mutates FROM system.zookeeper WHERE path=${literal(root + "/log")} AND altered!=''`,
         ),
       );
-      const quiet = singleSteps([own.step]).every((s) => neverMutates[s.kind]);
+      const kinds = kindsOf(own.step);
+      const quiet =
+        kinds.length > 0 &&
+        kinds.every((k) => proofs[k] === "log" || proofs[k] === "table");
       for (let v = own.since + 1; v <= version; v++) {
         if (needed.some((n) => by(n) === v)) continue;
         const entry = entries.find((e) => e.altered === String(v));
@@ -639,8 +668,8 @@ const make = (
    * Goes into the attempt of an ALTER before it is sent: the version of the
    * table. The statement gives it a later one, and its mutation has the same.
    */
-  const versionBefore = Effect.fn("Cluster.version")(function* (step: Step) {
-    return alters.has(step.path)
+  const versionBefore = Effect.fn("Cluster.version")(function* (step: Sent) {
+    return state.alters.has(step.path)
       ? "v" + (yield* lacking(step.target)).mark[1]
       : undefined;
   });
@@ -656,7 +685,7 @@ const make = (
   const hold = Effect.fn("Cluster.hold")(function* (path: string) {
     // Not one that a migration dropped or renamed. Its name can belong to a table
     // of somebody else now.
-    const names = [...managed.keys(), ...plain];
+    const names = [...state.tables.keys(), ...state.plain];
     const db = yield* Database;
     const look = Effect.gen(function* () {
       // First, so that what somebody runs from now on moves it.
@@ -725,21 +754,22 @@ const make = (
       yield* Effect.sleep("250 millis");
     }
   });
-  const open = (
-    reason: string,
-    next = "Nothing needs to be sent again, and no later statement was sent. Once this is solved, run migrate apply or migrate resolve, which look at Keeper again.",
-  ): Outcome => ({ is: "open", reason: reason + " " + next });
+  const open = (reason: string, next?: string): Outcome => ({
+    is: "open",
+    reason,
+    ...(next ? { next } : {}),
+  });
 
   /**
    * Whether all replicas have what this ALTER changed. Without an attempt, whether
    * they have all earlier changes of its table.
    */
   const arrived = Effect.fn("Cluster.arrived")(function* (
-    step: Step,
+    step: Sent,
     until: number,
     attempt?: string,
   ): Effect.fn.Return<Outcome, Unread, Database> {
-    if (!alters.has(step.path)) return { is: "done" };
+    if (!state.alters.has(step.path)) return { is: "done" };
     const since = attempt?.split(":").find((part) => /^v\d+$/.test(part));
     if (attempt !== undefined && !since)
       return open(
@@ -758,7 +788,7 @@ const make = (
           (gone.late.length
             ? ` Look at ${gone.late.join(", ")} first, because other replicas are ahead of it.`
             : ""),
-        `Do not send the statement again. No later statement was sent. ${repair} says what to check on each replica.`,
+        ` Do not send the statement again. No later statement was sent. ${repair} says what to check on each replica.`,
       );
     return left === undefined
       ? { is: "done" }
@@ -780,11 +810,11 @@ const make = (
         step.path,
         `--repaired does not fit this attempt. ${reason} No history was recorded.`,
       );
-    const kinds = singleSteps([step]).map((s) => s.kind);
+    const kinds = kindsOf(step);
     if (
-      !alters.has(step.path) ||
-      kinds.some(changesParts) ||
-      kinds.every((kind) => neverMutates[kind])
+      !state.alters.has(step.path) ||
+      kinds.some((kind) => !proofs[kind]) ||
+      !kinds.some((kind) => proofs[kind] === "mutation")
     )
       return yield* refuse(
         "It is only for a change of a replicated table that also changes the stored parts, such as DROP COLUMN.",
@@ -801,9 +831,7 @@ const make = (
     if (entry.is === "refused")
       return yield* refuse("ClickHouse did not run this statement.");
     if (entry.is === "committed") {
-      const members = first
-        ? (JSON.parse(first) as { target: string[] }).target
-        : [];
+      const members = replicas() || [];
       const failed = members.filter((name) => entry.finished.get(name) !== "0");
       if (!members.length || failed.length)
         return yield* refuse(
@@ -829,7 +857,7 @@ const make = (
    * DDL log entry. For an ALTER, a replica can do that before it has the change.
    */
   const follow = Effect.fn("Cluster.follow")(function* (
-    step: Step,
+    step: Sent,
     attempt: string,
     answered: boolean,
     limit: number,
@@ -843,9 +871,7 @@ const make = (
       if (entry.is === "removed") return { is: "unclear" };
       let left = ["the server that received it can still run it"];
       if (entry.is === "committed") {
-        const members = first
-          ? (JSON.parse(first) as { target: string[] }).target
-          : [];
+        const members = replicas() || [];
         left = members.flatMap((name) => {
           const status = entry.finished.get(name);
           return status === "0"
@@ -883,7 +909,7 @@ const make = (
    * the second read from an older state of Keeper, so it must be the same one.
    */
   const outcome = Effect.fn("Cluster.outcome")(function* (
-    step: Step,
+    step: Sent,
     attempt: string,
     error: DatabaseError | undefined,
     before: string | undefined,
@@ -915,10 +941,17 @@ const make = (
       ? ({ is: "refused" } as const)
       : found;
   });
+  /** The replicas of the database, once a check has seen all of them. */
+  const replicas = () =>
+    first && (JSON.parse(first) as { target: string[] }).target;
   return {
     check,
     checkSources,
+    extend,
+    replicas,
+    checked: () => first,
     advise,
+    checkPlain,
     hold,
     start,
     obstacle,
@@ -927,12 +960,15 @@ const make = (
     position,
     versionBefore,
     /** Whether a step changes the definition of a replicated table. */
-    changes: (step: Step) => alters.has(step.path),
+    changes: (step: Step) => state.alters.has(step.path),
     repaired,
     outcome,
   };
 };
 export type Cluster = ReturnType<typeof make>;
+/** What to do about an open attempt of `migrate apply`. */
+export const lookAgain =
+  " Nothing needs to be sent again, and no later statement was sent. Once this is solved, run migrate apply or migrate resolve, which look at Keeper again.";
 
 // Not one that says nothing about the statement, and not one of another replica.
 export const refusal = (error: DatabaseError) =>

@@ -98,7 +98,9 @@ It must finish without an error. Like the change itself, it can delete rows or v
 
 **A renamed column.** Keep merges stopped on every server, pause writes and make a backup. The values under the old name can be the only copy. Clickbox has no tested steps to repair this on a replicated table, and the copy under [a stopped cleanup](#a-stopped-cleanup) is only for a table on one server. Restore the table from a backup, or work out a copy that fits its engine. The table is repaired when the query above no longer returns the old name on any server and you have compared the values.
 
-**Then record the statement.** Only a person can know that every replica is repaired, so say so with `--repaired`:
+**After `schema restore` or `schema push`,** stop here. These commands keep no history, so there is no attempt to resolve. Run `schema diff`, then preview the command again for the statements that it has not sent.
+
+**After `migrate apply`, record the statement.** Only a person can know that every replica is repaired, so say so with `--repaired`:
 
 ```sh
 npx clickbox migrate resolve <attempt-id> --repaired

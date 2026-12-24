@@ -74,6 +74,7 @@ import { approval } from "./generate.ts";
 import { InvalidMigration } from "./changes.ts";
 import {
   ActiveCluster,
+  lookAgain,
   type Cluster,
   onCluster,
   readHistory,
@@ -2185,7 +2186,10 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
       `The DDL log of the database does not show what became of this attempt. The request may still arrive, or ClickHouse has removed its entry, because it keeps only the latest ones. Do not undo the change if you see it. The query log of the server that got the request can still prove it, so connect to each server and resolve there. If that does not help, see https://clickbox.dev/docs/recovery#replicated-tables. No history was recorded.`,
     );
   if (found.is === "open")
-    return yield* fault(step.path, found.reason + " No history was recorded.");
+    return yield* fault(
+      step.path,
+      found.reason + (found.next ?? lookAgain) + " No history was recorded.",
+    );
   return found.is;
 });
 
