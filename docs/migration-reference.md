@@ -656,7 +656,7 @@ These commands are refused, and change nothing:
 - `migrate plan`, `migrate status` and `migrate apply`, if any migration has a replicated table
 - `migrate adopt --apply`, and `schema push`, `accept` and `restore`
 - `backfill create`, `run`, `resume` and `reverify`, and all `rebuild` commands that create or copy a table
-- `schema pull --external` for a replicated table, and `migrate` and `schema` commands in a project that has one in `external/`. A view runs only on the replica that receives an insert, so it could miss rows. `check`, `ci` and `dev` accept such a table.
+- `schema pull --external` for a replicated table, and commands such as `migrate generate` and `migrate plan` in a project that has one in `external/`. A view runs only on the replica that receives an insert, so it could miss rows. `check`, `ci` and `dev` accept such a table.
 
 Some definitions and changes are refused earlier, by `migrate generate`:
 
