@@ -961,6 +961,7 @@ serverTests("Rebuild create", (it) => {
         yield* status("limit = 0"),
       );
       yield* status("filter = 'blockSize() < 100'", /Set filter = '' for this/);
+      yield* status("limit = 1000 READONLY", /Set limit = '0' for the account/);
     }),
   );
   it.effect("refuses a byte limit of the account until the copy starts", () =>

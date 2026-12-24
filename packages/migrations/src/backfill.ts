@@ -836,6 +836,9 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
     // Only a refusal says something about the settings.
     if (!refusedSetting(answer.failure))
       return yield* Effect.fail(answer.failure);
+    // Every read sends most of them. If the server refuses one of those, this
+    // fails and names it. The query below could not show a limit.
+    yield* db.rows("SELECT 1");
   }
   // The values of the user, because statements that write use them. They can cut
   // this answer short. A setting that it does not show counts as wrong.

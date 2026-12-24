@@ -67,6 +67,8 @@ export const unfiltered = Effect.fn("Settings.unfiltered")(function* <E, R>(
       return yield* Effect.fail(answer.failure);
     // The query itself can be at fault, such as for a journal without a column.
     const alone = yield* Effect.result((yield* Database).rows(ask));
+    if (alone._tag === "Failure" && !unfit(alone.failure.reason))
+      return yield* Effect.fail(alone.failure);
     if (alone._tag === "Success" && isUnfiltered(alone.success))
       return yield* Effect.fail(answer.failure);
   } else if (isUnfiltered(answer.success)) return answer.success[0];

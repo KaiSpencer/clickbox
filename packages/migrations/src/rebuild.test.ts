@@ -1,11 +1,11 @@
 import { readFileSync } from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Database } from "@clickbox/core";
+import { Database, DatabaseError } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { unfinished } from "./backfill.ts";
-import { safeSettings } from "./settings.ts";
+import { safeSettings, unfiltered } from "./settings.ts";
 import { checkVisible, ExactJournals, jobJournal } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
@@ -448,5 +448,34 @@ it.effect("finds what an insert computes in a definition", () =>
       ["type", "String"],
       ["v", "Array"],
     ]);
+  }),
+);
+
+it.effect("blames a filter only if the server says that there is one", () =>
+  Effect.gen(function* () {
+    const failed = (reason?: string) =>
+      new DatabaseError({ operation: "query", reason, cause: new Error("x") });
+    const ask = (alone: Effect.Effect<unknown[], DatabaseError>) =>
+      unfiltered("j", Effect.fail(failed("UNKNOWN_IDENTIFIER"))).pipe(
+        Effect.provideService(Database, {
+          rows: () => alone,
+          command: () => Effect.void,
+          append: () => Effect.void,
+        }),
+        Effect.flip,
+      );
+    expect(yield* ask(Effect.succeed([{ filter: "" }]))).toMatchObject({
+      reason: "UNKNOWN_IDENTIFIER",
+    });
+    const lost = failed();
+    expect(yield* ask(Effect.fail(lost))).toBe(lost);
+    for (const alone of [
+      Effect.succeed([{ filter: "a" }]),
+      Effect.succeed([]),
+      Effect.fail(failed("UNKNOWN_IDENTIFIER")),
+    ])
+      expect(yield* ask(alone)).toMatchObject({
+        reason: expect.stringMatching(/Set filter = ''/),
+      });
   }),
 );
