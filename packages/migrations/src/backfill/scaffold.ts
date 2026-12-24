@@ -418,7 +418,8 @@ export const readView = Effect.fn("Backfill.readView")(function* (
   const filter =
     where === undefined
       ? undefined
-      : yield* readFilter(where, ticks, refuse, typed ? types : undefined);
+      : // `checkFilterColumns` checks the types.
+        yield* readFilter(where, ticks, refuse);
   // Settings and versions decide whether WHERE means the alias or the column.
   const meant = filter?.columns.find((c) =>
     [...keys, ...values].some(
@@ -711,6 +712,8 @@ export const originalColumns = Effect.fn("Backfill.originalColumns")(function* (
   );
 });
 
+const cannotCreate = "Cannot create a backfill for this view.";
+
 // ClickHouse computes an ALIAS on every read. It does the same for a DEFAULT or
 // MATERIALIZED column in rows that are older than the column. One like rand()
 // can then give the check another value than the insert, and hide a wrong row.
@@ -719,9 +722,9 @@ export const checkStored = Effect.fn("Backfill.checkStored")(function* (
   names: readonly string[],
   source: Snapshot[number],
   original: ReadonlySet<string>,
+  problem = cannotCreate,
 ) {
-  const refuse = (reason: string) =>
-    fault(view, "Cannot create a backfill for this view. " + reason);
+  const refuse = (reason: string) => fault(view, problem + " " + reason);
   const table = yield* parseExact(source.sql).pipe(
     Effect.mapError(() => refuse(`Cannot read ${source.name}.`)),
   );
@@ -751,6 +754,30 @@ export const checkStored = Effect.fn("Backfill.checkStored")(function* (
           : `${column} was added to ${source.name} or redefined after the table was created. ClickHouse computes it on every read of older rows, and its ${columns.get(column)!.default_specifier} expression ${show(columns.get(column)!.default_expression)} is not one that Clickbox knows to give the same value each time. Write the job yourself.`,
       );
 });
+
+/**
+ * Check the filter against the columns of its source. `create` does this, and
+ * so does every run: someone can change the source and the stored definitions
+ * together, so that they agree but the filter can find other rows.
+ */
+export const checkFilterColumns = Effect.fn("Backfill.checkFilterColumns")(
+  function* (
+    name: string,
+    where: unknown,
+    source: Snapshot[number],
+    steps: MigrationSteps,
+    problem = cannotCreate,
+  ) {
+    const { columns } = yield* readFilter(
+      where,
+      ticks,
+      (reason) => fault(name, problem + " " + reason),
+      new Map(source.columns),
+    );
+    const original = yield* originalColumns(steps, source.name);
+    yield* checkStored(name, columns, source, original, problem);
+  },
+);
 
 // Whether the destination stores what the view returns, and merges it into the
 // right totals.
@@ -1135,6 +1162,11 @@ const filterOf = Effect.fn("Backfill.filterOf")(function* (
   );
 });
 
+export const unchecked = (name: string) =>
+  fault(
+    name,
+    `Only clickbox backfill create can write a job with "filter", and it also writes "version" and "checked". Delete backfills/${name} and create the job again.`,
+  );
 /**
  * Check a job for a view with WHERE. Its filter is in three files and in the
  * definition of the view, and all must agree. So write the files again from the
@@ -1149,14 +1181,9 @@ export const checkFilter = Effect.fn("Backfill.checkFilter")(function* (
   verify: string,
 ) {
   const filter = "filter" in spec ? spec.filter : undefined;
-  const again = `Delete backfills/${name} and create the job again.`;
   if (!checked) {
     if (filter === undefined) return;
-    return yield* fault(
-      name,
-      'Only clickbox backfill create can write a job with "filter", and backfill.json has no "checked" definitions to compare it with. ' +
-        again,
-    );
+    return yield* unchecked(name);
   }
   const query = (yield* viewParts(checked.view).pipe(
     Effect.orElseSucceed(() => undefined),
@@ -1266,6 +1293,8 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   // The whole query, because WITH can give a key another meaning.
   const whole = (yield* viewParts(definition.sql))?.select ?? "";
   const shape = yield* readView(view, whole, table);
+  if (shape.filter)
+    yield* checkFilterColumns(view, shape.filter.where, table, history);
   const typeOf = (column: string) =>
     table.columns.find(([c]) => c === column)![1];
   const candidates = shape.keys.filter((k) => {
@@ -1343,12 +1372,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   const outputs = [...shape.keys, ...shape.values];
   yield* checkStored(
     view,
-    [
-      ...new Set([
-        ...outputs.flatMap((o) => o.column ?? []),
-        ...(shape.filter?.columns ?? []),
-      ]),
-    ],
+    outputs.flatMap((o) => o.column ?? []),
     table,
     yield* originalColumns(history, source),
   );

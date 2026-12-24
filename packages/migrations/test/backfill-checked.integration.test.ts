@@ -140,6 +140,36 @@ it.layer(platform)((it) => {
     }),
   );
 
+  it.effect("refuses a filter in a job without a version", () =>
+    Effect.gen(function* () {
+      const { fs, dir, root } = yield* project(events + totals + view);
+      const spec = {
+        source: "events",
+        destination: "totals",
+        from: 0,
+        to: 8,
+        batchSize: 4,
+        note: "Earlier versions ignored other fields too.",
+      };
+      const json = join(dir, "backfills/job/backfill.json");
+      yield* fs.writeFileString(json, JSON.stringify(spec));
+      const { revision } = (yield* readJob(root, "job")) as {
+        revision: string;
+      };
+      const { note: _, ...known } = spec;
+      yield* fs.writeFileString(json, JSON.stringify(known));
+      expect(yield* readJob(root, "job")).toMatchObject({ revision });
+      for (const filter of ["amount > 5", null]) {
+        yield* fs.writeFileString(json, JSON.stringify({ ...spec, filter }));
+        expect(yield* Effect.flip(readJob(root, "job"))).toMatchObject({
+          reason: expect.stringMatching(
+            /Only clickbox backfill create can write a job with "filter"/,
+          ),
+        });
+      }
+    }),
+  );
+
   // Each edit gets the text of a file and returns the new one.
   const where = "label != '\\xFF' AND amount > 5";
   const wider = (text: string) => text.replaceAll("> 5", "> 4");

@@ -28,6 +28,8 @@ import {
   stateOf,
 } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
+import { parseFilter } from "./filter.ts";
+import { checkFilterColumns } from "./scaffold.ts";
 import {
   checkPath,
   reduceBatches,
@@ -278,6 +280,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   );
   if (changes.length)
     return yield* fault(name, "Schema drift. Run schema diff.");
+  if (spec.filter !== undefined)
+    yield* checkFilterColumns(
+      name,
+      yield* parseFilter(spec.filter),
+      expected.find((t) => t.name === spec.source)!,
+      applied,
+      "The filter of this job no longer fits its source, so it could find other rows than the view.",
+    );
   const nothingCopied = () =>
     status.batches.every(
       (b) => b.phase === "pending" || b.phase === "rejected",

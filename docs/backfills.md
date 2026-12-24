@@ -141,7 +141,7 @@ Every column can also use `IS NULL` and `IS NOT NULL`, and can be `LowCardinalit
 
 The backfill filters rows by the values that they have now. If you changed the `status` of an old row after the view had read it, the backfill counts it by its new status.
 
-`run`, `resume` and `reverify` check that `backfill.json`, `backfill.sql`, `verify.sql` and the definition of the view have the same filter. They stop if you edit one of these files, other than its spaces. To change the filter, change the view and create a new job. A [job that you write yourself](#write-a-job-yourself) can't have a `filter`.
+`run`, `resume` and `reverify` check that `backfill.json`, `backfill.sql`, `verify.sql` and the definition of the view have the same filter. They stop if you edit one of these files, other than its spaces. They also stop if the source changed so that `create` would refuse the filter now, for example because a column became `Nullable`. To change the filter, change the view and create a new job. A [job that you write yourself](#write-a-job-yourself) can't have a `filter`.
 
 ### Days of a `DateTime`
 

@@ -97,6 +97,8 @@ A view filters with the settings of whoever inserts, and a job with its own. So 
 
 A filter is in three files and in the stored definition of the view. `checkFilter` writes `backfill.sql` and `verify.sql` again from `backfill.json` and compares them as syntax trees. **A change to what `render` writes for such a job would refuse every job that an earlier version created. It needs a new `version` in `backfill.json`, and the old code for the old one.** For the same reason a handwritten job can't have a `filter`: nothing could tell whether its files agree.
 
+The files say nothing about the types of the source, and someone can change the source and `checked` together. So `create` and every run call `checkFilterColumns` with the current source table.
+
 `checkFindsAll` counts with the range and the filter together, because a skip index or a partition key can also skip rows for a column of the filter.
 
 ## Deployment dependencies

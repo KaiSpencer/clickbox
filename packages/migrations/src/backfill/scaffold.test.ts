@@ -164,8 +164,8 @@ describe("readView", () => {
 
   it.effect.each([
     [
-      "day, count() AS n FROM events WHERE amount > 0.5 GROUP BY day",
-      /filter compares amount, which has type Int32, with 0\.5/,
+      "day, count() AS n FROM events WHERE lower(label) = 'a' GROUP BY day",
+      /filter uses lower/,
     ],
     [
       "day, count() AS amount FROM events WHERE amount > 0 GROUP BY day",

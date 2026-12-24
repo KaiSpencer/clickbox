@@ -161,6 +161,8 @@ serverTests("Backfills of a view with WHERE", (it) => {
     readonly where: string;
     readonly create: string;
     readonly totals?: readonly [columns: string, query: string, engine: string];
+    // Changes the migration and the job before the migration is applied.
+    readonly edit?: (text: string) => string;
   }) {
     const f = yield* fixture;
     const [columns, query, engine] = options.totals ?? [
@@ -177,10 +179,23 @@ serverTests("Backfills of a view with WHERE", (it) => {
        ${daily("daily")} ${daily("viewed")}`,
     );
     yield* f.exec(["migrate", "generate", "sales"]);
-    yield* f.exec(["migrate", "apply"]);
     yield* f.exec(
       `backfill create job --view daily_mv ${options.create}`.split(" "),
     );
+    if (options.edit) {
+      const [sales] = (yield* f.fs.readDirectory(f.migrations)).filter((n) =>
+        n.endsWith("_sales"),
+      );
+      for (const path of [
+        join(f.migrations, sales!, "migration.sql"),
+        join(f.cwd, "backfills/job/backfill.json"),
+      ]) {
+        const text = yield* f.fs.readFileString(path);
+        expect(options.edit(text)).not.toBe(text);
+        yield* f.fs.writeFileString(path, options.edit(text));
+      }
+    }
+    yield* f.exec(["migrate", "apply"]);
     const job = (action: string, failure?: RegExp, ...more: string[]) =>
       clickboxJson(
         ["backfill", action, "job", "--ingestion-paused", ...more].concat(
@@ -315,6 +330,49 @@ serverTests("Backfills of a view with WHERE", (it) => {
         );
         expect(yield* f.rows("SELECT * FROM daily")).toEqual([]);
       }),
+  );
+
+  // The files and the definitions in them agree, so only the rules of `create`
+  // can tell that the filter does not fit the source.
+  it.effect.each([
+    ["Nullable(UInt8)", /NOT IN for amount, which is Nullable/],
+    ["UInt8 ALIAS rand() % 9", /amount is an ALIAS column of sales/],
+  ] as const)(
+    "checks the filter again if the source and the job were edited to %s",
+    ([type, reason]) =>
+      Effect.gen(function* () {
+        const f = yield* project({
+          columns: "day Date, amount UInt8",
+          where: "amount NOT IN (1, 2)",
+          create: january,
+          edit: (text) => text.replace(/(`?amount`?) UInt8/, "$1 " + type),
+        });
+        yield* f.command(
+          "INSERT INTO sales (day, id) SELECT '2025-01-02', number FROM numbers(10)",
+        );
+        yield* f.command("TRUNCATE TABLE daily");
+        yield* f.job("run", reason);
+        expect(yield* f.rows("SELECT * FROM daily")).toEqual([]);
+      }),
+  );
+  it.effect("checks the filter again before it verifies a finished job", () =>
+    Effect.gen(function* () {
+      const f = yield* project({
+        columns: "day Date, amount UInt8",
+        where: "amount NOT IN (1, 2)",
+        create: january,
+      });
+      expect(yield* f.job("run")).toMatchObject({ state: "verified" });
+      yield* f.addMigration(
+        "amount",
+        "ALTER TABLE sales MODIFY COLUMN amount Float64",
+      );
+      yield* f.exec(["migrate", "apply"]);
+      yield* f.job(
+        "reverify",
+        /no longer fits its source.*amount, which has type Float64/,
+      );
+    }),
   );
 
   it.effect("refuses a filter that can find other rows later", () =>
