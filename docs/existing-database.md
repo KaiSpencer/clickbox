@@ -20,7 +20,7 @@ The export includes a baseline, which is a migration that describes the schema y
 
 Use the same committed baseline and project ID in every environment, and pause schema changes while you verify a target.
 
-**Not with replicated tables yet.** If the baseline has a `Replicated…MergeTree` table, both commands below refuse it and change nothing. You can still [keep the definitions and review changes to them](migration-reference.md#replicated-tables). To manage only the other objects, select them with `--table` when you first export.
+**Not with replicated tables yet.** If the baseline has a `Replicated…MergeTree` table, `migrate adopt --apply` refuses it and changes nothing. `migrate apply` can create the objects in an empty database. You can still [keep the definitions and review changes to them](migration-reference.md#replicated-tables). To manage only the other objects, select them with `--table` when you first export.
 
 | Target | Command | Result |
 | --- | --- | --- |
@@ -241,3 +241,5 @@ npx clickbox schema pull --external --table upstream
 ```
 
 The definition is written to `external/<table>.sql`. If that file already has a different definition, nothing is written until you repeat the command with the `--confirm <token>` that it prints. Your Git diff then shows the change. Clickbox never generates deployment DDL for external objects, and unrelated objects stay outside every comparison.
+
+The table can be [replicated](migration-reference.md#tables-that-views-read), on servers that you run yourself.

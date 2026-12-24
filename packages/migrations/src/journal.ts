@@ -3,7 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { fault } from "./changes.ts";
+import { fault, type InvalidMigration } from "./changes.ts";
 import { Event } from "./plan.ts";
 import { filterColumn, refuseFilter, unfiltered } from "./settings.ts";
 
@@ -21,6 +21,7 @@ const decodeVisibility = Schema.decodeUnknownEffect(
 const decodeHistory = Schema.decodeUnknownEffect(
   Schema.Struct({
     n: Schema.String,
+    whole: Schema.optional(Schema.Literals([0, 1])),
     events: Schema.Array(Schema.Array(Schema.String)),
   }),
 );
@@ -60,6 +61,7 @@ export const journalOrder = {
 export const journalDdl = (
   table: string,
   layout: keyof typeof journalColumns,
+  engine = "MergeTree",
 ) =>
   "CREATE TABLE IF NOT EXISTS " +
   table +
@@ -67,7 +69,9 @@ export const journalDdl = (
   journalColumns[layout]
     .map(([column, type]) => column + " " + type)
     .join(", ") +
-  ") ENGINE = MergeTree ORDER BY (" +
+  ") ENGINE = " +
+  engine +
+  " ORDER BY (" +
   journalOrder[layout].join(",") +
   ")";
 export const backfillTable = (journal: string) =>
@@ -78,6 +82,20 @@ export const backfillTable = (journal: string) =>
 // rebuild or a swap, only equal numbers are good enough.
 export const ExactJournals = Context.Reference<boolean>(
   "clickbox/ExactJournals",
+  { defaultValue: () => false },
+);
+// Checks the servers that share a history, and gives how many must confirm the
+// next row. Then the next command reads it on any of them. See cluster.ts.
+export const JournalReplicas = Context.Reference<
+  | ((
+      path: string,
+    ) => Effect.Effect<number, InvalidMigration | Schema.SchemaError, Database>)
+  | undefined
+>("clickbox/JournalReplicas", { defaultValue: () => undefined });
+// Whether servers share this history. One that joined just now can lack rows, and
+// select_sequential_consistency does not see that if no quorum wrote them.
+export const SharedJournal = Context.Reference<boolean>(
+  "clickbox/SharedJournal",
   { defaultValue: () => false },
 );
 // A row policy can hide rows of a journal without an error.
@@ -138,6 +156,23 @@ function persistent(project?: string, jobs = false) {
   const history = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
     const journal = yield* name;
+    const shared = yield* SharedJournal;
+    const late = fault(
+      journal,
+      "This server does not have the whole migration history yet. Wait until system.replication_queue has no entries for this table, then try again.",
+    );
+    // A server that joined just now can lack the table itself. So look at this
+    // before it: without anything left to run, a missing table does not exist.
+    if (shared) {
+      const behind = db.rows(
+        "SELECT name FROM system.databases WHERE name={db:String} AND engine='Replicated' AND name NOT IN (SELECT database FROM system.database_replicas WHERE log_ptr>=max_log_ptr AND NOT is_readonly AND NOT is_session_expired)",
+        { db: journal.split(".")[0]! },
+      );
+      for (let tries = 1; (yield* behind).length; tries++) {
+        if (tries === 20) return yield* late;
+        yield* Effect.sleep("250 millis");
+      }
+    }
     if (project) {
       const [database] = yield* decodeExists(
         yield* db.rows("EXISTS DATABASE " + journal.split(".")[0]),
@@ -151,12 +186,18 @@ function persistent(project?: string, jobs = false) {
     const scope = project
       ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
       : "";
+    // In the same query, because behind a load balancer another server could
+    // answer the next one. ClickHouse runs this part first. A journal that is
+    // not replicated passes, and cluster.ts refuses it.
+    const whole = shared
+      ? `(SELECT toUInt8(ifNull((SELECT engine FROM system.tables WHERE database={db:String} AND name={table:String}) NOT LIKE 'Replicated%', 0) OR (count()=1 AND countIf(is_readonly OR inserts_in_queue>0 OR (log_max_index>0 AND log_pointer<=log_max_index))=0)) FROM system.replicas WHERE database={db:String} AND table={table:String}) AS whole, `
+      : "";
     let timing = false;
     let visible: Effect.Effect<
       void,
       Effect.Error<ReturnType<typeof checkVisible>>
     > = Effect.void;
-    const row = yield* unfiltered(
+    const look = unfiltered(
       journal,
       Effect.gen(function* () {
         // A filter can also spoil this check. So it only counts if the history
@@ -174,18 +215,32 @@ function persistent(project?: string, jobs = false) {
         // One row with everything, because a filter can take single rows out of a
         // result without an error.
         return yield* db.rows(
-          `SELECT ${filterColumn}, toString(count()) AS n, groupArray(array(path, digest, attempt, phase, ` +
+          `SELECT ${filterColumn}, ${whole}toString(count()) AS n, groupArray(array(path, digest, attempt, phase, ` +
             (timing ? "ifNull(toString(duration_ms), '0')" : "''") +
             ", COLUMNS('^table_ids$'))) AS events FROM " +
             journal +
             scope +
             consistent,
-          project ? { id: project } : {},
+          {
+            ...(project ? { id: project } : {}),
+            ...(shared
+              ? {
+                  db: journal.split(".")[0]!,
+                  table: journal.split(".").at(-1)!,
+                }
+              : {}),
+          },
         );
       }),
     );
+    let found = yield* Effect.flatMap(look, decodeHistory);
+    // Another server can have written a row right now.
+    for (let tries = 1; shared && !found.whole && tries < 20; tries++) {
+      yield* Effect.sleep("250 millis");
+      found = yield* Effect.flatMap(look, decodeHistory);
+    }
     yield* visible;
-    const found = yield* decodeHistory(row);
+    if (shared && !found.whole) return yield* late;
     if (found.events.length !== Number(found.n))
       return yield* fault(
         journal,
@@ -214,6 +269,14 @@ function persistent(project?: string, jobs = false) {
       const db = yield* Database;
       const journal = yield* name;
       const database = journal.split(".")[0]!;
+      // cluster.ts has checked its database, which only a person can create.
+      const check = yield* JournalReplicas;
+      if (check) {
+        yield* check(journal);
+        return yield* db.command(
+          journalDdl(journal, "project", "ReplicatedMergeTree"),
+        );
+      }
       if (project && database === "clickbox")
         yield* db.command("CREATE DATABASE IF NOT EXISTS clickbox");
       else if (project) {
@@ -269,7 +332,15 @@ function persistent(project?: string, jobs = false) {
               "Missing table_ids column. Check the migration journal layout.",
             );
         }
-        return yield* db.append(journal, row);
+        const check = yield* JournalReplicas;
+        if (!check) return yield* db.append(journal, row);
+        // Without every confirmation, the row can still be there. So its outcome
+        // is unknown, and nothing may write it again.
+        return yield* db.withSettings!({
+          insert_quorum: String(yield* check(event.path)),
+          // Less than a connection that only reads waits for an answer.
+          insert_quorum_timeout: "20000",
+        }).append(journal, row);
       }),
   };
 }

@@ -16,6 +16,7 @@
     "./desired": "./src/desired.ts",
     "./adopt": "./src/adopt.ts",
     "./replicas": "./src/replicas.ts",
+    "./cluster": "./src/cluster.ts",
     "./source": "./src/source.ts",
     "./local": "./src/local.ts",
     "./leftovers": "./src/leftovers.ts",

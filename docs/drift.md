@@ -72,11 +72,13 @@ If a view migration declares no column list, its live column types may differ fr
 
 ### Keys and passwords
 
-`schema diff` prints definitions from the server, so treat its output like your schema. ClickHouse replaces the passwords of engines, sources and table functions, and the keys of functions such as `encrypt` and `HMAC`, with `[HIDDEN]`. It does not hide a literal in any other expression or in a comment. If the server has `display_secrets_in_show_and_select` on, the account has the `displaySecretsInShowAndSelect` grant and its profile sets `format_display_secrets_in_show_and_select`, nothing is hidden. Do not use such an account for Clickbox.
+`schema diff` prints definitions from the server, so treat its output like your schema. ClickHouse replaces the passwords of engines, sources and table functions, and the keys of functions such as `encrypt` and `HMAC`, with `[HIDDEN]`. It does not hide a literal in any other expression or in a comment. ClickHouse 26.4 to 26.7 hide less: they show the key of `sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed`, and a password in the URL of a dictionary. `schema diff`, `migrate adopt`, `schema accept` and `schema pull` then print or write such a `sipHash` key like any other number. They never do that with a dictionary that has a password. If the server has `display_secrets_in_show_and_select` on, the account has the `displaySecretsInShowAndSelect` grant and its profile sets `format_display_secrets_in_show_and_select`, nothing is hidden. Do not use such an account for Clickbox.
 
-**`schema diff` cannot see a changed key.** The old and the new definition look the same. `migrate generate` and `migrate check` cannot see it either, so write a migration by hand when you change one.
+**`schema diff` cannot see a changed key that the server hides.** The old and the new definition look the same. For most functions, such as `HMAC` and `encrypt`, `migrate generate` and `migrate check` cannot see it either, so write a migration by hand when you change one.
 
 Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends a definition that has it. `accept`, `restore`, `push`, `pull` and `migrate adopt` stop and name the object. Objects that do not change are not affected. If an earlier release already used that text as a key, see [a key that became hidden](recovery.md#a-key-that-became-hidden).
+
+`sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` are the exception for new migrations: `migrate generate` and `migrate check` do see a changed key there. When Clickbox compares such an object with the server, it leaves out a key that the server hides. The rest of the definition must match. So `restore`, `push` and `accept` do not touch an object where only that key may differ, and if the reply to an `ALTER` that changes only the key is lost, `migrate resolve` cannot prove that it ran.
 
 ### Replaced tables
 

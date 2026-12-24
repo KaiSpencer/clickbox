@@ -10,6 +10,7 @@ import {
   granted,
   tableExists,
   insertOutcome,
+  terminal,
 } from "./attempt.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
@@ -26,7 +27,9 @@ import {
   openReplay,
   expectedFrom,
   recordedIdentities,
+  asShown,
   differences,
+  liveDifferences,
 } from "./schema.ts";
 import { definedViews, replacedBy } from "./definition.ts";
 import {
@@ -34,6 +37,7 @@ import {
   checkReplacedTables,
   destinationView,
   mentions,
+  namesTarget,
   readable,
   replacingViews,
   viewRows,
@@ -49,6 +53,7 @@ import {
 } from "./model.ts";
 import {
   internalTable,
+  sameStored,
   storedDrop,
   storedGone,
   type StoredDrop,
@@ -64,8 +69,21 @@ import {
   type TableFunction,
 } from "./facts.ts";
 import { approval } from "./generate.ts";
+import { InvalidMigration } from "./changes.ts";
+import {
+  ActiveCluster,
+  type Cluster,
+  onCluster,
+  readHistory,
+  waitedForAll,
+} from "./cluster.ts";
 import { notCleaned } from "./leftovers.ts";
-import { load, projectId, type MigrationSteps } from "./source.ts";
+import {
+  externalSteps,
+  load,
+  projectId,
+  type MigrationSteps,
+} from "./source.ts";
 import { awaitsRepair, checkKeptViews } from "./target-views.ts";
 import { MigrationJournal, recordsTables, targetIdentity } from "./journal.ts";
 import {
@@ -168,6 +186,39 @@ export const nothingCreated = (
         Effect.map((exists) => !exists),
         Effect.orElseSucceed(() => false),
       );
+// What has a name on the target.
+const namedNow = Effect.fn("Migration.namedNow")(function* (name: string) {
+  return yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({
+        engine: Schema.String,
+        uuid: Schema.String,
+        sql: DefinitionText,
+      }),
+    ),
+  )(
+    yield* (yield* Database).rows(
+      `SELECT engine, toString(uuid) AS uuid, ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database=currentDatabase() AND name={name:String}`,
+      { name },
+    ),
+  );
+});
+// DROP VIEW deletes the rows of a materialized view without a TO table. A view
+// with another one can only have the name because somebody replaced it.
+const writesElsewhere = Effect.fn("Migration.writesElsewhere")(function* (
+  path: string,
+  name: string,
+  sql: string,
+) {
+  const ast = yield* Effect.option(parseSql(sql));
+  if (ast._tag === "None" || !namesTarget(ast.value))
+    return yield* fault(
+      path,
+      ast._tag === "None"
+        ? `Cannot read whether ${name} writes to a TO table. Without one, dropping it would delete its rows. Grant SHOW TABLES and SHOW COLUMNS on it, then review the change again.`
+        : `${name} is not the view from your migrations, because it has no TO table and keeps rows of its own. Dropping it would delete them. Find out who created it.`,
+    );
+});
 // CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
 // rows, IF NOT EXISTS keeps it, and DROP VIEW also deletes a materialized view
 // with its rows. Call this right before the statement, with the UUID of the view
@@ -189,6 +240,8 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
   >,
   expected: string | undefined,
   engine: "View" | "MaterializedView" | "Dictionary" = "View",
+  // The approval to delete the rows of this view with it.
+  stored?: StoredDrop,
 ) {
   const db = yield* Database;
   const { target } = step;
@@ -198,14 +251,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
       step.path,
       `Cannot check what already has the name ${target}. Missing grant ${grant}.`,
     );
-  const found = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
-  )(
-    yield* db.rows(
-      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={target:String}",
-      { target },
-    ),
-  );
+  const found = yield* namedNow(target);
   const drops = step.kind === "dropView" || step.kind === "dropDictionary";
   // Nothing recorded which dictionary the migration created.
   if (step.kind === "dropDictionary" && expected === undefined)
@@ -232,6 +278,10 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
           : ".") +
         " Review the change again.",
     );
+  if (step.kind === "dropView" && engine === "MaterializedView")
+    if (stored && found[0]!.uuid === stored.view)
+      yield* sameStored(step.path, stored);
+    else yield* writesElsewhere(step.path, target, found[0]!.sql);
 });
 // ClickHouse refuses to replace a table or a view with a dictionary.
 const lateEffect = (step: MigrationSteps[number]) =>
@@ -281,7 +331,7 @@ export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
   const uuid = yield* emptyIdentity(name);
   const only = (tables: readonly (typeof actual)[number][]) =>
     tables.filter((t) => t.name === name);
-  return !differences(only(expected), only(actual)).length &&
+  return !(yield* liveDifferences(only(expected), only(actual))).length &&
     identities.get(name) === uuid
     ? uuid
     : undefined;
@@ -292,28 +342,22 @@ export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
 export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
   path: string,
   name: string,
-  engine: "View" | "Dictionary",
+  engine: "View" | "MaterializedView" | "Dictionary",
 ) {
-  const db = yield* Database;
-  const [found] = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
-  )(
-    yield* db.rows(
-      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String}",
-      { name },
-    ),
-  );
+  const [found] = yield* namedNow(name);
   if (found?.engine !== engine)
     return yield* fault(
       path,
-      `${name} is not ${engine === "View" ? "an ordinary view" : "a dictionary"} after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
+      `${name} is not ${{ View: "an ordinary view", MaterializedView: "a materialized view", Dictionary: "a dictionary" }[engine]} after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
     );
   return found.uuid;
 });
-export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
+export const tableIdentity = (name: string) =>
+  Effect.flatMap(tableUuid(name), (uuid) => provenIdentity(name, uuid));
+export const provenIdentity = Effect.fn("Migration.provenIdentity")(function* (
   name: string,
+  uuid: string | undefined,
 ) {
-  const uuid = yield* tableUuid(name);
   if (!uuid || /^0[-0]+$/.test(uuid))
     return yield* fault(
       name,
@@ -2094,7 +2138,8 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const events = yield* journal.read;
+  const external = yield* externalSteps(root);
+  const events = yield* readHistory({ steps, external }, journal.read);
   const pending = yield* Effect.fromResult(plan(steps, events));
   const found = yield* drift(
     steps.slice(0, steps.length - pending.length),
@@ -2103,6 +2148,44 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
     events,
   );
   return { ...found, changes: yield* explained(found.changes) };
+});
+
+// What the DDL log says about an attempt whose answer was lost. It looks once.
+const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
+  cluster: Cluster,
+  step: MigrationSteps[number],
+  attempt: string,
+) {
+  const found = yield* cluster.follow(step, attempt, false, 0).pipe(
+    Effect.flatMap((entry) =>
+      // Without an entry, the query log of this server can prove it, if it
+      // shows that this exact statement finished and waited for all replicas.
+      entry.is !== "missing" && entry.is !== "unclear"
+        ? Effect.succeed(entry)
+        : Effect.flatMap(terminal(attempt, step.sql, waitedForAll), (ended) =>
+            ended === "finished"
+              ? cluster.arrived(step, Date.now())
+              : Effect.succeed(entry),
+          ),
+    ),
+    Effect.mapError((error) =>
+      error instanceof InvalidMigration
+        ? error
+        : fault(
+            step.path,
+            "Cannot read the DDL log in Keeper, which shows what became of this statement. Run GRANT SELECT ON system.zookeeper TO this account. No history was recorded.",
+          ),
+    ),
+  );
+  // Somebody else can have made the same change while this request is on its way.
+  if (found.is === "missing" || found.is === "unclear")
+    return yield* fault(
+      step.path,
+      `The DDL log of the database does not show what became of this attempt. The request may still arrive, or ClickHouse has removed its entry, because it keeps only the latest ones. Do not undo the change if you see it. The query log of the server that got the request can still prove it, so connect to each server and resolve there. If that does not help, see https://clickbox.dev/docs/recovery#replicated-tables. No history was recorded.`,
+    );
+  if (found.is === "open")
+    return yield* fault(step.path, found.reason + " No history was recorded.");
+  return found.is;
 });
 
 // Without this proof the attempt stays blocked.
@@ -2172,6 +2255,19 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
 ) {
   const steps = yield* load(root);
   const id = yield* projectId(root);
+  const external = yield* externalSteps(root);
+  return yield* onCluster(
+    { steps, external },
+    id,
+    settleAttempt(root, steps, id, attempt),
+  );
+});
+const settleAttempt = Effect.fn("Migration.settle")(function* (
+  root: string,
+  steps: MigrationSteps,
+  id: string | undefined,
+  attempt: string,
+) {
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
@@ -2205,6 +2301,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const step = steps[index]!;
   const { rewrites, absent, idle, storedDrops } =
     yield* validateDeployment(steps);
+  const cluster = yield* ActiveCluster;
+  if (cluster) yield* cluster.check(path);
   // `migrate apply` never sends the copy of a rebuild either.
   const copied = step.kind === "insert" && !!step.copy;
   if (absent.has(path) || copied) {
@@ -2222,6 +2320,17 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   }
   const event = { attempt, path, digest: step.digest };
   const resolved = { ...event, phase: "verified" } as const;
+  if (cluster && (yield* sharedOutcome(cluster, step, attempt)) === "refused") {
+    const failed = { ...event, phase: "failed" } as const;
+    yield* Effect.fromResult(plan(steps, [...events, failed]));
+    yield* journal.append(failed);
+    return {
+      path,
+      attempt,
+      rejected: true,
+      pinned: pinned(events, step.digest),
+    };
+  }
   if (step.kind === "exchangeTables") {
     const [a, b] = attempt.split(":").slice(1);
     // Look for the statement first. If it ends in between, the UUIDs show it.
@@ -2372,16 +2481,21 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
+  const live = yield* inspectAgainst(
+    after,
+    steps.slice(0, index + 1),
+    names,
+    compared,
+  );
+  const shown = yield* asShown(after, live);
   if (
     // Two tables with the same definition can swap, and a view can be replaced
-    // by an equal one. The UUIDs prove it.
+    // by an equal one. The UUIDs prove it. A key that the server hides proves
+    // nothing, so if only that changes, the definitions are the same too.
     (step.kind !== "exchangeTables" &&
       !old &&
-      !differences(before, after).length) ||
-    differences(
-      after,
-      yield* inspectAgainst(after, steps.slice(0, index + 1), names, compared),
-    ).length ||
+      !differences(yield* asShown(before, live), shown).length) ||
+    differences(shown, live).length ||
     // The definition must belong to a view with another UUID.
     (old &&
       (!present ||

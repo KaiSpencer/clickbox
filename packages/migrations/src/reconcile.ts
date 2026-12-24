@@ -6,11 +6,13 @@ import * as Schema from "effect/Schema";
 import { resolve } from "node:path";
 import {
   align,
+  asShown,
   alignLive,
   tableIds,
   definitions,
   desiredDirectory,
   differences,
+  liveDifferences,
   drift,
   fault,
   hash,
@@ -40,12 +42,18 @@ import {
 } from "./leftovers.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
 import { changedViews, kindOf, readsOf, affectedReaders } from "./changes.ts";
+import { readHistory } from "./cluster.ts";
 import { mayReplace } from "./model.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, dictionaryOf, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
-import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import {
+  checkReplacedTables,
+  namesTarget,
+  replacingViews,
+} from "./live-views.ts";
+import {
+  externalSteps,
   load,
   projectId,
   createMigration,
@@ -57,7 +65,7 @@ import { validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
-import { refuseReplicatedLive } from "./replicated.ts";
+import { refuseReplicatedLive, refuseReplicatedSteps } from "./replicated.ts";
 import {
   asPlanned,
   atomicOnly,
@@ -79,18 +87,6 @@ import {
 } from "./generate.ts";
 import { creates, objectOf, shownEngine, storedView } from "./objects.ts";
 import { storedGone } from "./stored-drops.ts";
-
-// Whether a view writes to a table of its own choice. Any other view stores its
-// rows in an inner table.
-const namesTarget = Schema.is(
-  Schema.Struct({
-    targets: Schema.Struct({
-      targets: Schema.Tuple([
-        Schema.Struct({ table_name: Schema.NonEmptyString }),
-      ]),
-    }),
-  }),
-);
 
 // Local replay cannot run some live settings, such as a storage policy or one
 // from a newer server. Take those that the recorded definition lacks out of the
@@ -346,12 +342,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const id = yield* projectId(root);
   if (!id)
     return yield* fault(root, "Initialize a project before reconciling.");
+  const steps = yield* load(root);
+  // Also once the last one is dropped, because the history stays shared.
+  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...steps]);
   if (confirm) yield* checkReplicas({ project: true });
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const steps = yield* load(root);
   const events = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(steps, events));
   if (pending.length)
@@ -497,7 +495,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         options,
       )
     : steps;
-  const desired = push ? yield* replay.at(source) : accept ? actual : expected;
+  let desired = push ? yield* replay.at(source) : accept ? actual : expected;
   yield* refuseReplicatedLive(desired);
   if (push) {
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
@@ -519,6 +517,35 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ),
     );
   }
+  // Plan with what the server shows, so that a hidden key alone changes nothing.
+  // A view or dictionary with another change is created again as a whole, which
+  // needs the key from the migrations.
+  const formerly = new Map([
+    ...(options.renameTable ?? []).map((hint) => {
+      const [from = "", to = ""] = hint.split("=");
+      return [to, from] as const;
+    }),
+    ...(options.rename ?? []).map((hint) => {
+      const [, table, from = "", other = ""] =
+        /^([^.]*)\.([^=]*)=(.*)$/.exec(hint) ?? [];
+      // The new name can also have the table in front.
+      const to = other.replace(table + ".", "");
+      // Only accept compares the old definition with what the server has now.
+      return accept
+        ? ([table + "." + from, to] as const)
+        : ([table + "." + to, from] as const);
+    }),
+  ]);
+  const planned = (declared: Snapshot) =>
+    Effect.map(asShown(declared, actual, formerly), (shown) =>
+      shown.map((t, i) =>
+        objectOf(t.engine) === "table" ||
+        t.sql === actual.find(({ name }) => name === t.name)?.sql
+          ? t
+          : declared[i]!,
+      ),
+    );
+  if (!accept) desired = yield* planned(desired);
   const taken = new Map<string, string>();
   for (const { name } of differences(expected, actual)) {
     const wanted = expected.find((t) => t.name === name)?.engine;
@@ -549,7 +576,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ),
       [],
     );
-  const current = accept ? expected : actual;
+  const current = accept ? yield* planned(expected) : actual;
   const { base: normalized, resets } =
     accept || push
       ? { base: actual, resets: [] }
@@ -647,7 +674,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
   // Other targets need these views again, even if their definitions are the same.
   const restated = accept
-    ? yield* affectedReaders(expected, desired)
+    ? yield* affectedReaders(current, desired)
     : new Set<string>();
   const attempt = (declaredViews: ReadonlySet<string>) =>
     named(
@@ -906,7 +933,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       ) ||
       differences(
         desired,
-        yield* align(desired, yield* replay.at(latest), latest, "second"),
+        yield* align(
+          desired,
+          yield* asShown(yield* replay.at(latest), desired),
+          latest,
+          "second",
+        ),
       ).length
     )
       return yield* fault(
@@ -968,7 +1000,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   );
   const managed = new Set([...current, ...desired].map((t) => t.name));
   if (
-    differences(desired, yield* inspectAgainst(desired, source, managed)).length
+    (yield* liveDifferences(
+      desired,
+      yield* inspectAgainst(desired, source, managed),
+    )).length
   )
     return yield* fault(
       action,
@@ -1002,7 +1037,10 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const history = yield* journal.read;
+  const history = yield* readHistory(
+    { steps: all, external: yield* externalSteps(root) },
+    journal.read,
+  );
   const pending = yield* Effect.fromResult(plan(rest, history));
   const applied = rest.at(-pending.length - 1);
   if (!history.length || !applied)

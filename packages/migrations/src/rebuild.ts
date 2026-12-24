@@ -65,8 +65,14 @@ import {
 } from "./plan.ts";
 import { computedOnInsert, rehearse } from "./rehearsal.ts";
 import { checkReplicas } from "./replicas.ts";
+import { refuseReplicatedSteps } from "./replicated.ts";
 import { drift, fault, hash, recordedIdentities } from "./schema.ts";
-import { load, projectId, type MigrationSteps } from "./source.ts";
+import {
+  externalSteps,
+  load,
+  projectId,
+  type MigrationSteps,
+} from "./source.ts";
 import { validateDeployment } from "./validate.ts";
 
 // Rows of one insert into a table without partitions.
@@ -1138,6 +1144,7 @@ const pick = Effect.fn("Rebuild.pick")(function* (
   history: readonly Event[],
 ) {
   const steps = yield* load(root);
+  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...steps]);
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );

@@ -33,7 +33,9 @@ import {
 import {
   align,
   alignLive,
+  asShown,
   differences,
+  liveDifferences,
   hasIdentity,
   readSchema,
   replayed,
@@ -50,7 +52,9 @@ export {
   align,
   alignLive,
   fault,
+  asShown,
   differences,
+  liveDifferences,
   readSchema,
   replayed,
   replayReason,
@@ -338,6 +342,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
 ) {
   const external = root ? yield* externalSteps(root) : [];
   yield* refuseExternal(external);
+  const plain = yield* plainSteps(external);
   const names = new Set(external.map((s) => s.target));
   const parent = yield* Effect.scope;
   type Engine = {
@@ -365,13 +370,16 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     const { version, contracts } = yield* Effect.gen(function* () {
       const db = yield* Database;
       const version = yield* db.rows("SELECT version() AS version");
-      yield* Effect.forEach(external, (step) => replayStep(step), {
+      yield* Effect.forEach(plain, (step) => replayStep(step), {
         discard: true,
       });
       return {
         version,
         contracts: external.length
-          ? yield* replayed(yield* inspectSchema(), external)
+          ? yield* withReplicated(
+              yield* replayed(yield* inspectSchema(), plain),
+              external,
+            )
           : [],
       };
     }).pipe(
@@ -537,7 +545,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
           ? { ...t, sql: current.dictionaries.get(t.name) ?? t.sql }
           : t,
       );
-      return (yield* replayed(found, [...external, ...ddl])).filter(
+      return (yield* replayed(found, [...plain, ...ddl])).filter(
         (t) => !names.has(t.name),
       );
     }).pipe(
@@ -745,7 +753,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
   const { expected, contracts, external } =
     known ?? (yield* expectedSchema(applied, root));
   if (contracts.length) {
-    const mismatches = differences(
+    const mismatches = yield* liveDifferences(
       contracts,
       yield* inspectAgainst(
         contracts,
@@ -784,7 +792,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     expected,
     actual,
     replacements,
-    changes: [...differences(expected, actual), ...replacements],
+    changes: [...(yield* liveDifferences(expected, actual)), ...replacements],
     // The UUIDs of the tables and dictionaries, from the read of their definitions.
     identities: live,
   };

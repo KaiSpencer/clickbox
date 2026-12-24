@@ -9,8 +9,9 @@ import { effective } from "../catalog.ts";
 import { exchange } from "../model.ts";
 import { definedViews, viewParts } from "../definition.ts";
 import { fault, reconstruct, type Snapshot } from "../schema.ts";
-import { load, type MigrationSteps } from "../source.ts";
+import { externalSteps, load, type MigrationSteps } from "../source.ts";
 import { plainDeep, stateType } from "../state-type.ts";
+import { refuseReplicatedSteps } from "../replicated.ts";
 import { validateDeployment } from "../validate.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
 import {
@@ -1288,6 +1289,7 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       view,
       "A view with REFRESH reads its tables on a schedule, so it has no missing rows to fill. Expected a managed incremental view.",
     );
+  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...history]);
   const views = yield* validateDeployment(history);
   const { source, destination } = views.get(definition.path)!;
   const snapshot = yield* reconstruct(history, undefined, root);
