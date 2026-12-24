@@ -668,6 +668,19 @@ After an `ALTER`, Clickbox waits up to five minutes until every replica has the 
 
 Each replica loads a dictionary by itself, so its rows can differ between them until the next reload.
 
+### Tables that views read
+
+A materialized view runs only on the server that gets an insert, never for rows that arrive from another replica. Without an error, it would miss the rows that somebody inserts through a server that does not have the view. A view with `REFRESH` and a joined table read the rows of one server only. So before `migrate apply` creates a view or changes its query, it checks every table that the view reads:
+
+- **A replicated table** must have exactly the replicas of the database. Clickbox compares `total_replicas` in `system.replicas` with the number of replicas of the database. A replica that is detached still counts.
+- **A table without a replicated engine** can only be the first table of a view without `REFRESH`, if the database has several replicas. Each server then runs the view for its own rows, and a replicated `TO` table collects them. In a join, in a subquery or with `REFRESH`, Clickbox refuses it.
+
+If a view does not pass, `apply` sends nothing. It checks again right before the view, because another replica can join during the run. `migrate plan` warns about both new and existing views.
+
+**Clickbox does not watch your tables.** If somebody adds a replica outside the database after the view was created, the view misses the rows that arrive there, until you run `migrate plan` and see its warning.
+
+A table in [`external/`](existing-database.md#tables-you-do-not-manage) can be replicated too. The project then needs everything under [Before the first apply](#before-the-first-apply), even if none of its own tables is replicated. `schema pull --external` refuses a table with its own Keeper path or replica name.
+
 ### What does not work yet
 
 `migrate plan`, `migrate apply`, `migrate status` and `ci` refuse a migration that does one of these to a replicated table:
@@ -678,12 +691,11 @@ Each replica loads a dictionary by itself, so its rows can differ between them u
 
 In such a project, `migrate apply` does not send `INSERT`, `EXCHANGE TABLES` and these projection statements for other tables either, because it could not find out what became of them after an error.
 
-These commands refuse a project or database with replicated tables, and change nothing. They still do after the last one is dropped, because the migration history stays shared:
+These commands refuse a project or database with replicated tables, also if the only one is in `external/`, and change nothing. They still do after the last one is dropped, because the migration history stays shared:
 
 - `migrate adopt --apply`, and `schema push`, `accept` and `restore`. `migrate adopt` can write the definitions and a baseline, but not record it.
 - all `backfill` commands except `status`, and migrations that wait for a backfill
 - all `rebuild` commands that create or copy a table
-- `schema pull --external` for a replicated table, and commands such as `migrate generate` and `migrate plan` in a project that has one in `external/`. `check`, `ci` and `dev` accept such a table.
 
 Replicated tables in an `Atomic` database, `ON CLUSTER` and `Distributed` tables are not supported.
 

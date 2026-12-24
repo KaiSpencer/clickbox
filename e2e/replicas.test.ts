@@ -471,14 +471,6 @@ it.live("describes replicated tables, and names what does not work yet", () =>
       yield* found.at(server, "migrate adopt --apply", refused);
     }
 
-    // Tables of somebody else come later, because a view could miss their rows.
-    const reader = yield* start("reader");
-    yield* reader.at(
-      0,
-      "schema pull --external --table plain",
-      /plain: Clickbox cannot use replicated external tables yet, and plain uses ReplicatedMergeTree/,
-    );
-
     // A view without a TO table keeps its rows in a hidden table.
     yield* replica(0, "held");
     yield* replica(1, "held");
@@ -563,6 +555,12 @@ it.live("describes replicated tables, and names what does not work yet", () =>
       /own path or replica name in Keeper/,
       (yield* start("custom")).cwd,
     );
+    yield* clickboxJson(
+      ["schema", "pull", "--external", "--table", "t"],
+      servers[0] + "/custom",
+      /an external table with its own path or replica name in Keeper, as t has/,
+      (yield* start("reader")).cwd,
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -588,6 +586,8 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
   const url = (server: 0 | 1, user = "default") =>
     servers[server]!.replace("default", user) + "/" + name;
   return {
+    dir,
+    fs,
     migration,
     url,
     at: (server: 0 | 1, args: string, failure?: RegExp, user?: string) =>
@@ -602,7 +602,12 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
     // Applies in this process, where a test can lose an answer.
     apply: (
       wait: number,
-      answer: "arrives" | "lost" | "never sent" | { other: string } = "arrives",
+      answer:
+        | "arrives"
+        | "lost"
+        | "never sent"
+        | { other: string }
+        | { after: Effect.Effect<void, unknown> } = "arrives",
       token?: string,
       user?: string,
     ) =>
@@ -615,25 +620,29 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
             // Only a statement of a migration has an ID.
             id === undefined || answer === "arrives"
               ? db.command(sql, id, ...rest)
-              : (answer === "never sent"
-                  ? Effect.void
-                  : Effect.exit(
-                      db.command(
-                        answer === "lost" ? sql : answer.other,
-                        id,
-                        ...rest,
+              : typeof answer === "object" && "after" in answer
+                ? Effect.tap(db.command(sql, id, ...rest), () =>
+                    Effect.orDie(answer.after),
+                  )
+                : (answer === "never sent"
+                    ? Effect.void
+                    : Effect.exit(
+                        db.command(
+                          answer === "lost" ? sql : answer.other,
+                          id,
+                          ...rest,
+                        ),
+                      )
+                  ).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new DatabaseError({
+                          operation: "command",
+                          cause: new Error("socket hang up"),
+                        }),
                       ),
-                    )
-                ).pipe(
-                  Effect.andThen(
-                    Effect.fail(
-                      new DatabaseError({
-                        operation: "command",
-                        cause: new Error("socket hang up"),
-                      }),
                     ),
                   ),
-                ),
         });
         return yield* Effect.flatMap(Migrator, (m) =>
           m.apply(migrations, token),
@@ -800,6 +809,136 @@ DROP TABLE kept;
       "migrate apply",
       /plain has no replicated engine, and applied has 2 replicas/,
     );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("lets a view read only rows that all servers have", () =>
+  Effect.gen(function* () {
+    const target = `CREATE TABLE totals (source String, n UInt64) ENGINE = ReplicatedSummingMergeTree ORDER BY source;
+`;
+    const view = (name: string, from: string, rest = "") =>
+      `CREATE MATERIALIZED VIEW ${name} ${rest}TO totals AS SELECT '${name}' AS source, count() AS n FROM ${from};\n`;
+    const { at, text, migration, apply, dir, fs } = yield* shared(
+      "fed",
+      target +
+        events +
+        view("of_theirs", "theirs") +
+        view("of_each", "each") +
+        view("of_events", "events"),
+    );
+    // Somebody else has a replicated table, and one with other rows on each server.
+    for (const [name, engine] of [
+      ["theirs", "ReplicatedMergeTree"],
+      ["each", "MergeTree"],
+    ])
+      yield* send(
+        0,
+        `CREATE TABLE ${name} (id UInt64) ENGINE = ${engine} ORDER BY id`,
+        "fed",
+      );
+    yield* at(1, "schema pull --external --table theirs --table each");
+    expect(
+      yield* fs.readFileString(join(dir, "external", "theirs.sql")),
+    ).toContain("ENGINE = ReplicatedMergeTree ORDER BY id");
+    expect((yield* text(0, "migrate plan")).stderr).not.toContain("Clickbox:");
+    expect((yield* at(0, "migrate apply")).applied).toHaveLength(5);
+    expect((yield* at(1, "schema diff")).changes).toEqual([]);
+
+    // Each server gets one row for each table.
+    for (const server of [0, 1] as const)
+      for (const name of ["theirs", "each", "events"])
+        yield* send(
+          server,
+          `INSERT INTO ${name} (id) VALUES (${server})`,
+          "fed",
+        );
+    for (const server of [0, 1] as const) {
+      yield* send(server, "SYSTEM SYNC REPLICA fed.totals");
+      expect(
+        yield* rows(
+          server,
+          "SELECT source, toUInt32(sum(n)) AS n FROM fed.totals GROUP BY source ORDER BY source",
+        ),
+      ).toEqual([
+        { source: "of_each", n: 2 },
+        { source: "of_events", n: 2 },
+        { source: "of_theirs", n: 2 },
+      ]);
+    }
+
+    // Refuses the next migration, warns in the plan, and sends nothing.
+    const next = "20261202000000_next";
+    const history = yield* count(0, "shared.migrations");
+    const refused = Effect.fnUntraced(function* (sql: string, reason: RegExp) {
+      yield* migration(next, sql);
+      const plan = yield* text(0, "migrate plan");
+      expect(plan).toMatchObject({ exitCode: 0 });
+      expect(plan.stderr).toContain("migrate apply would stop.");
+      expect(plan.stderr).toMatch(reason);
+      yield* at(0, "migrate apply", reason);
+      expect(yield* count(0, "shared.migrations")).toBe(history);
+      return plan.stderr;
+    });
+    const other = /reads the stored rows of each, which uses MergeTree/;
+    yield* refused(
+      view("hourly", "each", "REFRESH EVERY 1 HOUR APPEND "),
+      other,
+    );
+    yield* refused(
+      view("joined", "events INNER JOIN each ON events.id = each.id"),
+      other,
+    );
+
+    // A replica outside the database gets rows that no view sees.
+    yield* send(1, "CREATE DATABASE outside");
+    const outsider = Effect.fnUntraced(function* (table: string) {
+      const [found] = yield* rows<{ path: string }>(
+        1,
+        `SELECT zookeeper_path AS path FROM system.replicas WHERE database = 'fed' AND table = '${table}'`,
+      );
+      yield* send(
+        1,
+        `CREATE TABLE outside.${table} (id UInt64${table === "events" ? ", old String" : ""}) ENGINE = ReplicatedMergeTree('${found!.path}', 'outsider') ORDER BY id`,
+      );
+    });
+    const leave = (table: string) =>
+      send(1, `DROP TABLE outside.${table} SYNC`);
+    for (const table of ["theirs", "events"]) {
+      yield* outsider(table);
+      const warned = yield* refused(
+        `CREATE TABLE early (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\n` +
+          view("again", table),
+        new RegExp(
+          `View again reads ${table}, which has 3 replicas, but the database has 2`,
+        ),
+      );
+      // The view that exists already misses rows too.
+      expect(warned).toContain(`View of_${table} reads ${table}, which has 3`);
+      yield* leave(table);
+    }
+    yield* send(1, "INSERT INTO fed.theirs VALUES (2)");
+    yield* outsider("theirs");
+    yield* send(1, "INSERT INTO outside.theirs VALUES (3)");
+    yield* send(0, "SYSTEM SYNC REPLICA fed.theirs");
+    expect(yield* count(0, "fed.theirs")).toBe(4);
+    yield* send(0, "SYSTEM SYNC REPLICA fed.totals");
+    expect(
+      yield* rows(
+        0,
+        "SELECT toUInt32(sum(n)) AS n FROM fed.totals WHERE source = 'of_theirs'",
+      ),
+    ).toEqual([{ n: 3 }]);
+    yield* leave("theirs");
+
+    // One that joins during the run stops it right before the view.
+    expect(
+      yield* Effect.flip(apply(5000, { after: outsider("events") })),
+    ).toMatchObject({
+      reason: expect.stringMatching(/View again reads events, which has 3/),
+    });
+    expect((yield* at(0, "migrate status")).pending).toBe(1);
+    yield* leave("events");
+    expect((yield* at(1, "migrate apply")).applied).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

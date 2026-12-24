@@ -286,16 +286,16 @@ export const refuseReplicatedSteps = Effect.fn("Replicated.refuseSteps")(
   },
 );
 
-/** A view could miss rows of these, which can arrive through another replica. */
+/** Neither replay nor a comparison with a server can keep a Keeper path. */
 export const refuseExternal = Effect.fn("Replicated.refuseExternal")(function* (
   external: MigrationSteps,
 ) {
   for (const step of external) {
     const table = yield* plainTable(step);
-    if (table)
+    if (table?.keeper)
       return yield* fault(
         step.path,
-        `Clickbox cannot use replicated external tables yet, and ${step.target} uses ${table.engine}.`,
+        `Clickbox does not support an external table with its own path or replica name in Keeper, as ${step.target} has. It supports only the ones that ClickHouse chooses.`,
       );
   }
 });

@@ -66,7 +66,12 @@ import {
   waitedForAll,
 } from "./cluster.ts";
 import { notCleaned } from "./leftovers.ts";
-import { load, projectId, type MigrationSteps } from "./source.ts";
+import {
+  externalSteps,
+  load,
+  projectId,
+  type MigrationSteps,
+} from "./source.ts";
 import { awaitsRepair, checkKeptViews } from "./target-views.ts";
 import { MigrationJournal, recordsTables, targetIdentity } from "./journal.ts";
 import {
@@ -2021,7 +2026,8 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const events = yield* readHistory(steps, journal.read);
+  const external = yield* externalSteps(root);
+  const events = yield* readHistory({ steps, external }, journal.read);
   const pending = yield* Effect.fromResult(plan(steps, events));
   const found = yield* drift(
     steps.slice(0, steps.length - pending.length),
@@ -2137,7 +2143,12 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
 ) {
   const steps = yield* load(root);
   const id = yield* projectId(root);
-  return yield* onCluster(steps, id, settleAttempt(root, steps, id, attempt));
+  const external = yield* externalSteps(root);
+  return yield* onCluster(
+    { steps, external },
+    id,
+    settleAttempt(root, steps, id, attempt),
+  );
 });
 const settleAttempt = Effect.fn("Migration.settle")(function* (
   root: string,

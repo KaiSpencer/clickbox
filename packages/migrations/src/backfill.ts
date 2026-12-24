@@ -37,7 +37,12 @@ import {
   rebuildsIn,
 } from "./model.ts";
 import { knownSettings, refuseFilter, safeSettings } from "./settings.ts";
-import { projectId, load, type MigrationSteps } from "./source.ts";
+import {
+  externalSteps,
+  projectId,
+  load,
+  type MigrationSteps,
+} from "./source.ts";
 import {
   consistent,
   JournalName,
@@ -884,11 +889,16 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const journal = jobJournal(id);
   const steps = yield* load(root);
   // The others write to the history too.
-  if (action !== "status") yield* refuseReplicatedSteps(steps);
+  const external = yield* externalSteps(root);
+  if (action !== "status")
+    yield* refuseReplicatedSteps([...external, ...steps]);
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const migrationEvents = yield* readHistory(steps, migrations.read);
+  const migrationEvents = yield* readHistory(
+    { steps, external },
+    migrations.read,
+  );
   const pending = yield* Effect.fromResult(plan(steps, migrationEvents));
   const applied = steps.slice(0, steps.length - pending.length);
   const { source, destination, requires } = job.spec;

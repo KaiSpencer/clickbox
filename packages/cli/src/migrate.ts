@@ -531,7 +531,8 @@ const execute = Effect.fn("CLI.execute")(function* (
   // A command that writes makes the same check itself, and can refuse.
   const advise = Effect.gen(function* () {
     const steps = yield* load(root);
-    if (yield* adviseCluster(steps)) return;
+    const external = yield* externalSteps(root);
+    if (yield* adviseCluster({ steps, external })) return;
     const id = yield* projectId(root);
     // These also read the history of the backfills that migrations wait for.
     const jobs =

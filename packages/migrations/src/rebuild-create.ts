@@ -408,7 +408,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       : []),
   ];
   // Also for another table, because the history is shared.
-  yield* refuseReplicatedSteps(history);
+  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...history]);
   return {
     table,
     old: rebuild.old,

@@ -712,6 +712,32 @@ export function trigger(
   return element ? trigger(element.query, element.scope) : name || undefined;
 }
 
+/**
+ * The tables whose stored rows an incremental view reads. These are all but its
+ * source, which gives it only the inserted ones. If the source, or a name from
+ * WITH, occurs more than once, the source can also be one of them.
+ */
+export function storedSources(
+  query: unknown,
+  source: string,
+  tables: ReadonlySet<string>,
+): readonly string[] {
+  const seen = new Set<string>();
+  let again = false;
+  const walk = (value: unknown): void => {
+    if (!value || typeof value !== "object") return;
+    if (!Array.isArray(value)) {
+      const name = text(node(node(value).database_and_table_name).name);
+      if (seen.has(name) && (name === source || !tables.has(name)))
+        again = true;
+      if (name) seen.add(name);
+    }
+    for (const child of Object.values(value)) walk(child);
+  };
+  walk(query);
+  return [...tables].filter((name) => name !== source || again);
+}
+
 // Clauses on the way to the table whose inserts run the view that ClickHouse
 // refuses there, in any branch of a UNION. It accepts them in other subqueries.
 export function sourceClauses(

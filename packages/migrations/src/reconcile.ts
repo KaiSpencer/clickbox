@@ -46,6 +46,7 @@ import { creationOrder, dictionaryOf, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import {
+  externalSteps,
   load,
   projectId,
   createMigration,
@@ -347,7 +348,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     return yield* fault(root, "Initialize a project before reconciling.");
   const steps = yield* load(root);
   // Also once the last one is dropped, because the history stays shared.
-  yield* refuseReplicatedSteps(steps);
+  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...steps]);
   if (confirm) yield* checkReplicas({ project: true });
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
@@ -971,7 +972,10 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const history = yield* readHistory(all, journal.read);
+  const history = yield* readHistory(
+    { steps: all, external: yield* externalSteps(root) },
+    journal.read,
+  );
   const pending = yield* Effect.fromResult(plan(rest, history));
   const applied = rest.at(-pending.length - 1);
   if (!history.length || !applied)

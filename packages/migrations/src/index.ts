@@ -74,6 +74,7 @@ import {
   newAttempts,
 } from "./plan.ts";
 import {
+  externalSteps,
   adoptionSteps,
   InvalidMigration,
   projectId,
@@ -83,7 +84,12 @@ import {
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 import { creates } from "./objects.ts";
-import { ActiveCluster, onCluster, readHistory } from "./cluster.ts";
+import {
+  ActiveCluster,
+  onCluster,
+  readHistory,
+  type Project,
+} from "./cluster.ts";
 import * as Result from "effect/Result";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
@@ -189,6 +195,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const cluster = live ? yield* ActiveCluster : undefined;
   if (cluster) {
     yield* cluster.check(step.path);
+    yield* cluster.checkSources(step);
     // Somebody else can still be changing this table.
     const earlier = yield* cluster.arrived(step, Date.now());
     if (earlier.is === "open")
@@ -992,7 +999,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
     operation: (
       steps: MigrationSteps,
       views: Map<string, ViewEdges> & Reviewed,
-      id?: string,
+      id: string | undefined,
+      project: Project,
     ) => Effect.Effect<A, E, R>,
   ) =>
     lock.withPermits(1)(
@@ -1014,14 +1022,17 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             reason:
               "Missing project ID. Restore the committed .clickbox.json before deploying.",
           });
-        return yield* operation(steps, views, id).pipe(
-          Effect.provide(MigrationJournal.clickhouse(id)),
-        );
+        const external = yield* externalSteps(root);
+        return yield* operation(steps, views, id, {
+          steps,
+          external,
+          views,
+        }).pipe(Effect.provide(MigrationJournal.clickhouse(id)));
       }),
     );
   return {
     report: (root: string, preview = false) =>
-      run(root, (steps, views, id) => {
+      run(root, (steps, views, id, project) => {
         const report = Effect.fnUntraced(function* (history: readonly Event[]) {
           const result = plan(steps, history);
           const blocked =
@@ -1066,6 +1077,10 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           if (obstacle)
             yield* Console.error(
               `Clickbox: ${obstacle.path}: migrate apply would stop. ${obstacle.reason}`,
+            );
+          if (preview)
+            yield* (
+              (yield* ActiveCluster)?.advise(steps, pending) ?? Effect.void
             );
           const viewWarnings =
             approved?.views?.warnings ?? new Map<string, string>();
@@ -1147,19 +1162,19 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           };
         });
         return preview
-          ? onCluster(steps, id, forSwaps(steps, report))
+          ? onCluster(project, id, forSwaps(steps, report))
           : Effect.flatMap(
               Effect.flatMap(MigrationJournal, (journal) =>
-                readHistory(steps, journal.read),
+                readHistory(project, journal.read),
               ),
               report,
             );
       }),
     inspect: (root: string) => run(root, pendingSteps),
     apply: (root: string, confirm?: string) =>
-      run(root, (steps, views, id) =>
+      run(root, (steps, views, id, project) =>
         onCluster(
-          steps,
+          project,
           id,
           Effect.andThen(
             finishAccepted(root, steps),
