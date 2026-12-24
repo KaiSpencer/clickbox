@@ -57,8 +57,12 @@ export const plainTable = Effect.fn("Replicated.plainTable")(function* (
   if (part(1) !== "(" || !part(2).startsWith("'"))
     return {
       ...result,
-      // The plain engine takes no arguments, so these can only be for Keeper.
-      keeper: plain === "MergeTree" && part(1) === "(" && part(2) !== ")",
+      // An expression can only be a path. Columns are names, or a list of them.
+      keeper:
+        (tokens[index + 2]?.word &&
+          part(3) === "(" &&
+          part(2).toLowerCase() !== "tuple") ||
+        (plain === "MergeTree" && part(1) === "(" && part(2) !== ")"),
       sql: splice(step.sql, [begin, end], plain),
     };
   if (

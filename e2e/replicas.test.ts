@@ -417,6 +417,27 @@ it.effect("describes replicated tables, and does not change them yet", () =>
     yield* send(0, "ALTER TABLE defined.plain ADD COLUMN late UInt8");
     yield* reader.at(1, "schema diff", /External schema changed/);
 
+    // Someone replaces a managed table with a replicated one.
+    yield* send(0, "CREATE DATABASE swapped");
+    const swapped = yield* start("swapped");
+    const live = (args: string, failure?: RegExp) =>
+      clickboxJson(
+        args.split(" "),
+        servers[0] + "/swapped",
+        failure,
+        swapped.cwd,
+      );
+    const { path } = yield* live("migrate create first");
+    const table = "(id UInt64) ENGINE = MergeTree ORDER BY id";
+    yield* fs.writeFileString(path, `CREATE TABLE t ${table};\n`);
+    yield* live("migrate apply");
+    yield* send(0, "DROP TABLE swapped.t SYNC");
+    yield* send(
+      0,
+      `CREATE TABLE swapped.t ${table.replace("MergeTree", "ReplicatedMergeTree('/swapped/t', '{replica}')")}`,
+    );
+    yield* live("schema accept", refused);
+
     yield* send(0, "CREATE DATABASE custom");
     yield* send(
       0,

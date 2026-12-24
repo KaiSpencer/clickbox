@@ -401,6 +401,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   }
   const { expected } = observed;
   let actual: Snapshot = observed.actual;
+  const unreplicated = (tables: Snapshot) =>
+    refuseReplicated(tables.map((t) => ({ ...t, path: t.name })));
+  // Before a replacement is accepted, which records only its identity.
+  yield* unreplicated(actual);
   const accept = action === "schema-accept";
   const refreshed = new Set((yield* replacedIn(actual)).values());
   // Accepting a view that replaces its table also accepts its refreshes.
@@ -494,9 +498,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       )
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
-  yield* refuseReplicated(
-    [...desired, ...actual].map((t) => ({ ...t, path: t.name })),
-  );
+  yield* unreplicated(desired);
   if (push) {
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)

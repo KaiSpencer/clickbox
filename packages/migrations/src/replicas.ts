@@ -235,7 +235,8 @@ export const adviseReplicas = Effect.fn("Replicas.advise")(function* (
 }, unchecked);
 
 /**
- * For everything that writes. Rows that reach an external table through another
+ * For everything that starts to write. A job that runs can still be paused, and
+ * an earlier attempt resolved. Rows that reach an external table through another
  * replica would not run a view on this one.
  */
 export const refuseExternal = (root: string) =>
