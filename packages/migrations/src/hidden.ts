@@ -7,11 +7,13 @@ import * as Effect from "effect/Effect";
 // compute with this text as the key.
 const mark = "[HIDDEN]";
 
-/** Whether this SQL has that text anywhere except in a comment. */
+/** Whether this SQL has that text in a literal, not in a comment or a name. */
 export const hidesValue = (sql: string) =>
   sql.includes(mark)
     ? editorTokens(sql).pipe(
-        Effect.map((tokens) => tokens.some(({ text }) => text.includes(mark))),
+        Effect.map((tokens) =>
+          tokens.some(({ text }) => text.includes(mark) && !/^[`"]/.test(text)),
+        ),
         Effect.orElseSucceed(() => true),
       )
     : Effect.succeed(false);

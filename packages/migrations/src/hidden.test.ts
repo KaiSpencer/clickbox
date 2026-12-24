@@ -9,6 +9,7 @@ it.effect("finds a hidden value in any literal, whole or in part", () =>
       "SELECT encrypt('aes-128-ecb', '[HIDDEN]')",
       "CREATE TABLE t (a String) ENGINE = URL('http://[HIDDEN]@h/x', 'CSV')",
       "SELECT * FROM s3('http://h/x?X-Amz-Signature=[HIDDEN]', 'CSV')",
+      "SELECT $key$[HIDDEN]$key$",
       // Nobody can tell this one from a hidden value.
       "CREATE TABLE t (a String COMMENT '[HIDDEN]') ENGINE = Memory",
       // Not SQL, so it cannot rule one out.
@@ -20,6 +21,7 @@ it.effect("finds a hidden value in any literal, whole or in part", () =>
       "SELECT 1 -- was '[HIDDEN]' before",
       "/* [HIDDEN] */ SELECT 1",
       "SELECT [HIDDEN] FROM t",
+      'SELECT `[HIDDEN]`, "[HIDDEN]" FROM t',
     ])
       expect([sql, yield* hidesValue(sql)]).toEqual([sql, false]);
   }),

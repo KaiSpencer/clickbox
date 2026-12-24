@@ -53,7 +53,7 @@ const live = (name: string, test: () => Effect.Effect<void, unknown, any>) =>
 const refusal = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   Effect.map(Effect.flip(effect), (error) => {
     const text = String((error as Error).message);
-    expect(text).toContain("ClickHouse returns [HIDDEN]");
+    expect(text).toContain("returns [HIDDEN] instead of a value in this");
     expect(text).not.toContain(KEY);
     return text;
   });
@@ -232,7 +232,7 @@ live("a view that Clickbox cannot check says why", () =>
       const before = [table(), target];
       const p = yield* project(before, [...before, query]);
       expect(yield* refusal(generate(p.root, "next", {}))).toContain(
-        "Create it outside your migrations.",
+        "create it outside your migrations.",
       );
     }
     // A default only needs the hand-written migration.
@@ -244,5 +244,25 @@ live("a view that Clickbox cannot check says why", () =>
     expect((yield* generate(p.root, "next", {})).sql).toEqual([
       expect.stringContaining("CREATE TABLE other"),
     ]);
+  }),
+);
+
+live("a view with a key that fails for another reason keeps that reason", () =>
+  Effect.gen(function* () {
+    const p = yield* project([], [table()]);
+    yield* createMigration(
+      p.root,
+      "initial",
+      [
+        table(),
+        "CREATE VIEW v AS SELECT id, s FROM t;",
+        `CREATE VIEW w AS SELECT ${hmac()} AS h FROM v;`,
+        "CREATE OR REPLACE VIEW v AS SELECT id FROM t;",
+      ].join("\n"),
+    );
+    const error = yield* Effect.flip(checkDesired(p.root, yield* load(p.root)));
+    expect(String((error as Error).message)).toMatch(
+      /View w cannot be read after this migration: UNKNOWN_IDENTIFIER\. Drop the view/,
+    );
   }),
 );

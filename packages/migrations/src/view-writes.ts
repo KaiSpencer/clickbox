@@ -50,8 +50,8 @@ export const quoteString = (value: string) =>
   "'" + value.replace(/[\\']/g, "\\$&") + "'";
 
 // Replay has only the query that ClickHouse returns. With a hidden value, some
-// functions, such as encrypt, lose arguments, so the failure says nothing about
-// the view itself.
+// functions, such as encrypt, lose arguments, so the view itself can be right.
+// Nothing tells that apart from a missing column, so keep the reason.
 const failedQuery =
   (
     path: string,
@@ -65,9 +65,10 @@ const failedQuery =
       const reason = replayReason(error);
       return yield* fault(
         path,
-        (yield* hidesValue(query))
-          ? `View ${name} cannot be checked: ClickHouse returns [HIDDEN] instead of a value in its query, and the query fails with that text (${reason}). Clickbox does not support such a view. Create it outside your migrations.`
-          : otherwise(reason),
+        otherwise(reason) +
+          ((yield* hidesValue(query))
+            ? " ClickHouse also returns [HIDDEN] instead of a value in this query. Some functions, such as encrypt, fail in this check only because of that. Clickbox does not support a view with one, so create it outside your migrations."
+            : ""),
       );
     });
 
