@@ -38,18 +38,17 @@ const reasons = async () => {
         id,
       ]),
     );
-    // Without the stack traces.
-    const errors = await read(
+    // As a tar stream, because newer images have no shell or tail.
+    const log = await read(
       compose(
-        "exec",
-        "--no-TTY",
-        name,
-        "sh",
-        "-c",
-        "grep '} <' /var/log/clickhouse-server/clickhouse-server.err.log | tail -n 30",
+        "cp",
+        name + ":/var/log/clickhouse-server/clickhouse-server.err.log",
+        "-",
       ),
     );
-    return [name, state, errors].join("\n");
+    // Without the padding of the tar stream and the stack traces.
+    const errors = log.split(/[\0\n]+/).filter((line) => line.includes("} <"));
+    return [name, state, ...errors.slice(-30)].join("\n");
   });
   return (await Promise.all(found)).join("\n\n");
 };
