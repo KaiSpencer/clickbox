@@ -89,6 +89,8 @@ Dropping the view drops its internal table too. **Act quickly:** ClickHouse keep
    SELECT database, table, uuid, table_dropped_time FROM system.dropped_tables WHERE table LIKE '.inner_id.%'
    ```
 
+   If it lists several and you are not sure which one you need, bring them all back in the next step. Their columns and rows show which view each one belongs to.
+
 2. Bring it back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop). ClickHouse then no longer deletes the table. If it has a TTL, that still removes old rows:
 
    ```sql
@@ -133,7 +135,15 @@ The view knows its internal table by UUID. If someone swapped that table with an
    SELECT database, table FROM system.detached_tables WHERE uuid = '<uuid>'
    ```
 
-   Bring a dropped one back with [`UNDROP TABLE <database>.<table> UUID '<uuid>'`](https://clickhouse.com/docs/sql-reference/statements/undrop), and a detached one with `ATTACH TABLE <database>.<table>`. If its name is taken, rename the table that has it first.
+   Bring a dropped one back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop), and a detached one with `ATTACH`. If its name is taken, rename the table that has it first.
+
+   ```sql
+   UNDROP TABLE `<database>`.`<table>` UUID '<uuid>'
+   ```
+
+   ```sql
+   ATTACH TABLE `<database>`.`<table>`
+   ```
 
 3. If the table now has another name than `.inner_id.<uuid of the view>`, swap it back with `EXCHANGE TABLES`, or rename it if no table has that name.
 
