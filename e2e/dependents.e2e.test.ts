@@ -80,7 +80,12 @@ serverTests("dependents of a renamed or dropped table", (it) => {
         dictionary(`TABLE 'source' DB '${db}' WHERE 'id IN ${db}.events'`),
       ]) {
         if (!(yield* create(sql))) continue;
-        for (const change of changes) yield* plan(change, uses);
+        // Versions after 26.12 store this one as a Merge table, which has a
+        // check of its own.
+        const reason = sql.startsWith("TABLE x AS merge(")
+          ? /Live dependency from \S+\.x (uses|reads) events\. Review/
+          : uses;
+        for (const change of changes) yield* plan(change, reason);
         yield* remove(sql);
       }
       // The server lists this one itself.

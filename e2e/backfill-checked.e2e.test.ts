@@ -162,6 +162,7 @@ serverTests("Stored definitions of a backfill", (it) => {
     p: Project,
     action: string,
     change: Effect.Effect<unknown, E, R>,
+    only?: "stdout",
   ) =>
     Effect.gen(function* () {
       const slow = yield* hold(p.url, lastRead(p));
@@ -169,6 +170,7 @@ serverTests("Stored definitions of a backfill", (it) => {
         p,
         slow.url,
         `backfill ${action} job --ingestion-paused --json`.split(" "),
+        only,
       );
       yield* slow.waiting;
       yield* change;
@@ -206,7 +208,12 @@ serverTests("Stored definitions of a backfill", (it) => {
         const p = yield* project;
         yield* p.create(format);
         yield* waits(p, "waits", "ALTER TABLE events ADD COLUMN extra UInt8");
-        const output = yield* during(p, "run", apply(p.exec, /backfill/));
+        const output = yield* during(
+          p,
+          "run",
+          apply(p.exec, /backfill/),
+          "stdout",
+        );
         expect(JSON.parse(output)).toMatchObject({ state: "verified" });
         yield* apply(p.exec);
         expect((yield* p.exec(["migrate", "status"])).pending).toBe(0);
