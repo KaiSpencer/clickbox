@@ -4,12 +4,11 @@ import { dirname, join } from "node:path";
 import { createClient } from "@clickhouse/client";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
-import { Database } from "@clickbox/core";
 import { journalDdl } from "@clickbox/migrations/journal";
 import { projectId } from "@clickbox/migrations/source";
 import { reload } from "./backfill-jobs.ts";
 import { cli, run } from "./fixtures.ts";
-import { database, emptyProject, role, serverTests } from "./server.ts";
+import { emptyProject, role, serverTests } from "./server.ts";
 
 const guide = readFileSync(
   new URL("../docs/rebuilds.md", import.meta.url),
@@ -65,48 +64,6 @@ const project = Effect.fn("Test.project")(function* (
 });
 
 serverTests("Rebuild create", (it) => {
-  // The guide says to write out the queue before the copy. This is in the only
-  // file that does so, because it writes out the queue of all tests.
-  it.effect("loses rows that are still queued when two tables swap", () =>
-    Effect.gen(function* () {
-      const { db: layer, client } = yield* database;
-      const db = yield* Effect.provide(Database, layer);
-      const flush = db.command("SYSTEM FLUSH ASYNC INSERT QUEUE");
-      const send = (value: number) =>
-        Effect.promise(() =>
-          client.command({
-            query: `INSERT INTO t VALUES (${value})`,
-            clickhouse_settings: {
-              async_insert: 1,
-              wait_for_async_insert: 0,
-              async_insert_use_adaptive_busy_timeout: 0,
-              async_insert_busy_timeout_min_ms: 60_000,
-              async_insert_busy_timeout_max_ms: 60_000,
-            },
-          }),
-        );
-      for (const table of ["t", "t_new"])
-        yield* db.command(
-          `CREATE TABLE ${table} (id UInt32) ENGINE=MergeTree ORDER BY id`,
-        );
-      yield* send(1);
-      yield* flush;
-      expect(yield* db.rows("SELECT id FROM t")).toEqual([{ id: 1 }]);
-      yield* send(2);
-      yield* db.command("EXCHANGE TABLES t AND t_new");
-      yield* Effect.ignore(flush);
-      yield* db.command("SYSTEM FLUSH LOGS asynchronous_insert_log");
-      // Both inserts have ended, so no row can arrive later.
-      expect(
-        yield* db.rows(
-          "SELECT toString(status) AS status FROM system.asynchronous_insert_log WHERE database = currentDatabase() ORDER BY event_time_microseconds",
-        ),
-      ).toEqual([{ status: "Ok" }, { status: "FlushError" }]);
-      expect(yield* db.rows("SELECT id FROM t")).toEqual([]);
-      expect(yield* db.rows("SELECT id FROM t_new")).toEqual([{ id: 1 }]);
-    }),
-  );
-
   it.effect("does what the guide says, with its own commands", () =>
     Effect.gen(function* () {
       const [definition] = blocks("sql schema/events\\.sql");
@@ -162,7 +119,8 @@ serverTests("Rebuild create", (it) => {
       yield* next(
         /1 statements applied\. events holds 30 rows \(.* free\)\. Pause writes, then run clickbox rebuild run events --ingestion-paused\. Keep writes to events paused until clickbox migrate apply has swapped the tables\./,
       );
-      yield* p.command(flush!);
+      // Not run, because it writes out the queue of all tests.
+      expect(flush).toBe("SYSTEM FLUSH ASYNC INSERT QUEUE");
       yield* next();
       expect(last).toContain("events · verified · 2/2 batches");
       yield* next();

@@ -169,6 +169,7 @@ serverTests("Tables that queue inserts", (it) => {
       const { url, seed } = yield* database;
       yield* seed(["CREATE TABLE t " + SMALL, "CREATE TABLE slow " + SLOW]);
       const client = yield* opened(url);
+      const accepted = new Set<string>();
       const send = (
         values: string,
         settings: ClickHouseSettings,
@@ -182,7 +183,10 @@ serverTests("Tables that queue inserts", (it) => {
               query_id: id,
               clickhouse_settings: { async_insert: 0, ...settings },
             })
-            .catch(() => {});
+            .then(
+              () => accepted.add(id),
+              () => {},
+            );
           return id;
         });
       };
@@ -223,6 +227,11 @@ serverTests("Tables that queue inserts", (it) => {
       ] as const;
       // Queued since 26.10 only.
       const select = yield* send("SELECT 5", impatient);
+      // Otherwise a refused setting would look like a missing proof.
+      expect(accepted).toContain(select);
+      expect(
+        attempts.filter(([, id]) => !accepted.has(id)).map(([name]) => name),
+      ).toEqual(["refused", "timed out"]);
       yield* Effect.promise(async () => {
         await client.command({ query: "SYSTEM FLUSH LOGS query_log" });
       });
