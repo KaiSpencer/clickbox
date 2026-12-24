@@ -77,14 +77,15 @@ A plan for `schema/` uses the same list for the kinds that depend on the engine:
 | `MODIFY TTL`, for a table or a column | **Yes.** The next merge can delete rows or values. |
 | `MODIFY SETTING`, `RESET SETTING` | **Yes.** Some settings decide what a merge or an insert does with rows. |
 | `MODIFY QUERY`, `MODIFY REFRESH` | No, except in the table that a view replaces on every refresh. Those rows are only the last result of the view, so Clickbox says it and goes on. |
+| `CREATE`, `CREATE OR REPLACE` and `DROP VIEW` of an ordinary view | No, it holds no rows. Its name can belong to something of the user by now, so that is checked right before, as described below. |
 | `CREATE DICTIONARY`, `DROP DICTIONARY` | No, but both need a reset for now. |
-| Everything else | Yes, or the name can belong to something of the user, as for an ordinary view. |
+| Everything else | Yes, so it needs a reset. |
 
-In a project that uses only migrations, a statement that creates, replaces or drops an ordinary view needs a reset for now. `CREATE OR REPLACE VIEW` also deletes a table that has the name by then, so running it in place needs a check of the kind and UUID right before each one.
+Right before each statement that creates, replaces or drops an ordinary view, the kind and UUID of what has its name are checked, as in `migrate apply`. `CREATE OR REPLACE VIEW` would delete a table that somebody gave this name in the meantime. A view that somebody replaced before the plan was made is replaced like the planned one, because it holds no rows. The same goes for `schema/`.
 
 A dictionary is created with `SOURCE(NULL())`, so it is empty. Its source can be another server, a named collection that the local server does not have makes `CREATE DICTIONARY` fail, and a `CLICKHOUSE` source without a user cannot log in to a server with a password. The history keeps the statement as written, so an edit of the source is an edit like any other.
 
-If the first statement cannot run after all, such as while files of an old index are left, nothing has changed and a reset is offered. If a later one cannot, the change is unfinished.
+If the first statement cannot run after all, such as while files of an old index are left or if another object has the name of a view, nothing has changed and a reset is offered. If a later one cannot, the change is unfinished.
 
 If `schema/` takes over from migrations, or the other way around, the database needs a reset. The paths in the history tell which source built it.
 

@@ -314,6 +314,7 @@ type Kind = SingleStep["kind"];
 const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   create: true,
   view: true,
+  ordinaryView: true,
   insert: true,
   // These keep or remove a row as a whole. Others combine the columns of several
   // rows, so SummingMergeTree deletes a row whose only number is a new 0.
@@ -347,9 +348,8 @@ const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   exchangeTables: false,
   dropTable: false,
   dropColumn: false,
+  // Except for an ordinary view, which holds nothing.
   dropView: false,
-  // It holds no rows, but its name can belong to a table of the user by now.
-  ordinaryView: false,
   // A dictionary holds no rows either. A finer rule can come later.
   dictionary: false,
   dropDictionary: false,
@@ -358,7 +358,11 @@ type Reviewed = Effect.Success<ReturnType<typeof validateReplay>>;
 /** The kind of the first action that is not known to leave every row. */
 const riskyKind = (step: MigrationSteps[number], reviewed: Reviewed) => {
   const { actions, ...whole } = classify(step, reviewed);
-  if (!actions && reviewed.absent.has(step.path)) return undefined;
+  if (
+    !actions &&
+    (reviewed.absent.has(step.path) || reviewed.ordinary.has(step.path))
+  )
+    return undefined;
   const engine = reviewed.engines.get(step.path) ?? "";
   return (actions ?? [whole]).find(({ kind, dataImpact }) => {
     const keeps = keepsRows[kind as Kind];
@@ -379,7 +383,7 @@ const why = (kind: string, sql: string) =>
   `this ${label(kind)} ${
     kind === "dropView"
       ? "removes a view"
-      : kind === "ordinaryView" || /dictionary$/i.test(kind)
+      : /dictionary$/i.test(kind)
         ? "runs only in a new database"
         : kind.endsWith("Setting")
           ? "can change which rows the table keeps"
@@ -542,7 +546,9 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         from,
       ),
       statements: sent.map((step) => step.sql),
-      views: [],
+      views: sent
+        .filter((step) => reviewed.ordinary.has(step.at))
+        .map((step) => step.target),
       notes: [...new Set(notes)],
     };
   },
