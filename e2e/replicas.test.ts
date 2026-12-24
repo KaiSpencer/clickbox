@@ -861,11 +861,24 @@ it.live("stops until every server has a change, and sends it once", () =>
         /replica2 is still changing the stored parts of events/,
       ),
     });
+    // An account that cannot see the mutations must not call this done.
+    const open = (yield* at(0, "migrate status")).attempt;
+    for (const statement of [
+      "CREATE USER masked IDENTIFIED BY 'clickbox'",
+      "GRANT CURRENT GRANTS(ALL ON *.*) TO masked",
+      "CREATE ROW POLICY mask ON system.zookeeper USING NOT endsWith(path, '/mutations') TO masked",
+    ])
+      yield* send(0, statement);
+    const hidden = /cannot see everything that Keeper has for events/;
+    yield* at(0, "migrate resolve " + open, hidden, "masked");
+    yield* at(0, "migrate apply", hidden, "masked");
+    expect((yield* at(1, "migrate status")).attempt).toBe(open);
+    yield* send(0, "DROP ROW POLICY mask ON system.zookeeper");
     yield* send(1, "SYSTEM START MERGES late.events");
     yield* send(1, "SYSTEM START FETCHES late.events");
-    const open = (yield* at(0, "migrate status")).attempt;
     yield* waitFor(at(1, "migrate resolve " + open));
     expect((yield* at(0, "migrate status")).pending).toBe(0);
+    expect(yield* sentTimes("late", "DROP COLUMN old")).toBe(1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

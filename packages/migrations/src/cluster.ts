@@ -367,10 +367,24 @@ const make = ({
     );
     if (!found) return yield* fault(table, "Cannot find this table in Keeper.");
     const { root, members } = found;
-    const all = yield* keeper([root, root + "/mutations"]);
-    const metadata = all.find((n) => n.path === root && n.name === "metadata");
-    if (!metadata)
-      return yield* fault(table, "Cannot find this table in Keeper.");
+    let all: Effect.Success<ReturnType<typeof keeper>> = [];
+    const top = (name: string) =>
+      all.find((n) => n.path === root && n.name === name);
+    // A row policy could hide some, but not from this number. It can also change
+    // between the two reads.
+    const whole = () =>
+      Number(top("mutations")?.children) ===
+      all.filter((n) => n.path !== root).length;
+    for (let look = 0; look < 5 && !whole(); look++) {
+      if (look) yield* Effect.sleep("100 millis");
+      all = yield* keeper([root, root + "/mutations"]);
+    }
+    const metadata = top("metadata");
+    if (!metadata || !whole())
+      return yield* fault(
+        table,
+        `This account cannot see everything that Keeper has for ${table}. Check that no row policy hides rows of system.zookeeper.`,
+      );
     const version = Number(metadata.version);
     const mutation = all
       .filter((n) => n.path !== root)

@@ -15,7 +15,7 @@ type State = {
   readonly mutations?: readonly string[];
   readonly replicas: readonly { version: number; pointer?: string }[];
   readonly entry?: Record<string, string>;
-  // Nodes of the entry that a row policy hides.
+  // Nodes of the entry, and mutations, that a row policy hides.
   readonly hidden?: number;
   readonly position?: number;
   readonly server?: string;
@@ -43,6 +43,13 @@ const keeper = (states: readonly State[]) => {
     const state = now();
     const all = [
       node(root, "metadata", "", String(state.version)),
+      node(
+        root,
+        "mutations",
+        "",
+        "0",
+        String((state.mutations ?? []).length + (state.hidden ?? 0)),
+      ),
       ...(state.mutations ?? []).map((m) => node(root + "/mutations", m)),
       ...state.replicas.flatMap(({ version, pointer = "" }, i) => [
         node(root + "/replicas", "replica" + (i + 1)),
@@ -279,6 +286,16 @@ it.live("looks again if it saw neither state of an entry", () =>
       keeper([{ ...none, entry: { value: value(), committed: "a" } }]),
     ),
   ),
+);
+
+it.live("does not call a change done if mutations are hidden", () =>
+  Effect.gen(function* () {
+    const { active, step } = yield* cluster;
+    expect(yield* active.outcome(step, "mine", undefined, "")).toMatchObject({
+      is: "open",
+      reason: expect.stringMatching(/cannot see everything that Keeper has/),
+    });
+  }).pipe(Effect.provide(keeper([{ ...none, hidden: 1 }]))),
 );
 
 it.live("does not take another statement for this one", () =>
