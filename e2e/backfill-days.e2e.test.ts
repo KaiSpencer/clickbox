@@ -433,8 +433,8 @@ serverTests("Days of a backfill", (it) => {
       // 3 January under 5 January. One day would not hide them on 26.9: only it
       // compares `ts` with the start of a day, and then the index keeps one more
       // day at the end of the range. It still skips rows stored under an earlier
-      // day. Neither the last
-      // batch nor the filtered check of the whole range may find these rows.
+      // day. Neither the last batch nor the filtered check of the whole range may
+      // find these rows.
       const zone = "Pacific/Pago_Pago";
       const other = "Pacific/Kiritimati";
       yield* reload(url, "sales", zone);
