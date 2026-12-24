@@ -2,7 +2,7 @@ import { Effect, Schedule } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
 import { run, cli } from "./fixtures.ts";
-import { hold, start } from "./hold.ts";
+import { hold, start, STARTED } from "./hold.ts";
 import { proxy } from "./proxy.ts";
 import { database, emptyProject, fixture, serverTests } from "./server.ts";
 
@@ -153,7 +153,7 @@ serverTests("Stored definitions of a backfill", (it) => {
   const command = "backfill run job --ingestion-paused --json".split(" ");
   // Runs the job, and `change` between the start of its insert and the insert.
   const runWith = <E, R>(
-    p: { cwd: string; migrations: string; url: string },
+    p: Effect.Success<typeof project>,
     change: Effect.Effect<unknown, E, R>,
   ) =>
     Effect.gen(function* () {
@@ -167,7 +167,7 @@ serverTests("Stored definitions of a backfill", (it) => {
   const again = (table: string, column: string) =>
     `ALTER TABLE ${table} ADD COLUMN ${column} UInt8;\nALTER TABLE ${table} DROP COLUMN ${column}`;
   const unverified =
-    /Every batch is written, but the job is not recorded as verified/;
+    /Every batch is written, but this run did not record the job as verified/;
 
   it.effect.each(
     formats.flatMap(([label, format]) =>
@@ -186,7 +186,7 @@ serverTests("Stored definitions of a backfill", (it) => {
         const p = yield* project;
         yield* p.create(format);
         const output = yield* runWith(p, p.migrate("same", sql));
-        expect(output).toMatch(/A migration started .*: \d+_same/);
+        expect(output).toMatch(/A migration ran on .*: \d+_same/);
         expect(output).toMatch(unverified);
         const written = yield* p.rows("SELECT * FROM counts ORDER BY id");
         expect(written).toHaveLength(3);
@@ -198,40 +198,74 @@ serverTests("Stored definitions of a backfill", (it) => {
   );
 
   it.effect.each(formats)(
-    "leaves a job %s to reverify if a table differs after the run",
+    "resumes a job %s once the earlier schema is back",
     ([, format]) =>
       Effect.gen(function* () {
         const p = yield* project;
         yield* p.create(format);
-        const change = Effect.gen(function* () {
-          yield* p.migrate(
-            "both",
-            again("events", "extra") +
-              ";\nALTER TABLE events ADD COLUMN other UInt8",
-          );
-          // It can't start before the job is verified, so nothing waits for it.
-          const waits = yield* p.addMigration("waits", again("events", "x"));
-          yield* p.fs.writeFileString(
-            join(p.migrations, waits, "requires.json"),
-            '{"backfill":"job"}',
-          );
-        });
-        const output = yield* runWith(p, change);
-        // Without a version, the job only knows the columns that it uses.
-        if (!format) {
-          expect(output).toMatch(unverified);
-          expect(yield* p.job("resume")).toMatchObject({ state: "verified" });
-          return;
-        }
-        expect(JSON.parse(output)).toMatchObject({ state: "verified" });
-        expect(yield* p.exec(["backfill", "status", "job"])).toMatchObject({
-          state: "needs verification",
-        });
-        expect(yield* p.job("reverify")).toMatchObject({ state: "verified" });
+        const output = yield* runWith(
+          p,
+          p.migrate("add", "ALTER TABLE events ADD COLUMN extra UInt8"),
+        );
+        expect(output).toMatch(/A migration ran on .*: \d+_add/);
+        expect(output).toMatch(unverified);
+        if (format) yield* p.job("resume", /Restore the original schema/);
+        yield* p.migrate("drop", "ALTER TABLE events DROP COLUMN extra");
+        expect(yield* p.job("resume")).toMatchObject({ state: "verified" });
+        expect(yield* p.stored).toEqual([{ n: 3 }]);
       }),
   );
 
-  it.effect("stops reverify if a finished migration restored the schema", () =>
+  // Its first statement is about another table.
+  it.effect.each(
+    formats.flatMap(([label, format]) =>
+      (["before", "during"] as const).map(
+        (when) => [label, when, format] as const,
+      ),
+    ),
+  )(
+    "does not verify a job %s if a migration began %s the run and goes on",
+    ([, when, format]) =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.create(format);
+        yield* p.addMigration(
+          "both",
+          "CREATE TABLE other (id UInt8) ENGINE = Memory;\n" +
+            again("events", "extra"),
+        );
+        const { confirmation } = yield* p.exec(["migrate", "plan"]);
+        const next = yield* hold(
+          p.url,
+          (sql) => /_both[^"]*#0*2"/.test(sql) && STARTED.test(sql),
+        );
+        const begin = Effect.gen(function* () {
+          const applied = start(p, next.url, [
+            "migrate",
+            "apply",
+            "--confirm",
+            confirmation,
+          ]);
+          yield* next.waiting;
+          return applied;
+        }).pipe(Effect.map((applied) => ({ applied })));
+        const early = when === "before" ? yield* begin : undefined;
+        let late: typeof early;
+        const output = yield* runWith(
+          p,
+          Effect.gen(function* () {
+            if (!early) late = yield* begin;
+          }),
+        );
+        expect(output).toMatch(/has not finished: \d+_both/);
+        expect(output).toMatch(unverified);
+        next.release();
+        yield* Effect.promise(() => (early ?? late)!.applied);
+        expect(yield* p.job("resume")).toMatchObject({ state: "verified" });
+      }),
+  );
+
+  it.effect("does not verify again if a migration ran during reverify", () =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.create(" --strategy range");
@@ -251,13 +285,13 @@ serverTests("Stored definitions of a backfill", (it) => {
       yield* p.migrate("drop", "ALTER TABLE events DROP COLUMN extra");
       slow.release();
       const output = yield* Effect.promise(() => done);
-      expect(output).toMatch(/A migration started .*: \d+_drop/);
+      expect(output).toMatch(/A migration ran on .*: \d+_drop/);
       expect(output).toMatch(unverified);
     }),
   );
 
   // One record covers all statements of the adopted schema.
-  it.effect("leaves a job to reverify after an adopted schema", () =>
+  it.effect("verifies a job on an adopted schema", () =>
     Effect.gen(function* () {
       const p = yield* emptyProject;
       yield* p.command(
@@ -272,19 +306,9 @@ serverTests("Stored definitions of a backfill", (it) => {
           " ",
         ),
       );
-      const change = Effect.gen(function* () {
-        yield* p.addMigration(
-          "add",
-          "ALTER TABLE events ADD COLUMN other UInt8",
-        );
-        yield* apply(p.exec);
-      });
-      expect(JSON.parse(yield* runWith(p, change))).toMatchObject({
-        state: "verified",
-      });
-      expect(yield* p.exec(["backfill", "status", "job"])).toMatchObject({
-        state: "needs verification",
-      });
+      expect(
+        yield* p.exec([...command.slice(0, 3), "--ingestion-paused"]),
+      ).toMatchObject({ state: "verified" });
     }),
   );
 
@@ -337,7 +361,7 @@ serverTests("Stored definitions of a backfill", (it) => {
             );
         });
         const output = yield* runWith(p, change);
-        expect(output).toMatch(/A migration started .*: \d+_other/);
+        expect(output).toMatch(/A migration ran on .*: \d+_other/);
         expect(output).toMatch(unverified);
       }),
   );

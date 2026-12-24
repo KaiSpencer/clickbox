@@ -1,4 +1,3 @@
-import type { Database } from "@clickbox/core";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 import { definedViews } from "../definition.ts";
@@ -10,7 +9,7 @@ import {
   type Snapshot,
 } from "../schema.ts";
 import { MigrationJournal } from "../journal.ts";
-import { newEvents, withoutRejections, type Event } from "../plan.ts";
+import { newEvents, type Event } from "../plan.ts";
 import { load, type MigrationSteps } from "../source.ts";
 import { validateDeployment, validateReplay } from "../validate.ts";
 import type { Checked } from "./ranges.ts";
@@ -246,8 +245,7 @@ export const checkViewAfterRun = Effect.fn("Backfill.checkViewAfterRun")(
 
 // A migration can drop a column and add it back with the same definition. The
 // tables then look the same, but rows that were copied before have other values.
-// If the tables differ for good, the job needs verification anyway. In the middle
-// of a migration they can differ and look the same again later.
+// So any migration that ran on them stops the job, however the tables look now.
 export const checkMigrationsAfterRun = Effect.fn(
   "Backfill.checkMigrationsAfterRun",
 )(function* (
@@ -257,34 +255,29 @@ export const checkMigrationsAfterRun = Effect.fn(
     readonly root: string;
     readonly action: string;
     readonly migrationEvents: readonly Event[];
-    readonly digest: string;
-    /** The digest of the tables as they are now. */
-    readonly digestNow: Effect.Effect<string, unknown, Database>;
   },
   tables: readonly (string | undefined)[],
 ) {
-  const reverify = run.action === "reverify";
-  const command = reverify ? "reverify" : "resume";
   const unverified =
-    "Every batch is written, but the job is not recorded as verified.";
-  const unreadable = (what: string) =>
-    fault(
-      name,
-      `Cannot read ${what} again. ${unverified} Check migrate status, then ${command}. That inserts nothing again.`,
-    );
+    "Every batch is written, but this run did not record the job as verified.";
+  const again =
+    run.action === "reverify"
+      ? `check backfill status, and reverify if it says "needs verification"`
+      : "resume";
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(run.id)),
   );
-  const history = yield* migrations.read.pipe(
-    Effect.mapError(() => unreadable("the migration journal")),
+  const unreadable = fault(
+    name,
+    `Cannot read the migration journal again. ${unverified} Check migrate status, then ${again}. That inserts nothing again.`,
   );
-  const attempts = new Set(history.map((e) => e.attempt));
+  const history = yield* migrations.read.pipe(
+    Effect.mapError(() => unreadable),
+  );
   const known = new Set(run.migrationEvents.map((e) => e.attempt));
   // A journal that is gone reads as an empty one.
-  if (!known.isSubsetOf(attempts))
-    return yield* unreadable("the migration journal");
-  const started = newEvents(history, known);
-  if (!started.length) return;
+  if (!known.isSubsetOf(new Set(history.map((e) => e.attempt))))
+    return yield* unreadable;
   // The files can have changed since the run began. A migration that is not
   // among them, or has other SQL there, could have changed anything.
   const steps = yield* load(run.root).pipe(
@@ -292,64 +285,36 @@ export const checkMigrationsAfterRun = Effect.fn(
   );
   const key = (e: { path: string; digest: string }) => e.path + " " + e.digest;
   const files = new Set(steps.map(key));
-  const relevant = steps.filter(
-    (s) =>
-      tables.includes(s.target) ||
-      ((s.kind === "renameTable" || s.kind === "exchangeTables") &&
-        tables.includes(s.to)),
+  // All statements of a migration share its digest, and the first ones can be
+  // about other tables.
+  const affecting = new Set(
+    steps
+      .filter(
+        (s) =>
+          tables.includes(s.target) ||
+          ((s.kind === "renameTable" || s.kind === "exchangeTables") &&
+            tables.includes(s.to)),
+      )
+      .map((s) => s.digest),
   );
-  const own = new Set(relevant.map(key));
-  const affecting = started.filter(
-    (e) => own.has(key(e)) || !files.has(key(e)),
+  const started = newEvents(history, known).filter(
+    (e) => affecting.has(e.digest) || !files.has(key(e)),
   );
-  if (!affecting.length) return;
-  // Statements that can still follow: those of a migration that has started, and
-  // those of the next ones. Apply stops at one that waits for a backfill.
-  const running = new Set(started.map((e) => e.digest));
-  const begun = new Set(withoutRejections(history).map((e) => e.digest));
-  const gate = steps.findIndex((s) => s.requires && !begun.has(s.digest));
-  const next = new Set(steps.slice(0, gate < 0 ? undefined : gate));
+  // It can also have started before the run, and be between two statements.
   const phases = (names: RegExp) => history.filter((e) => names.test(e.phase));
   const done = new Set(phases(/^(succeeded|verified)$/).map(key));
-  // One of these covers a whole migration.
-  const whole = new Set(phases(/^(adopted|accepted)$/).map((e) => e.digest));
-  const unfinished =
-    affecting.some((e) => !files.has(key(e))) ||
-    relevant.some(
-      (s) =>
-        (running.has(s.digest) || next.has(s)) &&
-        !whole.has(s.digest) &&
-        !done.has(key(s)),
-    );
-  const now = yield* run.digestNow.pipe(
-    Effect.mapError(() => unreadable("the tables of this job")),
+  const begun = new Set(phases(/^(succeeded|verified)$/).map((e) => e.digest));
+  const unfinished = steps.filter(
+    (s) => affecting.has(s.digest) && begun.has(s.digest) && !done.has(key(s)),
   );
-  const same = now === run.digest;
-  // Verifying again costs nothing, and the tables can look the same as when the
-  // job was verified first.
-  if (!same && !unfinished && !reverify) return;
-  const paths = [...new Set(affecting.map((e) => e.path))].join(", ");
+  const paths = new Set([...started, ...unfinished].map((e) => e.path));
+  if (!paths.size) return;
   return yield* fault(
     name,
-    [
-      `A migration started while this job was running: ${paths}.`,
-      unverified,
-      "No copied rows are lost.",
-      same
-        ? "The job sees no difference in its tables, but values can differ, for example if a column was dropped and added again."
-        : "The migration changed the tables of this job.",
-      ...(unfinished
-        ? [
-            "It may not have finished, so let it finish first and check migrate status.",
-          ]
-        : []),
-      "Clickbox can't tell whether earlier batches still fit. Compare the migration with the columns and the view that the job uses.",
-      `If it changed none of their values, ${
-        reverify || (same && !unfinished)
-          ? ""
-          : "restore the earlier schema if the tables still differ, then "
-      }${command}. That repeats only the last check and inserts nothing again.`,
-      "Otherwise start over with a new destination table and a new job.",
-    ].join(" "),
+    `A migration ran on the tables of this job while it was running, or has not finished: ${[...paths].join(", ")}. ${unverified} The progress of every batch is kept. Clickbox can't tell whether earlier batches still fit. Let the migration finish, see migrate status, and compare it with the columns and the view that the job uses. If it changed none of their values, ${
+      run.action === "reverify"
+        ? again
+        : "restore the earlier schema if backfill status says that it changed, then resume"
+    }. That inserts nothing again. Otherwise start over with a new destination table and a new job.`,
   );
 });

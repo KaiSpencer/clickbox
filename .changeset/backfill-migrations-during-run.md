@@ -2,4 +2,4 @@
 "clickbox-cli": patch
 ---
 
-A backfill is no longer recorded as verified if a migration on its source, destination or view started during the run and left the tables looking the same, for example by dropping a column and adding it again. The copied rows could then have other values than the source. `resume` repeats only the last check and inserts nothing again.
+A backfill is no longer recorded as verified if a migration on its source, destination or view ran during the run, or has not finished. For example, a column that was dropped and added again looks the same, but the copied rows can have other values. The error says what to compare. `resume` then repeats only the last check and inserts nothing again. If the migration changed the schema, restore the earlier one first.

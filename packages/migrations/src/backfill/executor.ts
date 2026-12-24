@@ -53,7 +53,6 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   context: {
     id: string;
     digest: string;
-    digestNow: Effect.Effect<string, unknown, Database>;
     records: Event[];
     pauses: number;
     resumes: number;
