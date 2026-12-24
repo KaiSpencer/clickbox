@@ -55,7 +55,7 @@ Such a view keeps its rows itself, in an internal table named `.inner_id.<uuid>`
 What you can do with an adopted one:
 
 - Read it in queries and in ordinary views. It then works like a table, but `clickbox explain` does not support it.
-- Check it for drift with `schema diff`. This includes changes that someone made to the internal table, such as another TTL.
+- Check it for drift with `schema diff`. This includes changes that someone made to the internal table, such as another TTL, but not a comment on that table.
 - Change its source table, as long as the view does not use the changed column.
 
 What Clickbox refuses:
@@ -71,7 +71,7 @@ What Clickbox refuses:
 
 To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
 
-If someone changed the columns of the internal table, the view still has the old ones. Adoption and later commands such as `schema diff` then stop and name both lists. Clickbox prints an `ALTER TABLE … MODIFY QUERY` statement if that brings both in line without changing rows. Review it, run it yourself and try again.
+If someone changed the columns of the internal table, the view still has the old ones. Adoption and later commands such as `schema diff` then stop and name both lists. If `ALTER TABLE … MODIFY QUERY` with the unchanged query of the view brings both in line without changing rows, the message says so and how to read that query. It never shows the query itself.
 
 To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
 

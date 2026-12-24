@@ -180,7 +180,6 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
     if (stored && hiddenRow && /^[a-z_]\w*$/i.test(row.name))
       yield* sameColumns(
         row.name,
-        stored,
         yield* columnsOf(row.name),
         yield* columnsOf(hiddenRow.name),
       );

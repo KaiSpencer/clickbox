@@ -19,7 +19,6 @@ import {
   unmarked,
 } from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
-import { viewClauses } from "./rejection.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { readDictionary } from "@clickbox/core/dictionary";
 import {
@@ -82,30 +81,18 @@ export const hiddenOf = <T extends Row>(view: Row, rows: readonly T[]) =>
  */
 export const sameColumns = Effect.fn("Schema.sameColumns")(function* (
   view: string,
-  definition: string,
   shown: Snapshot[number]["columns"],
   stored: Snapshot[number]["columns"],
 ) {
   if (JSON.stringify(shown) === JSON.stringify(stored)) return;
   const list = (columns: typeof shown) =>
     columns.map(([name, type]) => name + " " + type).join(", ");
-  const parts = yield* storedParts(definition);
-  // Something that Clickbox does not support, such as a table function, can have
-  // a password. Then show no part of the query.
-  const refused = yield* parseSql(definition).pipe(
-    Effect.map((ast: { readonly select?: unknown }) =>
-      viewClauses({ select: ast.select }, () => true),
-    ),
-    Effect.orElseSucceed(() => "SQL that Clickbox cannot parse"),
-  );
   // ClickHouse then reads the columns of the hidden table again. It refuses that
-  // if the query returns one that is gone.
-  const fix =
-    parts && shown.every(([name]) => stored.some(([other]) => other === name))
-      ? refused
-        ? `Clickbox does not support its query. Not supported: ${refused}.`
-        : `This gives the view the columns of that table and changes no rows, but queries that read the view get the other columns. Review it, run it on the target and try again.\nALTER TABLE ${view} MODIFY QUERY ${parts.select};`
-      : "A statement cannot bring them in line. Repair the view on the target.";
+  // if the query returns one that is gone. Never print the query: it can hold a
+  // password, and nothing has checked it yet.
+  const fix = shown.every(([name]) => stored.some(([other]) => other === name))
+    ? `ALTER TABLE ${view} MODIFY QUERY with the query that the view has now gives it the columns of that table and changes no rows, but queries that read the view get the other columns. SELECT as_select FROM system.tables WHERE database = currentDatabase() AND name = '${view}' returns that query. Review it, run the statement on the target and try again.`
+    : "A statement cannot bring them in line. Repair the view on the target.";
   return yield* fault(
     view,
     `The view has the columns ${list(shown)}, but the table that holds its rows has ${list(stored)}. ${fix}`,
@@ -198,7 +185,6 @@ export const readSchema = Effect.fn("Schema.read")(function* (
     if (stored)
       yield* sameColumns(
         row.name,
-        stored,
         row.columns,
         hiddenOf(row, rows)?.columns ?? [],
       );

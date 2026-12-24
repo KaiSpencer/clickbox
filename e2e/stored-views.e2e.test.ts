@@ -173,7 +173,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
   );
 
   // Someone can change the hidden table. The view does not follow until its
-  // query is set again, and adoption prints that only where it works.
+  // query is set again, and adoption says so only where it works.
   const other = (hidden: string) => ({
     "a new column": `ALTER TABLE ${hidden} ADD COLUMN extra UInt8`,
     "a new column in between": `ALTER TABLE ${hidden} ADD COLUMN extra UInt8 AFTER c`,
@@ -195,15 +195,18 @@ serverTests("Materialized views that keep their own rows", (it) => {
         ]);
         expect({ exitCode, stdout }).toMatchObject({ exitCode: 1 });
         const { error } = JSON.parse(stdout) as { error: string };
-        const [reason, fix] = error.split("\n");
-        expect(reason).toMatch(/^counts: The view has the columns/);
-        expect(fix).toMatch(/^ALTER TABLE counts MODIFY QUERY SELECT .*;$/);
+        expect(error).toMatch(
+          /^counts: The view has the columns .*ALTER TABLE counts MODIFY QUERY with/,
+        );
+        const [, select] = /(SELECT as_select .*?) returns/.exec(error)!;
+        const [current] = yield* project.rows(select!);
+        const { as_select } = current as { as_select: string };
         const parts = project.rows(
           `SELECT name, toString(modification_time) AS at FROM system.parts WHERE database = currentDatabase() AND active AND concat('\`', table, '\`') = '${hidden}'`,
         );
         const before = yield* parts;
         expect(before).toHaveLength(1);
-        yield* project.command(fix!);
+        yield* project.command(`ALTER TABLE counts MODIFY QUERY ${as_select}`);
         expect(yield* parts).toEqual(before);
         yield* project.exec(["migrate", "adopt"]);
         yield* project.exec(["migrate", "adopt", "--apply"]);
@@ -274,7 +277,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
       expect(stdout).not.toContain("MODIFY QUERY");
     }),
   );
-  it.effect("shows no part of a query that it does not support", () =>
+  it.effect("shows no part of the query", () =>
     Effect.gen(function* () {
       const project = yield* existing([
         table,
@@ -284,7 +287,7 @@ serverTests("Materialized views that keep their own rows", (it) => {
       yield* project.command(`ALTER TABLE ${hidden} ADD COLUMN extra UInt8`);
       const { exitCode, stdout } = yield* project.output(["migrate", "adopt"]);
       expect(exitCode).toBe(1);
-      expect(stdout).toMatch(/counts: The view has .*Not supported: .*values/);
+      expect(stdout).toMatch(/counts: The view has .*MODIFY QUERY with/);
       expect(stdout).not.toContain("sentinel");
     }),
   );
