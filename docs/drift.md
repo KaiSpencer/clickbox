@@ -78,7 +78,7 @@ If a view migration declares no column list, its live column types may differ fr
 
 Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends a definition that has it. `accept`, `restore`, `push`, `pull` and `migrate adopt` stop and name the object. Objects that do not change are not affected. If an earlier release already used that text as a key, see [a key that became hidden](recovery.md#a-key-that-became-hidden).
 
-`sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` are the exception for new migrations: `migrate generate` and `migrate check` do see a changed key there. When Clickbox compares such an object with the server, it leaves out a key that the server hides. The rest of the definition must match. So `restore`, `push` and `accept` do not touch an object where only that key may differ, and if the reply to a migration that changes only the key is lost, `migrate resolve` cannot prove that it ran.
+`sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` are the exception for new migrations: `migrate generate` and `migrate check` do see a changed key there. When Clickbox compares such an object with the server, it leaves out a key that the server hides. The rest of the definition must match. So `restore`, `push` and `accept` do not touch an object where only that key may differ, and if the reply to an `ALTER` that changes only the key is lost, `migrate resolve` cannot prove that it ran.
 
 ### Replaced tables
 

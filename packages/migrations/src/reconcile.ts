@@ -525,8 +525,18 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   // Plan with what the server shows, so that a hidden key alone changes nothing.
   // A view or dictionary with another change is created again as a whole, which
   // needs the key from the migrations.
+  const formerly = new Map([
+    ...(options.renameTable ?? []).map((hint) => {
+      const [from = "", to = ""] = hint.split("=");
+      return [to, from] as const;
+    }),
+    ...(options.rename ?? []).map((hint) => {
+      const [, table, from, to] = /^([^.]*)\.([^=]*)=(.*)$/.exec(hint) ?? [];
+      return [table + "." + to, from ?? ""] as const;
+    }),
+  ]);
   const planned = (declared: Snapshot) =>
-    Effect.map(asShown(declared, actual), (shown) =>
+    Effect.map(asShown(declared, actual, formerly), (shown) =>
       shown.map((t, i) =>
         objectOf(t.engine) === "table" ||
         t.sql === actual.find(({ name }) => name === t.name)?.sql

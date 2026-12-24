@@ -19,24 +19,55 @@ export const hidesValue = (sql: string) =>
     : Effect.succeed(false);
 
 // The first argument of each call of a function that takes a key there, as byte
-// offsets. ClickHouse hides all of it, whatever it is.
-const keysIn = (sql: string) =>
+// offsets. ClickHouse hides all of it, whatever it is. `part` is the column and
+// the clause that the call is in, so that a new one elsewhere shifts nothing.
+const keysIn = (sql: string, formerly: (column: string) => string) =>
   Effect.map(editorTokens(sql), (tokens) => {
-    const found: { begin: number; end: number }[] = [];
-    for (let i = 0; i + 2 < tokens.length; i++) {
-      if (!/^sipHash(64|128|128Reference)Keyed$/.test(tokens[i]!.text))
-        continue;
-      if (tokens[i + 1]!.text !== "(") continue;
+    const found: { part: string; begin: number; end: number }[] = [];
+    let [depth, column, clause] = [0, "", ""];
+    // The list of columns comes before every clause of a table.
+    let inList = false;
+    for (let i = 0; i < tokens.length; i++) {
+      const { text } = tokens[i]!;
+      if (/^[([]$/.test(text)) {
+        depth++;
+        if (depth === 1 && !clause) inList = true;
+      }
+      if (/^[)\]]$/.test(text) && --depth === 0 && inList) {
+        inList = false;
+        [column, clause] = ["", "end"];
+      }
+      if (inList && depth === 1 && /^[(,]$/.test(text)) {
+        const [first, second] = [tokens[i + 1]?.text, tokens[i + 2]?.text];
+        column = /^(INDEX|PROJECTION|CONSTRAINT)$/.test(first ?? "")
+          ? `${first} ${second}`
+          : formerly((first ?? "").replace(/^`|`$/g, ""));
+        clause = "";
+      }
+      if (
+        depth === (inList ? 1 : 0) &&
+        /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL|TTL|ENGINE|PARTITION|PRIMARY|ORDER|SAMPLE)$/.test(
+          text,
+        )
+      )
+        clause = text;
+      if (!/^sipHash(64|128|128Reference)Keyed$/.test(text)) continue;
+      if (tokens[i + 1]?.text !== "(") continue;
       const first = i + 2;
       let last = first;
-      for (let depth = 0; last < tokens.length; last++) {
+      for (let nested = 0; last < tokens.length; last++) {
         const { text } = tokens[last]!;
-        if (depth === 0 && /^[,)]$/.test(text)) break;
-        if (/^[([]$/.test(text)) depth++;
-        if (/^[)\]]$/.test(text)) depth--;
+        if (nested === 0 && /^[,)]$/.test(text)) break;
+        if (/^[([]$/.test(text)) nested++;
+        if (/^[)\]]$/.test(text)) nested--;
       }
       if (last === first || last === tokens.length) continue;
-      found.push({ begin: tokens[first]!.begin, end: tokens[last - 1]!.end });
+      found.push({
+        part: column + " " + clause,
+        begin: tokens[first]!.begin,
+        end: tokens[last - 1]!.end,
+      });
+      depth++;
       i = last - 1;
     }
     return found;
@@ -50,16 +81,25 @@ const keysIn = (sql: string) =>
 export const withoutKeys = Effect.fn("Hidden.withoutKeys")(function* (
   declared: string,
   live: string,
+  // The name on the server of a column that is about to be renamed.
+  formerly: (column: string) => string = (column) => column,
 ) {
   if (!live.includes(`Keyed('${mark}'`)) return declared;
-  const [here, there] = yield* Effect.all([keysIn(declared), keysIn(live)]);
-  if (here.length !== there.length) return declared;
+  const here = yield* keysIn(declared, formerly);
+  const there = yield* keysIn(live, (column) => column);
   const [bytes, shown] = [Buffer.from(declared), Buffer.from(live)];
   let result = "";
   let end = 0;
-  for (const [i, key] of here.entries()) {
-    const { begin, end: until } = there[i]!;
-    if (shown.toString("utf8", begin, until) !== `'${mark}'`) continue;
+  for (const key of here) {
+    const [ours, theirs] = [here, there].map((keys) =>
+      keys.filter(({ part }) => part === key.part),
+    );
+    const other = theirs![ours!.indexOf(key)];
+    if (
+      ours!.length !== theirs!.length ||
+      shown.toString("utf8", other!.begin, other!.end) !== `'${mark}'`
+    )
+      continue;
     result += bytes.toString("utf8", end, key.begin) + `'${mark}'`;
     end = key.end;
   }

@@ -90,3 +90,35 @@ it.effect("hides a numeric key where the server hides it", () =>
       expect(yield* withoutKeys(declared, live)).toBe(declared);
   }),
 );
+
+it.effect("matches hidden keys by column and clause", () =>
+  Effect.gen(function* () {
+    const hash = (key: string, of = "s") => `sipHash64Keyed(${key}, ${of})`;
+    const sql = (key: string, more = "", name = "`h`") =>
+      `CREATE TABLE d.t (\`id\` UInt64, ${more}${name} UInt64 DEFAULT ${hash(key)} TTL toDate(${hash(key)}), \`s\` Tuple(a String, b String), INDEX i ${hash(key)} TYPE minmax) ENGINE = MergeTree PARTITION BY ${hash(key)} ORDER BY (id, ${hash(key)}) TTL toDate(id) + 1 WHERE ${hash(key)} > 2 SETTINGS a = 1`;
+    const [key, hidden] = ["(1, 2)", "'[HIDDEN]'"];
+    const added = "`x` UInt64 DEFAULT " + hash(key) + ", ";
+    // A new column shifts nothing, wherever it comes, and keeps its key.
+    expect(yield* withoutKeys(sql(key, added), sql(hidden))).toBe(
+      sql(hidden, added),
+    );
+    // Nor does one that only the server has.
+    expect(
+      yield* withoutKeys(sql(key), sql(hidden, added.replace(key, hidden))),
+    ).toBe(sql(hidden));
+    // Only the clause with another number of calls keeps its keys.
+    const ttl = ` AND ${hash(key)} > 3 SETTINGS`;
+    expect(
+      yield* withoutKeys(sql(key).replace(" SETTINGS", ttl), sql(hidden)),
+    ).toBe(
+      sql(hidden)
+        .replace(`WHERE ${hash(hidden)}`, `WHERE ${hash(key)}`)
+        .replace(" SETTINGS", ttl),
+    );
+    expect(
+      yield* withoutKeys(sql(key, "", "`n`"), sql(hidden), (column) =>
+        column === "n" ? "h" : column,
+      ),
+    ).toBe(sql(hidden, "", "`n`"));
+  }),
+);

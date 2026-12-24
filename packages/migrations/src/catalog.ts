@@ -412,12 +412,24 @@ export const align = Effect.fn("Schema.align")(function* (
 // The declared definitions as this server would show them. Nobody can see
 // whether a hidden key is the same one. Compare these, and write no key from the
 // migrations into a definition that came from a server.
-export const asShown = (declared: Snapshot, live: Snapshot) =>
+export const asShown = (
+  declared: Snapshot,
+  live: Snapshot,
+  // The names on the server of tables, and of columns as table.column, that are
+  // about to be renamed.
+  formerly: ReadonlyMap<string, string> = new Map(),
+) =>
   Effect.forEach(declared, (t) => {
-    const other = live.find(({ name }) => name === t.name);
+    const from = formerly.get(t.name) ?? t.name;
+    const other = live.find(({ name }) => name === from);
     if (!other) return Effect.succeed(t);
-    return Effect.map(withoutKeys(t.sql, other.sql), (sql) =>
-      sql === t.sql ? t : { ...t, sql },
+    return Effect.map(
+      withoutKeys(
+        t.sql,
+        other.sql,
+        (column) => formerly.get(t.name + "." + column) ?? column,
+      ),
+      (sql) => (sql === t.sql ? t : { ...t, sql }),
     );
   });
 

@@ -224,7 +224,10 @@ serverTests("values that ClickHouse hides", (it) => {
     }),
   );
 
-  it.effect("a lost change of only a key is not taken for done", () =>
+  it.effect.each([
+    ["request", "close"],
+    ["reply", "loseResponse"],
+  ] as const)("a lost %s to change only a key proves nothing", ([, fault]) =>
     Effect.gen(function* () {
       const p = yield* project;
       const keyed = (key: number) =>
@@ -236,7 +239,7 @@ serverTests("values that ClickHouse hides", (it) => {
       );
       const { confirmation, token } = yield* p.exec(["migrate", "plan"]);
       const lossy = yield* proxy(p.url, {
-        rules: [{ match: /^ALTER TABLE m MODIFY QUERY/, fault: "close" }],
+        rules: [{ match: /^ALTER TABLE m MODIFY QUERY/, fault }],
       });
       yield* clickbox(
         ["migrate", "apply", p.migrations, "--confirm", confirmation ?? token],
@@ -378,6 +381,45 @@ serverTests("values that ClickHouse hides", (it) => {
         sql: rebuildSql(definition("(v, id)")),
       });
       yield* p.finish();
+    }),
+  );
+
+  it.effect("a new column does not send an old TTL again", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const hash = (of: string) =>
+        `sipHash64Keyed((toUInt64(987), toUInt64(987)), ${of})`;
+      const events = (name: string, h = "h", rest = "") =>
+        `CREATE TABLE ${name} (id UInt64, s String, ${h} UInt64 DEFAULT ${hash("s")}${rest}) ENGINE = MergeTree ORDER BY id TTL toDateTime(id) + INTERVAL 1 YEAR DELETE WHERE ${hash("id")} = 1`;
+      yield* p.applied(events("events"));
+      yield* p.fs.makeDirectory(join(p.dir, "schema"));
+      const confirmed = Effect.fnUntraced(function* (...args: string[]) {
+        const planned = yield* p.exec([...args, ...loose]);
+        yield* p.exec([...args, ...loose, "--confirm", planned.confirmation]);
+        return planned.sql as string[];
+      });
+      const extra = `, extra UInt64 DEFAULT ${hash("id")}`;
+      yield* p.file("schema/events.sql", events("events", "h", extra));
+      expect(yield* confirmed("schema", "push")).toEqual([
+        expect.stringMatching(/^ALTER TABLE events ADD COLUMN extra .*987/),
+      ]);
+      expect(yield* confirmed("schema", "restore")).toEqual([
+        "ALTER TABLE events DROP COLUMN extra;",
+      ]);
+      yield* p.file("schema/events.sql", events("events", "g"));
+      expect(
+        yield* confirmed("schema", "push", "--rename", "events.h=g"),
+      ).toEqual(["ALTER TABLE events RENAME COLUMN h TO g;"]);
+      yield* p.run("ALTER TABLE events RENAME COLUMN g TO h");
+      yield* p.file("schema/events.sql", events("events_v2"));
+      expect(
+        yield* confirmed(
+          "schema",
+          "push",
+          "--rename-table",
+          "events=events_v2",
+        ),
+      ).toEqual(["RENAME TABLE events TO events_v2;"]);
     }),
   );
 
