@@ -56,6 +56,7 @@ import { validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
+import { refuseReplicatedLive } from "./replicated.ts";
 import {
   asPlanned,
   atomicOnly,
@@ -400,6 +401,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   }
   const { expected } = observed;
   let actual: Snapshot = observed.actual;
+  // Before a replacement is accepted, which records only its identity.
+  yield* refuseReplicatedLive(actual);
   const accept = action === "schema-accept";
   const refreshed = new Set((yield* replacedIn(actual)).values());
   // Accepting a view that replaces its table also accepts its refreshes.
@@ -493,6 +496,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       )
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
+  yield* refuseReplicatedLive(desired);
   if (push) {
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)

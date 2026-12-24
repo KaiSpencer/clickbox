@@ -7,20 +7,24 @@ x-server: &server
     CLICKHOUSE_PASSWORD: clickbox
     CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
   tmpfs: /var/lib/clickhouse
-  # The temporary server that creates the account answers only on localhost.
-  healthcheck:
-    test:
-      [
-        "CMD-SHELL",
-        'clickhouse-client --host $$HOSTNAME --password clickbox --query "SELECT count() FROM system.zookeeper WHERE path = ''/''"',
-      ]
-    interval: 1s
-    timeout: 3s
-    retries: 60
+# The temporary server that creates the account answers only on localhost, so
+# each check names its host. Newer images have no shell that could fill it in.
+x-health: &health
+  interval: 1s
+  timeout: 3s
+  retries: 60
 services:
   replica1:
     <<: *server
     hostname: replica1
+    healthcheck:
+      <<: *health
+      test:
+        - CMD
+        - clickhouse-client
+        - --host=replica1
+        - --password=clickbox
+        - --query=SELECT count() FROM system.zookeeper WHERE path = '/'
     ports: ["127.0.0.1:${CLICKBOX_E2E_REPLICA1_PORT:-18125}:8123"]
     configs:
       - source: cluster
@@ -30,6 +34,14 @@ services:
   replica2:
     <<: *server
     hostname: replica2
+    healthcheck:
+      <<: *health
+      test:
+        - CMD
+        - clickhouse-client
+        - --host=replica2
+        - --password=clickbox
+        - --query=SELECT count() FROM system.zookeeper WHERE path = '/'
     ports: ["127.0.0.1:${CLICKBOX_E2E_REPLICA2_PORT:-18126}:8123"]
     configs:
       - source: cluster

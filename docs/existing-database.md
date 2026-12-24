@@ -20,6 +20,8 @@ The export includes a baseline, which is a migration that describes the schema y
 
 Use the same committed baseline and project ID in every environment, and pause schema changes while you verify a target.
 
+**Not with replicated tables yet.** If the baseline has a `Replicated…MergeTree` table, both commands below refuse it and change nothing. You can still [keep the definitions and review changes to them](migration-reference.md#replicated-tables). To manage only the other objects, select them with `--table` when you first export.
+
 | Target | Command | Result |
 | --- | --- | --- |
 | Existing database that matches the baseline | `npx clickbox migrate adopt --apply` | Verifies the recorded objects and records the baseline without running its DDL |
@@ -65,7 +67,8 @@ What Clickbox refuses:
 - Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself.
 - Dropping or renaming its source table, or changing a column that it reads.
 - Using it in a dictionary, another materialized view or a [backfill](backfills.md).
-- Adopting one with `REFRESH`, or in a database with the `Ordinary` engine.
+- Adopting one with `REFRESH`, in a database with the `Ordinary` engine, or with a `Replicated…MergeTree` engine.
+- Recording the baseline in a [`Replicated` database](migration-reference.md#replicated-databases) with several replicas, because each replica would keep other rows for the view.
 
 **A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. If your database has one, adoption stops and names it.
 

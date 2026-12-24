@@ -841,8 +841,11 @@ const execute = Effect.fn("CLI.execute")(function* (
           : "") +
         (data.recorded
           ? "\nNo application DDL executed."
-          : "\nDatabase unchanged. Review the SQL, then run clickbox migrate adopt --apply" +
-            (rest[0] ? " " + rest[0] : "") +
+          : "\nDatabase unchanged. " +
+            ("recordable" in data && data.recordable === false
+              ? "Review the SQL. Clickbox cannot record a baseline with replicated tables yet, so migrate adopt --apply refuses it."
+              : "Review the SQL, then run clickbox migrate adopt --apply" +
+                (rest[0] ? " " + rest[0] : "")) +
             ("review" in data && data.review ? "\n" + data.review : "")),
     };
   }
