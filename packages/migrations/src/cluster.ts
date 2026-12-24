@@ -352,8 +352,9 @@ const make = (
   const checkSources = Effect.fn("Cluster.sources")(function* (
     step: Step,
     now: ReadonlyMap<string, string | undefined> = new Map(),
+    known: Project["views"] = views,
   ) {
-    const edges = views?.get(step.path);
+    const edges = known?.get(step.path);
     // This changes only when the view runs.
     if (!edges || step.kind === "modifyRefresh") return;
     const tables = edges.sources.flatMap((name) => {
@@ -398,10 +399,14 @@ const make = (
         now.set(target, undefined);
     }
   });
-  /** Warns about views, also those that exist, for `migrate plan`. */
+  /**
+   * Warns about views, also those that exist, for `migrate plan`. `accept` passes
+   * `known`, because it adds statements to those of the project.
+   */
   const advise = Effect.fn("Cluster.advise")(function* (
     steps: MigrationSteps,
     pending: MigrationSteps,
+    known: Project["views"] = views,
   ) {
     const applied = steps.slice(0, steps.length - pending.length);
     // Also one that a pending statement drops or changes: its table can already
@@ -409,7 +414,7 @@ const make = (
     const existing = new Map<string, Step>();
     for (const step of applied) {
       if (step.kind === "dropView") existing.delete(step.target);
-      else if (views?.has(step.path) && step.kind !== "modifyRefresh")
+      else if (known?.has(step.path) && step.kind !== "modifyRefresh")
         existing.set(step.target, step);
     }
     const warn = (prefix: string) =>
@@ -419,7 +424,7 @@ const make = (
         ),
       );
     for (const step of existing.values())
-      yield* checkSources(step).pipe(warn(""));
+      yield* checkSources(step, undefined, known).pipe(warn(""));
     yield* checkAll(pending).pipe(warn("migrate apply would stop. "));
   });
   /** What to check before the first statement. */
@@ -494,9 +499,12 @@ const make = (
       .filter((n) => n.path !== root)
       .reduce((last, n) => (n.name > last ? n.name : last), "");
     const left = Effect.gen(function* () {
-      const paths = (yield* keeper([root + "/replicas"])).map(
-        (n) => root + "/replicas/" + n.name,
-      );
+      const nodes = yield* keeper([root, root + "/replicas"]);
+      const paths = nodes
+        .filter((n) => n.path !== root)
+        .map((n) => root + "/replicas/" + n.name);
+      // As above, a row policy cannot hide any from this number.
+      const total = nodes.find((n) => n.path === root && n.name === "replicas");
       const values = yield* keeper(paths);
       const missing = paths.flatMap((path) => {
         const value = (name: string) =>
@@ -509,6 +517,10 @@ const make = (
             ? [`${replica} is still changing the stored parts of ${table}`]
             : [];
       });
+      if (Number(total?.children) !== paths.length)
+        missing.push(
+          `list of ${table} in Keeper is hidden from this account or changing`,
+        );
       return paths.length < members
         ? [...missing, `not every replica has ${table}`]
         : missing;

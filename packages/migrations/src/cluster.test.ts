@@ -19,6 +19,8 @@ type State = {
   readonly entry?: Record<string, string>;
   // Nodes of the entry, and mutations, that a row policy hides.
   readonly hidden?: number;
+  // Replicas that a row policy hides.
+  readonly unseen?: number;
   readonly position?: number;
   readonly server?: string;
 };
@@ -53,6 +55,13 @@ const keeper = (states: readonly State[]) => {
         String((state.mutations ?? []).length + (state.hidden ?? 0)),
       ),
       ...(state.mutations ?? []).map((m) => node(root + "/mutations", m)),
+      node(
+        root,
+        "replicas",
+        "",
+        "0",
+        String(state.replicas.length + (state.unseen ?? 0)),
+      ),
       ...state.replicas.flatMap(({ version, pointer = "" }, i) => [
         node(root + "/replicas", "replica" + (i + 1)),
         node(
@@ -450,6 +459,12 @@ const moved = { ...none, version: 2, replicas: two(2, 2) };
 it.live.each<readonly [string, readonly State[], boolean, RegExp?]>([
   ["nothing changed", [none], true],
   ["a server lags at first", [none, lagging], true, /replica2 still has an/],
+  [
+    "a server is hidden",
+    [{ ...none, unseen: 1 }],
+    true,
+    /events in Keeper is hidden/,
+  ],
   ["the table changed", [none, none, none, moved], true, /^Somebody changed/],
   [
     // As with a setting, which leaves the numbers of the table alone.

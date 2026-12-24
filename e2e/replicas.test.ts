@@ -963,6 +963,23 @@ it.live("lets a view read only rows that all servers have", () =>
     expect(stopped.blocked).toBeFalsy();
     yield* leave("events");
     expect((yield* at(1, "migrate apply")).applied).toHaveLength(1);
+
+    // Somebody gives a view another query by hand. The warning is about that one.
+    yield* outsider("theirs");
+    yield* send(
+      0,
+      "ALTER TABLE of_each MODIFY QUERY SELECT 'of_each' AS source, count() AS n FROM theirs",
+      "fed",
+    );
+    const accept = yield* text(0, "schema accept --json");
+    expect(accept).toMatchObject({ exitCode: 0 });
+    expect(accept.stderr).toContain("View of_each reads theirs, which has 3");
+    yield* at(
+      0,
+      "schema accept --confirm " + JSON.parse(accept.stdout).confirmation,
+    );
+    expect((yield* at(1, "schema diff")).changes).toEqual([]);
+    yield* leave("theirs");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1284,6 +1301,25 @@ it.live("records existing tables, and changes made by hand", () =>
       "schema accept",
       /cannot change the type of a column in a replicated table yet/,
     );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// Creating the journal is a statement in the DDL log that this command watches.
+it.live("records existing tables in a journal next to them", () =>
+  Effect.gen(function* () {
+    const { at, dir, fs } = yield* shared("beside", "");
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "beside.migrations" };\n',
+    );
+    yield* fs.remove(join(dir, "migrations"), { recursive: true });
+    yield* send(0, events, "beside");
+    yield* send(1, "SYSTEM SYNC DATABASE REPLICA beside");
+    yield* at(1, "migrate adopt");
+    expect((yield* at(1, "migrate adopt --apply")).recorded).toBe(true);
+    expect(yield* count(0, "beside.migrations")).toBe(1);
+    expect((yield* at(0, "schema diff")).changes).toEqual([]);
+    expect((yield* at(0, "migrate status")).pending).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

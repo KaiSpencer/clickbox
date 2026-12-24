@@ -369,10 +369,8 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   );
   const hold = cluster?.hold(action, [...new Set(names)]);
   const unchanged = hold && confirm ? yield* hold : Effect.void;
-  if (cluster && hold) {
-    if (!confirm) yield* hold.pipe(warnStop("schema accept --confirm"));
-    yield* cluster.advise(steps, []);
-  } else if (confirm) yield* checkReplicas({ project: true });
+  if (hold && !confirm) yield* hold.pipe(warnStop("schema accept --confirm"));
+  if (!cluster && confirm) yield* checkReplicas({ project: true });
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
@@ -512,6 +510,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         r.after +
         "). Verify the data. Only the new identity will be accepted. Review remaining schema drift separately.",
     );
+    if (cluster) yield* cluster.advise(steps, []);
     if (confirm) {
       yield* unchanged;
       yield* append(
@@ -832,7 +831,10 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       yield* atomicOnly(parsed);
       yield* checkReplacedTables(parsed, actual);
       // Or the next command would refuse the migration that this writes.
-      if (shared) yield* validateDeployment([...steps, ...parsed]);
+      if (cluster) {
+        const all = [...steps, ...parsed];
+        yield* cluster.advise(all, [], yield* validateDeployment(all));
+      }
       if (accept) return;
       yield* checkReplacing(parsed.find(mayReplace));
       const { replacedDictionaries } = yield* validateReplay([

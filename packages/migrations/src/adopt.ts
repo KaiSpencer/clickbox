@@ -578,25 +578,29 @@ const recordBaseline = Effect.fn("Adopt.recordBaseline")(function* (
   const dir = file.split("/")[0]!;
   const names = steps.map((s) => s.target);
   const cluster = yield* ActiveCluster;
-  const unchanged = cluster ? yield* cluster.hold(dir, names) : Effect.void;
-  const { objects, live } = yield* inspect(names);
-  yield* checkReplaced(objects);
-  for (const [i, step] of steps.entries()) {
-    const obj = objects[i];
-    if (!obj || obj.name !== step.target || obj.sql !== step.sql.trim())
-      return yield* reject(
-        step.target,
-        "Live definition differs from the baseline. Review the target before adopting.\n- " +
-          step.sql.trim() +
-          "\n+ " +
-          // Nothing has checked its query yet, which can hold a password.
-          (obj?.engine === storedView
-            ? "a materialized view that keeps its own rows, with another definition"
-            : (obj?.sql ?? "missing")),
-      );
-  }
-  yield* verifyDefinitions(steps, objects, external, live);
-  if (external.length) yield* drift([], root);
+  const verify = Effect.gen(function* () {
+    const unchanged = cluster ? yield* cluster.hold(dir, names) : Effect.void;
+    const { objects, live } = yield* inspect(names);
+    yield* checkReplaced(objects);
+    for (const [i, step] of steps.entries()) {
+      const obj = objects[i];
+      if (!obj || obj.name !== step.target || obj.sql !== step.sql.trim())
+        return yield* reject(
+          step.target,
+          "Live definition differs from the baseline. Review the target before adopting.\n- " +
+            step.sql.trim() +
+            "\n+ " +
+            // Nothing has checked its query yet, which can hold a password.
+            (obj?.engine === storedView
+              ? "a materialized view that keeps its own rows, with another definition"
+              : (obj?.sql ?? "missing")),
+        );
+    }
+    yield* verifyDefinitions(steps, objects, external, live);
+    if (external.length) yield* drift([], root);
+    return { objects, unchanged };
+  });
+  let verified = yield* verify;
   if (cluster) yield* cluster.advise(steps, []);
   return yield* Effect.gen(function* () {
     const journal = yield* MigrationJournal;
@@ -612,13 +616,17 @@ const recordBaseline = Effect.fn("Adopt.recordBaseline")(function* (
     } else {
       if (!cluster) yield* checkReplicas({ project: true });
       yield* journal.prepare;
-      yield* unchanged;
+      // A journal in this database moves the end of the DDL log when it is created.
+      if ((yield* Effect.result(verified.unchanged))._tag === "Failure") {
+        verified = yield* verify;
+        yield* verified.unchanged;
+      }
       yield* journal
         .append({
           path: dir,
           digest: steps[0]!.digest,
           phase: "adopted",
-          table_ids: tableIds(objects),
+          table_ids: tableIds(verified.objects),
           attempt: crypto.randomUUID(),
         })
         .pipe(
