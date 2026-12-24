@@ -4,7 +4,8 @@ import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { safeSettings, unfinished } from "./backfill.ts";
+import { unfinished } from "./backfill.ts";
+import { safeSettings } from "./settings.ts";
 import { checkVisible, ExactJournals, jobJournal } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
@@ -235,6 +236,8 @@ it.live("finds a policy that comes while it reads a journal", () =>
               if (sql.startsWith("EXISTS")) return [{ result: 1 }];
               if (sql.includes("total_rows"))
                 return [{ total: "1", result: hidden ? 0 : 1 }];
+              if (sql.startsWith("SELECT toString(count())"))
+                return [{ n: "0" }];
               if (sql.startsWith("SELECT COLUMNS")) hidden = policy;
               return [];
             }),
@@ -246,6 +249,36 @@ it.live("finds a policy that comes while it reads a journal", () =>
     const error = yield* Effect.flip(read(true));
     expect(String("reason" in error ? error.reason : error)).toMatch(
       /Cannot verify complete journal visibility/,
+    );
+  }),
+);
+
+it.effect("counts the rows of a journal before it reads them", () =>
+  Effect.gen(function* () {
+    const event = { path: "a", digest: "d", attempt: "1", phase: "started" };
+    const read = (counted: number, returned: number) =>
+      jobJournal(crypto.randomUUID()).read.pipe(
+        Effect.provideService(Database, {
+          rows: (sql) =>
+            Effect.sync(() => {
+              if (sql.startsWith("EXISTS")) return [{ result: 1 }];
+              if (sql.includes("total_rows"))
+                return [{ total: String(counted), result: 1 }];
+              if (sql.startsWith("SELECT toString(count())"))
+                return [{ n: String(counted) }];
+              return sql.startsWith("SELECT COLUMNS")
+                ? Array.from({ length: returned }, () => event)
+                : [];
+            }),
+          command: () => Effect.void,
+          append: () => Effect.void,
+        }),
+      );
+    // Another process can add rows between the two.
+    expect(yield* read(2, 3)).toHaveLength(3);
+    const error = yield* Effect.flip(read(3, 2));
+    expect(String("reason" in error ? error.reason : error)).toMatch(
+      /returned only 2 of 3 rows/,
     );
   }),
 );

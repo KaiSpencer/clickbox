@@ -1,10 +1,11 @@
-import { Database } from "@clickbox/core";
+import { Database, type DatabaseShape } from "@clickbox/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import { Event } from "./plan.ts";
+import { ifRefused, wholeJournals } from "./settings.ts";
 
 const decodeExists = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
@@ -16,6 +17,9 @@ const decodeVisibility = Schema.decodeUnknownEffect(
       result: Schema.Literals([0, 1]),
     }),
   ),
+);
+const decodeCount = Schema.decodeUnknownEffect(
+  Schema.Tuple([Schema.Struct({ n: Schema.String })]),
 );
 const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(Event));
 
@@ -141,28 +145,53 @@ function persistent(project?: string, jobs = false) {
         "SELECT 1 FROM system.columns WHERE database={db:String} AND table={table:String} AND name='duration_ms'",
         { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
       )).length;
-    const events = yield* decodeEvents(
-      yield* db.rows(
-        "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
-          (timing
-            ? ", ifNull(toString(duration_ms), '0') AS duration_ms"
-            : "") +
-          " FROM " +
-          journal +
-          (project
-            ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
-            : "") +
-          consistent,
-        project ? { id: project } : {},
-      ),
-    );
+    const scope = project
+      ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
+      : "";
+    const params: Record<string, string> = project ? { id: project } : {};
+    const all = Effect.fnUntraced(function* (db: DatabaseShape) {
+      // Rows are only ever added, so the read must return at least as many.
+      const [{ n }] = yield* decodeCount(
+        yield* db.rows(
+          "SELECT toString(count()) AS n FROM " + journal + scope + consistent,
+          params,
+        ),
+      );
+      const events = yield* decodeEvents(
+        yield* db.rows(
+          "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
+            (timing
+              ? ", ifNull(toString(duration_ms), '0') AS duration_ms"
+              : "") +
+            " FROM " +
+            journal +
+            scope +
+            consistent,
+          params,
+        ),
+      );
+      return { n, events, complete: events.length >= Number(n) };
+    });
+    let result = yield* all(db);
+    // The setting `limit` cuts it without an error. Nothing can ask for its value.
+    if (!result.complete && db.withSettings)
+      result = yield* ifRefused(all(db.withSettings({ limit: "0" })), result);
+    if (!result.complete)
+      return yield* fault(
+        journal,
+        `ClickHouse returned only ${result.events.length} of ${result.n} rows of this history, without an error. Set limit = '0' for your ClickHouse user, and check its other settings.`,
+      );
+    const { events } = result;
     // A policy that hid rows can be gone since, or have come since the first look.
     if (yield* ExactJournals) yield* checkVisible(journal);
     return events;
   });
 
   return {
-    read: history(),
+    read: Effect.gen(function* () {
+      const db = yield* wholeJournals(yield* name);
+      return yield* history().pipe(Effect.provideService(Database, db));
+    }),
     prepare: Effect.gen(function* () {
       const db = yield* Database;
       const journal = yield* name;
@@ -196,11 +225,15 @@ function persistent(project?: string, jobs = false) {
         // Keep writing older layouts without requiring ALTER privileges.
         if (duration_ms !== undefined || table_ids) {
           if (!layout || (identified && !layout.has("table_ids"))) {
-            const columns = yield* Schema.decodeUnknownEffect(
-              Schema.Array(Schema.Struct({ name: Schema.String })),
+            const [columns] = yield* Schema.decodeUnknownEffect(
+              Schema.Array(
+                Schema.Struct({ names: Schema.Array(Schema.String) }),
+              ),
             )(
-              yield* db.rows(
-                "SELECT name FROM system.columns WHERE database=" +
+              // A missing name would leave its value out of the row, so get one
+              // result row, which `limit` cannot cut.
+              yield* (yield* wholeJournals(journal)).rows(
+                "SELECT groupArray(name) AS names FROM system.columns WHERE database=" +
                   (journal.includes(".")
                     ? "{db:String}"
                     : "currentDatabase()") +
@@ -211,7 +244,7 @@ function persistent(project?: string, jobs = false) {
                 },
               ),
             );
-            layout = new Set(columns.map((c) => c.name));
+            layout = new Set(columns?.names);
           }
           if (layout.has("duration_ms") && duration_ms !== undefined)
             row.duration_ms = duration_ms;
