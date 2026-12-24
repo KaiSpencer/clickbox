@@ -409,10 +409,7 @@ export const align = Effect.fn("Schema.align")(function* (
   );
 });
 
-// Without a declared column list, a view stores the types its own server
-// inferred. These can differ from local replay for the same query. Accept
-// them only if the server still infers exactly the stored list. A list that
-// the migration declares must match as written.
+// Gives each live definition the declared text if both mean the same.
 export const alignLive = Effect.fn("Schema.alignLive")(function* (
   db: Pick<DatabaseShape, "rows">,
   expected: Snapshot,
@@ -434,6 +431,11 @@ export const alignLive = Effect.fn("Schema.alignLive")(function* (
   );
   return aligned.map((t) => same.find((s) => s.name === t.name) ?? t);
 });
+
+// Without a declared column list, a view stores the types its own server
+// inferred. These can differ from local replay for the same query. Accept
+// them only if the server still infers exactly the stored list. A list that
+// the migration declares must match as written.
 const alignTypes = Effect.fn("Schema.alignTypes")(function* (
   db: Pick<DatabaseShape, "rows">,
   expected: Snapshot,
