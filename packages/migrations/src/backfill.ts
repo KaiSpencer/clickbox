@@ -935,8 +935,10 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const records = eventsFor(history, name);
   if (action === "run" || action === "resume")
     yield* refuseDuringRebuild(name, history);
-  if (action === "pause" && !records.length)
+  if (action === "pause" && !records.length) {
+    yield* refuseExternal(root);
     yield* checkReplicas({ project: true, jobs: true });
+  }
   const pauseKey = name + ".pause";
   const pauses = history.filter((e) => e.path === pauseKey).length;
   const resumes = history.filter((e) => e.path === name + ".resume").length;

@@ -323,7 +323,7 @@ it.effect("names the grant that it needs to count replicas", () =>
 
 it.effect("describes replicated tables, and does not change them yet", () =>
   Effect.gen(function* () {
-    const { fs, dir } = yield* project;
+    const { fs, dir, job } = yield* project;
     yield* replica(0, "defined");
     yield* replica(1, "defined");
     // A project of its own in a new directory.
@@ -437,6 +437,29 @@ it.effect("describes replicated tables, and does not change them yet", () =>
       `CREATE TABLE swapped.t ${table.replace("MergeTree", "ReplicatedMergeTree('/swapped/t', '{replica}')")}`,
     );
     yield* live("schema accept", refused);
+
+    // A plain project that reads somebody else's replicated table starts nothing.
+    yield* send(0, "CREATE DATABASE reads");
+    yield* job("copy", {});
+    const reads = (args: string, failure?: RegExp) =>
+      clickboxJson(args.split(" "), servers[0] + "/reads", failure, dir);
+    yield* reads("migrate apply");
+    yield* send(
+      0,
+      "CREATE TABLE reads.theirs (id UInt64) ENGINE = ReplicatedMergeTree('/reads/theirs', '{replica}') ORDER BY id",
+    );
+    // Its path is its own, so describe it with the default one.
+    yield* fs.makeDirectory(join(dir, "external"));
+    yield* fs.writeFileString(
+      join(dir, "external", "theirs.sql"),
+      "CREATE TABLE theirs (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\n",
+    );
+    for (const args of [
+      "migrate apply",
+      "backfill run copy --ingestion-paused",
+      "backfill pause copy",
+    ])
+      yield* reads(args, refused);
 
     yield* send(0, "CREATE DATABASE custom");
     yield* send(

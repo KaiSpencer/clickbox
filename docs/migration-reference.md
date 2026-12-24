@@ -647,7 +647,7 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 
 | Works | What it does with replicated tables |
 | --- | --- |
-| `migrate generate`, `migrate check`, `ci` and `check` | Replay them in chDB with the plain engine, because chDB has no Keeper. This tests the SQL, not the replication. |
+| `migrate generate`, `migrate check`, `ci` and `check` | Replay them in chDB with the plain engine, because chDB has no Keeper. This tests the SQL, not the replication. `ci` also reports that the migration cannot be deployed. That is an error if Clickbox could deploy the base branch, because `migrate apply` would fail after the merge. |
 | [`clickbox dev`](dev.md) | Uses the plain engine, on its single server |
 | `migrate adopt` | Writes the definitions from a server to `schema/` and a baseline. It cannot record the baseline yet. |
 | `schema pull --external`, `schema diff` | Read them as tables that [something else manages](existing-database.md) |

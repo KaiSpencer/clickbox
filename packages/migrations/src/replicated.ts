@@ -54,17 +54,23 @@ export const plainTable = Effect.fn("Replicated.plainTable")(function* (
   const { begin, end } = tokens[index]!;
   const part = (offset: number) => tokens[index + offset]?.text ?? "";
   const result = { path: step.path, engine: found.name, plain };
+  let depth = 0;
+  const close = tokens.findIndex((t, i) => {
+    if (i <= index) return false;
+    if (t.text === "(") depth++;
+    if (t.text === ")") depth--;
+    return !depth;
+  });
+  // Empty without parentheses, because the first token closes nothing then.
+  const args = tokens.slice(index + 2, close);
   if (part(1) !== "(" || !part(2).startsWith("'"))
     return {
       ...result,
-      // An expression can only be a path. Columns are names, or a list of them.
+      // Columns need no text, and the plain engine takes no arguments at all.
       keeper:
-        part(1) === "(" &&
-        (plain === "MergeTree"
-          ? part(2) !== ")"
-          : /^\w+$/.test(part(2)) &&
-            part(3) === "(" &&
-            part(2).toLowerCase() !== "tuple"),
+        plain === "MergeTree"
+          ? args.length > 0
+          : args.some((t) => t.text.startsWith("'")),
       sql: splice(step.sql, [begin, end], plain),
     };
   if (

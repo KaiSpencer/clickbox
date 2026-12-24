@@ -63,6 +63,7 @@ it.effect.each([
   `ReplicatedReplacingMergeTree(${keeper}, ver)`,
   "ReplicatedMergeTree(concat('/t', '/events'), 'one')",
   "ReplicatedReplacingMergeTree(concat('/t', '/events'), 'one', ver)",
+  "ReplicatedReplacingMergeTree(('/t/events'), 'one', ver)",
 ])("refuses the Keeper path in %s", (engine) =>
   Effect.gen(function* () {
     const name = engine.slice(0, engine.indexOf("("));
