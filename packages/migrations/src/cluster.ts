@@ -172,6 +172,7 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
 const member = Schema.Struct({
   shard: Schema.String,
   replica: Schema.String,
+  address: Schema.String,
   active: Schema.Number,
   lag: Schema.Number,
 });
@@ -185,17 +186,19 @@ const replicasOf = Effect.fn("Cluster.replicas")(function* (
     const members = yield* rowsOf(member)(
       yield* db.rows(
         // A configured cluster can have the same name, but no such replicas.
-        "SELECT database_shard_name AS shard, database_replica_name AS replica, toUInt8(ifNull(is_active,0)) AS active, toUInt32(least(ifNull(replication_lag,1),1)) AS lag FROM system.clusters WHERE cluster={database:String} AND database_replica_name!='' ORDER BY shard, replica",
+        "SELECT database_shard_name AS shard, database_replica_name AS replica, concat(host_name,':',toString(port)) AS address, toUInt8(ifNull(is_active,0)) AS active, toUInt32(least(ifNull(replication_lag,1),1)) AS lag FROM system.clusters WHERE cluster={database:String} AND database_replica_name!='' ORDER BY shard, replica",
         { database },
       ),
     );
-    const [total] = yield* rowsOf(Schema.Struct({ n: Schema.Number }))(
+    const [total] = yield* rowsOf(
+      Schema.Struct({ n: Schema.Number, root: Schema.String }),
+    )(
       yield* db.rows(
-        "SELECT toUInt32(total_replicas) AS n FROM system.database_replicas WHERE database={database:String}",
+        "SELECT zookeeper_path AS root, toUInt32(total_replicas) AS n FROM system.database_replicas WHERE database={database:String}",
         { database },
       ),
     );
-    if (!total?.n || total.n !== members.length)
+    if (!total?.n || !total.root || total.n !== members.length)
       return yield* fault(
         path,
         `Clickbox cannot see all replicas of ${database}. Check that the server can reach Keeper, and that no row policy hides rows of system.clusters or system.database_replicas.`,
@@ -212,7 +215,12 @@ const replicasOf = Effect.fn("Cluster.replicas")(function* (
         `Replica ${down.map((m) => m.replica).join(", ")} of ${database} is offline. Start it again. If it no longer exists, remove it with SYSTEM DROP DATABASE REPLICA. Then try again.`,
       );
     const behind = members.filter((m) => m.lag);
-    if (!behind.length) return members.map((m) => m.shard + "|" + m.replica);
+    if (!behind.length)
+      return {
+        names: members.map((m) => m.shard + "|" + m.replica),
+        // The same from every server, and different for every database.
+        place: [total.root, ...members.map((m) => m.address)],
+      };
     // Another statement can be on its way.
     if (tries === 20)
       return yield* fault(
@@ -271,14 +279,14 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
       path,
       `All replicas must share the migration history, and ${tables.length ? journal : `the database ${home}`} is not replicated. Clickbox never converts a journal. Create a database for a new one on every server, with the shard and replica names that ${target.name} uses: ${create(home + "_replicated")}. Then set journal to "${home}_replicated.${name}" in clickbox.config.ts. ${guide}`,
     );
-  const members = yield* replicasOf(target.name, path);
+  const { names: members, place } = yield* replicasOf(target.name, path);
   if (members.length > 1 && plain !== undefined)
     return yield* fault(
       path,
       `${plain} has no replicated engine, and ${target.name} has ${members.length} replicas, so each would hold other rows. Give it an engine such as ReplicatedMergeTree. A materialized view needs TO with such a table. ${guide}`,
     );
   const keepers =
-    home === target.name ? members : yield* replicasOf(home, path);
+    home === target.name ? members : (yield* replicasOf(home, path)).names;
   // With another path in Keeper, a server would have a history of its own.
   const without = members.filter((m) => !keepers.includes(m));
   if (without.length)
@@ -310,7 +318,7 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
         `Not every replica of ${journal} works. Check system.replicas on each server, then try again.`,
       );
   }
-  return { target: members, journal: keepers };
+  return { target: members, journal: keepers, place };
 });
 
 // Settings of the account could hide a replica that failed, or not wait at all.
@@ -771,22 +779,12 @@ const make = (
   /** The replicas of the database, once a check has seen all of them. */
   const replicas = () =>
     first && (JSON.parse(first) as { target: string[] }).target;
-  /**
-   * What an approval names as its target while no journal exists. Any server can
-   * answer, so it is the same on all of them, unlike the ID of a server.
-   */
-  const servers = Effect.gen(function* () {
-    return yield* (yield* Database).rows(
-      "SELECT zookeeper_path AS path, (SELECT toString(arraySort(groupArray((host_name, port, database_shard_name, database_replica_name)))) FROM system.clusters WHERE cluster=currentDatabase() AND database_replica_name!='') AS hosts FROM system.database_replicas WHERE database=currentDatabase()",
-    );
-    // Nothing can confirm a preview that does not know its target.
-  }).pipe(Effect.orElseSucceed(() => crypto.randomUUID()));
   return {
     check,
     checkSources,
     extend,
     replicas,
-    servers,
+    checked: () => first,
     advise,
     checkPlain,
     hold,

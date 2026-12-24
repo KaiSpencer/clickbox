@@ -1007,8 +1007,9 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   yield* sameDictionaries("Preview again.");
   const token = hash([
     action,
-    cluster && !events.length
-      ? { ...identity, identity: yield* cluster.servers }
+    // Without a journal, this would name the server that answered.
+    cluster && !accept && !events.length
+      ? { ...identity, identity: undefined }
       : identity,
     id,
     steps.map((s) => s.digest),
@@ -1016,8 +1017,9 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     desired,
     result,
     ...(others ? [others] : []),
-    // Each of them runs the statements. Accept sends none.
-    ...(cluster && !accept ? [cluster.replicas() ?? "unknown"] : []),
+    // Every replica runs the statements, so this names them and the database.
+    // Confirming needs a check that passed, so "unknown" never matches.
+    ...(cluster && !accept ? [cluster.checked() ?? "unknown"] : []),
   ]).slice(0, 20);
   if (confirm && confirm !== token)
     return yield* fault(action, "Stale approval. Preview again.");

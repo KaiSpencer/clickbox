@@ -320,11 +320,12 @@ it.live.each<readonly [string, string | undefined, RegExp | undefined]>([
         ["replica1", "replica2"].map((replica) => ({
           shard: "1",
           replica,
+          address: replica + ":9000",
           active: 1,
           lag: 0,
         })),
       ],
-      ["AS n FROM system.database_replicas", [{ n: 2 }]],
+      ["AS n FROM system.database_replicas", [{ n: 2, root: "/db" }]],
       [
         "FROM system.table_engines",
         [{ shared: 0, local: 1, version: "26.8.1.1" }],
@@ -417,17 +418,6 @@ it.live("waits while a server can still run it", () =>
   }).pipe(
     Effect.provide(keeper([{ ...none, entry: { value: value(), try: "a" } }])),
   ),
-);
-
-it.effect("never names two unknown targets the same", () =>
-  Effect.gen(function* () {
-    const { active } = yield* cluster;
-    const denied = Effect.provideService(active.servers, Database, {
-      ...(yield* Database),
-      rows: () => Effect.fail(server("ACCESS_DENIED")),
-    });
-    expect(yield* denied).not.toEqual(yield* denied);
-  }).pipe(Effect.provide(keeper([none]))),
 );
 
 it("does not read an error without a code as an answer", () => {
@@ -532,11 +522,12 @@ const healthy = (replicas: string[], journal = replicas) => {
             return members.map((replica) => ({
               shard: "1",
               replica,
+              address: replica + ":9000",
               active: 1,
               lag: 0,
             }));
           return sql.includes("AS n FROM system.database_replicas")
-            ? [{ n: members.length }]
+            ? [{ n: members.length, root: "/" + (database ?? "app") }]
             : [];
         }),
       withSettings: (more: Record<string, string>) =>
