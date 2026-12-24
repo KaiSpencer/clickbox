@@ -32,6 +32,7 @@ import {
   adaptLocal,
   checkOwnership,
   localAnalysis,
+  reconstruct,
 } from "@clickbox/migrations/local";
 import {
   initialize,
@@ -450,6 +451,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     yield* checkOwnership(external, history);
     const steps = [...external, ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
+    // Finds a lookup that would need the source of its dictionary.
+    if (!checked && history.some((s) => s.kind === "dictionary"))
+      yield* reconstruct(local.slice(external.length), undefined, root);
     if (!checked || adaptations.length)
       yield* AnalysisEngine.pipe(
         Effect.provide(

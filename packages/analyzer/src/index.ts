@@ -1,3 +1,4 @@
+import { lookups } from "@clickbox/core/functions";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import { AnalysisEngine, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
@@ -54,6 +55,9 @@ const decodeDescription = Schema.decodeUnknownEffect(
         "Invalid or duplicate result columns",
     ),
   ),
+);
+const decodeExists = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ result: Schema.Number })),
 );
 const decodeColumns = Schema.decodeUnknownEffect(
   Schema.Array(Schema.Struct({ name: Schema.String, type: Schema.String })),
@@ -133,10 +137,26 @@ const inspectParsed = Effect.fn("Analyzer.inspect")(function* (
       start: 0,
       length: 0,
     });
-  return yield* Effect.try({
+  const statement = yield* Effect.try({
     try: () => inspectQuery(sql, tree, db.disabledFunctions),
     catch: (cause) => new InvalidQuery({ cause }),
   });
+  // DESCRIBE finds any other mistake, but dictHas needs no attribute, so it does
+  // not look for the dictionary. inspectQuery refuses what is not a plain name.
+  const names = lookups(tree).flatMap((use) =>
+    typeof use === "string" || use.attributes.length ? [] : [use.dictionary],
+  );
+  for (const name of new Set(names)) {
+    const [found] = yield* decodeExists(
+      yield* db.rows("EXISTS DICTIONARY `" + name + "`", {}),
+    );
+    if (!found?.result)
+      return yield* new InvalidQuery({
+        cause: `No dictionary ${name} exists in this database.`,
+        schema: true,
+      });
+  }
+  return statement;
 });
 
 // The columns that a view writes. No application reads them, so they can have

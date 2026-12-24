@@ -29,6 +29,7 @@ export const portable = Effect.fn("Adopt.portable")(function* (
   let depth = 0;
   let table = false;
   const names = new Set([database, "`" + database + "`"]);
+  const literal = "'" + database.replace(/[\\']/g, "\\$&") + ".";
   // IN (name.column) is a column if an alias or table shares the name.
   const ambiguous = tokens.some(
     (t, i) => names.has(t.text) && tokens[i + 1]?.text !== ".",
@@ -124,6 +125,18 @@ export const portable = Effect.fn("Adopt.portable")(function* (
     ) {
       result += bytes.toString("utf8", start, t.end);
       start = tokens[i + 4]!.end;
+      continue;
+    }
+    // The database is part of the string in dictGet('name.countries', …).
+    const named = tokens[i + 2];
+    if (
+      t.word &&
+      /^dict(Get|Has|IsIn)/.test(t.text) &&
+      tokens[i + 1]?.text === "(" &&
+      named?.text.startsWith(literal)
+    ) {
+      result += bytes.toString("utf8", start, named.begin) + "'";
+      start = named.begin + Buffer.byteLength(literal);
       continue;
     }
     // Older servers write IN (name.table), newer ones leave it unqualified.

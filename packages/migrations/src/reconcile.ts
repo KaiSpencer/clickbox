@@ -433,13 +433,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
   if (push) {
     // The statements of a push are checked without the migrations.
+    const sources = new Set(
+      observed.expected.map(({ name, engine }) => {
+        if (engine !== "Dictionary") return undefined;
+        const last = steps.findLast(
+          (s) => s.kind === "dictionary" && s.target === name,
+        );
+        return last?.kind === "dictionary" ? last.source : undefined;
+      }),
+    );
     const read = differences(actual, desired).find(({ name }) =>
-      steps.some(
-        (s) =>
-          s.kind === "dictionary" &&
-          s.source === name &&
-          observed.expected.some((t) => t.name === s.target),
-      ),
+      sources.has(name),
     );
     if (read)
       return yield* fault(

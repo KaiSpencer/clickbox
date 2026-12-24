@@ -84,8 +84,8 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
   ],
   [
     "a function that reads elsewhere",
-    ["CREATE VIEW v AS SELECT dictGet('d', 'a', id) AS x FROM t"],
-    "cannot reach outside their database: function dictGet",
+    ["CREATE VIEW v AS SELECT dictGetHierarchy('d', id) AS x FROM t"],
+    "cannot reach outside their database: function dictGetHierarchy",
   ],
   [
     "INTO OUTFILE",

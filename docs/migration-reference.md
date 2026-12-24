@@ -32,7 +32,7 @@ A migration may not reach outside its database, so Clickbox refuses:
 - settings that choose where data is kept or how servers share it: `disk`, `table_disk`, `storage_policy`, `search_orphaned_parts_disks` and settings whose names start with `remote_fs_` or mention zero-copy replication or ZooKeeper
 - `TTL … TO DISK` and `TTL … TO VOLUME`
 - `INTO OUTFILE`
-- functions that read files, URLs, other servers, dictionaries or the server's configuration, such as `file()`, `dictGet()`, `regionToName()` and `getServerSetting()`. Functions that identify the server or the query, such as `hostName()` and `version()`, are allowed
+- functions that read files, URLs, other servers or the server's configuration, such as `file()`, `regionToName()` and `getServerSetting()`. A column default can [use a dictionary](#dictionaries) that a migration creates. Functions that identify the server or the query, such as `hostName()` and `version()`, are allowed
 - subqueries, and a table or column name after `IN`
 - `UUID`, `UNIQUE KEY`, `AS SELECT`, `AS table` and `CLONE AS`
 
@@ -402,7 +402,7 @@ If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery
 
 - query parameters, such as `{id:UInt64}`
 - `DEFINER` and `SQL SECURITY`
-- table functions, such as `merge()`, `remote()` or `numbers()`, and functions that read a dictionary or a table by name, such as `dictGet` or `joinGet`
+- table functions, such as `merge()`, `remote()` or `numbers()`, and functions that read a table by name, such as `joinGet`. A view can [use a dictionary](#dictionaries) that a migration creates
 - names in another database, `WITH RECURSIVE`, and column names without types, as in `CREATE VIEW v (id) AS …`
 - `IN` followed by a table name. Write `IN (SELECT id FROM users)`
 - reading a materialized view by its name. Read its `TO` table
@@ -444,7 +444,28 @@ With `SOURCE(CLICKHOUSE(…))`, the dictionary reads the table as the user in `U
 
 **The table that it reads.** A dictionary can read a table that Clickbox manages, but not a view, an external table or another dictionary. Clickbox refuses to drop, rename or swap that table, and to drop, rename or change the type of a column that the dictionary has. Drop the dictionary first and create it again afterwards.
 
-**Objects that use it.** `plan` checks this before a dictionary is dropped, and `apply` checks it again right before the statement. Both stop if a default, a view or another table uses the dictionary, or if Clickbox cannot tell. They name that object.
+**Using it.** Column defaults (`DEFAULT`, `MATERIALIZED`, `ALIAS`, `EPHEMERAL`), views, materialized views and [typed queries](native-sql.md#dictionaries) can look values up:
+
+```sql
+ALTER TABLE orders ADD COLUMN country_name String DEFAULT dictGet('countries', 'name', country);
+```
+
+Clickbox supports `dictGet`, `dictGetOrDefault`, `dictGetOrNull`, `dictHas` and the forms with a type, such as `dictGetString`. It needs to know what you use, so in a migration:
+
+- write the names of the dictionary and the attribute in single quotes, without the database. For several attributes, write `('name', 'region')`
+- an earlier statement must create the dictionary, and it must have the attribute
+- the key must depend on the row, as in `dictGet('countries', 'name', upper(country))`. If it is the same for every row, ClickHouse looks the value up when it creates the object, which would need the source. This is so for a constant, an `ALIAS` of a constant and, in a default, a column whose own default is a constant
+- a default cannot use a dictionary that reads the same table, directly or through another dictionary. ClickHouse refuses that
+
+Clickbox finds such a key when it replays your migrations in embedded ClickHouse, in `migrate check`, `migrate plan` and `migrate apply`. `clickbox check`, `clickbox ci` and `clickbox dev` do not report it. If your server treats a key as constant and the embedded version does not, the statement needs the source when you apply it, and fails if the source is down. If a value then gives a column another type than in the replay, `apply` stops with an error after its last statement.
+
+Creating these objects does not load the dictionary, but every insert or query that looks something up does. If the source is down and the dictionary is not loaded, they fail. This includes an insert into a table whose materialized view uses the dictionary. `plan` warns about this. An account needs the `dictGet` privilege for a dictionary that its inserts or queries use.
+
+If you add a column with such a default, ClickHouse looks the value up for older rows each time it reads them, until a merge stores it. So the value can still change.
+
+Clickbox refuses to drop a dictionary that a default or a view in your migrations uses, because inserts would then fail. Remove the use first. This can be in the same migration.
+
+**Objects that use it outside your migrations.** `plan` checks this before a dictionary is dropped, and `apply` checks it again right before the statement. Both stop if a default, a view or another table uses the dictionary, or if Clickbox cannot tell. They name that object.
 
 **Other dictionaries.** Clickbox does not check whether a dictionary that no migration created uses the one that you drop, because its query can do that in ways that no definition shows. `plan` lists these dictionaries, also those from a configuration file of the server, and `--confirm` approves that list. If one of them uses the dropped dictionary, it can no longer reload, and returns old values or errors. Check them before you confirm.
 
@@ -459,9 +480,16 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - `EXPRESSION` in an attribute, and `SETTINGS`
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `CREATE OR REPLACE DICTIONARY`, `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
-- views, defaults and typed queries that use a dictionary, for example through `dictGet`
+- `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
+- `dictGet` in a project with `schema/`, except in typed queries. See below
 - dictionaries in `schema/`. `migrate generate` leaves the ones from your migrations as they are and says so. `migrate revert` refuses a migration that creates or drops one
 - `migrate adopt`, and `schema accept`, `restore` and `push` for a dictionary that somebody changed. `schema diff` shows the change
+
+**Projects with `schema/`.** Clickbox cannot read `dictGet` from `schema/` yet. If a hand-written migration adds a default or a view that uses a dictionary, `migrate check`, `migrate generate`, `migrate rebase`, `schema push` and `rebuild create` stop and name it, because they compare your migrations with `schema/`. Until Clickbox supports this, do one of these:
+
+- write the lookup in your queries, not in a default or a view. If you have not applied the migration anywhere, take it out there
+- if you have applied it, remove the column or the view in a new migration
+- work without `schema/`, and write your migrations by hand
 
 ### Older servers
 
