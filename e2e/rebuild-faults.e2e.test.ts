@@ -576,7 +576,7 @@ serverTests("Rebuild", (it) => {
           sql.includes("AS events FROM") &&
           !sql.includes("_backfills") &&
           ++reads > 1,
-        fault: { status: 200, body: '{"wrong":[],"n":"0","events":[]}\n' },
+        fault: { status: 200, body: '{"filter":"","n":"0","events":[]}\n' },
       });
       expect(yield* p.at(net.url)(["migrate", "apply"])).toEqual({
         applied: [],
