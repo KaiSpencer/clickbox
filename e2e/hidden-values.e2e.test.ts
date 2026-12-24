@@ -81,7 +81,7 @@ serverTests("values that ClickHouse hides", (it) => {
   it.effect("shows them with one text, or in full on some versions", () =>
     Effect.gen(function* () {
       const { run, rows } = yield* project;
-      const shown = (yield* showsMore(rows)) ? "eh" : "";
+      const shown = (yield* showsMore(rows)) ? "ehij" : "";
       yield* run(
         "CREATE VIEW a (x String) AS SELECT * FROM url('http://user:PWD@127.0.0.1/x', CSV, 'x String')",
         "CREATE VIEW b (x String) AS SELECT * FROM remote('127.0.0.1', 'system', 'one', 'u', 'PWD')",
@@ -91,12 +91,14 @@ serverTests("values that ClickHouse hides", (it) => {
         "CREATE TABLE f (x String) ENGINE = URL('http://user:PWD@127.0.0.1/x', CSV)",
         "CREATE TABLE g (x String) ENGINE = MySQL('127.0.0.1:3306', 'db', 't', 'u', 'PWD')",
         "CREATE DICTIONARY h (id UInt64, x String) PRIMARY KEY id SOURCE(HTTP(URL 'http://user:PWD@127.0.0.1/x' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
+        "CREATE VIEW i AS SELECT sipHash128Keyed((toUInt64(987), toUInt64(987)), 'a') AS x",
+        "CREATE VIEW j AS SELECT sipHash128ReferenceKeyed((toUInt64(987), toUInt64(987)), 'a') AS x",
       );
       const found = yield* rows(
         "SELECT name, position(create_table_query, '[HIDDEN]') > 0 AS hides, match(create_table_query, 'PWD|987') AS shows FROM system.tables WHERE database = currentDatabase() ORDER BY name",
       );
       expect(found).toEqual(
-        [..."abcdefgh"].map((name) => ({
+        [..."abcdefghij"].map((name) => ({
           name,
           hides: shown.includes(name) ? 0 : 1,
           shows: shown.includes(name) ? 1 : 0,
@@ -124,6 +126,12 @@ serverTests("values that ClickHouse hides", (it) => {
         expect(exitCode).toBe(1);
         expect(stdout + stderr).toContain("inline credentials");
         expect(stdout + stderr).not.toContain("PWD");
+        const files = yield* p.fs.readDirectory(p.dir, { recursive: true });
+        for (const file of files) {
+          const path = join(p.dir, file);
+          if ((yield* p.fs.stat(path)).type === "File")
+            expect(yield* p.fs.readFileString(path)).not.toContain("PWD");
+        }
       }
       expect(yield* p.state).toEqual(before);
     }),
