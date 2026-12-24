@@ -117,6 +117,43 @@ export const driftNote = (
   { from, to }: { readonly from: string; readonly to: string },
 ) => `Who runs ${view} changed from ${from} to ${to}.`;
 
+/** The last definition of every ordinary view, also of one that was dropped. */
+export const lastViews = Effect.fn("ViewSecurity.lastViews")(function* (
+  steps: MigrationSteps,
+) {
+  const last = new Map<string, string>();
+  for (const step of steps)
+    if (step.kind === "ordinaryView") last.set(step.target, step.sql);
+  return [...last].map(([name, sql]) => ({ name, sql }));
+});
+
+const notStated = Effect.fn("ViewSecurity.notStated")(function* (
+  step: MigrationSteps[number],
+  before: string,
+) {
+  const was = yield* ordinaryParts(before);
+  if (!was || was.runs === invoker) return undefined;
+  if ((yield* ordinaryParts(step.sql))?.securityAt.length) return undefined;
+  return leavesOut(
+    step.target,
+    was.runs ?? "a DEFINER or SQL SECURITY clause that Clickbox cannot read",
+  );
+});
+
+/** The first statement that takes a clause away without saying so. */
+export const lostClause = Effect.fn("ViewSecurity.lostClause")(function* (
+  steps: MigrationSteps,
+) {
+  const last = new Map<string, string>();
+  for (const step of steps) {
+    if (step.kind !== "ordinaryView") continue;
+    const reason = yield* notStated(step, last.get(step.target) ?? "");
+    if (reason) return { path: step.path, reason };
+    last.set(step.target, step.sql);
+  }
+  return undefined;
+});
+
 /** The first view that loses its clause because schema/ does not have it. */
 export const checkStated = Effect.fn("ViewSecurity.checkStated")(function* (
   desired: MigrationSteps,
@@ -124,18 +161,11 @@ export const checkStated = Effect.fn("ViewSecurity.checkStated")(function* (
 ) {
   for (const step of desired) {
     if (step.kind !== "ordinaryView") continue;
-    const old = before.find((t) => t.name === step.target);
-    const was = old && (yield* ordinaryParts(old.sql));
-    if (!was || was.runs === invoker) continue;
-    if ((yield* ordinaryParts(step.sql))?.securityAt.length) continue;
-    return {
-      path: step.target,
-      reason: leavesOut(
-        step.target,
-        was.runs ??
-          "a DEFINER or SQL SECURITY clause that Clickbox cannot read",
-      ),
-    };
+    for (const { name, sql } of before) {
+      if (name !== step.target) continue;
+      const reason = yield* notStated(step, sql);
+      if (reason) return { path: step.target, reason };
+    }
   }
   return undefined;
 });

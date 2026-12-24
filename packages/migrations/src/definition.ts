@@ -430,6 +430,9 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   if (at("OR REPLACE", 1)) tokens.splice(1, 2);
   if (at("IF NOT EXISTS", 2)) tokens.splice(2, 3);
   if (!at("CREATE VIEW", 0)) return undefined;
+  // system.tables puts the database in front, and either name can be a word that
+  // starts a clause.
+  if (tokens[3]?.text === ".") tokens.splice(2, 2);
   if (tokens.at(-1)!.text === ";") tokens.pop();
   const bytes = Buffer.from(sql);
   const list = columnList(tokens, bytes, 3);

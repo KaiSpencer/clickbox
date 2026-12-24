@@ -235,8 +235,11 @@ serverTests("who runs an ordinary view", (it) => {
         yield* deployer(["migrate", "apply"]);
         yield* p.clean;
         // This server ignores the setting, and now the account can see that.
-        yield* p.addMigration("other", "CREATE VIEW other AS SELECT 1 AS x");
-        yield* deployer(["migrate", "apply"], /other does not say who runs it/);
+        yield* p.addMigration("other", "CREATE VIEW definer AS SELECT 1 AS x");
+        yield* deployer(
+          ["migrate", "apply"],
+          /definer does not say who runs it/,
+        );
         yield* admin(
           `GRANT SELECT ON system.server_settings TO ${account.name}`,
         );
@@ -332,6 +335,14 @@ serverTests("who runs an ordinary view", (it) => {
         expect(back.risks.join("\n")).toContain(note);
         yield* p.command(replace(clause));
         yield* p.file("schema/v.sql", view("") + ";");
+        yield* p.exec(["schema", "push"], /does not say who runs the view/);
+        yield* p.command(replace(""));
+        // Also if the view is gone, or was dropped by a migration.
+        yield* p.migrate(replace(clause));
+        yield* p.command("DROP VIEW v");
+        yield* p.exec(["schema", "push"], /does not say who runs the view/);
+        yield* p.command(view(clause));
+        yield* p.migrate("DROP VIEW v");
         yield* p.exec(["schema", "push"], /does not say who runs the view/);
       }),
   );

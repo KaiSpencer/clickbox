@@ -8,6 +8,8 @@ import type { Options } from "../src/changes.ts";
 import { generate } from "../src/generate.ts";
 import { classify } from "../src/model.ts";
 import { review } from "../src/review.ts";
+import { adaptLocal } from "../src/adapt.ts";
+import { ordinaryParts } from "../src/definition.ts";
 import { reconstruct } from "../src/schema.ts";
 import { validateDeployment } from "../src/validate.ts";
 
@@ -88,13 +90,36 @@ it.effect.each<readonly [string, readonly string[][], true | string]>([
 ])("takes a clause away with %s", ([, migrations, expected]) =>
   Effect.gen(function* () {
     const steps = yield* history([[t], ...migrations]);
-    const result = yield* Effect.result(validateDeployment(steps));
-    if (expected === true) expect(result._tag).toBe("Success");
-    else
-      expect(result._tag === "Failure" && result.failure.message).toContain(
-        expected,
-      );
+    // The local copy has no clauses any more, so it needs a check of its own.
+    for (const check of [validateDeployment(steps), adaptLocal(steps)]) {
+      const result = yield* Effect.result<unknown, Error, never>(check);
+      if (expected === true) expect(result._tag).toBe("Success");
+      else
+        expect(result._tag === "Failure" && result.failure.message).toContain(
+          expected,
+        );
+    }
   }),
+);
+
+// system.tables shows the database, and none of these names has quotes there.
+it.effect.each(["v", "definer", "as", "sql", "comment"])(
+  "reads who runs db.%s",
+  (name) =>
+    Effect.gen(function* () {
+      for (const qualified of ["db." + name, name + ".v", name])
+        for (const [clause, runs] of [
+          ["", invoker],
+          [none + " ", none],
+          [definer + " ", definer],
+        ])
+          for (const columns of ["", "(`x` UInt8) "])
+            expect(
+              yield* ordinaryParts(
+                `CREATE VIEW ${qualified} ${columns}${clause}AS SELECT 1 AS x`,
+              ),
+            ).toMatchObject({ runs, select: "SELECT 1 AS x" });
+    }),
 );
 
 const runsAsA =

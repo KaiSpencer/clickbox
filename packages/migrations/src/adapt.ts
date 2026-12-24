@@ -5,7 +5,8 @@ import { viewClauses } from "./rejection.ts";
 import { plainTable } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
 import { creates } from "./objects.ts";
-import { securityProblem } from "./view-security.ts";
+import { fault } from "./changes.ts";
+import { lostClause, securityProblem } from "./view-security.ts";
 
 // Never expose this projection to the diff engine or deployment client.
 // It also accepts a Keeper path, because other tools can deploy the project.
@@ -14,6 +15,9 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
 ) {
   const adaptations: string[] = [];
   const local: MigrationSteps = [];
+  // Without the clauses, nothing after this could see that one got lost.
+  const lost = yield* lostClause(steps);
+  if (lost) return yield* fault(lost.path, lost.reason);
   for (const step of steps) {
     // Reading the migrations already refused any clause that is not supported.
     if (step.kind === "storedView") {

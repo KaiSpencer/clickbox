@@ -34,7 +34,7 @@ import {
   withoutColumns,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
-import { checkStated } from "./view-security.ts";
+import { checkStated, lastViews } from "./view-security.ts";
 import { checkDefiners, checkDeployer } from "./view-rights.ts";
 import {
   additions,
@@ -675,7 +675,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         )
       : [];
   if (push) {
-    const lost = yield* checkStated(source, actual);
+    const lost = yield* checkStated(source, [
+      ...actual,
+      ...(yield* lastViews(steps)),
+    ]);
     if (lost) return yield* fault(lost.path, lost.reason);
   }
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
