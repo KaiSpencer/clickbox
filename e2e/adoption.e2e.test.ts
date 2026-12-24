@@ -90,6 +90,8 @@ type Shape = {
   // Present when Clickbox does not manage the shape: the refusal must name the
   // object and the reason.
   readonly refused?: RegExp;
+  // Present when no other database can get the baseline.
+  readonly onlyAdopted?: RegExp;
 };
 
 const tableOf = (columns: string, tail = "ENGINE = MergeTree ORDER BY id") =>
@@ -257,6 +259,7 @@ const shapes: readonly Shape[] = [
       "CREATE MATERIALIZED VIEW counts ENGINE = SummingMergeTree PARTITION BY country ORDER BY (country, day) TTL day + INTERVAL 90 YEAR SETTINGS index_granularity = 1024 DEFINER = CURRENT_USER SQL SECURITY DEFINER POPULATE AS SELECT country, toDate('2026-01-01') AS day, count() AS n FROM t GROUP BY country, day",
     ],
     seed: ["INSERT INTO t VALUES (1, 'GB')"],
+    onlyAdopted: /counts .*can only adopt one/,
   },
   {
     name: "a plain view",
@@ -351,7 +354,8 @@ serverTests("Adopting existing databases", (it) => {
     it.effect(
       shape.refused
         ? `refuses ${shape.name} and records nothing`
-        : `adopts ${shape.name} and replays it identically`,
+        : `adopts ${shape.name}` +
+            (shape.onlyAdopted ? "" : " and replays it identically"),
       () =>
         Effect.gen(function* () {
           const fs = yield* FileSystem.FileSystem;
@@ -401,6 +405,11 @@ serverTests("Adopting existing databases", (it) => {
 
           const target = yield* database;
           const replay = project(target.url, dir, cwd);
+          if (shape.onlyAdopted) {
+            yield* replay(["migrate", "apply"], shape.onlyAdopted);
+            expect(yield* definitions(target.client, target.name)).toEqual([]);
+            return;
+          }
           if (shape.name.includes("DEFINER")) {
             const file = join(dir, "migrations", captured.baseline);
             expect(baseline).toMatch(/DEFINER = \S+ SQL SECURITY DEFINER/);

@@ -57,9 +57,7 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
       )
         declared.set(
           step,
-          step.kind === "create" || step.kind === "storedView"
-            ? [...(yield* settingNames(step.sql))]
-            : [],
+          step.kind === "create" ? [...(yield* settingNames(step.sql))] : [],
         );
       else if (step.kind === "modifySetting" || step.kind === "resetSetting") {
         const { set, reset } = alteredSettings(yield* parseSql(step.sql));
@@ -90,7 +88,6 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
       const clauses =
         beforeOrder &&
         (step.kind === "create" ||
-          step.kind === "storedView" ||
           step.kind === "addColumn" ||
           step.kind === "modifyCodec")
           ? yield* columnClauses(step.sql)
@@ -105,7 +102,7 @@ export const olderServer = Effect.fn("OlderServer.warnings")(
           : []),
         // Also before 26.8, at least in the oldest version.
         ...(beforeOrder &&
-        /^(create|storedView|addProjection)$/.test(step.kind) &&
+        (step.kind === "create" || step.kind === "addProjection") &&
         filtersProjection(yield* parseSql(step.sql))
           ? ["cannot read WHERE in a projection"]
           : []),

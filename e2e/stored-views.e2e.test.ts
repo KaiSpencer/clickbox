@@ -2,7 +2,6 @@ import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { join } from "node:path";
 import { clickbox, clickboxJson } from "./fixtures.ts";
-import { proxy } from "./proxy.ts";
 import {
   connect,
   createUsers,
@@ -40,19 +39,7 @@ const existing = Effect.fn("StoredViews.existing")(function* (
   // The whole output, also of a command that fails.
   const output = (args: readonly string[]) =>
     clickbox([...args, project.migrations, "--json"], project.url, project.cwd);
-  // What the project does in an empty database.
-  const elsewhere = Effect.gen(function* () {
-    const other = yield* emptyProject;
-    const run = (args: string[], failure?: RegExp) =>
-      clickboxJson(
-        [...args, project.migrations],
-        other.url,
-        failure,
-        project.cwd,
-      );
-    return { ...other, run };
-  });
-  return { ...project, hidden, stored: rows, output, elsewhere };
+  return { ...project, hidden, stored: rows, output };
 });
 const adopted = Effect.fn("StoredViews.adopted")(function* (
   ddl?: readonly string[],
@@ -226,9 +213,9 @@ serverTests("Materialized views that keep their own rows", (it) => {
           ["a", 1],
           ["b", 2],
         ]);
-        const empty = yield* project.elsewhere;
-        yield* empty.run(["migrate", "apply"]);
-        expect(yield* empty.run(["schema", "diff"])).toEqual({ changes: [] });
+        expect(yield* project.exec(["schema", "diff"])).toEqual({
+          changes: [],
+        });
       }),
     );
   it.effect("finds a view with other columns than its table", () =>
@@ -481,63 +468,24 @@ serverTests("Materialized views that keep their own rows", (it) => {
     }),
   );
 
-  it.effect("warns that it starts empty when the source has rows", () =>
-    Effect.gen(function* () {
-      const project = yield* existing();
-      yield* project.exec(["schema", "pull", "--external", "--table", "t"]);
-      yield* project.exec(["migrate", "adopt", "--table", "counts"]);
-      const target = yield* project.elsewhere;
-      yield* target.command(table);
-      const plan = Effect.map(target.run(["migrate", "plan"]), JSON.stringify);
-      expect(yield* plan).not.toContain("starts empty");
-      yield* target.command("INSERT INTO t VALUES (1, 'a', 1)");
-      expect(yield* plan).toMatch(/t already has rows\. The view starts empty/);
-      yield* target.run(["migrate", "apply"]);
-      yield* target.command("INSERT INTO t VALUES (2, 'b', 2)");
-      expect(yield* target.rows("SELECT c, total FROM counts")).toEqual([
-        { c: "b", total: 2 },
-      ]);
-    }),
-  );
-
-  it.effect("a lost reply to its CREATE is resolved, not repeated", () =>
+  it.effect("is not created in another database", () =>
     Effect.gen(function* () {
       const project = yield* adopted();
-      const target = yield* project.elsewhere;
-      const faulty = yield* proxy(target.url, {
-        rules: [
-          { match: /MATERIALIZED VIEW/, fault: "loseResponse", once: true },
-        ],
-      });
-      const run = (args: string[], failure?: RegExp) =>
-        clickboxJson(
-          [...args, project.migrations],
-          faulty.url,
-          failure,
+      const target = yield* emptyProject;
+      for (const command of ["plan", "apply"])
+        yield* clickboxJson(
+          ["migrate", command, project.migrations],
+          target.url,
+          /counts .*can only adopt one/,
           project.cwd,
         );
-      yield* run(["migrate", "apply"], /Unknown outcome for attempt/);
-      const sent = faulty.sent(/CREATE MATERIALIZED VIEW/);
-      expect(sent).toHaveLength(1);
-      yield* run(["migrate", "apply"], /Unknown outcome for attempt/);
-      yield* target.command("INSERT INTO t VALUES (1, 'a', 4)");
-      yield* run(["migrate", "resolve", sent[0]!.queryId!]);
-      yield* run(["migrate", "apply"]);
-      expect(faulty.sent(/CREATE MATERIALIZED VIEW/)).toHaveLength(1);
-      expect(yield* run(["schema", "diff"])).toEqual({ changes: [] });
-      expect(yield* target.rows("SELECT total FROM counts")).toEqual([
-        { total: 4 },
-      ]);
-      // A view that someone made again is another one, and its rows are gone.
-      yield* target.command("DROP VIEW counts");
-      yield* target.command(view);
-      yield* run(["schema", "diff"], /replaced/);
+      expect(yield* target.rows("SHOW TABLES")).toEqual([]);
     }),
   );
 
   it.effect("is refused in a database that gives views no UUID", () =>
     Effect.gen(function* () {
-      const project = yield* adopted();
+      const project = yield* existing();
       const name = "ordinary_" + crypto.randomUUID().replaceAll("-", "");
       const target = new URL(project.url);
       const admin = yield* connect(project.url);
@@ -553,17 +501,6 @@ serverTests("Materialized views that keep their own rows", (it) => {
         () => Effect.orDie(send(`DROP DATABASE IF EXISTS ${name}`)),
       );
       target.pathname = "/" + name;
-      yield* clickboxJson(
-        ["migrate", "apply", project.migrations],
-        target.href,
-        /counts .*only in a database that gives views a UUID, .* the Ordinary engine/,
-        project.cwd,
-      );
-      expect(
-        yield* project.rows(
-          `SELECT name FROM system.tables WHERE database = '${name}'`,
-        ),
-      ).toEqual([]);
       yield* send(`CREATE TABLE ${name}.t AS t`);
       yield* send(
         `CREATE MATERIALIZED VIEW ${name}.counts ENGINE = MergeTree ORDER BY c AS SELECT c FROM ${name}.t`,

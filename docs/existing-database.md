@@ -56,11 +56,11 @@ What you can do with an adopted one:
 
 - Read it in queries and in ordinary views. It then works like a table, but `clickbox explain` does not support it.
 - Check it for drift with `schema diff`. This includes changes that someone made to the internal table, such as another TTL.
-- Create it in an empty database with `migrate apply`, as part of the baseline. It gets only the rows that are inserted after that. If its source table already has rows, `migrate plan` warns that the view starts empty.
 - Change its source table, as long as the view does not use the changed column.
 
 What Clickbox refuses:
 
+- Creating it in another database. `migrate plan` and `apply` stop there if your baseline has such a view. `clickbox dev` can create it in its own local database.
 - Changing, renaming or dropping the view, and inserting into it.
 - Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself.
 - Dropping or renaming its source table, or changing a column that it reads.

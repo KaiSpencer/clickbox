@@ -46,7 +46,7 @@ import {
   mayReplace,
 } from "./model.ts";
 import { keepsFailing, partsState } from "./projection-parts.ts";
-import { validateDeployment, viewDefiner, type ViewEdges } from "./validate.ts";
+import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
   declaredColumns,
@@ -1699,27 +1699,6 @@ export const needsUuids = Effect.fn("Migration.needsUuids")(function* (
       `${step.target} is a materialized view that keeps its own rows. Clickbox supports that only in a database that gives views a UUID, and this one uses the ${database.engine} engine.`,
     );
 });
-/** What a pending view without a TO table does not get, by statement. */
-export const startsEmpty = Effect.fn("Migration.startsEmpty")(function* (
-  pending: MigrationSteps,
-  views: ReadonlyMap<string, ViewEdges>,
-) {
-  const notes = new Map<string, string>();
-  for (const step of pending) {
-    const source = views.get(step.path)?.source;
-    if (step.kind !== "storedView" || source === undefined) continue;
-    const rows = yield* (yield* Database).rows(
-      "SELECT 1 FROM system.tables WHERE database=currentDatabase() AND name={source:String} AND total_rows>0",
-      { source },
-    );
-    if (rows.length)
-      notes.set(
-        step.path,
-        `${source} already has rows. The view starts empty and gets only rows that are inserted from now on.`,
-      );
-  }
-  return notes;
-});
 // Elsewhere another replica can still finish a refresh after DROP VIEW.
 export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   pending: MigrationSteps,
@@ -1794,7 +1773,12 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
-  yield* needsUuids(pending);
+  const stored = pending.find((s) => s.kind === "storedView");
+  if (stored)
+    return yield* fault(
+      stored.path,
+      `${stored.target} is a materialized view that keeps its own rows. Clickbox can only adopt one, not create it in another database yet.`,
+    );
   const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
@@ -2359,7 +2343,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     ? empty === compared.get(kept)
       ? empty
       : undefined
-    : id && (step.kind === "create" || step.kind === "storedView" || replaced)
+    : id && (step.kind === "create" || replaced)
       ? yield* createdIdentity(kept)
       : undefined;
   const identified = !!id && fresh;

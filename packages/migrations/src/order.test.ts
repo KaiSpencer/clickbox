@@ -41,21 +41,6 @@ it.effect("tables come before materialized views and keep their order", () =>
   }),
 );
 
-it.effect("a view that keeps its rows comes after tables, before readers", () =>
-  Effect.gen(function* () {
-    expect(
-      yield* order([
-        view("a", "SELECT id FROM m"),
-        [
-          "m",
-          "CREATE MATERIALIZED VIEW m (id UInt8) ENGINE = MergeTree ORDER BY id AS SELECT id FROM z",
-        ],
-        table("z"),
-      ]),
-    ).toEqual(["z", "m", "a"]);
-  }),
-);
-
 it.effect("tables and dictionaries come after what they use", () =>
   Effect.gen(function* () {
     const dictionary = (name: string, source: string) =>

@@ -51,7 +51,7 @@ A materialized view without a `TO` table keeps its rows in `.inner_id.<uuid of t
 
 The definition of the view does not follow an `ALTER` of the internal table, so a snapshot takes the columns and the engine clauses from that table and the query from the view. `readSchema` is the only place that joins them, and it never returns the internal table. `MODIFY QUERY` with the same query makes ClickHouse read the columns of the internal table again without touching a part. It fails if the query returns a column that is gone.
 
-Only the first migration may have the statement, and only if `migrate adopt` wrote it. An empty database then gets the view with the other objects of the baseline.
+Only the first migration may have the statement, and only if `migrate adopt` wrote it. `preflight` refuses to create it, so the baseline cannot be applied to another database yet.
 
 ## Schema comparison and replay
 
