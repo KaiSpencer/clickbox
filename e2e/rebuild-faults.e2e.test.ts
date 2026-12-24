@@ -9,6 +9,8 @@ import {
   COPY,
   CREATE,
   DROP,
+  OLD_COPY,
+  asOldVersion,
   before,
   created,
   faulty,
@@ -19,7 +21,7 @@ import {
   userWith,
   waiting,
 } from "./rebuild-project.ts";
-import { createUsers, serverTests } from "./server.ts";
+import { connect, createUsers, serverTests } from "./server.ts";
 
 const IDENTITY = /"phase":"identity"/;
 
@@ -359,21 +361,21 @@ serverTests("Rebuild", (it) => {
         const slow = yield* hold(p.url, (sql) => COPY.test(sql));
         const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
         yield* slow.waiting;
-        const { confirmation } = yield* p.rebuild(
+        const { next, confirmation } = yield* p.rebuild(
           "restart",
           [],
           undefined,
           url,
         );
+        expect(next).toContain("earlier insert is unknown (batch 1)");
         yield* p.rebuild(
           "restart",
           ["--confirm", confirmation],
-          /nobody recorded the end of an insert/,
+          undefined,
           url,
         );
         slow.release();
         yield* Effect.promise(() => run);
-        yield* p.restart();
         yield* p.finish();
       }),
   );
@@ -412,15 +414,27 @@ serverTests("Rebuild", (it) => {
       }),
   );
 
-  it.effect("keeps a copy closed until its open insert is settled", () =>
+  // An insert of version 0.10.0 or older could write to the next table.
+  it.effect("keeps a copy closed until its older insert is settled", () =>
     Effect.gen(function* () {
       const p = yield* created();
-      const net = yield* faulty(p.url, {
-        match: COPY,
-        fault: "loseResponse",
-        once: true,
-      });
+      const net = yield* faulty(p.url, { match: COPY, fault: "close" });
       yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+      const attempt = yield* asOldVersion(p);
+      yield* p.rebuild(
+        "resolve",
+        [],
+        /Cannot prove INSERT outcome(?!.*restart)/,
+      );
+      const older = yield* connect(p.url);
+      yield* Effect.promise(() =>
+        older.command({
+          query: OLD_COPY,
+          query_id: attempt,
+          // As 0.9.0 did. Otherwise ClickHouse 26.10 and later queue the insert.
+          clickhouse_settings: { async_insert: 0, wait_end_of_query: 1 },
+        }),
+      );
       yield* p.restart(
         p.url,
         /nobody recorded the end of an insert.*rebuild resolve events/,
@@ -440,41 +454,34 @@ serverTests("Rebuild", (it) => {
     [
       "before its start is recorded",
       (sql: string) => STARTED.test(sql) && /rebuild:/.test(sql),
-      true,
+      0,
     ],
     [
       "between its start and its look at the journal",
       (sql: string, started: boolean) => started && /path IN/.test(sql),
-      false,
+      0,
     ],
     [
       "before the insert reaches the server",
       (sql: string) => COPY.test(sql),
-      false,
+      1,
     ],
   ] as const)(
     "a run that stops %s does not write after a restart",
-    ([, match, restarts]) =>
+    ([, match, sent]) =>
       Effect.gen(function* () {
         const p = yield* created();
         const slow = yield* hold(p.url, match);
         const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
         yield* slow.waiting;
-        yield* p.restart(
-          p.url,
-          restarts ? undefined : /nobody recorded the end/,
-        );
+        yield* p.restart();
         slow.release();
         const output = yield* Effect.promise(() => run);
-        if (restarts) {
-          expect(output).toMatch(/has closed it.*not sent/s);
-          expect(slow.sent(COPY)).toHaveLength(0);
-        }
-        if (!restarts) {
-          const { state, confirmation } = yield* p.rebuild("restart");
-          if (state === "confirm")
-            yield* p.rebuild("restart", ["--confirm", confirmation]);
-        }
+        // ClickHouse refuses the one that was already on its way.
+        expect(output).toMatch(
+          sent ? /Unknown outcome for batch 0/ : /has closed it.*not sent/s,
+        );
+        expect(slow.sent(COPY)).toHaveLength(sent);
         expect(yield* p.count("events_new")).toBe(0);
         yield* p.finish();
       }),

@@ -11,11 +11,12 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
+  boundAttempt,
   checkMigrations,
   checkOtherRuns,
-  insertAttempt,
   insertFailed,
   insertOutcome,
+  isBound,
   running,
   serverException,
   startAttempt,
@@ -364,6 +365,16 @@ const copySettings = `${valueSettings}, ${allRows}`;
 // other settings. A copy that an older version has started could not continue.
 const digestSettings = `${valueSettings}, use_skip_indexes = 0`;
 
+// The statement names its table, so an insert that arrives late could write to
+// the next copy. ClickHouse picks the target before it evaluates the condition
+// (e2e/insert-target.e2e.test.ts), so the insert fails unless it writes to the
+// table with this UUID. It also fails if the account cannot see the table. The
+// setting keeps count() from returning no row at all.
+const boundTo = (table: string, uuid: string) => ({
+  condition: `(SELECT throwIf(count() != 1, ${literal(`${table} is not the table that this copy began with`)}) FROM system.tables WHERE database = currentDatabase() AND name = ${literal(table)} AND toString(uuid) = ${literal(uuid)}) = 0`,
+  settings: "empty_result_for_aggregation_by_empty_set = 0",
+});
+
 // The partition of every row by what is stored, in the time zone of the server.
 const storedSettings =
   "optimize_use_projections = 0, optimize_use_implicit_projections = 0, session_timezone = ''";
@@ -391,21 +402,27 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
   });
   const same = (range: { source: string; target: string }) =>
     `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok SETTINGS ${allRows}`;
-  const insert = (range: { source: string }, settings: string) =>
-    `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS ${settings}`;
+  const insert = (where: string, settings: string) =>
+    `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${where} SETTINGS ${settings}`;
+  const { condition, settings } = boundTo(r.fresh, target.uuid);
   const batches = ranges.map((range) => ({
-    sql: insert(range, copySettings),
+    sql: insert(
+      `(${range.source}) AND ${condition}`,
+      `${copySettings}, ${settings}`,
+    ),
     verify: same(range),
   }));
   return {
     job: rebuildJob(r.migration, target.uuid),
-    // A write to the source changes only the last part.
+    // A write to the source changes only the last part. The first one has the
+    // statements of version 0.9.0, so that a copy that it started can continue.
+    // Later additions do not change which rows a batch copies.
     digest: [
       hash([
         "rebuild",
         names,
         values,
-        ranges.map((range) => insert(range, digestSettings)),
+        ranges.map((range) => insert(range.source, digestSettings)),
       ]),
       hash([source.uuid, target.uuid]),
       content.digest,
@@ -433,6 +450,11 @@ const lostRestart = (r: Rebuild) =>
   `A clickbox rebuild restart is still running, or nobody recorded its end. Its statements can still rename, drop or create ${r.fresh}. If none is running, run clickbox rebuild resolve ${r.table}.`;
 const again = (r: Rebuild) =>
   `Run clickbox rebuild restart ${r.table} to begin again with an empty ${r.fresh}. ${r.table} keeps all its rows.`;
+// Without a query log nobody can settle an insert, but a new copy is safe.
+const orRestart = (r: Rebuild, records: readonly Event[]) =>
+  openWrites(records).every(isBound)
+    ? ` If the query log has no record of it, run clickbox rebuild restart ${r.table} instead.`
+    : "";
 export const keepPaused = (r: Rebuild) =>
   `Keep writes to ${r.table} paused until clickbox migrate apply has swapped the tables.`;
 
@@ -522,7 +544,7 @@ const copyState = Effect.fn("Rebuild.state")(function* (
       progress.completed,
       total,
       progress.resolvable
-        ? `The outcome of an insert is unknown. Make sure that no run is active, then run clickbox rebuild resolve ${r.table}.`
+        ? `The outcome of an insert is unknown. Make sure that no run is active, then run clickbox rebuild resolve ${r.table}.${orRestart(r, records)}`
         : progress.state === "blocked"
           ? `The history of the copy is not consistent. ${again(r)}`
           : undefined,
@@ -1275,6 +1297,16 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     return yield* resolve(id, picked, history, options.batch, options.confirm);
   const state = yield* copyState(r, history);
   const job = state.job;
+  // Read the journal only now, so that no restart can come between the checks of
+  // the copy and this. Do it before anything says that the copy is verified.
+  const notGivenUp = Effect.gen(function* () {
+    if ((yield* journal.read).some((e) => e.path === job + "/closed"))
+      return yield* fault(
+        r.fresh,
+        `clickbox rebuild restart ${table} has given up this copy, so it does not count. Run clickbox rebuild status ${table}.`,
+      );
+  });
+  if (state.state === "verified") yield* notGivenUp;
   const result = (
     now: Partial<ReturnType<typeof summarize>> = {},
     next?: string,
@@ -1393,7 +1425,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     const { sql, verify } = copy.batches[b.index]!;
     const path = job + "/" + writePath(b.index);
     if (b.phase === "pending" || b.phase === "rejected") {
-      const attempt = insertAttempt(sql);
+      const attempt = boundAttempt(sql);
       const event = { path, digest, attempt };
       const started = performance.now();
       yield* startAttempt(journal, event);
@@ -1480,6 +1512,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     "verified",
     crypto.randomUUID() + ":" + target.digest,
   );
+  yield* notGivenUp;
   return result({ state: "verified", completed }, swap);
 });
 
@@ -1572,7 +1605,18 @@ const resolve = Effect.fn("Rebuild.resolve")(function* (
       r.table,
       `The insert has ended with an error and can have written a part of the batch, so this copy cannot continue. ${again(r)}`,
     );
-  if (!failed) yield* insertOutcome(event.attempt, r.fresh);
+  if (!failed)
+    yield* insertOutcome(event.attempt, r.fresh).pipe(
+      Effect.mapError((error) =>
+        fault(
+          error.path,
+          error.reason +
+            (error.reason.startsWith("Cannot prove")
+              ? orRestart(r, records)
+              : ""),
+        ),
+      ),
+    );
   // For a copy that was given up, it only matters that the insert has ended.
   yield* jobJournal(id).append({
     ...event,
@@ -1649,16 +1693,30 @@ const restart = Effect.fn("Rebuild.restart")(function* (
     next,
     confirmation,
   });
+  // Nobody knows whether these have written, or still will. They can only write
+  // to the old copy. Others must be settled first, see below.
+  const unknown = openWrites(records).filter(isBound);
+  for (const { attempt } of unknown)
+    if (yield* running(attempt))
+      return yield* fault(
+        r.fresh,
+        `An insert into this table is still running (${attempt}). Wait until it has ended, then run this command again.`,
+      );
   const approved = (yield* contentOf(r.fresh)).digest;
   const token =
     live === tracked.uuid
-      ? hash(["restart", job, approved]).slice(0, 20)
+      ? hash([
+          "restart",
+          job,
+          approved,
+          ...unknown.map((e) => e.attempt).sort(),
+        ]).slice(0, 20)
       : undefined;
   if (token && confirm !== token) {
     const { rows, bytes } = yield* contentOf(r.fresh);
     return done(
       "confirm",
-      `This drops ${r.fresh} with ${number(rows)} rows (${size(bytes)})${records.some((e) => e.path.startsWith("v2/insert/")) || !rows ? "" : ", which Clickbox did not copy there,"} and creates it again. ${r.table} keeps all its rows. To continue, pass --confirm ${token}.`,
+      `This drops ${r.fresh} with ${number(rows)} rows (${size(bytes)})${records.some((e) => e.path.startsWith("v2/insert/")) || !rows ? "" : ", which Clickbox did not copy there,"} and creates it again. ${unknown.length ? `The outcome of an earlier insert is unknown (batch ${unknown.map((e) => e.path.split("/")[2]).join(", ")}). It is not sent again, and if it still arrives, its rows can only go into the table that is dropped, not into the new one. ` : ""}${r.table} keeps all its rows. To continue, pass --confirm ${token}.`,
       token,
     );
   }
@@ -1721,11 +1779,22 @@ const restart = Effect.fn("Rebuild.restart")(function* (
         r.fresh,
         "Another migrate apply has run statements since this restart began. Nothing was dropped. Check migrate status.",
       );
-    const [open] = openWrites(eventsFor(log, job));
+    const writes = openWrites(eventsFor(log, job));
+    // An insert of version 0.10.0 or older could write to the new table.
+    const open = writes.find((e) => !isBound(e));
     if (open)
       return yield* fault(
         r.fresh,
         `The copy is given up, but nobody recorded the end of an insert into ${r.fresh} (batch ${open.path.split("/")[2]}, ${open.attempt}). Nothing was dropped. Run clickbox rebuild resolve ${r.table}, then this command again.`,
+      );
+    // The approval names every insert whose outcome is unknown.
+    const later = writes.find(
+      (e) => !unknown.some((known) => known.attempt === e.attempt),
+    );
+    if (later)
+      return yield* fault(
+        r.fresh,
+        `Another run has started an insert into this table since the approval (batch ${later.path.split("/")[2]}, ${later.attempt}). Nothing was dropped. Run this command again.`,
       );
     if (
       (yield* recordedIdentities(applied, now)).get(r.fresh) !== tracked.uuid ||

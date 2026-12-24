@@ -182,7 +182,7 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 | You paused the copy, or used `--batches` | Run `rebuild resume events --ingestion-paused` after a pause, or `rebuild run` again. Keep writes paused. |
 | You need to write again before the swap | Resume writes. The copy is then out of date. Later, run `rebuild restart events` and start again at step 3. |
 | "was written to after the copy started" | Find the writer and pause it. Then run `rebuild restart events` and start again at step 3. |
-| "Unknown outcome for batch", because the connection was lost or the command was stopped | Wait until the insert has ended, then run `rebuild resolve events`. It looks in the query log. If the insert succeeded, continue with `rebuild run`. If it failed, run `rebuild restart events`. If the log has no record of the insert, for example because it was turned off or cleaned up, the outcome stays unknown and `restart` refuses too. `events` stays in use, and you can resume writes, but this rebuild cannot go on, and later migrations wait for it. |
+| "Unknown outcome for batch", because the connection was lost or the command was stopped | Wait until the insert has ended, then run `rebuild resolve events`. It looks in the query log. If the insert succeeded, continue with `rebuild run`. If it failed, or if the log has no record of it, run `rebuild restart events`. The insert is not sent again, and if it still arrives, its rows cannot get into the new copy. Clickbox 0.10.0 and earlier sent inserts without that protection. For those, `restart` refuses until `resolve` finds the insert in the query log. These versions also refuse to go on after a restart with an unknown insert, so upgrade Clickbox everywhere you run it. |
 | "is not the same in both tables" | Something wrote during the copy. Pause it, then run `rebuild restart events`. |
 | A limit such as `max_execution_time` or `max_memory_usage` stopped a statement | Raise the limit that the error names. Then run `rebuild status events`, which says how to go on. |
 | A row does not fit the new table, for example because it arrived after the check | Run `rebuild status events`, which says how to go on. If you need time to correct the row, resume writes. Then run `rebuild restart events` and start again at step 3. |
@@ -192,6 +192,8 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 | `apply` stopped between the swap and the rename | Keep writes paused. Run `migrate plan` and then `migrate apply --confirm <token>` again. Only the rename is left, and it needs an approval too. |
 
 `rebuild restart` drops the unfinished copy and creates an empty `events_new`. It asks for a `--confirm` token first. `events` keeps all its rows.
+
+Do not rename, drop or create `events_new` yourself while a rebuild is unfinished. Clickbox recognizes its copy by that table, and an insert that is still on its way could write to a table that you gave this name.
 
 ### Rows that are only in the old table
 

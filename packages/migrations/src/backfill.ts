@@ -3,6 +3,7 @@ import {
   checkMigrationsAfterRun,
   checkOtherRuns,
   insertOutcome,
+  isBound,
   running,
   startAttempt,
   stoppedBy,
@@ -578,9 +579,10 @@ export function unfinished(events: readonly Event[]) {
       // A run that comes later is refused, and nothing would finish the job.
       if (rebuildOf(name) && !sent.length) return false;
       // `rebuild restart` has given up this copy. The record alone does not
-      // show that nothing writes any more.
+      // show that nothing writes any more, but a bound insert can only write to
+      // the table that was given up.
       if (rebuildOf(name) && sent.some((e) => e.path === "closed"))
-        return openWrites(sent).length > 0;
+        return !openWrites(sent).every(isBound);
       // A job can be verified for the first time after its schema changed.
       const again = records.find((e) => e.path.startsWith("reverified/"));
       const digest = sent[0]?.digest ?? "";
