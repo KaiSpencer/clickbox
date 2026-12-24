@@ -80,7 +80,7 @@ Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends 
 
 **Known limit: `sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` stop `migrate apply`.** On ClickHouse 26.3, 26.8 and 26.12, a table or view that uses one of them always counts as changed. `apply` creates it correctly, then fails with `Target verification failed after apply`, and later runs stop with `Managed schema drift`. Until Clickbox can compare these definitions, keep such an object out of your migrations.
 
-If you are stuck with an ordinary view, or a materialized view with a `TO` table:
+If you are stuck with an ordinary view, or a materialized view with a `TO` table and without `REFRESH`:
 
 1. If you have pending migrations, move them out of `migrations/`.
 2. Give each of these views another name by hand, for example `RENAME TABLE v TO v_kept`. Queries that read the view by its name fail until step 4.
@@ -90,7 +90,7 @@ If you are stuck with an ordinary view, or a materialized view with a `TO` table
 
 On a new database, create the view by hand after `migrate apply`.
 
-We have no tested way for a table with such a default, or for a materialized view without a `TO` table. Do not just remove the default. If the column is newer than some rows, those rows can lose their value.
+We have no tested way for a table with such a default, or for any other materialized view. Do not just remove the default. If the column is newer than some rows, those rows can lose their value.
 
 ### Replaced tables
 
