@@ -1,7 +1,7 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { clickboxJson } from "./fixtures.ts";
-import { proxy } from "./proxy.ts";
+import { held } from "./proxy.ts";
 import { connect, emptyProject, serverTests } from "./server.ts";
 
 // A migration can create a materialized view and drop it in the same run. The
@@ -11,42 +11,6 @@ const own =
   "CREATE MATERIALIZED VIEW v ENGINE = MergeTree ORDER BY id AS SELECT id FROM t";
 const rows = "INSERT INTO t VALUES (42)";
 const swap = ["DROP VIEW v", own, rows];
-
-// Runs the changes when this request arrives, before ClickHouse gets it.
-const held = Effect.fn("NewView.held")(function* <A, E, R, B, F, Q>(
-  url: string,
-  match: RegExp,
-  changes: Effect.Effect<A, E, R>,
-  apply: (url: string) => Effect.Effect<B, F, Q>,
-) {
-  const arrived = Promise.withResolvers<void>();
-  const gate = Promise.withResolvers<void>();
-  const slow = yield* proxy(url, {
-    rules: [
-      {
-        match,
-        once: true,
-        fault: {
-          holdRequest: () => {
-            arrived.resolve();
-            return gate.promise;
-          },
-        },
-      },
-    ],
-  });
-  yield* Effect.all(
-    [
-      apply(slow.url),
-      Effect.promise(() => arrived.promise).pipe(
-        Effect.andThen(changes),
-        Effect.ensuring(Effect.sync(() => gate.resolve())),
-      ),
-    ],
-    { concurrency: 2 },
-  );
-  return slow;
-});
 
 const project = Effect.fn("NewView.project")(function* (
   statements: readonly string[],
