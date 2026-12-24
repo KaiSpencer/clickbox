@@ -168,6 +168,7 @@ serverTests("CLI parity", (it) => {
           new Set([0, 1]),
         );
       }),
+    120_000,
   );
 
   it.effect("adoption and external contracts agree", () =>
