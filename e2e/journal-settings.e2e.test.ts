@@ -416,10 +416,14 @@ serverTests("Reads and user settings", (it) => {
         yield* p.run(net.url, args, refusal);
       expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
       yield* p.file("q.sql", "SELECT id FROM events");
+      yield* p.file(
+        "schema/events.sql",
+        "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id;",
+      );
       for (const args of [
         ["explain", "q.sql"],
         ["check", "--live", "q.sql"],
-        ["check", "--compare", "live", "q.sql"],
+        ["check", "--source", "desired", "--compare", "live", "q.sql"],
       ])
         yield* run([process.execPath, cli, ...args], net.url, refusal, p.dir);
     }));
