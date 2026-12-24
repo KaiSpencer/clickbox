@@ -388,5 +388,15 @@ it.effect("knows what a new definition takes away", () =>
       yield* read(columns, "id", "IP_TRIE()"),
     ])
       expect(compare(after)).toEqual([true]);
+    const [days, times] = yield* Effect.forEach(["Date", "DateTime"], (type) =>
+      read(
+        `id UInt64, c ${type}`,
+        "id",
+        "RANGE_HASHED()",
+        "RANGE(MIN c MAX c)",
+      ),
+    );
+    expect(takenAway(days!, times!).key).toBe(true);
+    expect(takenAway(days!, days!).key).toBe(false);
   }),
 );

@@ -1183,7 +1183,7 @@ export function dropWarning(
       : [
           `This account may not see every dictionary and database on the server, so there can be ${found.length ? "more" : "dictionaries that no migration created"}.`,
         ]),
-    `Clickbox did not check whether one of them uses ${target}. If one does, it can no longer reload, and returns old values or errors.`,
+    `Clickbox did not check whether one of them uses ${target}. If one does, it may no longer reload, and then returns old values or errors.`,
   ].join(" ");
 }
 export const sameDictionaries = Effect.fn("Migration.sameDictionaries")(
