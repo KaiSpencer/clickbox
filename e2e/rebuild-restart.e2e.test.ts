@@ -3,6 +3,7 @@ import { expect } from "@effect/vitest";
 import { Effect, Schedule } from "effect";
 import { hold, start } from "./hold.ts";
 import {
+  ASIDE,
   CLOSED,
   COPY,
   DROP,
@@ -11,7 +12,8 @@ import {
   faulty,
   paused,
 } from "./rebuild-project.ts";
-import { connect, createUsers, role, serverTests } from "./server.ts";
+import { proxy } from "./proxy.ts";
+import { connect, createUsers, database, role, serverTests } from "./server.ts";
 
 serverTests("Rebuild", (it) => {
   it.effect.each([
@@ -210,6 +212,67 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild("restart");
       yield* p.finish();
     }),
+  );
+
+  // Whoever renamed the copy may still need it.
+  it.effect.each([
+    ["closed, with another events_new", true, true, false, "rename"],
+    ["closed, without an events_new", true, false, false, "drop"],
+    ["closed, in another database", true, false, true, "rename"],
+    ["not closed", false, false, false, "rename"],
+  ] as const)(
+    "does not replace a copy that somebody renamed: %s",
+    ([, closed, other, moved, advice]) =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        yield* p.rebuild("run", [...paused, "--batches", "1"]);
+        if (closed) {
+          const cut = yield* faulty(p.url, { match: ASIDE, fault: "close" });
+          yield* p.restart(cut.url, /./);
+          yield* p.settle;
+        }
+        const [{ sql }] = (yield* p.rows(
+          "SELECT create_table_query AS sql FROM system.tables WHERE database=currentDatabase() AND name='events_new'",
+        )) as [{ sql: string }];
+        const old = yield* p.uuid("events_new");
+        const spare = yield* database;
+        const [{ name: elsewhere }] = (yield* Effect.promise(() =>
+          spare.client
+            .query({
+              query: "SELECT currentDatabase() AS name",
+              format: "JSONEachRow",
+            })
+            .then((result) => result.json()),
+        )) as [{ name: string }];
+        const name = moved
+          ? `\`${elsewhere}\`.\`backup\``
+          : "`events_new_drop_backup`";
+        yield* p.command(`RENAME TABLE events_new TO ${name}`);
+        if (other) yield* p.command(sql);
+        const mine = yield* p.uuid("events_new");
+        const net = yield* proxy(p.url);
+        yield* p.rebuild(
+          "restart",
+          [],
+          closed
+            ? /did not rename it.*rename the copy back: RENAME TABLE.*Or drop/
+            : /did not rename it.*rename the copy back: RENAME TABLE(?!.*Or drop)/,
+          net.url,
+        );
+        expect(net.sent(/^\s*(RENAME|DROP|CREATE)\b/)).toHaveLength(0);
+        expect(yield* p.uuid("events_new")).toBe(mine);
+        // Now do what the error says.
+        if (other) yield* p.command("DROP TABLE events_new SYNC");
+        if (advice === "drop") yield* p.command(`DROP TABLE ${name} SYNC`);
+        else yield* p.command(`RENAME TABLE ${name} TO events_new`);
+        const asked = yield* p.rebuild("restart");
+        if (advice === "rename") {
+          expect(yield* p.uuid("events_new")).toBe(old);
+          yield* p.rebuild("restart", ["--confirm", asked.confirmation]);
+        }
+        expect(yield* p.uuid("events_new")).not.toBe(old);
+        yield* p.finish();
+      }),
   );
 
   // The statement itself must fail, whatever the journal says.

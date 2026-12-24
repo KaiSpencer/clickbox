@@ -202,7 +202,7 @@ The last part of the digest describes what the old table stores: the highest blo
 1. Append `closed` to the job, then `started` for this restart (`<job>/restart`).
 2. Read both journals. Stop if another restart of this rebuild has no end, if a migration ran or started since this command began, if the swap is not pending, or if an insert of the job is open that is not bound to its table (see below).
 3. Check that `t_new` still has the UUID in the job name and holds what the user approved. Rename it to `t_new_drop_<random>`, check the UUID again under that name, then drop it.
-   If an earlier restart stopped between the rename and the drop, `t_new` must not exist. Another table with that name is not from Clickbox, and `restart` refuses. After the drop nobody can tell whether the earlier restart created `t_new`. Then `restart` uses it if it is empty and has exactly the definition from the migration.
+   Look for the old copy by its UUID, in every database that the account can see. If an earlier restart renamed it and stopped, drop it only if there is no `t_new`. Otherwise refuse, because Clickbox creates `t_new` only after the drop. If it has a name that Clickbox did not give it, always refuse and drop nothing, also if there is no `t_new`. If it no longer exists, nobody can tell whether the earlier restart created `t_new`, so `restart` uses that table only if it is empty and has exactly the definition from the migration.
 4. Create the table again and record its UUID as an `identity` row of the `CREATE TABLE`.
 5. Append `succeeded` for this restart. If it stopped earlier and every statement had an answer from the server, append `failed`.
 
