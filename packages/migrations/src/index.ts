@@ -205,11 +205,6 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const replacesDictionary = live?.replacedDictionaries.get(step.path);
   if (live && step.kind === "dictionary" && !replacesDictionary)
     yield* asPlanned(step, undefined);
-  if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
-    yield* asPlanned(step, approved, "Dictionary");
-    // Something can use it since the plan.
-    yield* checkDictionaryDrop(step, live.managed(step), live.others);
-  }
   const identified = !!live?.fresh.has(step.path);
   if (identified) yield* recordsTables(step.path);
   const nothing = live?.absent.has(step.path);
@@ -348,13 +343,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
     live &&
     (step.kind === "ordinaryView" ||
       (step.kind === "dictionary" && step.replace) ||
-      (step.kind === "dropView" && !nothing))
+      ((step.kind === "dropView" || step.kind === "dropDictionary") &&
+        !nothing))
   )
     yield* (
       // Something can use what it takes away since the plan. This needs several
       // queries, so look at the target itself after them.
       (
-        step.kind === "dictionary" && replacesDictionary?.takes
+        step.kind === "dropDictionary" ||
+        (step.kind === "dictionary" && replacesDictionary?.takes)
           ? checkDictionaryDrop(step, live.managed(step), live.others)
           : Effect.void
       ).pipe(
@@ -367,8 +364,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
               )
             : asPlanned(
                 step,
-                old,
-                step.kind === "dictionary" ? "Dictionary" : "View",
+                step.kind === "dropDictionary" ? approved : old,
+                step.kind === "ordinaryView" ? "View" : "Dictionary",
               ),
         ),
         Effect.catch((error) =>
@@ -378,7 +375,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
               path: step.path,
               reason:
                 ("reason" in error && error._tag === "InvalidMigration"
-                  ? error.reason
+                  ? // It can be about another object.
+                    (error.path === step.path ? "" : error.path + ": ") +
+                    error.reason
                   : "Cannot check this change against the target. " +
                     error.message) +
                 " This statement was not sent." +

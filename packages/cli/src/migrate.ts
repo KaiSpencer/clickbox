@@ -264,7 +264,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   ];
   const commands: Record<string, string[]> = {
     generate: [...generation, "drop-dictionary", "preview"],
-    revert: [...generation, "preview"],
+    revert: [...generation, "drop-dictionary", "preview"],
     adopt: values.apply ? ["apply"] : ["table"],
     apply: ["confirm"],
     rebase: ["confirm"],
