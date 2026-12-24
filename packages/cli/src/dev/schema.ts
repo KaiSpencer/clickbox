@@ -18,6 +18,7 @@ import {
   desiredSteps,
   localAnalysis,
 } from "@clickbox/migrations/local";
+import { shownStatement } from "@clickbox/migrations/hidden";
 import { activeTables } from "@clickbox/migrations/model";
 import { externalSteps, load } from "@clickbox/migrations/source";
 import { groupsRows } from "@clickbox/migrations/validate";
@@ -656,7 +657,7 @@ const alter = Effect.fn("Dev.alter")(function* (
   );
   const done = yield* Effect.gen(function* () {
     for (const [i, sql] of statements.entries()) {
-      const path = sql.trim().split("\n")[0]!;
+      const path = yield* shownStatement(sql);
       yield* identified(server, path);
       // To undo an edit that was applied can cost all rows, so look once more.
       if (i === 0 && !current()) return "superseded";

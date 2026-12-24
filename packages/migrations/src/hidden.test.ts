@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import { expect, it } from "@effect/vitest";
-import { hidesValue } from "./hidden.ts";
+import { hidesValue, shownStatement } from "./hidden.ts";
 
 it.effect("finds a hidden value in any literal, whole or in part", () =>
   Effect.gen(function* () {
@@ -24,5 +24,24 @@ it.effect("finds a hidden value in any literal, whole or in part", () =>
       'SELECT `[HIDDEN]`, "[HIDDEN]" FROM t',
     ])
       expect([sql, yield* hidesValue(sql)]).toEqual([sql, false]);
+  }),
+);
+
+it.effect("prints a statement without what can hold a key", () =>
+  Effect.gen(function* () {
+    for (const [sql, shown] of [
+      [
+        " ALTER TABLE t ADD COLUMN c String;",
+        "ALTER TABLE t ADD COLUMN c String;",
+      ],
+      ["-- a key\nCREATE TABLE t\n(a Int8)", "CREATE TABLE t …"],
+      [
+        "ALTER TABLE t /* a key */ ADD COLUMN `é` String DEFAULT HMAC('md5', s, 'a key')",
+        "ALTER TABLE t ADD COLUMN `é` String DEFAULT HMAC('…', s, '…')",
+      ],
+      ["SELECT 'a\nkey', $k$a key$k$, x'6b6579'", "SELECT '…', '…', '…'"],
+      ["SELECT 'a key", "SELECT '…'"],
+    ] as const)
+      expect(yield* shownStatement(sql)).toBe(shown);
   }),
 );

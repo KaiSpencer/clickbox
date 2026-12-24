@@ -241,7 +241,7 @@ ALTER TABLE users UPDATE email_hash = hex(HMAC('sha256', email, 'your-key')) WHE
 
 If the table of a materialized view does not have the original column, fill it again from the source. Anything that copied the wrong values, such as an export, needs the same.
 
-The key is then in your files, as in any SQL that you write yourself. If it must not be there, compute the value in your application instead.
+**The key is then in your files, and `migrate plan` prints it**, as with any SQL that you write yourself. Keep it out of CI logs. If it must not be there, compute the value in your application instead.
 
 ## Undo or reorder a migration
 

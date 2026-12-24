@@ -18,6 +18,28 @@ export const hidesValue = (sql: string) =>
       )
     : Effect.succeed(false);
 
+/**
+ * The first line of a statement, to print it. It leaves out what can hold a key
+ * in SQL that the user wrote: every literal, and comments.
+ */
+export const shownStatement = (sql: string) =>
+  editorTokens(sql).pipe(
+    Effect.map((tokens) => {
+      const bytes = Buffer.from(sql);
+      let shown = "";
+      let end = tokens[0]?.begin ?? 0;
+      for (const token of tokens) {
+        const gap = bytes.toString("utf8", end, token.begin);
+        if (gap.includes("\n")) return shown + " …";
+        const literal = /^['$]|^[a-z]'/i.test(token.text);
+        shown += (gap && " ") + (literal ? "'…'" : token.text);
+        end = token.end;
+      }
+      return shown;
+    }),
+    Effect.orElseSucceed(() => "a statement"),
+  );
+
 /** Which of these definitions or statements have it. */
 export const hidingValues = <A extends { readonly sql: string }>(
   definitions: readonly A[],

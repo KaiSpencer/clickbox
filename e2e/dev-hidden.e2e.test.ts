@@ -31,6 +31,15 @@ test("the local database computes with the key from schema/, or dev stops", asyn
     "1/1",
   ]);
 
+  // A new view runs with its key, and the message does not show it.
+  await writeFile(
+    join(project.root, "schema/n.sql"),
+    `CREATE MATERIALIZED VIEW n TO d AS SELECT id, ${hmac("first-key")} AS h FROM t;\n`,
+  );
+  const added = await dev(project, ...sql("SELECT 1"));
+  expect(added.stderr).toContain("CREATE MATERIALIZED VIEW n TO d AS SELECT");
+  expect(added.stderr).not.toContain("first-key");
+
   await writeFile(
     join(project.root, "schema/t.sql"),
     table("second-key") + ";\n",

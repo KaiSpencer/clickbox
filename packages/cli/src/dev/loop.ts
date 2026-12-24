@@ -1,4 +1,5 @@
 import { DatabaseError, refusedSetting } from "@clickbox/core";
+import { shownStatement } from "@clickbox/migrations/hidden";
 import * as Effect from "effect/Effect";
 import { basename } from "node:path";
 import { checkSaved } from "../check.ts";
@@ -124,10 +125,6 @@ export const objects = ({ statements, objects = statements.length }: Desired) =>
   objects + (objects === 1 ? " object" : " objects");
 const list = (lines: readonly string[]) =>
   Effect.forEach(lines, (line) => print("  " + line), { discard: true });
-const firstLine = (sql: string) => {
-  const [first, ...rest] = sql.trim().split("\n");
-  return first + (rest.length ? " …" : "");
-};
 
 /** Say what this session has not said yet. */
 export const once = Effect.fn("Dev.once")(function* (
@@ -167,7 +164,7 @@ export const report = Effect.fn("Dev.report")(function* (
   yield* say(
     "Applied " + length + (length === 1 ? " change" : " changes") + ":",
   );
-  yield* list(outcome.statements.map(firstLine));
+  yield* list(yield* Effect.forEach(outcome.statements, shownStatement));
   yield* list(outcome.notes);
 });
 
