@@ -10,7 +10,7 @@ CLICKBOX_URL=https://insights:password@db.example.com:8443/app npx clickbox insi
 db.example.com:8443, database app, last 7d, by total time
 
 File                        Runs  Failed    Total       p95   Rows       Read  Peak memory      Time per run vs previous 7d
-queries/daily_report.sql     168       2  14m 21s  ≤ 9.8 s  41.2B  612.4 GiB      3.1 GiB  +38% (new version 3 days ago)
+queries/daily_report.sql     168       2  14m 21s  ≤ 9.8 s  41.2B    612 GiB      3.1 GiB  +38% (new version 3 days ago)
 queries/events.sql        91,204       0    9m 7s    14 ms   747M   21.9 GiB     18.4 MiB                           same
 queries/search.sql         2,310      11     3m 2s   240 ms   5.1B   96.7 GiB      212 MiB                           -21%
 
@@ -53,8 +53,8 @@ db.example.com:8443, database app, last 7d
 
 queries/daily_report.sql
 Version                               First seen  Runs  Failed    Total    p95   Rows       Read  Peak memory
-5f0c1d9a7be24e13 (current)  2026-12-19 09:12 UTC    72       2   7m 54s  9.8 s  17.7B  262.5 GiB      3.1 GiB
-c84b2e6f0a9d7715            2026-12-08 18:00 UTC    96       0   6m 27s    6 s  23.5B  349.9 GiB      2.2 GiB
+5f0c1d9a7be24e13 (current)  2026-12-19 09:12 UTC    72       2   7m 54s  9.8 s  17.7B    263 GiB      3.1 GiB
+c84b2e6f0a9d7715            2026-12-08 18:00 UTC    96       0   6m 27s    6 s  23.5B    350 GiB      2.2 GiB
 Failed: 0 before running, 2 while running.
 Time per run vs previous 7d: +38% (new version 3 days ago)
 
@@ -74,9 +74,13 @@ npx clickbox insights --untagged
 ```text
 db.example.com:8443, database app, last 7d, by total time
 
-Untagged query        Kind    Tables                               Runs  Failed    Total     p95   Rows      Read  Peak memory  Time per run vs previous 7d
-14119908976535689857  Select  orders, customers and 2 more          336       0  6m 12s   1.9 s  11.8B  88.1 GiB      1.4 GiB                         +22%
-9220443455821164072   Insert  numbers(), crm.contacts             1,508       3  1m 41s   95 ms   3.1M  96.4 MiB     22.7 MiB                         same
+Untagged query        Kind    Tables                                   Runs  Failed   Total    p95   Rows      Read  Peak memory  Time per run vs previous 7d
+14119908976535689857  Select  customers, invoices, orders and 1 more    336       0  6m 12s  1.9 s  11.8B  88.1 GiB      1.4 GiB                         +22%
+9220443455821164072   Insert  crm.contacts, numbers()                 1,536       3  1m 41s  95 ms   3.1M  96.4 MiB     22.7 MiB                         same
+
+Untagged: 1,872 queries, 23% of the query time in this database.
+
+Read from one server, ch-1 (ClickHouse 26.8.68.13). Each server keeps its own log, so queries that ran on others are not included.
 ```
 
 This needs three more columns. Without `--untagged`, the command does not read them:
@@ -217,7 +221,7 @@ GRANT READ ON REMOTE TO insights;
 | --- | --- |
 | `--since <period>` | How far back to look, in hours or days, such as `12h` or `30d`. The default is `7d` and the maximum is `366d`. |
 | `--by <cost>` | Rank by `time` (total time, the default), `rows` (total rows read), `bytes` (total bytes read) or `memory` (highest peak of one run) |
-| `--limit <n>` | List this many queries. The default is 20. Has no effect when you name a file. |
+| `--limit <n>` | List this many queries. The default is 20 and the maximum is 9999. Has no effect when you name a file. |
 | `--cluster <name>` | Read the logs of [every server of a cluster](#read-every-server-of-a-cluster) |
 | `--untagged` | List the [queries that belong to no file](#see-what-is-behind-the-untagged-queries). Cannot be used with a file name. |
 | `--suggest` | [Try an index](#try-an-index-for-a-query) for the file you name. Runs your benchmarks and needs Docker. Cannot be used with `--cluster`. |
