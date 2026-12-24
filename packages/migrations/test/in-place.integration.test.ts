@@ -252,3 +252,52 @@ it.live("changes ordinary views in place", () =>
     });
   }),
 );
+
+const expiry = "TTL at + INTERVAL 1 DAY";
+it.live.each([
+  ["MergeTree", true, true, ""],
+  ["ReplacingMergeTree(version)", true, false, ""],
+  ["SummingMergeTree", false, false, ""],
+  ["AggregatingMergeTree", false, false, ""],
+  ["CollapsingMergeTree(sign)", false, false, ""],
+  ["VersionedCollapsingMergeTree(sign, version)", false, false, ""],
+  // Its merges combine rows, whatever the engine.
+  ["MergeTree", false, false, expiry + " GROUP BY id"],
+] as const)(
+  "needs a reset where a merge could change rows: %j",
+  ([engine, column, projection, ttl]) =>
+    Effect.gen(function* () {
+      const table = (more = "", rest: string = ttl) =>
+        events(
+          "id UInt64, at DateTime, sign Int8, version UInt8" + more,
+          `ENGINE = ${engine} ORDER BY id ${rest} SETTINGS deduplicate_merge_projection_mode = 'rebuild'`,
+        );
+      const projected = table(", PROJECTION p (SELECT at ORDER BY at)");
+      for (const [name, before, after, safe] of [
+        ["ADD COLUMN", table(), table(", n UInt64"), column],
+        ["ADD PROJECTION", table(), projected, projection],
+        ["DROP PROJECTION", projected, table(), projection],
+      ] as const)
+        expect(yield* plan([before], [after]), name).toMatchObject(
+          safe
+            ? { safe, statements: [expect.stringContaining(name)] }
+            : {
+                safe,
+                reasons: [
+                  expect.stringContaining(
+                    `events: this ${name} can change what local rows return after a merge: ALTER TABLE events ${name}`,
+                  ),
+                ],
+              },
+        );
+      // The table has no rows yet.
+      expect(yield* plan([], [projected])).toMatchObject({ safe: true });
+      // This deletes nothing, while a reset would delete every row.
+      expect(yield* plan([table("", expiry)], [table("", "")])).toMatchObject({
+        safe: true,
+        statements: [expect.stringContaining("REMOVE TTL")],
+        notes: ["events: nothing expires any more."],
+      });
+    }),
+  30_000,
+);

@@ -459,9 +459,9 @@ function unmetSchedule(
 }
 // kind is MATERIALIZED, ALIAS or EPHEMERAL.
 type ColumnState = { type: string; value?: string; kind?: string };
-const groupsRows = (storage: object) =>
-  "ttl_table" in storage &&
-  JSON.stringify(storage.ttl_table ?? null).includes('"mode":"GROUP_BY"');
+/** Whether a table, or an ALTER of its TTL, has a TTL that combines rows. */
+export const groupsRows = (ast: unknown) =>
+  JSON.stringify(ast).includes('"mode":"GROUP_BY"');
 const partitionOnly = (storage: object) => ({
   partition_by: "partition_by" in storage ? storage.partition_by : undefined,
 });
@@ -1017,7 +1017,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           note(step.path, wrongProjections);
         tables.set(step.target, {
           engine: ast.storage.engine.name,
-          groups: groupsRows(ast.storage),
+          groups: groupsRows(ast),
           keys: keyColumns(ast.storage),
           partition: keyColumns(partitionOnly(ast.storage)),
           columns,
@@ -1228,7 +1228,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (step.kind === "modifyTTL" || step.kind === "modifyColumnTTL")
           expiring.set(step.path, table?.created !== migration(step.path));
         if (table && owner === undefined)
-          table.groups = groupsRows({ ttl_table: command.ttl });
+          table.groups = groupsRows(command.ttl ?? null);
         if (table)
           table.uses = [
             ...table.uses.filter((use) =>

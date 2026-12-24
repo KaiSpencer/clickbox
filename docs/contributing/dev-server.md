@@ -57,12 +57,18 @@ For `schema/` as well, nothing runs if the database already has a table, view, c
 
 The question for each kind is: can it change what a stored row returns, now or after a merge? A merge does different things in each engine, so the list allows a kind either for all engines or only for the ones it names. Any other engine needs a reset, also one that Clickbox does not know yet, and also for a table that is still empty. A table whose `TTL` has a `GROUP BY` combines rows when it merges, so it counts as another engine.
 
+A plan for `schema/` uses the same list for the kinds that depend on the engine: a new column, and a projection that is added or dropped. For the others, the planner decides. It applies three kinds that need a reset in the table below:
+
+- A new default, with a note that it may affect older rows.
+- `REMOVE TTL`, with a note that nothing expires any more. It deletes nothing, while a reset would delete every row.
+- Most settings. They change what merges and inserts do from then on.
+
 | Statement | Can it change stored rows? |
 | --- | --- |
 | `CREATE TABLE`, `CREATE MATERIALIZED VIEW` | No. A refreshable view that replaces the rows of a table that can have some counts as destructive, so it needs a reset. |
 | `INSERT` | It adds rows. The engine can then replace or sum older ones, which is the rule of that table. |
 | `ADD COLUMN` | No for `MergeTree` and `ReplacingMergeTree`, which keep or remove a row as a whole and never look at the new column. Its default is computed when a row is read, until a merge stores it. **Yes for every other engine.** `SummingMergeTree` deletes a row whose only number is the new 0, and adds up a default as if it had been inserted. `AggregatingMergeTree` and `CoalescingMergeTree` combine columns too. `Memory` has no merges, but no exception either. |
-| `MODIFY COLUMN` with a type or default, or `REMOVE DEFAULT` | **Yes.** Rows without a stored value return the new default, and only merges decide which rows those are. So every one needs a reset, also where no row could change. `schema/` applies a new default and prints a note about it. |
+| `MODIFY COLUMN` with a type or default, or `REMOVE DEFAULT` | **Yes.** Rows without a stored value return the new default, and only merges decide which rows those are. So every one needs a reset, also where no row could change. |
 | `MODIFY COLUMN … CODEC` | No. The next merge writes the values again, but without loss. Replay refuses the codecs that lose precision, `SZ3` and `Quantized`, because ClickHouse does not enable them by default. |
 | `COMMENT COLUMN`, `MODIFY COMMENT` | No |
 | `ADD` and `DROP INDEX` | No. An index only holds summaries of rows, and merges ignore it. Files that are left from an older one of that name could give wrong results, so Clickbox looks for them first. |
