@@ -42,13 +42,17 @@ This is about [replicated tables](migration-reference.md#replicated-tables) on y
 | ClickHouse did not run it, and never will | Recorded as failed | Correct the cause and run `migrate apply` again. |
 | Nothing | The attempt stays blocked, also if the change is there, because somebody else can have made it | See below. |
 
-A log without an entry does not prove that the request never arrived. It can still be on its way, or ClickHouse has removed the entry, because it keeps only the latest ones (`logs_to_keep`, 1,000 by default). First rule out that the request can still arrive, with the first three steps for [a lost table swap](#recover-from-a-lost-table-swap). Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, so that the log shows it, and resolve the attempt again:
+A log without an entry does not prove that the request never arrived. It can still be on its way, or ClickHouse has removed the entry, because it keeps only the latest ones (`logs_to_keep`, 1,000 by default).
+
+1. Run `migrate resolve` on each server. The server that got the request can still have it in `system.query_log`, after the log flushes. A finished query with this ID and this exact statement proves that it ran. This needs `SELECT` on `system.query_log`.
+2. If no server has a record, look at the schema. **If the change is there, leave the attempt blocked and do not undo it.** Somebody else can have made it, or the request itself, and undoing it could delete rows that arrived since.
+3. If the change is not there, first rule out that the request can still arrive, with the first three steps for [a lost table swap](#recover-from-a-lost-table-swap). Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, and resolve the attempt again:
 
 ```sh
 clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABLE events ADD COLUMN note String'
 ```
 
-If the change is already there, put the old definition back first. If you cannot rule out that the request still arrives, leave the attempt blocked.
+Do not run a `CREATE OR REPLACE` this way if you are not sure what has the name now, because it replaces that.
 
 If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
 

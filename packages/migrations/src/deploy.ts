@@ -9,6 +9,7 @@ import {
   exchangeRejected,
   granted,
   insertOutcome,
+  terminal,
 } from "./attempt.ts";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
@@ -2031,23 +2032,28 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
   step: MigrationSteps[number],
   attempt: string,
 ) {
-  const found = yield* cluster
-    .follow(step, attempt, false, 0)
-    .pipe(
-      Effect.mapError((error) =>
-        error instanceof InvalidMigration
-          ? error
-          : fault(
-              step.path,
-              "Cannot read the DDL log in Keeper, which shows what became of this statement. Run GRANT SELECT ON system.zookeeper TO this account. No history was recorded.",
-            ),
-      ),
-    );
+  // The query log of this server can also show it, as this exact statement with
+  // this ID. Its replicas have caught up with the DDL log by now.
+  const ended = (yield* terminal(attempt, step.sql)) === "finished";
+  const found = yield* (
+    ended
+      ? cluster.arrived(step, Date.now())
+      : cluster.follow(step, attempt, false, 0)
+  ).pipe(
+    Effect.mapError((error) =>
+      error instanceof InvalidMigration
+        ? error
+        : fault(
+            step.path,
+            "Cannot read the DDL log in Keeper, which shows what became of this statement. Run GRANT SELECT ON system.zookeeper TO this account. No history was recorded.",
+          ),
+    ),
+  );
   // Somebody else can have made the same change while this request is on its way.
-  if (found.is === "missing")
+  if (found.is === "missing" || found.is === "unclear")
     return yield* fault(
       step.path,
-      `The DDL log of the database has no entry for this attempt. The request may still arrive, or ClickHouse has removed the entry, because it keeps only the latest ones. Rule out the first, then run the statement yourself with the query ID ${attempt} and resolve again. See https://clickbox.dev/docs/recovery#replicated-tables. No history was recorded.`,
+      `The DDL log of the database does not show what became of this attempt. The request may still arrive, or ClickHouse has removed its entry, because it keeps only the latest ones. Do not undo the change if you see it. The query log of the server that got the request can still prove it, so connect to each server and resolve there. If that does not help, see https://clickbox.dev/docs/recovery#replicated-tables. No history was recorded.`,
     );
   if (found.is === "open")
     return yield* fault(step.path, found.reason + " No history was recorded.");

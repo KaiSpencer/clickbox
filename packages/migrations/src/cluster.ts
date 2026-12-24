@@ -1,4 +1,5 @@
 import { Database, type DatabaseError } from "@clickbox/core";
+import { editorTokens } from "@clickbox/core/lexer";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -46,15 +47,52 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
   );
 });
 
+// ClickHouse logs a CREATE with a UUID after the name, the database before the
+// names in a query, and the columns of a view. Anything else must be equal.
+const sameCreate = Effect.fn("Cluster.sameCreate")(function* (
+  sql: string,
+  logged: string,
+  database: string,
+) {
+  const words = Effect.fnUntraced(function* (text: string) {
+    const all = (yield* editorTokens(text).pipe(
+      Effect.orElseSucceed(() => []),
+    )).map((t) => t.text.replace(/^([`"])(\w+)\1$/, "$2"));
+    return all.filter(
+      (word, i) =>
+        !(word === database && all[i + 1] === ".") &&
+        !(word === "." && all[i - 1] === database),
+    );
+  });
+  const own = yield* words(sql);
+  const theirs = yield* words(logged.replace(/ UUID '[0-9a-f-]{36}'/, ""));
+  const at = theirs.findIndex((word, i) => word !== own[i]);
+  if (
+    theirs[at] === "(" &&
+    /^CREATE (OR REPLACE |MATERIALIZED )?VIEW/.test(sql)
+  ) {
+    let depth = 0;
+    const end = theirs.findIndex((word, i) => {
+      if (i < at) return false;
+      if (word === "(") depth++;
+      return word === ")" && !--depth;
+    });
+    theirs.splice(at, end - at + 1);
+  }
+  return own.length > 0 && own.join(" ") === theirs.join(" ");
+});
+
 // What the log of a Replicated database says about one statement.
 const inLog = Effect.fn("Cluster.inLog")(function* (
   step: Step,
   attempt: string,
 ) {
   const db = yield* Database;
-  const [database] = yield* rowsOf(Schema.Struct({ log: Schema.String }))(
+  const [database] = yield* rowsOf(
+    Schema.Struct({ log: Schema.String, name: Schema.String }),
+  )(
     yield* db.rows(
-      "SELECT concat(zookeeper_path,'/log') AS log FROM system.database_replicas WHERE database=currentDatabase()",
+      "SELECT concat(zookeeper_path,'/log') AS log, database AS name FROM system.database_replicas WHERE database=currentDatabase()",
     ),
   );
   if (!database) return yield* fault(step.path, "Cannot find the DDL log.");
@@ -76,11 +114,10 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
     /\\(.)/g,
     (_, c: string) => ({ n: "\n", t: "\t", r: "\r" })[c] ?? c,
   );
-  // The server adds a UUID after the name of what it creates, and changes the
-  // rest. So `outcome` does not call this done, and resolve compares the object.
-  const same = createdBy(step.kind)
-    ? sql.startsWith(logged.split(" UUID '")[0]! + " ")
-    : logged === sql;
+  const same =
+    logged === sql ||
+    (createdBy(step.kind) !== undefined &&
+      (yield* sameCreate(sql, logged, database.name)));
   if (entries.length > 1 || !same)
     return yield* fault(
       step.path,
@@ -258,7 +295,8 @@ const settings = {
 };
 type Unread = InvalidMigration | DatabaseError | Schema.SchemaError;
 type Outcome =
-  | { readonly is: "done" | "refused" | "missing" }
+  // "missing" has no entry in the DDL log. "unclear" has one that proves nothing.
+  | { readonly is: "done" | "refused" | "missing" | "unclear" }
   // It ran or can still run. Nothing may send it again.
   | { readonly is: "open"; readonly reason: string };
 
@@ -423,8 +461,8 @@ const make = ({
     for (;;) {
       const entry = yield* inLog(step, attempt);
       if (entry.is === "refused") return { is: "refused" };
-      if (entry.is === "missing" || entry.is === "removed")
-        return { is: "missing" };
+      if (entry.is === "missing") return { is: "missing" };
+      if (entry.is === "removed") return { is: "unclear" };
       let left = ["the server that received it can still run it"];
       if (entry.is === "committed") {
         const members = first
@@ -475,21 +513,16 @@ const make = ({
       Effect.catch((cause) =>
         Effect.succeed(
           error
-            ? ({ is: "missing" } as const)
+            ? ({ is: "unclear" } as const)
             : open(
                 `ClickHouse accepted this statement, but Clickbox could not check that every replica has the change. ${cause instanceof Error ? cause.message : ""}`,
               ),
         ),
       ),
     );
-    if (error && found.is === "done" && createdBy(step.kind))
-      return open(
-        "ClickHouse ran this statement, but its answer was lost, so Clickbox still has to compare what it created.",
-      );
-    if (found.is !== "missing" || !error || !refusal(error)) return found;
-    const logged = yield* Effect.result(inLog(step, attempt));
-    return logged._tag === "Success" &&
-      logged.success.is === "missing" &&
+    return found.is === "missing" &&
+      error &&
+      refusal(error) &&
       before !== undefined &&
       before === (yield* position)
       ? ({ is: "refused" } as const)
@@ -519,6 +552,8 @@ export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
   id: string | undefined,
   command: Effect.Effect<A, E, R>,
 ) {
+  // Part of a command that already has one. It keeps the replicas of its start.
+  if (yield* ActiveCluster) return yield* command;
   const state = yield* replicatedState(steps);
   // Also after the last one is dropped, because the history stays shared.
   if (!state.ever) return yield* command;

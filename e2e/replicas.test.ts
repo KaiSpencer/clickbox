@@ -829,16 +829,20 @@ it.live("stops until every server has a change, and sends it once", () =>
 // In this process, so it needs a real clock.
 it.live("finds out what became of a statement without an answer", () =>
   Effect.gen(function* () {
-    const { at, migration, apply } = yield* shared("unanswered", events);
-    // Clickbox still has to compare what a CREATE created, and the next run does.
-    expect(yield* Effect.flip(apply(20_000, "lost"))).toMatchObject({
-      reason: expect.stringMatching(
-        /ran this statement, but its answer was lost/,
-      ),
-    });
-    expect((yield* at(1, "migrate apply")).applied).toEqual([]);
-    expect(yield* sentTimes("unanswered", "CREATE TABLE")).toBe(1);
-    // The DDL log is enough for this one.
+    const { at, migration, apply } = yield* shared(
+      "unanswered",
+      events +
+        `CREATE TABLE IF NOT EXISTS sums (id UInt64, n UInt64 DEFAULT id + 1, d Decimal(9, 2)) ENGINE = ReplicatedSummingMergeTree(n) PARTITION BY id % 4 ORDER BY id TTL toDateTime(id) + INTERVAL 200 YEAR;
+CREATE MATERIALIZED VIEW to_sums TO sums AS WITH 1 AS one SELECT e.id, one AS n FROM events AS e;
+CREATE VIEW both AS SELECT * FROM events WHERE id IN (SELECT id FROM sums);
+CREATE OR REPLACE VIEW both AS SELECT id, 'it''s' AS x FROM events;
+CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'sums')) LAYOUT(FLAT()) LIFETIME(MIN 0 MAX 10);
+`,
+    );
+    // The DDL log shows that these ran, in the words of the server.
+    const { confirmation } = yield* at(0, "migrate plan");
+    expect(yield* apply(20_000, "lost", confirmation)).toHaveLength(6);
+    expect(yield* sentTimes("unanswered", "CREATE TABLE events")).toBe(1);
     yield* migration(
       "20261202000000_note",
       "ALTER TABLE events ADD COLUMN note String;\n",
@@ -854,7 +858,8 @@ it.live("finds out what became of a statement without an answer", () =>
     const lost = yield* Effect.flip(apply(1000, "never sent"));
     expect(lost).toMatchObject({ _tag: "ExecutionUncertain" });
     const { attempt } = yield* at(1, "migrate status");
-    const nothing = /DDL log of the database has no entry for this attempt/;
+    const nothing =
+      /DDL log of the database does not show what became of this attempt/;
     yield* at(1, "migrate resolve " + attempt, nothing);
     yield* at(0, "migrate apply", nothing);
     // Runs with an ID of its own, or with the one of an attempt.
@@ -877,21 +882,32 @@ it.live("finds out what became of a statement without an answer", () =>
     yield* at(0, "migrate apply", nothing);
     yield* send(0, "DROP VIEW unanswered.notes");
     yield* under(view, attempt);
-    yield* at(1, "migrate resolve " + attempt);
+    // ClickHouse removes old entries. Then only the server that got the request
+    // can prove it, with its query log.
+    const [entry] = yield* rows<{ name: string }>(
+      0,
+      `SELECT name FROM system.zookeeper WHERE path = '/clickbox/unanswered/log' AND position(value, 'initial_query_id: ${attempt}') > 0`,
+    );
+    yield* Effect.promise(() =>
+      compose(
+        "exec",
+        "replica1",
+        "clickhouse",
+        "keeper-client",
+        "--port=9181",
+        `--query=rmr '/clickbox/unanswered/log/${entry!.name}'`,
+      ),
+    );
+    yield* send(0, "SYSTEM FLUSH LOGS");
+    yield* at(1, "migrate resolve " + attempt, nothing);
+    yield* at(0, "migrate resolve " + attempt);
     expect((yield* at(0, "migrate status")).pending).toBe(0);
 
-    // Another statement with the same ID proves nothing, nor does another view.
-    for (const [name, other, failure] of [
-      [
-        "first",
-        "CREATE VIEW other AS SELECT 1 AS x",
-        /another statement with the ID/,
-      ],
-      [
-        "second",
-        "CREATE VIEW second AS SELECT 2 AS x",
-        /Cannot prove the intended change/,
-      ],
+    // Another statement with the same ID proves nothing, also not one with the
+    // same name.
+    for (const [name, other] of [
+      ["first", "CREATE VIEW other AS SELECT 1 AS x"],
+      ["second", "CREATE VIEW second AS SELECT 2 AS x"],
     ] as const) {
       yield* migration(
         `2026120${name === "first" ? 4 : 5}000000_${name}`,
@@ -900,7 +916,7 @@ it.live("finds out what became of a statement without an answer", () =>
       yield* Effect.flip(apply(1000, "never sent"));
       const open = (yield* at(0, "migrate status")).attempt;
       yield* under(other, open);
-      yield* at(0, "migrate resolve " + open, failure);
+      yield* at(0, "migrate resolve " + open, /another statement with the ID/);
       if (name === "second") continue;
       // Leave the history as if this one had never been there.
       yield* send(0, "DROP VIEW unanswered.other");

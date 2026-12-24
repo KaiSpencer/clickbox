@@ -30,7 +30,7 @@ const keeper = (states: readonly State[]) => {
   });
   const rows = (sql: string, bindings: Record<string, string | null> = {}) => {
     if (sql.includes("formatQuerySingleLine")) return [{ sql: bindings.sql }];
-    if (sql.includes("AS log")) return [{ log }];
+    if (sql.includes("AS log")) return [{ log, name: "app" }];
     if (sql.includes("max_log_ptr")) {
       const { position = 1, server = "one" } = now();
       reads++;
@@ -188,9 +188,10 @@ it.live.each<readonly [string, DatabaseError, State, State, string]>([
     // ClickHouse removes the nodes of an old entry first, also `committed`.
     "its entry is being removed",
     server("DUPLICATE_COLUMN"),
+    // Nothing else was committed, so only this keeps it from being a refusal.
+    none,
     { ...none, entry: { value: value() } },
-    { ...none, entry: { value: value() } },
-    "missing",
+    "unclear",
   ],
 ])(
   "a refusal is certain only if nothing can have run: %s",
@@ -261,6 +262,72 @@ it("does not read an error without a code as an answer", () => {
   ).toBe(false);
 });
 
+const uuid = " UUID '5d35e543-2b33-496e-bff5-db729f701d30'";
+it.live.each<readonly [string, string, boolean]>([
+  // As servers log them.
+  [
+    "CREATE VIEW notes AS SELECT id FROM u",
+    `CREATE VIEW notes${uuid} (\`id\` UInt64) AS SELECT id FROM app.u`,
+    true,
+  ],
+  [
+    "CREATE MATERIALIZED VIEW notes TO d AS SELECT id FROM u",
+    `CREATE MATERIALIZED VIEW notes${uuid} TO app.d (\`id\` Decimal(9, 2)) AS SELECT id FROM app.u`,
+    true,
+  ],
+  [
+    "CREATE TABLE notes (`id` UInt64) ENGINE = ReplicatedMergeTree ORDER BY id",
+    `CREATE TABLE notes${uuid} (\`id\` UInt64) ENGINE = ReplicatedMergeTree ORDER BY id`,
+    true,
+  ],
+  [
+    "CREATE VIEW notes AS SELECT 1",
+    `CREATE VIEW notes${uuid} (\`1\` UInt8) AS SELECT 2`,
+    false,
+  ],
+  [
+    "CREATE VIEW notes AS SELECT id FROM u",
+    `CREATE VIEW notes${uuid} (\`id\` UInt64) AS SELECT id FROM other.u`,
+    false,
+  ],
+  [
+    "CREATE TABLE notes (`id` UInt64) ENGINE = ReplicatedMergeTree ORDER BY id",
+    `CREATE TABLE notes${uuid} (\`id\` UInt32) ENGINE = ReplicatedMergeTree ORDER BY id`,
+    false,
+  ],
+])("matches all of a logged CREATE: %s", ([sql, logged, same]) =>
+  Effect.gen(function* () {
+    const { active, step } = yield* cluster;
+    const found = yield* Effect.result(
+      active.follow(
+        {
+          ...step,
+          kind: sql.includes("TABLE") ? "create" : "ordinaryView",
+          sql,
+        } as typeof step,
+        "mine",
+        false,
+        0,
+      ),
+    ).pipe(
+      Effect.provide(
+        keeper([
+          {
+            ...none,
+            entry: {
+              value: value(logged.replaceAll("'", "\\'")),
+              active: "",
+              synced: "",
+            },
+          },
+        ]),
+      ),
+    );
+    if (same) expect(found).toMatchObject({ success: { is: "refused" } });
+    else expect(found._tag).toBe("Failure");
+  }).pipe(Effect.provide(keeper([none]))),
+);
+
 const table = (name: string, engine: string) =>
   `CREATE TABLE ${name} (id UInt64) ENGINE = ${engine} ORDER BY id;`;
 // A healthy database and journal, with replicas that a test can change.
@@ -314,6 +381,13 @@ it.live("writes no history once a replica was added", () =>
         const journal = yield* MigrationJournal;
         yield* journal.append({ ...event, phase: "started" });
         replicas.push("c");
+        // What a run finishes for an earlier one is part of this run.
+        const nested = onCluster(
+          steps,
+          "id",
+          journal.append({ ...event, phase: "verified" }),
+        );
+        expect((yield* Effect.result(nested))._tag).toBe("Failure");
         expect(
           yield* Effect.flip(journal.append({ ...event, phase: "succeeded" })),
         ).toMatchObject({
