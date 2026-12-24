@@ -92,12 +92,11 @@ export const checkFirstReverify = Effect.fn("Backfill.checkFirstReverify")(
       const all = new Set([...before.columns.keys(), ...after.columns.keys()]);
       const names = [...uses.names];
       // A nested column can follow its table, as in `sales.n.b`.
-      const used = new Set(
-        [...all].filter(
-          (c) =>
-            uses.pattern || names.some((n) => n === c || n.endsWith("." + c)),
-        ),
+      const named = [...all].filter(
+        (c) =>
+          uses.pattern || names.some((n) => n === c || n.endsWith("." + c)),
       );
+      const used = new Set(named);
       // A default or an alias reads other columns. The set grows meanwhile.
       for (const column of used)
         for (const { columns } of [before, after])
@@ -118,12 +117,12 @@ export const checkFirstReverify = Effect.fn("Backfill.checkFirstReverify")(
                 : undefined;
         if (what)
           return {
-            used,
+            named,
             reason: `Column ${column} of ${source}, which this job uses, ${what}.`,
           };
       }
       return {
-        used,
+        named,
         reason: isDeepStrictEqual(before.rest, after.rest)
           ? undefined
           : `More than the columns of ${source} changed, such as an index, its sorting key, its TTL or a setting.`,
@@ -144,12 +143,13 @@ export const checkFirstReverify = Effect.fn("Backfill.checkFirstReverify")(
       result = yield* compare(sqlOf(before!), sqlOf(after!));
     }
     if (result.reason) return yield* refuse(result.reason);
-    // It can have been dropped and added again with the same definition.
-    const { used } = result;
-    const problem = "This job can't be verified with the changed schema.";
+    // A column can have been dropped and added again with the same definition.
+    // This follows the columns that a default reads where that matters.
+    const problem =
+      "This job can't be verified with the changed schema, and a new one needs a new destination table.";
     yield* checkStored(
       name,
-      [...used],
+      result.named,
       table,
       yield* originalColumns(applied, source),
       problem,

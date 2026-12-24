@@ -41,7 +41,7 @@ serverTests("First verification after a schema change", (it) => {
       );
     });
     yield* migrate("sales", [
-      "CREATE TABLE sales (id UInt32, raw UInt32, amount UInt32 DEFAULT raw, seen DateTime('UTC') DEFAULT now()) ENGINE = MergeTree ORDER BY id",
+      "CREATE TABLE sales (id UInt32 DEFAULT length(note), note String EPHEMERAL, raw UInt32, amount UInt32 DEFAULT raw, seen DateTime('UTC') DEFAULT now()) ENGINE = MergeTree ORDER BY id",
       "CREATE TABLE totals (id UInt32, n SimpleAggregateFunction(sum, UInt64), total SimpleAggregateFunction(sum, UInt64), last SimpleAggregateFunction(max, DateTime('UTC')) DEFAULT now()) ENGINE = AggregatingMergeTree ORDER BY id",
     ]);
     yield* f.command(
