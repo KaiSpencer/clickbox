@@ -309,17 +309,17 @@ clickbox migrate <command> [directory] [--json]
 | Option | Applies to | Effect |
 | --- | --- | --- |
 | `--preview` | `generate`, `revert` | Print the SQL without writing a migration |
-| `--rename table.old=new` | `generate` | Treat a dropped and an added column as a rename |
-| `--no-rename` | `generate` | Treat it as a drop and an add |
-| `--rename-table old=new` | `generate` | Rename a table |
-| `--drop-table name` | `generate` | Drop a table. Needs `--allow-destructive`. |
+| `--rename table.old=new` | `generate`, `revert` | Treat a dropped and an added column as a rename |
+| `--no-rename` | `generate`, `revert` | Treat it as a drop and an add |
+| `--rename-table old=new` | `generate`, `revert` | Rename a table |
+| `--drop-table name` | `generate`, `revert` | Drop a table. Needs `--allow-destructive`. |
 | `--drop-view name` | `generate`, `revert` | Drop a view that is no longer defined. A materialized view also needs `--allow-destructive`. |
-| `--drop-dictionary name` | `generate`, `revert`, `schema` commands | Drop a dictionary that is no longer defined |
-| `--allow-rewrite` | `generate` | Permit a change that rewrites stored data, such as widening an integer |
-| `--allow-destructive` | `generate`, `revert`, schema writes | Permit a change that loses stored data |
-| `--preserve-history` | `generate` | Accept that existing results stay as they are when an incremental view changes |
-| `--table name` | `adopt` | Select an object. Repeat for several. |
-| `--confirm <token>` | `apply`, `rebase`, `schema` commands | Approve the plan you reviewed. `apply` refuses if the plan has changed. |
+| `--drop-dictionary name` | `generate`, `revert` | Drop a dictionary that is no longer defined |
+| `--allow-rewrite` | `generate`, `revert` | Permit a change that rewrites stored data, such as widening an integer |
+| `--allow-destructive` | `generate`, `revert` | Permit a change that loses stored data |
+| `--preserve-history` | `generate`, `revert` | Accept that existing results stay as they are when an incremental view changes |
+| `--table name` | `adopt`, `schema pull` | Select an object. Repeat for several. |
+| `--confirm <token>` | `apply`, `rebase` | Approve the plan you reviewed. `apply` refuses if the plan has changed. |
 
 See [migrations](migrations.md) for the workflows.
 
@@ -338,7 +338,9 @@ clickbox schema pull --external --table <name>
 | `push` | Apply desired SQL directly to a disposable target, bypassing history |
 | `pull --external` | Save a read-only definition of a table you do not manage |
 
-`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and `--allow-destructive` where required. They take the same `--rename`, `--drop-table`, `--drop-view` and `--drop-dictionary` options as `migrate generate`. See [fix schema drift](drift.md).
+`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and with `--allow-destructive` if the command asks for it. When a change is ambiguous, such as a column that may have been renamed, they stop and name the option to add. Some changes need a generated migration instead: `accept` and `restore` cannot handle a renamed table, and `restore` and `push` refuse a type change that rewrites data. See [fix schema drift](drift.md).
+
+`pull` writes a new definition at once. To replace one that has changed, repeat the command with the `--confirm <token>` that it prints.
 
 ## backfill
 

@@ -26,12 +26,12 @@ Save a file in `schema/` or `external/`, and Clickbox compares it with what the 
 | Your change | What happens |
 | --- | --- |
 | Keeps every row, such as a new table or view, or a new column in most tables | It is applied at once |
-| Loses or rewrites rows, needs a new table or removes a materialized view, such as a removed column or another `ORDER BY` | Nothing changes. Clickbox says why and waits for you to [reset](#reset-the-database). The same goes for any change that Clickbox cannot plan. |
-| Is not valid | Nothing changes. Clickbox shows the error and waits for the next save. |
+| Loses or rewrites rows, needs a new table, removes a materialized view, or creates, changes or removes a dictionary. Other examples are a removed column and another `ORDER BY`. | Nothing changes. Clickbox says why and waits for you to [reset](#reset-the-database). The same goes for any change that Clickbox cannot plan. |
+| Is not valid | Nothing changes. Clickbox shows the error and waits for the next save. If a definition is already invalid at the start, `clickbox dev` exits with the error. |
 
 A new column runs in place only in a `MergeTree` or `ReplacingMergeTree` table, and a projection is added or dropped in place only in a `MergeTree` table. Any other engine needs a reset, and so does a table whose `TTL` has a `GROUP BY`, because its merges could change rows that you already have. For example, a `SummingMergeTree` table deletes a row if all its numbers are 0. If you add a first number column, every older row has a 0 there and disappears at the next merge.
 
-After each valid schema change, your queries are checked against the new schema, as with [`clickbox check --source desired`](checks.md#preview-a-schema-change). Saving only a query does not start a check. The [editor](editor.md) and TypeScript do that.
+After each valid schema change, your queries are checked against the new schema, as with [`clickbox check --source desired`](checks.md#preview-a-schema-change), or `--source history` without a `schema/` directory. Saving only a query does not start a check. The [editor](editor.md) and TypeScript do that.
 
 A new materialized view only processes rows that arrive after it, unless it has a `REFRESH` schedule. To fill it from the seed data, reset the database.
 
@@ -130,7 +130,7 @@ npx clickbox dev list
 npx clickbox dev remove
 ```
 
-`list` shows the development databases of all projects on this machine. `remove` lists this project's container and data, asks, and deletes them.
+`list` shows the development databases of all projects on this machine. `remove` lists this project's container and data, asks, and deletes them. Without a terminal, such as in a script, it needs `--yes`.
 
 Each checkout has its own database, so two Git worktrees do not share rows. Only one `clickbox dev` can run in a project at a time.
 
