@@ -971,12 +971,13 @@ it.live("lets a view read only rows that all servers have", () =>
       "ALTER TABLE of_each MODIFY QUERY SELECT 'of_each' AS source, count() AS n FROM theirs",
       "fed",
     );
-    const accept = yield* text(0, "schema accept --json");
-    expect(accept).toMatchObject({ exitCode: 0 });
+    const accept = yield* text(0, "schema accept --preserve-history --json");
+    expect(accept.exitCode, accept.stdout).toBe(0);
     expect(accept.stderr).toContain("View of_each reads theirs, which has 3");
     yield* at(
       0,
-      "schema accept --confirm " + JSON.parse(accept.stdout).confirmation,
+      "schema accept --preserve-history --confirm " +
+        JSON.parse(accept.stdout).confirmation,
     );
     expect((yield* at(1, "schema diff")).changes).toEqual([]);
     // Also without anything to accept.
