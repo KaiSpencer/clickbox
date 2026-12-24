@@ -497,6 +497,7 @@ function dictionaryStatement(all: readonly Token[], tokens: readonly Token[]) {
     kind: "dictionary",
     target: found.name,
     columns: found.columns,
+    attributes: found.attributes,
     ...(found.table !== undefined && { source: found.table }),
     ...(found.collection !== undefined && { collection: found.collection }),
   } as const;

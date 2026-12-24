@@ -797,9 +797,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   }
   // IF NOT EXISTS keeps a view that somebody created after the last check, and
   // nothing else would report it.
-  const views = pending.some((step) =>
-    /^(ordinaryView|dictionary|dropDictionary)$/.test(step.kind),
-  );
+  // A server that runs a lookup earlier than the replay can choose another type.
+  const views =
+    pending.some((step) => step.kind === "ordinaryView") ||
+    steps.some((step) => step.kind === "dictionary");
   // An earlier run can have stopped right before this check.
   if (
     approved.views?.kept.size ||

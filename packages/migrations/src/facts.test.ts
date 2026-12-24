@@ -337,7 +337,10 @@ it.effect.each([
   [table("id UInt8", "URL('http://127.0.0.1/', CSV)"), "ENGINE URL"],
   [view + "other.e", "database other"],
   [view + "`other.e`", "database other"],
-  [view + "e WHERE dictGet('d', 'a', id) = 1", "function dictGet"],
+  [
+    view + "e WHERE dictGetHierarchy('d', id) = [1]",
+    "function dictGetHierarchy",
+  ],
   [view + "e WHERE joinGet('j', 'a', id) = 1", "function joinGet"],
   [view + "e WHERE sleepEachRow(1) = 0", "function sleepEachRow"],
   [view + "e WHERE predictXGBoost('m', id) > 0", "function predictXGBoost"],
@@ -410,8 +413,8 @@ it.effect.each([
   ["CREATE TABLE t (id UInt8) AS url('http://a/')", "table function url"],
   [table("id UInt8, a String DEFAULT file('/etc/hosts')"), "function file"],
   [
-    table("id UInt8, a String MATERIALIZED dictGetString('d', 'a', id)"),
-    "function dictGetString",
+    table("id UInt8, a UInt8 MATERIALIZED dictIsIn('d', id, 1)"),
+    "function dictIsIn",
   ],
   [
     "ALTER TABLE t ADD COLUMN a String DEFAULT FILE('/etc/hosts')",

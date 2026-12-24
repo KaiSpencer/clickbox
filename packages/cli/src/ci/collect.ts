@@ -3,6 +3,7 @@ import type { Contract } from "@clickbox/analyzer/impact";
 import { engineFor, openProject, Projects } from "@clickbox/analyzer/project";
 import { inspectRead } from "@clickbox/analyzer/query";
 import { AnalysisEngine } from "@clickbox/core";
+import { hasLookup } from "@clickbox/core/functions";
 import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
@@ -377,7 +378,12 @@ const describeJob = Effect.fn("CI.describeJob")(function* (
     const allowed = yield* Effect.result(
       Effect.try(() => inspectRead(parsed.success, {}, db.disabledFunctions)),
     );
-    if (allowed._tag === "Success")
+    if (
+      allowed._tag === "Success" &&
+      // A job can use a dictionary that no migration creates, and the values in
+      // it are not known here.
+      !hasLookup(parsed.success)
+    )
       return { file, query, tree: parsed.success };
     unknown.push(file);
     return undefined;
