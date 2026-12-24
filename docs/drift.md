@@ -60,7 +60,7 @@ In a project with [replicated tables](migration-reference.md#replicated-tables),
 
 **`schema diff` shows only the server that you connect to.** After an `ALTER`, a replica can show the old columns until it has caught up. A difference there can then be a delay, not drift, and a real one can be missing. Compare with another server, or look at `system.replication_queue`.
 
-`schema accept --confirm` checks this. If the project manages a replicated table, it needs `SELECT` on `system.zookeeper`. It stops if a replica does not have the current definition of a table, or if somebody changes the database while it runs. The preview only warns.
+`schema accept --confirm` checks this. If the project manages a replicated table, it needs `SELECT` on `system.zookeeper`. It stops if a replica does not have the current definition of a table, or if somebody changes the database while it runs. The preview only warns. It cannot notice a replica that kept old parts because somebody stopped an earlier change with `KILL MUTATION`. If that can have happened, [check every replica](recovery.md#a-stopped-change-of-a-replicated-table) first.
 
 It does not record that a [materialized view without a `TO` table](existing-database.md#materialized-views-without-a-to-table) is gone, because each server had its own rows of it. Use `migrate generate --drop-view` and `migrate apply`, which checks that every replica has run the drop.
 

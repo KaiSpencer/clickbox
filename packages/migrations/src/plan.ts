@@ -143,6 +143,20 @@ export const correction = (pinned: boolean | undefined) =>
       ? "The journal could not be read, so earlier statements in this migration may have run. Correct the target, or change the migration only if none of its statements ran"
       : "Correct the migration or the target";
 
+/**
+ * Changes of a table that a person called done with `migrate resolve --repaired`.
+ * Only such an attempt has a version, and names a table once it is verified.
+ */
+export const statedBy = (history: readonly Event[]) =>
+  new Set(
+    history
+      .filter(
+        (e) =>
+          e.phase === "verified" && e.table_ids && /:v\d+(:|$)/.test(e.attempt),
+      )
+      .map((e) => e.path),
+  );
+
 const revision = (event: Event) => Number(event.attempt.split(":")[0]);
 export const byRevision = (a: Event, b: Event) => revision(a) - revision(b);
 

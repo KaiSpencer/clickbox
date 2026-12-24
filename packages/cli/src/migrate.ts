@@ -57,7 +57,7 @@ const usage = `Usage: clickbox migrate <command> [directory] [--json]
   rebase <name>   Preview reordering an unpublished migration against a trusted target
   generate <name> Compare schema/ with replayed migrations [--preview] [--rename table.old=new]
   revert <name>   Generate a forward correction for a migration directory
-  resolve <id>    Verify or clear an uncertain attempt against the live target
+  resolve <id>    Verify or clear an uncertain attempt against the live target [--repaired]
   adopt           Export a baseline from CLICKBOX_URL [--table name ...]
   adopt --apply [directory]   Verify and record the baseline without running its DDL
   init            Create a project ID in the migrations directory
@@ -126,11 +126,14 @@ const live = Effect.fn("CLI.migrate")(function* (
   const report = yield* runner.report(root, action === "plan");
   const summary = report.applied + " applied · " + report.pending + " pending";
   if (action === "status") {
-    const statements = report.statements.map(({ path, state, rejected }) => ({
-      rejected,
-      path,
-      state,
-    }));
+    const statements = report.statements.map(
+      ({ path, state, rejected, repaired }) => ({
+        rejected,
+        ...(repaired ? { repaired } : {}),
+        path,
+        state,
+      }),
+    );
     return {
       data: { ...report, statements },
       text: [
@@ -147,7 +150,10 @@ const live = Effect.fn("CLI.migrate")(function* (
             s.state +
             "  " +
             s.path +
-            (s.rejected ? " (previously rejected)" : ""),
+            (s.rejected ? " (previously rejected)" : "") +
+            (s.repaired
+              ? " (recorded with --repaired: a person confirmed it, and Clickbox did not prove it)"
+              : ""),
         ),
       ].join("\n"),
     };
@@ -241,6 +247,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           "allow-destructive": { type: "boolean" },
           "preserve-history": { type: "boolean" },
           confirm: { type: "string" },
+          repaired: { type: "boolean" },
           external: { type: "boolean" },
           apply: { type: "boolean" },
           table: { type: "string", multiple: true },
@@ -277,6 +284,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     revert: [...generation, "preview"],
     adopt: values.apply ? ["apply"] : ["table"],
     apply: ["confirm"],
+    resolve: ["repaired"],
     rebase: ["confirm"],
     "schema-pull": ["confirm", "external", "table"],
     "schema-accept": [...generation, "confirm"],
@@ -817,7 +825,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     };
   }
   if (action === "resolve" && name) {
-    const data = yield* resolveAttempt(root, name).pipe(
+    const data = yield* resolveAttempt(root, name, !!values.repaired).pipe(
       Effect.tap(({ path }) => checkResolved(root, path)),
       Effect.provide(Database.connection(undefined, "read")),
     );
@@ -833,7 +841,9 @@ const execute = Effect.fn("CLI.execute")(function* (
             " nothing. " +
             correction(data.pinned) +
             ", then run clickbox migrate apply."
-          : "Verified " + data.path,
+          : data.repaired
+            ? `Recorded ${data.path}, because you confirmed that every replica is repaired. Clickbox did not prove it.`
+            : "Verified " + data.path,
     };
   }
   if (action === "adopt") {
