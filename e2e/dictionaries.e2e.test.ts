@@ -546,26 +546,45 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       }),
   );
 
+  const lookedUp =
+    "CREATE TABLE t (id UInt64, x UInt8 DEFAULT dictHas('d', id)) ENGINE=MergeTree ORDER BY id";
   // As if this server had looked a value up that decides the type.
+  const otherType: Rule = {
+    match: /^CREATE TABLE t /,
+    fault: { rewrite: (sql) => sql.replace("x UInt8", "x UInt16") },
+  };
   it.effect("stops if a new column has another type than in the replay", () =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.add("d", d);
       yield* p.apply();
-      yield* p.add(
-        "x",
-        "CREATE TABLE t (id UInt64, x UInt8 DEFAULT dictHas('d', id)) ENGINE=MergeTree ORDER BY id",
-      );
-      const server = yield* proxy(p.url, {
-        rules: [
-          {
-            match: /^CREATE TABLE t /,
-            fault: { rewrite: (sql) => sql.replace("x UInt8", "x UInt16") },
-          },
-        ],
-      });
+      yield* p.add("x", lookedUp);
+      const server = yield* proxy(p.url, { rules: [otherType] });
       yield* p.apply(/Target verification failed after apply/, server.url);
       yield* p.run(["migrate", "plan"], /Managed schema drift/);
+    }),
+  );
+
+  it.effect("also compares the result in a project without an ID", () =>
+    Effect.gen(function* () {
+      const p = yield* emptyProject;
+      yield* p.fs.remove(p.dir + "/schema/events.sql");
+      // Later migrations follow the format of this one.
+      const first = p.migrations + "/20260101000000_src";
+      yield* p.fs.makeDirectory(first, { recursive: true });
+      yield* p.fs.writeFileString(first + "/001_src.sql", src + ";\n");
+      yield* p.addMigration("d", d);
+      yield* p.exec(["migrate", "apply"]);
+      expect(yield* p.fs.exists(p.migrations + "/.clickbox.json")).toBe(false);
+      yield* p.addMigration("t", lookedUp);
+      const server = yield* proxy(p.url, { rules: [otherType] });
+      yield* clickboxJson(
+        ["migrate", "apply", p.migrations],
+        server.url,
+        /Target verification failed after apply/,
+        p.cwd,
+      );
+      yield* p.exec(["migrate", "plan"], /Managed schema drift/);
     }),
   );
 
