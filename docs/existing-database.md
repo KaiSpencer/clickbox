@@ -49,7 +49,9 @@ Adoption includes [ordinary views](migration-reference.md#ordinary-views). If yo
 
 ClickHouse keeps the columns and types that a view had when it was created, so a view can be older than its tables. If a view still returns an old type, or a column that its query no longer returns, adoption stops and prints a `CREATE OR REPLACE VIEW` statement for each such view. Replacing a view changes what its readers get, so review the statements, run them yourself and adopt again. A view that only misses newer columns is adopted as it is.
 
-Some views cannot be managed, such as those with query parameters or `SQL SECURITY`. See [what is not supported](migration-reference.md#ordinary-views).
+A view keeps its [`DEFINER` or `SQL SECURITY` clause](migration-reference.md#ordinary-views), with the name of the user.
+
+Some views cannot be managed, such as those with query parameters. See [what is not supported](migration-reference.md#ordinary-views).
 
 ## Materialized views without a `TO` table
 
@@ -93,7 +95,7 @@ To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the data
 
 The approval is for this view and this internal table. Clickbox compares the UUIDs of both again right before it sends the statement, and stops if either was replaced. ClickHouse cannot make that check part of the statement, so do not replace them by hand during a deployment. Clickbox also stops if another object reads the view or its internal table by name. It finds only objects that the account can see, so use one with `SHOW TABLES` on every database that could read them. It cannot see queries in applications.
 
-Clickbox does not drop such a view in a [`Replicated` database](migration-reference.md#replicated-databases), except on ClickHouse Cloud, because every other replica can hold rows that the plan does not show. Look at each replica, drop the view yourself, then run `migrate apply`, which records that it is gone.
+Clickbox does not drop such a view in a [`Replicated` database](migration-reference.md#replicated-databases), except on ClickHouse Cloud, because every other replica can hold rows that the plan does not show. If the database has only one replica, you can drop the view yourself and then run `migrate apply`, which records that it is gone. With several replicas, `migrate apply` refuses to run at all.
 
 If the response is lost, Clickbox never sends the statement again. Run `npx clickbox migrate resolve <attempt-id>`. It records the drop when both the view and its internal table are gone.
 

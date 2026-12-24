@@ -326,16 +326,24 @@ test("checks definitions first and adapts what one server cannot run", async () 
       "ReplicatedMergeTree('/t/{shard}', '{replica}')",
     ) + ";\n",
   );
+  // This server does not have the user.
+  await writeFile(
+    join(project.root, "schema/seen.sql"),
+    "CREATE VIEW seen DEFINER = reporting SQL SECURITY DEFINER AS SELECT * FROM events;\n",
+  );
   const adapted = await dev(
     project,
     ...sql(
-      "SELECT engine FROM system.tables WHERE database = currentDatabase()",
+      "SELECT engine FROM system.tables WHERE database = currentDatabase() ORDER BY name",
     ),
   );
   expect(adapted, adapted.stderr).toMatchObject({
     code: 0,
-    stdout: "MergeTree\n",
+    stdout: "MergeTree\nView\n",
   });
+  expect(adapted.stderr).toContain(
+    "seen: runs without its DEFINER or SQL SECURITY clause",
+  );
   expect(
     adapted.stderr.split(
       "ReplicatedMergeTree → MergeTree on this single server",

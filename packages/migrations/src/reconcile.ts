@@ -25,6 +25,7 @@ import {
 } from "./schema.ts";
 import {
   declaredViews,
+  invokerViews,
   keepSettings,
   readSettings,
   replacedBy,
@@ -33,6 +34,8 @@ import {
   withoutColumns,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
+import { checkStated } from "./view-security.ts";
+import { checkDefiners, checkDeployer } from "./view-rights.ts";
 import {
   additions,
   notReady,
@@ -671,7 +674,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           ),
         )
       : [];
+  if (push) {
+    const lost = yield* checkStated(source, actual);
+    if (lost) return yield* fault(lost.path, lost.reason);
+  }
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
+  const stated = accept ? new Set<string>() : yield* invokerViews(source);
   // Other targets need these views again, even if their definitions are the same.
   const restated = accept
     ? yield* affectedReaders(current, desired)
@@ -688,6 +696,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           // The base has no such view, so nothing can change it.
           ...(rebuilt.size && { views: "replace" as const }),
           recreatedViews: recreated,
+          invokerViews: stated,
           restatedViews: restated,
           declaredViews,
         },
@@ -837,6 +846,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       yield* atomicOnly(parsed);
       yield* checkReplacedTables(parsed, actual);
       if (accept) return;
+      yield* checkDefiners(parsed);
+      if (confirm) yield* checkDeployer(parsed);
       yield* checkReplacing(parsed.find(mayReplace));
       const { replacedDictionaries } = yield* validateReplay([
         ...base,

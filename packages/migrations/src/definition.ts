@@ -381,7 +381,7 @@ const userName = (user: string) =>
   /^["`]/.test(user) ? /^(["`])([^"`\\]+)\1$/.exec(user)?.[2] : user;
 // ClickHouse writes backticks, and only around a name that needs them. A quoted
 // CURRENT_USER is a name, and without quotes it is not.
-const writtenUser = (name: string) =>
+export const writtenUser = (name: string) =>
   /^(?!CURRENT_USER$)[a-z_]\w*$/i.test(name) ? name : "`" + name + "`";
 
 // The names and types in the parentheses at a token, and the token after them.
@@ -417,7 +417,10 @@ function columnList(
   return { columns, end };
 }
 
-// CREATE [OR REPLACE] VIEW [IF NOT EXISTS] name (columns) [COMMENT …] AS SELECT …
+/** Without a clause, ClickHouse checks the rights of whoever reads the view. */
+export const invoker = "SQL SECURITY INVOKER";
+// CREATE [OR REPLACE] VIEW [IF NOT EXISTS] name (columns) [DEFINER = …]
+// [SQL SECURITY …] [COMMENT …] AS SELECT …
 export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   sql: string,
 ) {
@@ -430,16 +433,32 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   if (tokens.at(-1)!.text === ";") tokens.pop();
   const bytes = Buffer.from(sql);
   const list = columnList(tokens, bytes, 3);
-  if (!list) return undefined;
-  const as = tokens.findIndex((t, i) => i >= list.end && upper(t) === "AS");
+  if (!list || !tokens[list.end]) return undefined;
+  const { as, definer, type, host, security, securityAt, clausesAt } =
+    clausesBefore(tokens, list.end);
   const select = tokens[as + 1];
-  if (as < 0 || !select) return undefined;
+  if (!select) return undefined;
+  const runs =
+    !securityAt.length || type === "INVOKER"
+      ? invoker
+      : type === "NONE" || (type === "DEFINER" && !host)
+        ? security
+        : undefined;
   // The comment of a view can also follow its query.
   const commentAfterQuery =
     upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
   return {
     columns: list.columns,
     commentAfterQuery,
+    definer,
+    // What follows SQL SECURITY, or nothing.
+    type,
+    // Who runs the query, or undefined if the clause cannot be read.
+    runs,
+    // The same, or undefined if the view needs no clause for it.
+    security: runs === invoker ? undefined : runs,
+    securityAt,
+    clausesAt,
     // Everything except the column list.
     rest: words([...tokens.slice(0, 3), ...tokens.slice(list.end)]),
     select: bytes.toString(
@@ -494,6 +513,7 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
   let user: string | undefined;
   let type = "";
   let empty = false;
+  let host = false;
   const spans: (readonly [number, number])[] = [];
   while (as < tokens.length && upper(tokens[as]) !== "AS") {
     const start = as;
@@ -501,7 +521,8 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
     if (word === "DEFINER") {
       as += tokens[as + 1]?.text === "=" ? 2 : 1;
       user = tokens[as]?.text;
-      as += tokens[as + 1]?.text === "@" ? 3 : 1;
+      host = tokens[as + 1]?.text === "@";
+      as += host ? 3 : 1;
     } else if (word === "SQL" && upper(tokens[as + 1]) === "SECURITY") {
       type = upper(tokens[as + 2]);
       as += 3;
@@ -520,6 +541,8 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
     as,
     empty,
     definer,
+    type,
+    host,
     // As ClickHouse writes it, if the statement decides who runs the query.
     // CURRENT_USER leaves that to the session.
     security:
@@ -639,11 +662,16 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     ),
   };
 });
-// The clauses that decide who runs the query of a view of either form.
-export const securityOf = Effect.fn("Definition.securityOf")(function* (
+const materializedParts = Effect.fn("Definition.materializedParts")(function* (
   sql: string,
 ) {
   return (yield* viewParts(sql)) ?? (yield* storedParts(sql));
+});
+// The clauses that decide who runs the query of a view of any form.
+export const securityOf = Effect.fn("Definition.securityOf")(function* (
+  sql: string,
+) {
+  return (yield* materializedParts(sql)) ?? (yield* ordinaryParts(sql));
 });
 // viewParts finds the clauses by their words. If the parser finds others, a
 // change based on them could run the query at once or as another user.
@@ -651,7 +679,7 @@ export const misreadView = Effect.fn("Definition.misreadView")(function* (
   sql: string,
   ast: unknown,
 ) {
-  const parts = yield* securityOf(sql);
+  const parts = yield* materializedParts(sql);
   const parsed = ast as {
     readonly refresh_strategy?: { readonly append?: unknown };
     readonly is_create_empty?: unknown;
@@ -744,11 +772,24 @@ export const withSecurity = Effect.fn("Definition.withSecurity")(function* (
   );
   return security ? splice(rest, [at, at], security + " ") : rest;
 });
+// An ordinary view with the clause that a snapshot has: none for INVOKER, which
+// is the same as no clause. One that cannot be read stays, so it never compares
+// as equal.
+export const plainInvoker = Effect.fn("Definition.plainInvoker")(function* (
+  sql: string,
+) {
+  const parts = yield* ordinaryParts(sql);
+  return parts?.runs && parts.securityAt.length
+    ? yield* withSecurity(sql, parts.security ?? "")
+    : sql;
+});
 // A view for a local replay. That has no other users, and it must not run the
 // view when it creates it.
 export const localView = Effect.fn("Definition.localView")(function* (
   sql: string,
 ) {
+  const ordinary = yield* ordinaryParts(sql);
+  if (ordinary) return ordinary.runs ? yield* withSecurity(sql, "") : sql;
   const fixed = (yield* securityOf(sql))?.security;
   return yield* emptyView(fixed ? yield* withSecurity(sql, "") : sql);
 });
@@ -774,6 +815,21 @@ export const declaredViews = Effect.fn("Definition.declaredViews")(function* (
   for (const step of steps) {
     if (step.kind !== "ordinaryView") continue;
     if ((yield* ordinaryParts(step.sql))?.columns.length)
+      found.add(step.target);
+    else found.delete(step.target);
+  }
+  return found;
+});
+// The ordinary views whose last definition says SQL SECURITY INVOKER. A snapshot
+// does not show that, because it is the same as no clause.
+export const invokerViews = Effect.fn("Definition.invokerViews")(function* (
+  steps: MigrationSteps,
+) {
+  const found = new Set<string>();
+  for (const step of steps) {
+    if (step.kind !== "ordinaryView") continue;
+    const parts = yield* ordinaryParts(step.sql);
+    if (parts?.securityAt.length && parts.runs === invoker)
       found.add(step.target);
     else found.delete(step.target);
   }

@@ -5,6 +5,7 @@ import { viewClauses } from "./rejection.ts";
 import { plainTable } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
 import { creates } from "./objects.ts";
+import { securityProblem } from "./view-security.ts";
 
 // Never expose this projection to the diff engine or deployment client.
 // It also accepts a Keeper path, because other tools can deploy the project.
@@ -32,6 +33,14 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
       local.push(
         accepted ? { ...step, sql: yield* localView(step.sql) } : step,
       );
+      continue;
+    }
+    if (step.kind === "ordinaryView") {
+      const problem = yield* parseSql(step.sql).pipe(
+        Effect.flatMap((ast) => securityProblem(step.sql, ast)),
+        Effect.orElseSucceed(() => "unreadable"),
+      );
+      local.push(problem ? step : { ...step, sql: yield* localView(step.sql) });
       continue;
     }
     if (step.kind === "dictionary") {
