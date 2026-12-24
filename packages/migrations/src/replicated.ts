@@ -183,7 +183,7 @@ export const refuseReplicated = Effect.fn("Replicated.refuse")(function* (
   if (table)
     return yield* fault(
       table.path,
-      `Clickbox cannot change a database with replicated tables yet, and ${table.name} uses ${table.engine}. It can only check such definitions, generate migrations for them and compare them with a server. See https://clickbox.dev/docs/migration-reference#replicated-tables`,
+      `Clickbox cannot change a database with replicated tables yet, and ${table.name} uses ${table.engine}. It can only check such definitions, generate migrations for them and export them from a server. See https://clickbox.dev/docs/migration-reference#replicated-tables`,
     );
 });
 export const refuseReplicatedSteps = Effect.fn("Replicated.refuseSteps")(

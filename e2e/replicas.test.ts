@@ -323,7 +323,7 @@ it.effect("names the grant that it needs to count replicas", () =>
 
 it.effect("describes replicated tables, and does not change them yet", () =>
   Effect.gen(function* () {
-    const { fs, dir } = yield* project;
+    const { fs, dir, job } = yield* project;
     yield* replica(0, "defined");
     yield* replica(1, "defined");
     // A project of its own in a new directory.
@@ -387,6 +387,14 @@ it.effect("describes replicated tables, and does not change them yet", () =>
       ["schema push", pushed.cwd],
     ] as const)
       yield* clickboxJson(args.split(" "), servers[0] + "/alone", refused, cwd);
+    yield* job("copy", {});
+    yield* fs.copy(join(dir, "backfills"), join(mine.cwd, "backfills"));
+    yield* clickboxJson(
+      ["backfill", "run", "copy", "--ingestion-paused"],
+      servers[0] + "/alone",
+      refused,
+      mine.cwd,
+    );
     expect(
       yield* count(0, "system.tables WHERE database IN ('defined', 'alone')"),
     ).toBe(0);
@@ -405,6 +413,12 @@ it.effect("describes replicated tables, and does not change them yet", () =>
         expect(sql).toContain(text.trim());
       }
       expect((yield* found.at(server, "migrate check")).replayed).toBe(7);
+      const { stdout } = yield* clickbox(
+        ["migrate", "adopt"],
+        servers[server] + "/defined",
+        (yield* start("text" + server)).cwd,
+      );
+      expect(stdout).toContain("cannot record a baseline with replicated");
       yield* found.at(server, "migrate adopt --apply", refused);
       yield* found.at(server, "migrate plan", refused);
     }

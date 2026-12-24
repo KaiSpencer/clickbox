@@ -33,6 +33,7 @@ import {
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import {
+  isReplicated,
   plainSteps,
   refuseExternal,
   refuseReplicatedSteps,
@@ -279,6 +280,7 @@ const capture = Effect.fn("Adopt.capture")(function* (
       ? "Check the definitions of the dictionaries before you commit them. Clickbox cannot recognise a password in a COMMENT, a default or a WHERE."
       : undefined,
     schema,
+    recordable: objects.some((o) => isReplicated(o.engine)) ? false : undefined,
     recorded: false,
   };
 });
