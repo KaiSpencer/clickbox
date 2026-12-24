@@ -238,10 +238,19 @@ const changedDictionary = Effect.fn("Schema.changedDictionary")(function* (
       name,
       `The dictionary reads ${from}, which is renamed, so CREATE OR REPLACE cannot change it in the same migration. Write a migration with DROP DICTIONARY, RENAME TABLE and CREATE DICTIONARY by hand.`,
     );
-  const columns = (tables: Snapshot, table: string) =>
-    new Set(
-      tables.find((t) => t.name === table)?.columns.map(([column]) => column),
+  // Whether the table changes a column that only one of the two reads.
+  const edited = (
+    table: string,
+    reads: readonly string[],
+    other: readonly string[],
+  ) => {
+    const [old, next] = [before, after].map(
+      (tables) => new Map(tables.find((t) => t.name === table)?.columns),
     );
+    return reads.some(
+      (c) => !other.includes(c) && old!.get(c) !== next!.get(c),
+    );
+  };
   const same = from !== undefined && from === to;
   const lost = takenAway(was, is);
   const gained = takenAway(is, was);
@@ -252,13 +261,11 @@ const changedDictionary = Effect.fn("Schema.changedDictionary")(function* (
   return {
     // Tables whose edits come first, and those whose edits come after.
     first:
-      to !== undefined &&
-      (!same || is.columns.some((c) => !columns(before, to).has(c)))
+      to !== undefined && (!same || edited(to, is.columns, was.columns))
         ? (formerly.get(to) ?? to)
         : undefined,
     later:
-      from !== undefined &&
-      (!same || was.columns.some((c) => !columns(after, from).has(c)))
+      from !== undefined && (!same || edited(from, was.columns, is.columns))
         ? from
         : undefined,
     /** Whether an old definition uses something that goes away. */

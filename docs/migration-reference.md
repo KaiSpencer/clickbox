@@ -498,11 +498,11 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 ClickHouse accepts every new definition, even if inserts or queries then fail. So Clickbox compares both definitions. If a default or a view in your migrations uses the dictionary at that point, it refuses the statement if:
 
 - an attribute that it uses is gone or has another type. After a change from `String` to `UInt64`, a plain `dictGet` still works, because ClickHouse converts the value. Functions that need a `String` fail, and so does every lookup if a value in the source does not convert
-- the type of the key or the range is different, or the kind of layout: a plain key, `COMPLEX_KEY`, `RANGE_HASHED` or `IP_TRIE`. `FLAT`, `HASHED`, `SPARSE_HASHED` and `HASHED_ARRAY` are the same kind
+- the type of the key or the range is different, or the kind of layout: a plain key, `COMPLEX_KEY`, `RANGE_HASHED` or `IP_TRIE`. `FLAT`, `HASHED`, `SPARSE_HASHED` and `HASHED_ARRAY` are the same kind, and ClickHouse always reads their key as `UInt64`
 
 Remove the use in an earlier statement, and add it again after the replacement. If Clickbox cannot tell which attributes something uses, it counts all of them.
 
-If the new definition takes away one of these things, `plan` and `apply` also look for uses outside your migrations and list other dictionaries, as for `DROP DICTIONARY`. Otherwise they do not.
+If the new definition takes away one of these things, `plan` and `apply` also look for uses outside your migrations and list other dictionaries, as for `DROP DICTIONARY`. They compare types as you wrote them here, so `Int32` instead of `INT` counts too. Otherwise they do not look.
 
 Clickbox replaces only the dictionary that `plan` found. If another dictionary, a table or a view has the name by then, it sends nothing. If the answer is lost, see [recover from a lost replacement](recovery.md#recover-from-a-lost-view-replacement).
 

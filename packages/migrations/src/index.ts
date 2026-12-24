@@ -205,10 +205,6 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const replacesDictionary = live?.replacedDictionaries.get(step.path);
   if (live && step.kind === "dictionary" && !replacesDictionary)
     yield* asPlanned(step, undefined);
-  if (live && step.kind === "dictionary" && replacesDictionary?.takes) {
-    yield* asPlanned(step, approved, "Dictionary");
-    yield* checkDictionaryDrop(step, live.managed(step), live.others);
-  }
   if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
     yield* asPlanned(step, approved, "Dictionary");
     // Something can use it since the plan.
@@ -367,6 +363,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
             step.kind === "dictionary" ? "Dictionary" : "View",
           )
     ).pipe(
+      // Something can use what it takes away since the plan.
+      Effect.andThen(
+        step.kind === "dictionary" && replacesDictionary?.takes
+          ? checkDictionaryDrop(step, live.managed(step), live.others)
+          : Effect.void,
+      ),
       Effect.catch((error) =>
         Effect.gen(function* () {
           const recorded = yield* Effect.isSuccess(record("failed"));
@@ -375,7 +377,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
             reason:
               ("reason" in error && error._tag === "InvalidMigration"
                 ? error.reason
-                : "Cannot check what already has this name. " + error.message) +
+                : "Cannot check this change against the target. " +
+                  error.message) +
               " This statement was not sent." +
               (recorded
                 ? ""

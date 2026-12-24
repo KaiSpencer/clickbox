@@ -1138,6 +1138,24 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
         "CREATE OR REPLACE VIEW v",
         REPLACE,
       ]);
+      // Before the old column changes its type, and after a new one does.
+      const [slim, both8] = ["", ", n UInt8"].map((n) =>
+        d.replace("name String", "name String" + n),
+      ) as [string, string];
+      const n16 = src.replace("n UInt8", "n UInt16");
+      const q = yield* saved([src, both8], { src: n16, d: slim });
+      expect(yield* q.plan({ destructive: true, rewrite: true })).toEqual([
+        REPLACE,
+        "ALTER TABLE src MODIFY COLUMN n",
+      ]);
+      const r = yield* saved([src, slim], {
+        src: n16,
+        d: both8.replace("n UInt8", "n UInt16"),
+      });
+      expect(yield* r.plan({ destructive: true, rewrite: true })).toEqual([
+        "ALTER TABLE src MODIFY COLUMN n",
+        REPLACE,
+      ]);
       // The view has to go first if the dictionary cannot go last.
       const next = {
         ...plain,

@@ -191,7 +191,7 @@ serverTests("Dictionaries", (it) => {
         rules: [{ match, fault: "loseResponse", once: true }],
       });
       yield* p.apply(/Unknown outcome/, faulty.url);
-      yield* p.run(["migrate", "apply"], /Unknown outcome/);
+      yield* p.run(["migrate", "apply"], /Unknown outcome/, faulty.url);
       expect(faulty.sent(match)).toHaveLength(1);
       yield* p.run(["migrate", "resolve", faulty.sent(match)[0]!.queryId!]);
       expect(yield* p.phases(path)).toEqual(["started", "unknown", "verified"]);
@@ -243,7 +243,7 @@ serverTests("Dictionaries", (it) => {
       );
       yield* p.command(flat);
       yield* p.run(["migrate", "resolve", attempt], unproven);
-      yield* p.run(["migrate", "apply"], /Unknown outcome/);
+      yield* p.run(["migrate", "apply"], /Unknown outcome/, faulty.url);
       expect(faulty.requests.filter((r) => REPLACE.test(r.sql))).toHaveLength(
         1,
       );
@@ -256,34 +256,31 @@ serverTests("Dictionaries", (it) => {
   const T = "CREATE TABLE d (id UInt64) ENGINE=MergeTree ORDER BY id";
   const kept = /d is not the dictionary that was planned/;
   it.effect.each([
-    ["another dictionary", ["DROP DICTIONARY d", d], kept, true],
-    ["a table", ["DROP DICTIONARY d", T], kept, true],
-    ["another one, checked early", ["DROP DICTIONARY d", d], kept, false],
+    ["another dictionary", ["DROP DICTIONARY d", d], kept],
+    ["a table", ["DROP DICTIONARY d", T], kept],
     [
       "one that a default started to use",
       [
         "CREATE TABLE other (id UInt64, x String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id",
       ],
       /other uses d/,
-      false,
     ],
     [
       "one next to a new dictionary",
       [other],
       /Dictionary \S+\.other is new since the approval/,
-      false,
     ],
-  ] as const)("does not replace %s", ([, changes, reason, started]) =>
+  ] as const)("does not replace %s", ([, changes, reason]) =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.add("d", d);
       yield* p.apply();
       const path = yield* p.add("less", less);
-      const slow = yield* meanwhile(p, reason, changes, { started });
+      const slow = yield* meanwhile(p, reason, changes, {
+        started: true,
+      });
       expect(slow.sent(REPLACE)).toHaveLength(0);
-      expect(yield* p.phases(path)).toEqual(
-        started ? ["failed", "started"] : [],
-      );
+      expect(yield* p.phases(path)).toEqual(["failed", "started"]);
     }),
   );
 

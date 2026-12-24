@@ -369,6 +369,8 @@ it.effect("knows what a new definition takes away", () =>
     for (const [columns, layout] of [
       ["b Decimal(10,2), id UInt64, a String, c UInt8", "HASHED()"],
       ["id UInt64, a String HIERARCHICAL, b Decimal(10, 2)", "HASHED_ARRAY()"],
+      // ClickHouse reads a simple key as UInt64 anyway.
+      ["id UInt32, a String, b Decimal(10, 2)", "HASHED()"],
     ] as const)
       expect(compare(yield* read(columns, "id", layout))).toEqual([false]);
     expect(
@@ -376,7 +378,6 @@ it.effect("knows what a new definition takes away", () =>
     ).toEqual([false, "a", "b"]);
     for (const after of [
       yield* read(columns, "id", "COMPLEX_KEY_HASHED()"),
-      yield* read(columns.replace("UInt64", "UInt32"), "id", "FLAT()"),
       yield* read(`${columns}, c String`, "(id, c)", "FLAT()"),
       yield* read(
         `${columns}, c Date`,

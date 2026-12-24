@@ -345,7 +345,14 @@ export function readDictionary(
       attributes: new Map(
         [...columns].filter(([name]) => !keys.has(name) && !ranges.has(name)),
       ),
-      key: [layout, ...[keys, ranges].map(typesOf(columns))].join(";"),
+      key: [
+        layout,
+        // ClickHouse reads a simple key as UInt64, whatever its type says.
+        /^(RANGE_HASHED)?$/.test(layout)
+          ? "UInt64" + ", UInt64".repeat(keys.size - 1)
+          : typesOf(columns)(keys),
+        typesOf(columns)(ranges),
+      ].join(";"),
       source: [source.from, source.to],
     };
   } catch (error) {
