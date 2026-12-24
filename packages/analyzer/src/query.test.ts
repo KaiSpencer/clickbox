@@ -109,7 +109,7 @@ it.effect("does not promise a type behind a name for a parameter", () =>
         [`SELECT ${x} AS x FROM (SELECT ${k} AS k)`, true] as const,
       ]),
       [`SELECT * FROM t ARRAY JOIN ${k} AS k`, true],
-      [`SELECT q AS x FROM t ARRAY JOIN ${k} AS k, [k] AS q`, true],
+      [`SELECT q AS x FROM t ARRAY JOIN ${k} AS k ARRAY JOIN [k] AS q`, true],
       ["SELECT {i:UInt8} AS k, tupleElement((1, 'x'), k) AS x", true],
       [
         "SELECT tupleElement((1, 'x'), k) AS x FROM (SELECT {i:UInt8} AS k)",
