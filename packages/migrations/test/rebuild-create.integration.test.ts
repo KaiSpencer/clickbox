@@ -68,11 +68,11 @@ const names =
   "CREATE TABLE names (id UInt64, name String) ENGINE = MergeTree ORDER BY id";
 const dictionary = (name: string, source: string) =>
   `CREATE DICTIONARY ${name} (id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE '${source}')) LAYOUT(HASHED()) LIFETIME(300)`;
-live("keeps a dictionary and an old table apart from schema/", () =>
+live("keeps an old table apart from schema/, next to a dictionary", () =>
   Effect.gen(function* () {
     const p = yield* project(
       [EVENTS, names, dictionary("d", "names")].join(";\n"),
-      { events: change(byTenant), names },
+      { events: change(byTenant), names, d: dictionary("d", "names") },
     );
     const { notes, old } = yield* p.create();
     expect(notes).toEqual([]);
@@ -83,19 +83,39 @@ live("keeps a dictionary and an old table apart from schema/", () =>
     ]);
   }),
 );
+live("keeps an old table whose default uses a dictionary", () =>
+  Effect.gen(function* () {
+    const using = (sql: string) =>
+      sql.replace("upper('x')", "dictGet('d', 'name', toUInt64(id))");
+    const d = dictionary("d", "names");
+    const p = yield* project([names, d, using(EVENTS)].join(";\n"), {
+      events: using(change(byTenant)),
+      names,
+      d,
+    });
+    yield* p.create();
+    expect(yield* checkDesired(p.root, yield* load(p.root))).toBe(true);
+    expect(yield* p.rest()).toEqual([]);
+  }),
+);
 live("refuses a table that a dictionary reads, until it is dropped", () =>
   Effect.gen(function* () {
     const d = dictionary("d", "events");
     const p = yield* project([EVENTS, d].join(";\n"), {
       events: change(byTenant),
+      d,
     });
     const error = yield* Effect.flip(p.create());
     expect(String(error)).toMatch(
       /Dictionary d reads this table\. Drop it in a migration before the rebuild/,
     );
     yield* createMigration(p.root, "drop", "DROP DICTIONARY d;\n");
-    const { old } = yield* p.create();
-    yield* createMigration(p.root, "again", d + ";\n");
+    const { old, notes } = yield* p.create();
+    // The dictionary stays in schema/, so generate creates it again.
+    expect(notes).toContain(
+      "schema/ has other changes that are not in this migration: d. Run clickbox migrate generate for them.",
+    );
+    yield* generate(p.root, "again", {});
     expect(yield* checkDesired(p.root, yield* load(p.root))).toBe(true);
     expect(yield* p.rest()).toEqual([]);
     expect(old).toMatch(/^events_old_/);
@@ -111,7 +131,7 @@ live("goes by what a dictionary reads now, not by an earlier one", () =>
         "DROP DICTIONARY d",
         dictionary("d", "names"),
       ].join(";\n"),
-      { events: change(byTenant), names },
+      { events: change(byTenant), names, d: dictionary("d", "names") },
     );
     expect((yield* p.create()).old).toMatch(/^events_old_/);
   }),

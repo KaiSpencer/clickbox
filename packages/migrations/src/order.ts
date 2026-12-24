@@ -1,3 +1,6 @@
+import { readDictionary } from "@clickbox/core/dictionary";
+import { lookups } from "@clickbox/core/functions";
+import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { queryReads } from "./facts.ts";
@@ -5,7 +8,7 @@ import { queryReads } from "./facts.ts";
 type Definition = {
   readonly name: string;
   readonly sql: string;
-  readonly kind: "table" | "view" | "materialized view";
+  readonly kind: "table" | "dictionary" | "view" | "materialized view";
 };
 
 /** How creationOrder reads an object that has its engine. */
@@ -21,16 +24,45 @@ export const ordered = (object: {
       ? "materialized view"
       : object.engine === "View"
         ? "view"
-        : "table",
+        : object.engine === "Dictionary"
+          ? "dictionary"
+          : "table",
 });
 
+/** The dictionaries that a definition looks something up in. */
+export const usedDictionaries = (sql: string) =>
+  parseSql(sql).pipe(
+    Effect.map(
+      (ast) =>
+        new Set(
+          lookups(ast).flatMap((use) =>
+            typeof use === "string" ? [] : [use.dictionary],
+          ),
+        ),
+    ),
+    // Replay reports a definition that does not parse.
+    Effect.orElseSucceed(() => new Set<string>()),
+  );
+
+/** The table of the same database that a dictionary reads, if any. */
+export const dictionarySource = (sql: string) =>
+  editorTokens(sql).pipe(
+    Effect.map((tokens) => {
+      const read = readDictionary(tokens);
+      return "refused" in read ? undefined : read.table;
+    }),
+    Effect.orElseSucceed(() => undefined),
+  );
+
 /**
- * The order in which to create objects of one database: tables, then ordinary
- * views, each after the views that it reads, then materialized views.
+ * The order in which to create objects of one database: tables and
+ * dictionaries, then ordinary views, each after the views that it reads, then
+ * materialized views.
  *
  * Tables and materialized views never move among themselves, not even for
  * DEPENDS ON. ClickHouse accepts any order there, and saved baselines and
- * approved plans contain the given one.
+ * approved plans contain the given one. The exception is a table whose defaults
+ * use a dictionary, which has to come after it and the table that it reads.
  */
 export const creationOrder = Effect.fn("Schema.creationOrder")(function* <T>(
   objects: readonly T[],
@@ -59,7 +91,31 @@ export const creationOrder = Effect.fn("Schema.creationOrder")(function* <T>(
       sorted.push(view);
     });
   for (const view of views.values()) yield* visit(view);
-  return [...of("table"), ...sorted, ...of("materialized view")].map(
+  const dictionaries = new Map(of("dictionary").map((o) => [o.name, o]));
+  let tables = of("table");
+  if (dictionaries.size) {
+    const named = new Map(tables.map((o) => [o.name, o]));
+    const placed = new Set<Item>();
+    const place = (item: Item): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        // Replay reports a cycle here too.
+        if (seen.has(item)) return;
+        seen.add(item);
+        if (item.kind === "dictionary") {
+          const source = named.get((yield* dictionarySource(item.sql)) ?? "");
+          if (source) yield* place(source);
+        } else
+          for (const name of yield* usedDictionaries(item.sql)) {
+            const used = dictionaries.get(name);
+            if (used) yield* place(used);
+          }
+        placed.add(item);
+      });
+    for (const item of [...tables, ...dictionaries.values()])
+      yield* place(item);
+    tables = [...placed];
+  }
+  return [...tables, ...sorted, ...of("materialized view")].map(
     (o) => o.object,
   );
 });

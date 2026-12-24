@@ -13,7 +13,9 @@ const order = (definitions: readonly (readonly [string, string])[]) =>
       ? ("materialized view" as const)
       : sql.startsWith("CREATE VIEW")
         ? ("view" as const)
-        : ("table" as const),
+        : sql.startsWith("CREATE DICTIONARY")
+          ? ("dictionary" as const)
+          : ("table" as const),
   })).pipe(Effect.map((sorted) => sorted.map(([name]) => name)));
 const table = (name: string, columns = "id UInt8") =>
   [
@@ -34,6 +36,38 @@ it.effect("tables come before materialized views and keep their order", () =>
         table("x"),
       ]),
     ).toEqual(["z", "y", "x", "a", "b"]);
+  }),
+);
+
+it.effect("tables and dictionaries come after what they use", () =>
+  Effect.gen(function* () {
+    const dictionary = (name: string, source: string) =>
+      [
+        name,
+        `CREATE DICTIONARY ${name} (id UInt64, x String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE '${source}')) LAYOUT(FLAT()) LIFETIME(1)`,
+      ] as const;
+    const using = (name: string, used: string) =>
+      table(name, `id UInt8, x String DEFAULT dictGet('${used}', 'x', id)`);
+    const plain = [table("z"), table("y"), table("c")];
+    const objects = [
+      view("v", "SELECT dictGet('d', 'x', id) FROM a"),
+      using("a", "d"),
+      ...plain,
+      dictionary("e", "a"),
+      dictionary("d", "c"),
+    ];
+    expect(yield* order(objects)).toEqual(["c", "d", "a", "z", "y", "e", "v"]);
+    // Without a dictionary, no table moves.
+    expect(yield* order([using("a", "d"), ...plain])).toEqual([
+      "a",
+      "z",
+      "y",
+      "c",
+    ]);
+    // Replay reports a cycle. No object is lost.
+    expect(
+      (yield* order([using("a", "d"), dictionary("d", "a")])).toSorted(),
+    ).toEqual(["a", "d"]);
   }),
 );
 

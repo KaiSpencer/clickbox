@@ -64,10 +64,6 @@ export const shownDictionary = Effect.fn("Schema.shownDictionary")(function* (
     ? `CREATE DICTIONARY ${name} /* not shown: it has inline credentials, or something else that Clickbox does not support */;`
     : sql;
 });
-// Generation, reconciliation and schema/ do not know dictionaries yet, and must
-// neither drop nor change the ones that migrations created.
-export const withoutDictionaries = (snapshot: Snapshot) =>
-  snapshot.filter((t) => t.engine !== "Dictionary");
 const rowsSchema = Schema.Array(
   Schema.Struct({
     ...table.fields,

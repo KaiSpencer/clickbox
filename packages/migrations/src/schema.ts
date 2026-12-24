@@ -3,8 +3,6 @@ import { byRevision, type Event } from "./plan.ts";
 import { fault, type InvalidMigration } from "./changes.ts";
 import { Database } from "@clickbox/core";
 import { DefinitionText, definitionText } from "@clickbox/core/exact";
-import { hasLookup } from "@clickbox/core/functions";
-import { parseSql } from "@clickbox/core/parser";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import * as Context from "effect/Context";
@@ -18,7 +16,7 @@ import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
 import { batchKey, exchange } from "./model.ts";
-import { creationOrder } from "./order.ts";
+import { creationOrder, usedDictionaries } from "./order.ts";
 import {
   checkExchange,
   checkNewQuery,
@@ -39,7 +37,6 @@ import {
   replayReason,
   tables,
   type Snapshot,
-  withoutDictionaries,
 } from "./catalog.ts";
 
 export const hash = (value: unknown) =>
@@ -88,6 +85,20 @@ export const desiredDirectory = Effect.fn("Schema.desiredDirectory")(function* (
     );
   return directory;
 });
+/** The definitions of schema/ in the order in which to create them. */
+export const inOrder = (steps: MigrationSteps) =>
+  creationOrder(steps, (s) => ({
+    name: s.target,
+    sql: s.sql,
+    kind:
+      s.kind === "view"
+        ? "materialized view"
+        : s.kind === "ordinaryView"
+          ? "view"
+          : s.kind === "dictionary"
+            ? "dictionary"
+            : "table",
+  }));
 export const definitions = Effect.fn("Schema.definitions")(function* (
   directory: string,
 ) {
@@ -108,39 +119,33 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   const steps = yield* readSteps(directory, [files]);
   const seen = new Set<string>();
   for (const s of steps) {
-    if (s.kind === "dictionary")
-      return yield* fault(
-        s.path,
-        `Clickbox cannot read dictionaries from schema/ yet. Keep ${s.target} only in your migrations, and remove it here.`,
-      );
-    if (s.kind !== "create" && s.kind !== "view" && s.kind !== "ordinaryView")
+    if (!/^(create|dictionary|view|ordinaryView)$/.test(s.kind))
       return yield* fault(
         s.path,
         "Desired schema files may contain only CREATE statements.",
-      );
-    // Without its dictionary, the replay of schema/ would fail.
-    // Replay reports a definition that does not parse.
-    if (
-      hasLookup(yield* Effect.orElseSucceed(parseSql(s.sql), () => undefined))
-    )
-      return yield* fault(
-        s.path,
-        "Clickbox cannot read dictGet and dictHas from schema/ yet. For now, a project with schema/ can use dictionaries only in typed queries.",
       );
     if (seen.has(s.target))
       return yield* fault(s.path, "Duplicate definition for " + s.target);
     seen.add(s.target);
   }
-  return yield* creationOrder(steps, (s) => ({
-    name: s.target,
-    sql: s.sql,
-    kind:
-      s.kind === "view"
-        ? "materialized view"
-        : s.kind === "ordinaryView"
-          ? "view"
-          : "table",
-  }));
+  // Replay would speak of earlier migrations.
+  const dictionaries = new Set(
+    steps.filter((s) => s.kind === "dictionary").map((s) => s.target),
+  );
+  for (const s of steps) {
+    for (const name of yield* usedDictionaries(s.sql))
+      if (!dictionaries.has(name))
+        return yield* fault(
+          s.path,
+          `${s.target} uses the dictionary ${name}, which schema/ does not define. Add its CREATE DICTIONARY to schema/.`,
+        );
+    if (s.kind === "dictionary" && s.source && !seen.has(s.source))
+      return yield* fault(
+        s.path,
+        `Dictionary ${s.target} reads ${s.source}, which schema/ does not define.`,
+      );
+  }
+  return yield* inOrder(steps);
 });
 
 // Contracts are never written by migrations. Validate the whole history
@@ -387,7 +392,11 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     const continues =
       current.done.length <= replay.length &&
       !current.done.some(
-        (s) => queries.has(s.path) || frozen.has(s.path) || refused.has(s.path),
+        (s, i) =>
+          queries.has(s.path) ||
+          frozen.has(s.path) ||
+          // The same SQL can come from another file now.
+          refused.has(replay[i]!.path),
       ) &&
       current.done.every((s, i) => s.sql.trim() === replay[i]!.sql.trim());
     if (
@@ -559,7 +568,7 @@ export const earlyLookups = Effect.fn("Schema.earlyLookups")(function* (
   const replay = yield* openReplay(root, false);
   return (yield* replay.early(steps)).map(({ dictionary, path }) => ({
     path,
-    reason: `${needsRows(dictionary)} migrate plan refuses this statement if it is not applied yet.`,
+    reason: `${needsRows(dictionary)} migrate plan refuses this statement if no part of its migration is applied yet.`,
   }));
 }, Effect.scoped);
 // The same, for a schema that is about to be used.
@@ -642,14 +651,6 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
 );
 
 export type Replay = Effect.Success<ReturnType<typeof openReplay>>;
-// Every history is still replayed with its dictionaries, so a change that would
-// break one is refused.
-export const tablesOnly = (replay: Replay): Replay => ({
-  ...replay,
-  at: (...args) => Effect.map(replay.at(...args), withoutDictionaries),
-  checked: (...args) =>
-    Effect.map(replay.checked(...args), withoutDictionaries),
-});
 export type Expected = {
   readonly expected: Snapshot;
   readonly contracts: Snapshot;

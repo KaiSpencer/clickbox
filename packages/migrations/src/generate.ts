@@ -16,13 +16,12 @@ import {
   differences,
   fault,
   hash,
+  inOrder,
   reconstruct,
   reconstructChecked,
   type Snapshot,
 } from "./schema.ts";
 
-import { withoutDictionaries } from "./catalog.ts";
-import { hasLookup } from "@clickbox/core/functions";
 import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
@@ -152,16 +151,18 @@ export const withKept = Effect.fn("Schema.withKept")(function* (
   desired: MigrationSteps,
   history: MigrationSteps,
   before: Snapshot,
-  { dropTable = [], renameTable = [] }: Options = {},
+  { dropTable = [], renameTable = [], dropDictionary = [] }: Options = {},
 ) {
-  // schema/ cannot have these yet, so its absence there must not drop them.
-  for (const t of before)
+  // A missing file alone never removes a dictionary.
+  for (const { name, engine, sql } of before)
     if (
-      hasLookup(yield* Effect.orElseSucceed(parseSql(t.sql), () => undefined))
+      engine === "Dictionary" &&
+      !dropDictionary.includes(name) &&
+      !desired.some((s) => s.target === name)
     )
       return yield* fault(
-        t.name,
-        "This uses a dictionary, so Clickbox cannot compare your migrations with schema/ yet. If the migration that added it is not applied anywhere, take the lookup out and write it in your queries instead. Otherwise remove the column or view in a new migration, or work without schema/ and write migrations by hand.",
+        name,
+        `Your migrations create the dictionary ${name}, but schema/ has no file for it. Add this to schema/, or run migrate generate with --drop-dictionary ${name} to drop it:\n${sql}`,
       );
   const leaving = new Set([
     ...dropTable,
@@ -174,7 +175,7 @@ export const withKept = Effect.fn("Schema.withKept")(function* (
   const steps = yield* Effect.scoped(
     parseChanges(tables.map((t) => t.sql.replace(/;?\s*$/, ";"))),
   );
-  return [...steps, ...desired];
+  return yield* inOrder([...steps, ...desired]);
 });
 
 // The file of a view can have any name, so give the view in the reason.
@@ -217,8 +218,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
   const history = (yield* fs.exists(root)) ? yield* load(root) : [];
   if (history.length === 0 && revert)
     return yield* fault(root, "Nothing to revert.");
-  const complete = yield* reconstruct(history, root);
-  const before = withoutDictionaries(complete);
+  const before = yield* reconstruct(history, root);
   const previous = history.filter((s) => !s.path.startsWith(name + "/"));
   if (
     revert &&
@@ -287,8 +287,8 @@ export const generate = Effect.fn("Schema.generate")(function* (
         options,
       );
   if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
-  const after = withoutDictionaries(
-    yield* reconstructChecked(desired, root).pipe(namesView(desired)),
+  const after = yield* reconstructChecked(desired, root).pipe(
+    namesView(desired),
   );
   // Published migrations may still have this, so nothing else refuses it.
   if (!revert)
@@ -319,17 +319,8 @@ export const generate = Effect.fn("Schema.generate")(function* (
         ? new Set(after.map((t) => t.name))
         : yield* declaredViews(desired),
     },
-    (steps, unapplied) =>
-      Effect.map(
-        reconstruct(steps, root, root, unapplied),
-        withoutDictionaries,
-      ),
+    (steps, unapplied) => reconstruct(steps, root, root, unapplied),
   );
-  const kept = complete.filter((t) => t.engine === "Dictionary");
-  if (kept.length)
-    result.risks.push(
-      `Clickbox does not generate changes to dictionaries yet, and leaves these from your migrations as they are: ${kept.map((t) => t.name).join(", ")}.`,
-    );
   if (!result.sql.length || options.preview) return { ...result, path: null };
   if (!history.length) yield* initialize(root);
   const path = yield* createMigration(
@@ -353,9 +344,7 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   // A migrations directory named schema has no saved schema beside it.
   if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
   const saved = yield* definitions(dir);
-  const current = withoutDictionaries(
-    yield* reconstructChecked(history, root, useCache),
-  );
+  const current = yield* reconstructChecked(history, root, useCache);
   const desired = yield* withKept(saved, history, current);
   const delta = differences(
     current,

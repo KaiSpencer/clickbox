@@ -19,7 +19,7 @@ import {
   rebuildsIn,
   type SingleStep,
 } from "./model.ts";
-import { openReplay, type Snapshot } from "./schema.ts";
+import { differences, openReplay, type Snapshot } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { groupsRows, validateReplay } from "./validate.ts";
 
@@ -249,6 +249,20 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     const replay = yield* openReplay();
     const from = yield* replay.at(history);
     const to = yield* replay.at(wanted);
+    // As for a statement in a migration. A finer rule can come later.
+    const dictionaries = differences(from, to).filter(({ name }) =>
+      [...from, ...to].some(
+        (t) => t.name === name && t.engine === "Dictionary",
+      ),
+    );
+    if (dictionaries.length)
+      return {
+        safe: false as const,
+        reasons: dictionaries.map(
+          ({ name, before, after }) =>
+            `${name}: ${before ? (after ? "this change to" : "removing") : "creating"} a dictionary runs only in a new database`,
+        ),
+      };
     const gone = from.filter((t) => !to.some((next) => next.name === t.name));
     const result = yield* verifiedChanges(
       history,
