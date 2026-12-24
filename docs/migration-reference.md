@@ -651,6 +651,7 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 
 - The database has the `Replicated` engine and one shard. With several replicas, every table that a migration creates needs a replicated engine, because the others would hold different rows on each server.
 - All replicas share the migration history. Clickbox creates the journal table, but not its database. Create that on every server, with the shard and replica names that your database uses, for example `CREATE DATABASE clickbox ENGINE = Replicated('/clickhouse/databases/clickbox', '{shard}', '{replica}')`.
+- A server that joined just now can lack part of the history. Commands that read the history, such as `migrate status` and `migrate apply`, then wait up to five seconds and stop with an error, until that server has all of it.
 - Clickbox never converts a journal. If `clickbox` already is another kind of database, create one with another name and set [`journal`](configuration.md#project-configuration) to a table in it. The error of `migrate apply` prints the statement.
 - The account needs `SELECT` on `system.clusters`, `system.database_replicas` and `system.replicas`.
 - To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement.

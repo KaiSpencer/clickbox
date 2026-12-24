@@ -21,6 +21,7 @@ const decodeVisibility = Schema.decodeUnknownEffect(
 const decodeHistory = Schema.decodeUnknownEffect(
   Schema.Struct({
     n: Schema.String,
+    whole: Schema.optional(Schema.Literals([0, 1])),
     events: Schema.Array(Schema.Array(Schema.String)),
   }),
 );
@@ -91,6 +92,12 @@ export const JournalReplicas = Context.Reference<
     ) => Effect.Effect<number, InvalidMigration | Schema.SchemaError, Database>)
   | undefined
 >("clickbox/JournalReplicas", { defaultValue: () => undefined });
+// Whether servers share this history. One that joined just now can lack rows, and
+// select_sequential_consistency does not see that if no quorum wrote them.
+export const SharedJournal = Context.Reference<boolean>(
+  "clickbox/SharedJournal",
+  { defaultValue: () => false },
+);
 // A row policy can hide rows of a journal without an error.
 export const checkVisible = Effect.fn("Journal.checkVisible")(function* (
   journal: string,
@@ -162,12 +169,19 @@ function persistent(project?: string, jobs = false) {
     const scope = project
       ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
       : "";
+    const shared = yield* SharedJournal;
+    // In the same query, because behind a load balancer another server could
+    // answer the next one. ClickHouse runs this part first. A journal that is
+    // not replicated passes, and cluster.ts refuses it.
+    const whole = shared
+      ? `(SELECT toUInt8(countIf(is_readonly OR inserts_in_queue>0 OR (log_max_index>0 AND log_pointer<=log_max_index))=0) FROM system.replicas WHERE database={db:String} AND table={table:String}) AS whole, `
+      : "";
     let timing = false;
     let visible: Effect.Effect<
       void,
       Effect.Error<ReturnType<typeof checkVisible>>
     > = Effect.void;
-    const row = yield* unfiltered(
+    const look = unfiltered(
       journal,
       Effect.gen(function* () {
         // A filter can also spoil this check. So it only counts if the history
@@ -185,18 +199,36 @@ function persistent(project?: string, jobs = false) {
         // One row with everything, because a filter can take single rows out of a
         // result without an error.
         return yield* db.rows(
-          `SELECT ${filterColumn}, toString(count()) AS n, groupArray(array(path, digest, attempt, phase, ` +
+          `SELECT ${filterColumn}, ${whole}toString(count()) AS n, groupArray(array(path, digest, attempt, phase, ` +
             (timing ? "ifNull(toString(duration_ms), '0')" : "''") +
             ", COLUMNS('^table_ids$'))) AS events FROM " +
             journal +
             scope +
             consistent,
-          project ? { id: project } : {},
+          {
+            ...(project ? { id: project } : {}),
+            ...(shared
+              ? {
+                  db: journal.split(".")[0]!,
+                  table: journal.split(".").at(-1)!,
+                }
+              : {}),
+          },
         );
       }),
     );
+    let found = yield* Effect.flatMap(look, decodeHistory);
+    // Another server can have written a row right now.
+    for (let tries = 1; shared && !found.whole && tries < 20; tries++) {
+      yield* Effect.sleep("250 millis");
+      found = yield* Effect.flatMap(look, decodeHistory);
+    }
     yield* visible;
-    const found = yield* decodeHistory(row);
+    if (shared && !found.whole)
+      return yield* fault(
+        journal,
+        "This server does not have the whole migration history yet. Wait until system.replication_queue has no entries for this table, then try again.",
+      );
     if (found.events.length !== Number(found.n))
       return yield* fault(
         journal,

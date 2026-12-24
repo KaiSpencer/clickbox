@@ -204,6 +204,26 @@ it.live.each<readonly [string, DatabaseError, State, State, string]>([
     }).pipe(Effect.provide(keeper([before, after]))),
 );
 
+it.live("needs no access to the log if nothing at all was committed", () =>
+  Effect.gen(function* () {
+    const { active, step } = yield* cluster;
+    const db = yield* Database;
+    const position = yield* active.position;
+    const outcome = (reason: string) =>
+      active.outcome(step, "mine", server("UNKNOWN_IDENTIFIER"), position).pipe(
+        Effect.provideService(Database, {
+          ...db,
+          rows: (sql, ...rest) =>
+            sql.includes("FROM system.zookeeper")
+              ? Effect.fail(server(reason))
+              : db.rows(sql, ...rest),
+        }),
+      );
+    expect(yield* outcome("ACCESS_DENIED")).toEqual({ is: "refused" });
+    expect(yield* outcome("KEEPER_EXCEPTION")).toEqual({ is: "unclear" });
+  }).pipe(Effect.provide(keeper([none]))),
+);
+
 it.live("looks again if it saw neither state of an entry", () =>
   Effect.gen(function* () {
     const { active, step } = yield* cluster;
@@ -314,12 +334,13 @@ it.live.each<readonly [string, string, boolean]>([
 const table = (name: string, engine: string) =>
   `CREATE TABLE ${name} (id UInt64) ENGINE = ${engine} ORDER BY id;`;
 // A healthy database and journal, with replicas that a test can change.
-const healthy = (replicas: string[]) => {
+const healthy = (replicas: string[], journal = replicas) => {
   const sent: { quorum: unknown; phase: string | undefined }[] = [];
   const using = (settings: Record<string, string>) =>
     ({
-      rows: (sql: string) =>
+      rows: (sql: string, { database }: Record<string, string> = {}) =>
         Effect.sync((): unknown[] => {
+          const members = database === "clickbox" ? journal : replicas;
           if (sql.includes("FROM system.databases"))
             return [
               { name: "app", engine: "Replicated", target: 1 },
@@ -328,14 +349,14 @@ const healthy = (replicas: string[]) => {
           if (sql.includes("FROM system.table_engines"))
             return [{ shared: 0, local: 1, version: "26.8.1" }];
           if (sql.includes("FROM system.clusters"))
-            return replicas.map((replica) => ({
+            return members.map((replica) => ({
               shard: "1",
               replica,
               active: 1,
               lag: 0,
             }));
           return sql.includes("AS n FROM system.database_replicas")
-            ? [{ n: replicas.length }]
+            ? [{ n: members.length }]
             : [];
         }),
       withSettings: (more: Record<string, string>) =>
@@ -349,6 +370,28 @@ const healthy = (replicas: string[]) => {
 };
 const parse = (...sql: string[]) =>
   parseChanges(sql).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+it.live("needs a journal that all servers of the database share", () =>
+  Effect.gen(function* () {
+    const steps = yield* parse(table("events", "ReplicatedMergeTree"));
+    const start = (journal: string[]) =>
+      onCluster(
+        steps,
+        "id",
+        Effect.flatMap(ActiveCluster, (c) => c!.start(steps)),
+      ).pipe(
+        Effect.provideService(Database, healthy(["a", "b"], journal).db),
+        Effect.result,
+      );
+    // This server sees only itself in a journal with a path of its own.
+    expect(yield* start(["a"])).toMatchObject({
+      failure: {
+        reason: expect.stringMatching(/does not have replica b of app/),
+      },
+    });
+    expect((yield* start(["a", "b", "c"]))._tag).toBe("Success");
+  }),
+);
 
 it.live("writes no history once a replica was added", () =>
   Effect.gen(function* () {
@@ -394,6 +437,14 @@ it.live.each<readonly [string, readonly string[], boolean]>([
       table("plain", "MergeTree"),
       "INSERT INTO plain VALUES (1);",
       "DROP TABLE plain;",
+      "DROP TABLE old;",
+    ],
+    true,
+  ],
+  [
+    "a view that keeps its own rows",
+    [
+      "CREATE MATERIALIZED VIEW mv (id UInt64) ENGINE = MergeTree ORDER BY id AS SELECT id FROM events;",
       "DROP TABLE old;",
     ],
     true,

@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
 import { fault, type InvalidMigration } from "./changes.ts";
-import { JournalName, JournalReplicas } from "./journal.ts";
+import { JournalName, JournalReplicas, SharedJournal } from "./journal.ts";
 import { isCloud } from "./replicas.ts";
 import { replicatedState } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -219,10 +219,17 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
   if (members.length > 1 && plain !== undefined)
     return yield* fault(
       path,
-      `${plain} has no replicated engine, and ${target.name} has ${members.length} replicas, so each would hold other rows. Give it an engine such as ReplicatedMergeTree. ${guide}`,
+      `${plain} has no replicated engine, and ${target.name} has ${members.length} replicas, so each would hold other rows. Give it an engine such as ReplicatedMergeTree. A materialized view needs TO with such a table. ${guide}`,
     );
   const keepers =
     home === target.name ? members : yield* replicasOf(home, path);
+  // With another path in Keeper, a server would have a history of its own.
+  const without = members.filter((m) => !keepers.includes(m));
+  if (without.length)
+    return yield* fault(
+      path,
+      `All replicas must share the migration history, but the database ${home} does not have replica ${without.map((m) => m.split("|").at(-1)).join(", ")} of ${target.name}. Create ${home} on every server with the same path in Keeper, and with the shard and replica names that ${target.name} uses. ${guide}`,
+    );
   if (tables.length) {
     const [state] = yield* rowsOf(
       Schema.Struct({
@@ -478,11 +485,15 @@ const make = ({
     const found = yield* follow(step, attempt, !error, yield* ReplicaWait).pipe(
       Effect.catch((cause) =>
         Effect.succeed(
-          error
-            ? ({ is: "unclear" } as const)
-            : open(
+          !error
+            ? open(
                 `ClickHouse accepted this statement, but Clickbox could not check that every replica has the change. ${cause instanceof Error ? cause.message : ""}`,
-              ),
+              )
+            : // Only an ALTER needs access to the log. Without it, the position
+              // below still shows whether anything was committed.
+              cause._tag === "DatabaseError" && cause.reason === "ACCESS_DENIED"
+              ? ({ is: "missing" } as const)
+              : ({ is: "unclear" } as const),
         ),
       ),
     );
@@ -533,8 +544,18 @@ export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
   return yield* command.pipe(
     Effect.provideService(Database, db.withSettings!(settings)),
     Effect.provideService(JournalReplicas, cluster.check),
+    Effect.provideService(SharedJournal, true),
     Effect.provideService(ActiveCluster, cluster),
   );
+});
+
+/** Reads the history for a command that writes nothing to the database. */
+export const readHistory = Effect.fn("Cluster.readHistory")(function* <A, E, R>(
+  steps: MigrationSteps,
+  read: Effect.Effect<A, E, R>,
+) {
+  const { ever } = yield* replicatedState(steps);
+  return yield* Effect.provideService(read, SharedJournal, ever);
 });
 
 /** Warns about what would stop `migrate apply`. False if this is another project. */

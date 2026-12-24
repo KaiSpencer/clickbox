@@ -83,7 +83,7 @@ import {
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 import { creates } from "./objects.ts";
-import { ActiveCluster, onCluster, refusal } from "./cluster.ts";
+import { ActiveCluster, onCluster, readHistory } from "./cluster.ts";
 import * as Result from "effect/Result";
 
 export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()(
@@ -501,15 +501,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (result._tag === "Failure" && !state) {
     const error = result.failure;
     // A server exception alone does not rule out a partially executed write.
-    const grant =
-      cluster && !refusal(error)
-        ? undefined
-        : (rejectedGrant(error, step.target, step.kind === "insert") ??
-          (step.kind === "exchangeTables"
-            ? rejectedGrant(error, step.to, false)
-            : step.kind === "dictionary"
-              ? rejectedCollection(error, step.collection)
-              : undefined));
+    // With replicated tables, only this proves that nothing ran.
+    const unproven = cluster && shared?.is !== "refused";
+    const grant = unproven
+      ? undefined
+      : (rejectedGrant(error, step.target, step.kind === "insert") ??
+        (step.kind === "exchangeTables"
+          ? rejectedGrant(error, step.to, false)
+          : step.kind === "dictionary"
+            ? rejectedCollection(error, step.collection)
+            : undefined));
     if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
@@ -520,6 +521,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       });
     }
     if (
+      !unproven &&
       step.kind === "dropTable" &&
       error.reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" &&
       error.cause instanceof Error &&
@@ -547,12 +549,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
         );
     if (
       refused ||
-      (live &&
+      (!cluster &&
+        live &&
         creates(step) &&
         serverException(error) &&
         (yield* createAbsent(attempt, step.target, old)) &&
         (yield* nothingCreated(step, old))) ||
-      swapRefused
+      (!cluster && swapRefused)
     ) {
       yield* record("failed");
       const history = yield* Effect.option(journal.read);
@@ -1139,7 +1142,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
         return preview
           ? onCluster(steps, id, forSwaps(steps, report))
           : Effect.flatMap(
-              Effect.flatMap(MigrationJournal, (journal) => journal.read),
+              Effect.flatMap(MigrationJournal, (journal) =>
+                readHistory(steps, journal.read),
+              ),
               report,
             );
       }),

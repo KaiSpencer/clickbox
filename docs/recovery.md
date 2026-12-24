@@ -47,7 +47,13 @@ A log without an entry does not prove that the request never arrived. It can sti
 1. Run `migrate resolve` on each server. The server that got the request can still have it in `system.query_log`, after the log flushes. A finished query with this ID and this exact statement proves that it ran. This needs `SELECT` on `system.query_log`. The log must also show the settings of the query, so it proves nothing with `log_query_settings = 0`.
 2. If no server has a record, look at the schema. **If the change is there, leave the attempt blocked and do not undo it.** Somebody else can have made it, or the request itself, and undoing it could delete rows that arrived since.
 3. **If the statement removes, renames or replaces something, leave the attempt blocked**, unless you can show that the object is still the original one and that nothing in it is newer than the attempt. This is about `DROP`, `RENAME`, `CREATE OR REPLACE`, and `ALTER` with `DROP`, `RENAME` or `MODIFY`. The statement can have run already, and somebody can have created something new with the same name since. Running it again would delete that.
-4. If the statement only adds something that is not there, such as a table or a column, first rule out that the request can still arrive, with the first three steps for [a lost table swap](#recover-from-a-lost-table-swap). Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, and resolve the attempt again:
+4. If the statement only adds something that is not there, such as a table or a column, first rule out that the request can still arrive:
+   1. Make sure that the CLI process has ended.
+   2. Restart every proxy or load balancer between the CLI and ClickHouse, or have its operator confirm that it no longer holds the request and does not send it again.
+   3. Restart ClickHouse on **every server that could have received the request**, one after the other. With a load balancer, that is each server behind it. A restart deletes the rows of every `Memory` table on that server, so if you cannot lose those, stop here and leave the attempt blocked.
+   4. Once all servers are back, repeat steps 1 and 2. The request can have run in the meantime. If `migrate resolve` records an outcome, or the change is there now, do not run the statement.
+
+   Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, and resolve the attempt again. If you cannot do all of this, leave the attempt blocked.
 
 ```sh
 clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABLE events ADD COLUMN note String'

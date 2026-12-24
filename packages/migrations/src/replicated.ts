@@ -176,6 +176,12 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
         local.set(step.path, step.target);
       }
     }
+    // It keeps its rows in a hidden table, and refuseHidden allows only plain ones.
+    if (step.kind === "storedView") {
+      plain.add(step.target);
+      local.set(step.path, step.target);
+    }
+    if (step.kind === "dropView") plain.delete(step.target);
     if (step.kind === "dropTable") {
       tables.delete(step.target);
       plain.delete(step.target);

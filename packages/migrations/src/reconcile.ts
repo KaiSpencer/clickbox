@@ -39,6 +39,7 @@ import {
 } from "./leftovers.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
 import { changedViews, kindOf, readsOf, affectedReaders } from "./changes.ts";
+import { readHistory } from "./cluster.ts";
 import { mayReplace } from "./model.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, dictionaryOf, ordered } from "./order.ts";
@@ -968,7 +969,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const history = yield* journal.read;
+  const history = yield* readHistory(all, journal.read);
   const pending = yield* Effect.fromResult(plan(rest, history));
   const applied = rest.at(-pending.length - 1);
   if (!history.length || !applied)

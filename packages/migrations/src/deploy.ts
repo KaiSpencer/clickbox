@@ -62,6 +62,7 @@ import {
   ActiveCluster,
   type Cluster,
   onCluster,
+  readHistory,
   waitedForAll,
 } from "./cluster.ts";
 import { notCleaned } from "./leftovers.ts";
@@ -2020,7 +2021,7 @@ export const compareLive = Effect.fn("Schema.compareLive")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const events = yield* journal.read;
+  const events = yield* readHistory(steps, journal.read);
   const pending = yield* Effect.fromResult(plan(steps, events));
   const found = yield* drift(
     steps.slice(0, steps.length - pending.length),

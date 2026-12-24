@@ -1052,6 +1052,67 @@ it.live("records a refusal only if nothing can have run", () =>
     expect(yield* count(1, "refused.events")).toBe(1);
     const { applied } = yield* at(0, "migrate apply --confirm " + confirmation);
     expect(applied).toHaveLength(1);
+
+    // Without access to Keeper, for a statement that does not need it.
+    for (const server of [0, 1] as const) {
+      yield* send(server, "CREATE USER limited IDENTIFIED BY 'clickbox'");
+      for (const grant of [
+        "SELECT, SHOW ON refused.*",
+        "INSERT, SELECT, SHOW, CREATE TABLE ON shared.*",
+        "SELECT ON system.clusters",
+        "SELECT ON system.database_replicas",
+        "SELECT ON system.replicas",
+      ])
+        yield* send(server, `GRANT ${grant} TO limited`);
+    }
+    yield* migration(
+      "20261203000000_one",
+      "CREATE VIEW one AS SELECT 1 AS x;\n",
+    );
+    yield* at(0, "migrate apply", /ACCESS_DENIED.*Missing grant/, "limited");
+    expect((yield* at(1, "migrate status")).blocked).toBeUndefined();
+    expect((yield* at(0, "migrate apply")).applied).toHaveLength(1);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// This waits for a server, so it needs a real clock.
+it.live("does not trust a new server that still lacks history", () =>
+  Effect.gen(function* () {
+    const { fs, dir, migrations } = yield* project;
+    yield* fs.writeFileString(
+      join(migrations, "20261201000000_initial", "migration.sql"),
+      events,
+    );
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "history.migrations" };\n',
+    );
+    const at = (server: 0 | 1, args: string, failure?: RegExp) =>
+      clickboxJson(
+        [...args.split(" "), migrations],
+        servers[server]! + "/grown",
+        failure,
+        dir,
+      );
+    yield* replica(0, "grown");
+    yield* replica(0, "history");
+    yield* at(0, "migrate apply");
+    yield* send(0, "SYSTEM STOP REPLICATED SENDS history.migrations");
+    yield* replica(1, "grown");
+    yield* replica(1, "history");
+    yield* waitFor(
+      count(
+        1,
+        "system.tables WHERE database = 'history' AND name = 'migrations'",
+      ).pipe(Effect.filterOrFail((n) => n === 1)),
+    );
+    const incomplete = /does not have the whole migration history yet/;
+    for (const args of ["migrate status", "migrate plan", "schema diff"])
+      yield* at(1, args, incomplete);
+    yield* at(1, "migrate apply", incomplete);
+    yield* send(0, "SYSTEM START REPLICATED SENDS history.migrations");
+    yield* send(1, "SYSTEM SYNC REPLICA history.migrations");
+    expect((yield* at(1, "migrate status")).applied).toBe(1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
