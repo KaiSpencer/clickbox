@@ -1,5 +1,6 @@
 import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { createClient, type ClickHouseClient } from "@clickhouse/client";
 import { it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -17,7 +18,7 @@ import {
 
 const hint = (url: string) => {
   try {
-    void connect(url, true).close();
+    void connect(url).close();
   } catch (cause) {
     return connectionHint(cause);
   }
@@ -44,22 +45,23 @@ test("names a rejected URL parameter without repeating any value", () => {
   expect(connectionHint("secret")).toBeUndefined();
 });
 
-test("only a quiet client ignores log_level", () => {
+test("a client ignores log_level", () => {
   const lines: string[] = [];
   const spies = (["debug", "info", "warn", "error"] as const).map((method) =>
     vi
       .spyOn(console, method)
       .mockImplementation((text: string) => void lines.push(text)),
   );
-  const open = (url: string, quiet: boolean) => {
+  const open = (url: string, client: (url: string) => ClickHouseClient) => {
     lines.length = 0;
-    void connect("http://127.0.0.1:8123/db" + url, quiet).close();
+    void client("http://127.0.0.1:8123/db" + url).close();
     return lines.join("\n");
   };
   try {
-    expect(open("?log_level=TRACE", true)).toBe("");
-    expect(open("?log_level=INFO&request_timeout=5000", true)).toBe("");
-    expect(open("?log_level=INFO", false)).toContain(
+    expect(open("?log_level=TRACE", connect)).toBe("");
+    expect(open("?log_level=INFO&request_timeout=5000", connect)).toBe("");
+    // The driver itself does not.
+    expect(open("?log_level=INFO", (url) => createClient({ url }))).toContain(
       "Log level is set to INFO",
     );
   } finally {
@@ -102,7 +104,7 @@ it.live("keeps ClickHouse error names that contain digits", () =>
     );
     const { port } = server.address() as AddressInfo;
     const client = yield* Effect.acquireRelease(
-      Effect.sync(() => connect("http://127.0.0.1:" + port, true)),
+      Effect.sync(() => connect("http://127.0.0.1:" + port)),
       (client) => Effect.promise(() => client.close()),
     );
     const error = yield* Database.use((db) => db.rows("SELECT 1")).pipe(
@@ -143,7 +145,6 @@ const recording = Effect.fnUntraced(function* (
     Effect.sync(() =>
       connect(
         `http://127.0.0.1:${port}/?clickhouse_setting_filter=x&clickhouse_setting_final=1&clickhouse_setting_limit=5`,
-        true,
       ),
     ),
     (client) => Effect.promise(() => client.close()),
@@ -256,7 +257,7 @@ const opened = Effect.fnUntraced(function* (
     // As a caller that words the errors of its reads itself.
     db.rows("SELECT 2").pipe(Effect.mapError(() => "its own words")),
   ).pipe(
-    Effect.provide(Database.connection(true, undefined, "read")),
+    Effect.provide(Database.connection(undefined, "read")),
     Effect.provideService(
       ConfigProvider.ConfigProvider,
       ConfigProvider.fromEnvRecord({

@@ -30,10 +30,6 @@ export function literalNames(node: unknown): string[] | undefined {
 }
 
 type Result = string | boolean | null | undefined;
-// ClickHouse skips the branch of an if() that a constant rules out, so one
-// DESCRIBE hides the mistakes in the others. List every value that an Enum or
-// Bool parameter can have where it decides an if(), multiIf() or CASE WHEN.
-// CASE x WHEN checks all of its branches.
 // The names that a lambda gives to its arguments.
 function lambdaNames(node: unknown): string[] {
   if (!isNode(node) || node.type !== "Function" || node.name !== "lambda")
@@ -92,6 +88,10 @@ function renamed(query: unknown, columns: unknown): [string, Node][] {
   });
 }
 
+// ClickHouse skips the branch of an if() that a constant rules out, so one
+// DESCRIBE hides the mistakes in the others. List every value that an Enum or
+// Bool parameter can have where it decides an if(), multiIf() or CASE WHEN.
+// CASE x WHEN checks all of its branches.
 export function findChoices(
   tree: unknown,
   params: Fields,

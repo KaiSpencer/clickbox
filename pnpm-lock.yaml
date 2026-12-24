@@ -247,9 +247,6 @@ importers:
       '@clickbox/core':
         specifier: workspace:*
         version: link:../core
-      '@clickbox/migrations':
-        specifier: workspace:*
-        version: link:../migrations
       '@clickhouse/lexer':
         specifier: 1.0.1
         version: 1.0.1

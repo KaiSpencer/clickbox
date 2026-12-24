@@ -372,7 +372,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     // that is not a pass does: apply would stop at it later.
     const target = caller.env.CLICKBOX_URL
       ? yield* check.pipe(
-          Effect.provide(Database.connection(true, undefined, "read")),
+          Effect.provide(Database.connection(undefined, "read")),
           Effect.catch((error) =>
             error instanceof DatabaseError && !serverException(error)
               ? Effect.succeed(
@@ -526,7 +526,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         (yield* load(root)).some((step) => step.requires));
     yield* adviseReplicas({ project: !!id, jobs });
   }).pipe(
-    Effect.provide(Database.connection(true, undefined, "read")),
+    Effect.provide(Database.connection(undefined, "read")),
     // The command itself reports a bad connection or project file.
     Effect.ignore,
   );
@@ -551,7 +551,6 @@ const execute = Effect.fn("CLI.execute")(function* (
     }).pipe(
       Effect.provide(
         Database.connection(
-          true,
           undefined,
           rebuild === "restart"
             ? "apply"
@@ -598,7 +597,6 @@ const execute = Effect.fn("CLI.execute")(function* (
     ).pipe(
       Effect.provide(
         Database.connection(
-          true,
           undefined,
           ["run", "resume", "reverify"].includes(action.slice(9))
             ? "write"
@@ -695,7 +693,7 @@ const execute = Effect.fn("CLI.execute")(function* (
       root,
       values.table ?? [],
       values.confirm,
-    ).pipe(Effect.provide(Database.connection(true, undefined, "read")));
+    ).pipe(Effect.provide(Database.connection(undefined, "read")));
     return {
       data,
       text: data.files.join("\n") || "External contracts unchanged",
@@ -703,7 +701,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "rebase" && name) {
     const data = yield* rebase(root, name, values.confirm).pipe(
-      Effect.provide(Database.connection(true, undefined, "read")),
+      Effect.provide(Database.connection(undefined, "read")),
     );
     return {
       data,
@@ -751,7 +749,6 @@ const execute = Effect.fn("CLI.execute")(function* (
     ).pipe(
       Effect.provide(
         Database.connection(
-          true,
           undefined,
           // Only a confirmed push or restore runs DDL.
           values.confirm && action !== "schema-accept" ? "write" : "read",
@@ -777,7 +774,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "schema-diff") {
     const { changes } = yield* compareLive(root).pipe(
-      Effect.provide(Database.connection(true, undefined, "read")),
+      Effect.provide(Database.connection(undefined, "read")),
     );
     return {
       exitCode: changes.length ? 1 : 0,
@@ -803,7 +800,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   if (action === "resolve" && name) {
     const data = yield* resolveAttempt(root, name).pipe(
       Effect.tap(({ path }) => checkResolved(root, path)),
-      Effect.provide(Database.connection(true, undefined, "read")),
+      Effect.provide(Database.connection(undefined, "read")),
     );
     return {
       data,
@@ -822,7 +819,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   }
   if (action === "adopt") {
     const data = yield* adopt(root, !!values.apply, values.table ?? []).pipe(
-      Effect.provide(Database.connection(true, undefined, "read")),
+      Effect.provide(Database.connection(undefined, "read")),
     );
     return {
       data,
@@ -848,11 +845,7 @@ const execute = Effect.fn("CLI.execute")(function* (
   return yield* live(action, root, values.confirm).pipe(
     Effect.provide([
       Migrator.layer,
-      Database.connection(
-        true,
-        undefined,
-        action === "apply" ? "apply" : "read",
-      ),
+      Database.connection(undefined, action === "apply" ? "apply" : "read"),
     ]),
   );
 }, Effect.scoped);
