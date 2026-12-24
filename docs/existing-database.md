@@ -66,4 +66,4 @@ Capture a table another team or tool owns as a read-only contract so your querie
 npx clickbox schema pull --external --table upstream
 ```
 
-The definition is written to `external/`. Review the preview before confirming a changed contract. Clickbox never generates deployment DDL for external objects, and unrelated objects stay outside every comparison.
+The definition is written to `external/<table>.sql`. If that file already has a different definition, nothing is written until you repeat the command with the `--confirm <token>` that it prints. Your Git diff then shows the change. Clickbox never generates deployment DDL for external objects, and unrelated objects stay outside every comparison.
