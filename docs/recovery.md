@@ -184,6 +184,52 @@ To look first, run `CHECK TABLE t SETTINGS check_query_single_value_result = 0`.
 
 `ATTACH PARTITION` can bring old files too, also long after you added the projection. Clickbox prints no note then, so clear the projection after you attach the partition. Clearing it earlier does not help.
 
+## A key that became hidden
+
+ClickHouse does not return the keys and passwords in a definition. It writes `[HIDDEN]` instead, for example `HMAC('sha256', email, '[HIDDEN]')`. `clickbox-cli` 0.9.0 and earlier could copy that text into a migration, a file in `schema/` or `external/`, or a statement for your database. With `HMAC` such a statement is valid, so ClickHouse then **computes with the text `[HIDDEN]` as the key**, without an error.
+
+You can be affected if a default, a TTL or a view calls such a function and you used `migrate adopt`, `migrate generate`, `migrate revert`, `rebuild create`, `clickbox dev`, or `schema pull --external`, `accept`, `push` or `restore`. These commands now stop instead. `migrate check` and `migrate plan` warn about each statement in `migrations/` that has the text, also after it was applied.
+
+**1. Search your files.** Look in `schema/` and `external/` too:
+
+```sh
+grep -rnF '[HIDDEN]' migrations schema external
+```
+
+`schema push`, `schema restore` and `clickbox dev` left no file, so check the database if you used them.
+
+**2. Look at the values in each database.** Neither `schema diff` nor `SHOW CREATE TABLE` can tell you which key an object uses, because both keys look the same there. Compute the value with the wrong key and count the rows that have it. Do the same for the table that a materialized view writes to, and for an ordinary view:
+
+```sql
+SELECT count() FROM users WHERE email_hash = hex(HMAC('sha256', email, '[HIDDEN]'));
+```
+
+A TTL shows nothing like that. If you are not sure, set it again.
+
+**3. Correct the definition.** Run `npx clickbox migrate create fix_key` and write the statements there, with the right key. Correct the files in `schema/` as well.
+
+```sql
+CREATE OR REPLACE VIEW hashed_users AS SELECT id, hex(HMAC('sha256', email, 'your-key')) AS email_hash FROM users;
+ALTER TABLE write_hashes MODIFY QUERY SELECT id, hex(HMAC('sha256', email, 'your-key')) AS email_hash FROM users;
+ALTER TABLE users MODIFY TTL created + INTERVAL 30 DAY DELETE WHERE email_hash = hex(HMAC('sha256', 'test@example.com', 'your-key'));
+```
+
+A migration cannot change a default to an expression. Run that statement yourself on every database, including a new one after its first `migrate apply`, because the old migration still has the wrong key:
+
+```sql
+ALTER TABLE users MODIFY COLUMN email_hash String DEFAULT hex(HMAC('sha256', email, 'your-key'));
+```
+
+**4. Compute the stored rows again.** An ordinary view is right at once. Rows that a default or a materialized view already wrote keep the wrong value until you replace it, and rows that a TTL deleted are gone:
+
+```sql
+ALTER TABLE users UPDATE email_hash = hex(HMAC('sha256', email, 'your-key')) WHERE email_hash = hex(HMAC('sha256', email, '[HIDDEN]'));
+```
+
+If the table of a materialized view does not have the original column, fill it again from the source. Anything that copied the wrong values, such as an export, needs the same.
+
+The key is then in your files, as in any SQL that you write yourself. If it must not be there, compute the value in your application instead.
+
 ## Undo or reorder a migration
 
 Two more commands produce forward corrections.

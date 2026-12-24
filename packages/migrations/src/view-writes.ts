@@ -7,6 +7,7 @@ import {
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { hidesValue } from "./hidden.ts";
 import { readSchema, replayReason, returnedColumns } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
@@ -47,6 +48,28 @@ export const quoteIdentifier = (name: string) =>
 
 export const quoteString = (value: string) =>
   "'" + value.replace(/[\\']/g, "\\$&") + "'";
+
+// Replay has only the query that ClickHouse returns. With a hidden value, some
+// functions, such as encrypt, lose arguments, so the failure says nothing about
+// the view itself.
+const failedQuery =
+  (
+    path: string,
+    name: string,
+    query: string,
+    otherwise: (reason: string) => string,
+  ) =>
+  <E>(error: E | DatabaseError) =>
+    Effect.gen(function* () {
+      if (!(error instanceof DatabaseError)) return yield* Effect.fail(error);
+      const reason = replayReason(error);
+      return yield* fault(
+        path,
+        (yield* hidesValue(query))
+          ? `View ${name} cannot be checked: ClickHouse returns [HIDDEN] instead of a value in its query, and the query fails with that text (${reason}). Clickbox does not support such a view. Create it outside your migrations.`
+          : otherwise(reason),
+      );
+    });
 
 // ClickHouse creates a view whose results cannot be converted to the types of
 // its destination, and then refuses every insert into the source. Ask it to
@@ -105,13 +128,14 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     // SELECT * can return more columns than the destination has, once the source
     // gets a new one. ClickHouse ignores the others.
     const outputs = (yield* describe(source).pipe(
-      Effect.mapError((error) =>
-        error instanceof DatabaseError
-          ? fault(
-              step.path,
-              `ClickHouse cannot run the query of view ${name}: ${replayReason(error)}. ${fails}`,
-            )
-          : error,
+      Effect.catch(
+        failedQuery(
+          step.path,
+          name,
+          view.query,
+          (reason) =>
+            `ClickHouse cannot run the query of view ${name}: ${reason}. ${fails}`,
+        ),
       ),
     )).filter((c) => stored.has(c.name));
     if (!outputs.length) continue;
@@ -272,13 +296,14 @@ export const checkOrdinaryViews = Effect.fn("Schema.checkOrdinaryViews")(
           query,
           kept.map(([column]) => column),
         ).pipe(
-          Effect.mapError((error) =>
-            error instanceof DatabaseError
-              ? fault(
-                  path,
-                  `View ${name} cannot be read after this migration: ${replayReason(error)}. Drop the view in this migration, or replace it with CREATE OR REPLACE VIEW.`,
-                )
-              : error,
+          Effect.catch(
+            failedQuery(
+              path,
+              name,
+              query,
+              (reason) =>
+                `View ${name} cannot be read after this migration: ${reason}. Drop the view in this migration, or replace it with CREATE OR REPLACE VIEW.`,
+            ),
           ),
         ),
       );

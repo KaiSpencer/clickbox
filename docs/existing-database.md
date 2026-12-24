@@ -36,6 +36,7 @@ The runner applies the committed migration SQL, not the files in `schema/`. Afte
 - Adoption covers one database and the [supported SQL](migration-reference.md#supported-sql). If it finds an object it cannot adopt, it names the object and the reason. Use `--table` to select the others.
 - For a materialized view, include its destination, and either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
 - A table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) can only be adopted together with that view, because each refresh gives the table a new identity. This needs a database with the `Atomic` engine. If the view is in another database, use `--table` to select other objects.
+- An object with a key that ClickHouse [hides](drift.md#keys-and-passwords), such as a view with `HMAC`, cannot be adopted or pulled, because Clickbox does not know the key.
 - Full adoption skips the temporary tables that ClickHouse makes for a refresh, named `.tmp.inner_id.<uuid>`, and lists them. A server crash can leave one behind.
 - Database qualifiers are removed, so the target database can have a different name in each environment.
 - Verification compares server-rendered definitions conservatively. A formatting or version difference can need review even when the schemas are equivalent.

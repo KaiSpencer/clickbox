@@ -87,6 +87,16 @@ Within a command, one chDB session replays the history once and continues when t
 
 Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
 
+### Hidden values
+
+A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` where the user wrote a key or a password. Comparing two such definitions is fine, but nothing made from one may be written or sent. `hidden.ts` finds the text, and these places stop:
+
+- `verifiedChanges`, for every planned statement of generate, revert, accept, push, restore and a change in place in `clickbox dev`
+- `createMigration`, for every generated migration. This is the second line for a new command.
+- `inspect` in `adopt.ts`, because adopt and pull write their files themselves
+
+SQL from the user's files is never checked, only named in a warning, because the text can be theirs. `backfill.json` can hold it too. Those definitions are only compared and never run.
+
 ## CLI behavior
 
 | Operation | Contract |

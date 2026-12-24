@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
 
 import { InvalidMigration } from "./changes.ts";
+import { byHand, hiddenReason, hidesValue } from "./hidden.ts";
 import { rebuildsIn, singleSteps } from "./model.ts";
 import { creates } from "./objects.ts";
 export { InvalidMigration };
@@ -242,6 +243,12 @@ export const createMigration = Effect.fn("MigrationSource.create")(function* (
       path: name,
       reason:
         "Use lowercase letters, numbers and underscores, e.g. add_country.",
+    });
+  // Every generated migration passes here, so none can have a hidden value.
+  if (contents !== undefined && (yield* hidesValue(contents)))
+    return yield* new InvalidMigration({
+      path: name,
+      reason: hiddenReason(byHand),
     });
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;

@@ -27,6 +27,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
 import { changesParts, classify, keptTables, singleSteps } from "./model.ts";
+import { byHand, hiddenReason, hidingValues } from "./hidden.ts";
 import { dictionaryOf, usedDictionaries } from "./order.ts";
 import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
 import {
@@ -62,6 +63,10 @@ export const nameFaults =
       return name ? (fault(name, error.reason) as E) : error;
     });
 
+/**
+ * Every statement that Clickbox derives from two sets of definitions comes from
+ * here, for a migration, a live database or `clickbox dev`.
+ */
 export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   history: MigrationSteps,
   before: Snapshot,
@@ -71,13 +76,24 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
     steps: MigrationSteps,
     unapplied: MigrationSteps,
   ) => ReturnType<typeof reconstruct>,
+  // What to do if ClickHouse hides a value that a statement needs.
+  advice: string,
   droppedViews: ReadonlySet<string> = new Set(),
+  // What the caller runs instead of a planned statement.
+  instead: (step: MigrationSteps[number]) => string | undefined = () =>
+    undefined,
 ) {
-  return yield* verifiedPlan(before, after, options, (result) =>
+  const verified = yield* verifiedPlan(before, after, options, (result) =>
     Effect.gen(function* () {
       const parsed = result.sql.length
         ? yield* Effect.scoped(parseChanges(result.sql))
         : [];
+      // Replay could fail without saying why. No other order helps either.
+      const hiding = yield* hidingValues(
+        parsed.map((s) => ({ target: s.target, sql: instead(s) ?? s.sql })),
+      );
+      if (hiding.length)
+        return { hiding: [...new Set(hiding.map((s) => s.target))] };
       const named = nameFaults(
         "migration.sql",
         parsed.map((s) => s.target),
@@ -135,6 +151,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
         risks: [...new Set([...result.risks, ...notes])],
         changes: parsed.map((s) => ({
           ...classify(s, reviewed),
+          ...(instead(s) && { sql: instead(s)! }),
           before: before.find((t) => t.name === s.target)?.sql,
           after: after.find(
             (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
@@ -143,6 +160,9 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       };
     }),
   );
+  if (verified.hiding)
+    return yield* fault(verified.hiding.join(", "), hiddenReason(advice));
+  return verified;
 });
 
 /**
@@ -363,6 +383,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
         : yield* declaredViews(desired),
     },
     (steps, unapplied) => reconstruct(steps, root, root, unapplied),
+    byHand,
   );
   if (!result.sql.length || options.preview) return { ...result, path: null };
   if (!history.length) yield* initialize(root);

@@ -13,6 +13,7 @@ import {
   storedColumns,
 } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
+import { hiddenReason, hidingValues } from "./hidden.ts";
 import {
   activeTables,
   classify,
@@ -42,6 +43,7 @@ const refused = (error: InvalidMigration) =>
   });
 const onlyNew = (view: string) =>
   view + ": only rows inserted from now on reach it.";
+const onlyInNew = "A change to it runs only in a new database.";
 const replaces = (view: string, table: string) =>
   `${view}: each refresh deletes all rows in ${table}, and the next one may now come sooner.`;
 
@@ -265,6 +267,21 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
             `${name}: ${before ? (after ? "this change to" : "removing") : "creating"} a dictionary runs only in a new database`,
         ),
       };
+    // Both could have another key and still look the same.
+    const written = (list: MigrationSteps, name: string) =>
+      Effect.forEach(
+        list.filter((step) => step.target === name),
+        (step) => signature(step.sql),
+      ).pipe(Effect.map((all) => all.join("\n")));
+    for (const { name } of yield* hidingValues(to))
+      if (
+        from.some((t) => t.name === name) &&
+        (yield* written(history, name)) !== (yield* written(wanted, name))
+      )
+        return {
+          safe: false as const,
+          reasons: [`${name}: ${hiddenReason(onlyInNew)}`],
+        };
     const gone = from.filter((t) => !to.some((next) => next.name === t.name));
     const result = yield* verifiedChanges(
       history,
@@ -281,6 +298,17 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         dropView: gone.filter((t) => isView(t.engine)).map((t) => t.name),
       },
       (steps, unapplied) => replay.at(steps, unapplied),
+      onlyInNew,
+      undefined,
+      // A migration makes a new view wait for its schedule. Here it runs at
+      // once, as it does when the whole database is created.
+      (step) => {
+        if (!creates(step, "materialized view")) return undefined;
+        const last = wanted.findLast((s) => s.target === step.target);
+        return last && creates(last, "materialized view")
+          ? last.sql
+          : undefined;
+      },
     );
     const ordinary = new Set(
       [...from, ...to].filter((t) => t.engine === "View").map((t) => t.name),
@@ -298,19 +326,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     const created = result.changes.filter(
       (change) => createdBy(change.kind) === "materialized view",
     );
-    const statements = yield* createOnly(
-      result.changes.map((change) => {
-        const last = wanted.findLast((step) => step.target === change.target);
-        // A migration makes a new view wait for its schedule. Here it runs at
-        // once, as it does when the whole database is created.
-        return createdBy(change.kind) === "materialized view" &&
-          last &&
-          creates(last, "materialized view")
-          ? { ...change, sql: last.sql }
-          : change;
-      }),
-      from,
-    );
+    const statements = yield* createOnly(result.changes, from);
     return {
       safe: true as const,
       adds: yield* additions(result.changes, from, to),

@@ -4,6 +4,7 @@ import { kindOf } from "./changes.ts";
 import { withoutColumns } from "./definition.ts";
 import { drift, hash, openReplay, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
+import { hiddenReason, hidingValues } from "./hidden.ts";
 import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
 import * as Effect from "effect/Effect";
@@ -175,6 +176,13 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         (selected.length
           ? "Remove these names from the selected objects."
           : "Select supported objects with --table."),
+    );
+  // Everything that adopt and pull write comes from these definitions.
+  const hiding = yield* hidingValues(objects);
+  if (hiding.length)
+    return yield* reject(
+      hiding.map((o) => o.name).join(", "),
+      hiddenReason("Select other objects with --table."),
     );
   if (!objects.length)
     return yield* reject(

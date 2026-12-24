@@ -11,6 +11,7 @@
     "./rebuild-create": "./src/rebuild-create.ts",
     "./reconcile": "./src/reconcile.ts",
     "./generate": "./src/generate.ts",
+    "./hidden": "./src/hidden.ts",
     "./deploy": "./src/deploy.ts",
     "./desired": "./src/desired.ts",
     "./adopt": "./src/adopt.ts",
