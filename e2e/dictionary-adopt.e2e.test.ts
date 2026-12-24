@@ -172,6 +172,23 @@ serverTests("Adopting dictionaries", (it) => {
     }),
   );
 
+  it.effect("does not show one that only a target can have", () =>
+    Effect.gen(function* () {
+      const p = yield* project(table("src"), dictionary("src"));
+      const empty = dictionary("src").replace(
+        /SOURCE\(.*?\)\)/,
+        "SOURCE(NULL())",
+      );
+      yield* p.adopt();
+      yield* p.command(empty.replace("CREATE", "CREATE OR REPLACE"));
+      const refused = /d: This dictionary has inline credentials, or something/;
+      yield* p.run(["migrate", "adopt", "--apply"], refused);
+      yield* p.fs.remove(p.dir + "/schema", { recursive: true });
+      yield* p.fs.remove(p.migrations, { recursive: true });
+      yield* p.adopt([], refused);
+    }),
+  );
+
   it.effect("does not record a baseline with another definition", () =>
     Effect.gen(function* () {
       const p = yield* project(table("src"), dictionary("src"));

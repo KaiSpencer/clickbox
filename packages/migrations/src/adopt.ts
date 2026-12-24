@@ -16,6 +16,7 @@ import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { localAnalysis } from "./local.ts";
 import {
   creationOrder,
+  dictionaryOf,
   dictionarySource,
   ordered,
   usedDictionaries,
@@ -122,21 +123,25 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
       skipped.push(row.name);
       continue;
     }
+    const hidden = reject(
+      row.name,
+      "This dictionary has inline credentials, or something else that Clickbox does not support, so its definition is not shown. To adopt it, put its address and credentials in a named collection on the server, create it again with that collection, and adopt again. Otherwise select other objects with --table.",
+    );
     // Before anything else reads the definition, which can hold a password.
     if (
       row.engine === "Dictionary" &&
       (yield* shownDictionary(row.name, row.create_table_query)) !==
         row.create_table_query
     )
-      return yield* reject(
-        row.name,
-        "This dictionary has inline credentials, or something else that Clickbox does not support, so its definition is not shown. To adopt it, put its address and credentials in a named collection on the server, create it again with that collection, and adopt again. Otherwise select other objects with --table.",
-      );
+      return yield* hidden;
     const { sql, engine } = yield* portable(
       row.create_table_query,
       row.database,
       row.engine,
     );
+    // A migration takes less than a target can have, such as no NULL source.
+    if (engine === "Dictionary" && !(yield* dictionaryOf(sql)))
+      return yield* hidden;
     if (
       !/^[a-z_]\w*$/i.test(row.name) ||
       !adoptable.includes(engine) ||
