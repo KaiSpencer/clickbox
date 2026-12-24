@@ -65,7 +65,8 @@ class Refused {
 /**
  * What a dictionary is and reads, or why it is refused. The reason holds no part
  * of the statement except names from the lists above. A server also writes the
- * database before the name, so allow that for a live definition. ClickHouse keeps
+ * database before the name, and a replay uses SOURCE(NULL()), so allow those for a
+ * live definition. ClickHouse keeps
  * a type as it was written, such as INT for Int32, so give the types of the
  * columns to compare two definitions.
  */
@@ -148,6 +149,12 @@ export function readDictionary(
     const from = i++;
     expect("(");
     const kind = word();
+    // Clickbox itself creates these for a replay. They hold nothing.
+    if (live && kind === "NULL") {
+      i++;
+      for (const text of ["(", ")", ")"]) expect(text);
+      return { from, to: i, columns: [] };
+    }
     const allowed = Object.hasOwn(sources, kind) ? sources[kind]! : undefined;
     if (!allowed)
       return refuse(

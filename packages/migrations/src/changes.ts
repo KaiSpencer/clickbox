@@ -256,7 +256,7 @@ const changedDictionary = Effect.fn("Schema.changedDictionary")(function* (
       (!same || is.columns.some((c) => !columns(before, to).has(c)))
         ? (formerly.get(to) ?? to)
         : undefined,
-    then:
+    later:
       from !== undefined &&
       (!same || was.columns.some((c) => !columns(after, from).has(c)))
         ? from
@@ -302,7 +302,7 @@ const aroundDictionaries = Effect.fn("Schema.aroundDictionaries")(function* (
     const change = changed.get(name);
     if (change) {
       if (change.first !== undefined) first.get(name)!.add(change.first);
-      if (change.then !== undefined) first.get(change.then)?.add(name);
+      if (change.later !== undefined) first.get(change.later)?.add(name);
       continue;
     }
     if (created(name)) {
@@ -1199,7 +1199,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
   for (const { name, sql } of replacedDictionaries) {
     const change = yield* changedDictionary(name, before, after, formerly);
     const statement = sql.replace(/^CREATE/, "CREATE OR REPLACE");
-    let early = edited(change.then);
+    let early = edited(change.later);
     for (const t of after)
       early ||= change.gains(yield* usedDictionaries(t.sql));
     if (early) {

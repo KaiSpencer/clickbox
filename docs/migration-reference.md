@@ -12,7 +12,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
 - **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
-- **Dictionaries.** `CREATE DICTIONARY` in a migration or in `schema/`, and `DROP DICTIONARY` in a migration. See [dictionaries](#dictionaries).
+- **Dictionaries.** `CREATE DICTIONARY` in a migration or in `schema/`, and `CREATE OR REPLACE DICTIONARY` and `DROP DICTIONARY` in a migration. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
@@ -422,7 +422,7 @@ LAYOUT(COMPLEX_KEY_HASHED())
 LIFETIME(MIN 300 MAX 600);
 ```
 
-`DROP DICTIONARY` needs [approval](migrations.md#confirm-destructive-changes), because queries that use the dictionary then fail. To change a dictionary, drop it and create it again in the same migration. In between, queries that use it fail.
+`DROP DICTIONARY` needs [approval](migrations.md#confirm-destructive-changes), because queries that use the dictionary then fail. To change one, [replace it](#replace-a-dictionary).
 
 **Credentials.** Migrations are committed, so they must not hold a password. Clickbox accepts only the options below, refuses every other one, and does not repeat the refused statement in its output. Put addresses and passwords in a [named collection](https://clickhouse.com/docs/operations/named-collections) on each server:
 
@@ -442,7 +442,7 @@ The database of a target can have a dictionary that Clickbox would refuse, for e
 
 With `SOURCE(CLICKHOUSE(…))`, the dictionary reads the table as the user in `USER` or in the named collection, and otherwise as `default` without a password. A collection can also name another server. Clickbox cannot see that, and treats `TABLE` as a table of this database.
 
-**The table that it reads.** A dictionary can read a table that Clickbox manages, but not a view, an external table or another dictionary. Clickbox refuses to drop, rename or swap that table, and to drop, rename or change the type of a column that the dictionary has. Drop the dictionary first and create it again afterwards.
+**The table that it reads.** A dictionary can read a table that Clickbox manages, but not a view, an external table or another dictionary. Clickbox refuses to drop, rename or swap that table, and to drop, rename or change the type of a column that the dictionary has. [Replace](#replace-a-dictionary) or drop the dictionary first.
 
 **Using it.** Column defaults (`DEFAULT`, `MATERIALIZED`, `ALIAS`, `EPHEMERAL`), views, materialized views and [typed queries](native-sql.md#dictionaries) can look values up:
 
@@ -483,17 +483,35 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - the layouts `CACHE`, `SSD_CACHE`, `DIRECT`, `REGEXP_TREE` and `POLYGON`, also with a `COMPLEX_KEY_` prefix
 - `EXPRESSION` in an attribute, and `SETTINGS`
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
-- `CREATE OR REPLACE DICTIONARY`, `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
+- `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
-- `migrate revert` for a migration that creates or drops a dictionary
+- `migrate revert` for a migration that creates, replaces or drops a dictionary
 - `migrate adopt`, and `schema accept`, `restore` and `push` for a dictionary that somebody changed. `schema diff` shows the change
+
+#### Replace a dictionary
+
+`CREATE OR REPLACE DICTIONARY` changes a dictionary in one step, so its name always exists. Write it by hand, or [edit the file in `schema/`](#dictionaries-in-schema). It needs [approval](migrations.md#confirm-destructive-changes) and a database with the `Atomic`, `Shared` or `Replicated` engine.
+
+- **It has to load again.** ClickHouse does not contact the source for the statement, also if the old dictionary was loaded. The next query or insert does, and fails if the source is down.
+- **Stored rows do not change.** Another source, key order or attribute default can give other values from then on. Rows keep the values that were looked up when they were inserted.
+
+ClickHouse accepts every new definition, even if inserts or queries then fail. So Clickbox compares both definitions. If a default or a view in your migrations uses the dictionary at that point, it refuses the statement if:
+
+- an attribute that it uses is gone or has another type. After a change from `String` to `UInt64`, a plain `dictGet` still works, because ClickHouse converts the value. Functions that need a `String` fail, and so does every lookup if a value in the source does not convert
+- the type of the key or the range is different, or the kind of layout: a plain key, `COMPLEX_KEY`, `RANGE_HASHED` or `IP_TRIE`. `FLAT`, `HASHED`, `SPARSE_HASHED` and `HASHED_ARRAY` are the same kind
+
+Remove the use in an earlier statement, and add it again after the replacement. If Clickbox cannot tell which attributes something uses, it counts all of them.
+
+If the new definition takes away one of these things, `plan` and `apply` also look for uses outside your migrations and list other dictionaries, as for `DROP DICTIONARY`. Otherwise they do not.
+
+Clickbox replaces only the dictionary that `plan` found. If another dictionary, a table or a view has the name by then, it sends nothing. If the answer is lost, see [recover from a lost replacement](recovery.md#recover-from-a-lost-view-replacement).
 
 #### Dictionaries in schema
 
 Put `CREATE DICTIONARY` in a file there, like a table. Defaults and views in `schema/` can then use it. `migrate generate` writes the statements in an order that works: a dictionary after the table that it reads, and a table after the dictionaries that its defaults use. If no order works for all changes, it says so. Make the changes in two migrations then.
 
 - **A removed file does not drop the dictionary.** `migrate generate`, `migrate check` and `schema push` stop. They show its statement, or name what in `schema/` still uses it. Add the statement to `schema/`, or run `migrate generate` with `--drop-dictionary countries`. If you wrote the `CREATE DICTIONARY` by hand, add the same statement to `schema/`.
-- **To change a dictionary,** write a migration with `DROP DICTIONARY` and `CREATE DICTIONARY` by hand, and put the same definition in `schema/`. `migrate generate` cannot do this yet. It is not possible while a default or a view uses the dictionary, so remove that use first.
+- **To change a dictionary,** edit its file. `migrate generate` writes `CREATE OR REPLACE DICTIONARY`. A new attribute comes before the tables and views that use it, and a removed one after its last use is gone. See [replace a dictionary](#replace-a-dictionary) for what it refuses. If you also rename the table that the dictionary reads, write that migration by hand.
 - `schema push` cannot create, change or drop a dictionary. It can change everything else.
 
 ### Older servers

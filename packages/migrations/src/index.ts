@@ -205,8 +205,10 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const replacesDictionary = live?.replacedDictionaries.get(step.path);
   if (live && step.kind === "dictionary" && !replacesDictionary)
     yield* asPlanned(step, undefined);
-  if (live && replacesDictionary?.takes)
+  if (live && step.kind === "dictionary" && replacesDictionary?.takes) {
+    yield* asPlanned(step, approved, "Dictionary");
     yield* checkDictionaryDrop(step, live.managed(step), live.others);
+  }
   if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
     yield* asPlanned(step, approved, "Dictionary");
     // Something can use it since the plan.

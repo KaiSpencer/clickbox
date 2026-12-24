@@ -78,7 +78,7 @@ A plan for `schema/` uses the same list for the kinds that depend on the engine:
 | `MODIFY SETTING`, `RESET SETTING` | **Yes.** Some settings decide what a merge or an insert does with rows. |
 | `MODIFY QUERY`, `MODIFY REFRESH` | No, except in the table that a view replaces on every refresh. Those rows are only the last result of the view, so Clickbox says it and goes on. |
 | `CREATE`, `CREATE OR REPLACE` and `DROP VIEW` of an ordinary view | No, it holds no rows. Its name can belong to something of the user by now, so that is checked right before, as described below. |
-| `CREATE DICTIONARY`, `DROP DICTIONARY` | No, but both need a reset for now. |
+| `CREATE`, `CREATE OR REPLACE` and `DROP DICTIONARY` | No, but all need a reset for now. |
 | Everything else | Yes, so it needs a reset. |
 
 `CREATE OR REPLACE VIEW` deletes whatever has the name, even a table with its rows, and `DROP VIEW` also deletes a materialized view. So Clickbox replaces or drops only an ordinary view, never a table, a materialized view or a dictionary. This applies to `schema/` too.

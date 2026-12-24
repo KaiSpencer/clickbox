@@ -29,6 +29,11 @@ const other =
   "CREATE DICTIONARY other (id UInt64, x String) PRIMARY KEY id SOURCE(CLICKHOUSE(QUERY 'SELECT id, ''TOPSECRET'' AS x FROM d')) LAYOUT(FLAT()) LIFETIME(1)";
 const CREATE = /^CREATE DICTIONARY/;
 const DROP = /^DROP DICTIONARY/;
+const REPLACE = /^CREATE OR REPLACE DICTIONARY/;
+const replace = (sql: string) => sql.replace("CREATE", "CREATE OR REPLACE");
+const flat = replace(d).replace("HASHED", "FLAT");
+// Without the attribute name.
+const less = replace(d).replace("name String", "n UInt8");
 
 const project = Effect.gen(function* () {
   const p = yield* emptyProject;
@@ -102,21 +107,24 @@ const loadable = Effect.fnUntraced(function* (
 });
 
 // Applies while somebody changes the target after the last check of the plan, and
-// after the statement `after` was sent.
+// after the statement `after` was sent. With `started`, apply has also recorded
+// the attempt.
 const meanwhile = Effect.fnUntraced(function* (
   p: Effect.Success<typeof project>,
   reason: RegExp,
   changes: readonly string[],
-  after?: RegExp,
+  { after, started }: { after?: RegExp; started?: boolean } = {},
 ) {
   const arrived = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   const hold: Rule = {
     // The first read before the attempt is recorded.
     match: (r) =>
-      /FROM system\.tables/.test(r.sql) &&
-      r.params.has("param_target") &&
-      (!after || slow.sent(after).length > 0),
+      started
+        ? /"phase":"started"/.test(r.sql)
+        : /FROM system\.tables/.test(r.sql) &&
+          r.params.has("param_target") &&
+          (!after || slow.sent(after).length > 0),
     once: true,
     fault: {
       holdRequest: () => {
@@ -168,6 +176,9 @@ serverTests("Dictionaries", (it) => {
   it.effect.each([
     ["CREATE", CREATE, d, undefined],
     ["DROP", DROP, "DROP DICTIONARY d", d],
+    ["CREATE OR REPLACE", REPLACE, flat, d],
+    // Only its UUID shows that this one ran.
+    ["the same definition", REPLACE, replace(d), d],
   ] as const)("resolves %s after a lost answer", ([, match, sql, before]) =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -211,9 +222,162 @@ serverTests("Dictionaries", (it) => {
     }),
   );
 
+  it.effect("does not resolve a replacement that may still arrive", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.add("same", replace(d));
+      const faulty = yield* proxy(p.url, {
+        rules: [{ match: REPLACE, fault: "close" }],
+      });
+      yield* p.apply(/Unknown outcome/, faulty.url);
+      const attempt = faulty.requests.find((r) =>
+        REPLACE.test(r.sql),
+      )!.queryId!;
+      const unproven = /Cannot prove the intended change/;
+      // The old dictionary has this definition too.
+      yield* p.run(
+        ["migrate", "resolve", attempt],
+        /d is still the dictionary from before this statement/,
+      );
+      yield* p.command(flat);
+      yield* p.run(["migrate", "resolve", attempt], unproven);
+      yield* p.run(["migrate", "apply"], /Unknown outcome/);
+      expect(faulty.requests.filter((r) => REPLACE.test(r.sql))).toHaveLength(
+        1,
+      );
+      yield* p.command(replace(d));
+      yield* p.run(["migrate", "resolve", attempt]);
+      yield* p.clean;
+    }),
+  );
+
+  const T = "CREATE TABLE d (id UInt64) ENGINE=MergeTree ORDER BY id";
+  const kept = /d is not the dictionary that was planned/;
+  it.effect.each([
+    ["another dictionary", ["DROP DICTIONARY d", d], kept, true],
+    ["a table", ["DROP DICTIONARY d", T], kept, true],
+    ["another one, checked early", ["DROP DICTIONARY d", d], kept, false],
+    [
+      "one that a default started to use",
+      [
+        "CREATE TABLE other (id UInt64, x String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id",
+      ],
+      /other uses d/,
+      false,
+    ],
+    [
+      "one next to a new dictionary",
+      [other],
+      /Dictionary \S+\.other is new since the approval/,
+      false,
+    ],
+  ] as const)("does not replace %s", ([, changes, reason, started]) =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      const path = yield* p.add("less", less);
+      const slow = yield* meanwhile(p, reason, changes, { started });
+      expect(slow.sent(REPLACE)).toHaveLength(0);
+      expect(yield* p.phases(path)).toEqual(
+        started ? ["failed", "started"] : [],
+      );
+    }),
+  );
+
+  it.effect(
+    "checks other uses only if a replacement takes something away",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.add("d", d);
+        yield* p.apply();
+        yield* p.command(
+          "CREATE TABLE used (id UInt64, x String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id",
+        );
+        yield* p.command(other);
+        yield* p.add("flat", flat);
+        const harmless = yield* p.run(["migrate", "plan"]);
+        expect(harmless.confirmation).toBeTruthy();
+        expect(harmless.statements[0].warning).toContain(
+          "has to load the dictionary again",
+        );
+        expect(harmless.statements[0].warning).not.toContain("other");
+        yield* p.apply();
+        yield* p.add("less", less);
+        yield* p.run(["migrate", "plan"], /used uses d/);
+        yield* p.command("DROP TABLE used SYNC");
+        yield* p.command("DROP DICTIONARY other");
+        const { confirmation } = yield* p.run(["migrate", "plan"]);
+        yield* p.command(other);
+        yield* p.run(
+          ["migrate", "apply", "--confirm", confirmation],
+          /require current approval/,
+        );
+        const plan = yield* p.run(["migrate", "plan"]);
+        expect(plan.statements[0].warning).toContain(
+          `No migration created these dictionaries: ${p.database}.other. `,
+        );
+        expect(JSON.stringify(plan)).not.toContain("TOPSECRET");
+        yield* p.apply();
+        yield* p.clean;
+      }),
+  );
+
+  // What Clickbox relies on when it replaces a dictionary.
+  it.effect("ClickHouse replaces a dictionary as expected", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const uuid = Effect.map(
+        p.rows(
+          "SELECT toString(uuid) AS uuid FROM system.tables WHERE database = currentDatabase() AND name = 'd'",
+        ),
+        (rows) => (rows as { uuid: string }[])[0]!.uuid,
+      );
+      yield* p.command(d);
+      const first = yield* uuid;
+      yield* p.command(replace(d));
+      const second = yield* uuid;
+      expect(second).not.toBe(first);
+      // It does not contact the source.
+      yield* p.command(replace(dictionary("CLICKHOUSE(TABLE 'missing')")));
+      expect(yield* uuid).not.toBe(second);
+      expect(
+        yield* p.rows(
+          "SELECT status FROM system.dictionaries WHERE database = currentDatabase()",
+        ),
+      ).toEqual([{ status: "NOT_LOADED" }]);
+      const code = (sql: string) =>
+        p.command(sql).pipe(
+          Effect.flip,
+          Effect.map(
+            (error) => /"code":\s*"?(\d+)/.exec(JSON.stringify(error))?.[1],
+          ),
+        );
+      // A default of the new source table uses the dictionary.
+      yield* p.command(
+        "CREATE TABLE loop (id UInt64, name String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id",
+      );
+      expect(yield* code(replace(dictionary("CLICKHOUSE(TABLE 'loop')")))).toBe(
+        "269",
+      );
+      for (const [name, sql] of [
+        ["t", "CREATE TABLE t (id UInt64) ENGINE=MergeTree ORDER BY id"],
+        ["v", "CREATE VIEW v AS SELECT id FROM src"],
+      ] as const) {
+        yield* p.command(sql);
+        expect(
+          yield* code(replace(d).replace("DICTIONARY d", "DICTIONARY " + name)),
+        ).toBe("80");
+        expect(yield* p.rows("SELECT id FROM " + name)).toEqual([]);
+      }
+    }),
+  );
+
   // Somebody changes the target after the plan was approved, and after apply
   // checked it.
-  const T = "CREATE TABLE d (id UInt64) ENGINE=MergeTree ORDER BY id";
   it.effect.each([
     [
       "CREATE over the same dictionary",
@@ -305,7 +469,7 @@ serverTests("Dictionaries", (it) => {
         p,
         /d is not the dictionary that was planned/,
         ["DROP DICTIONARY d", d],
-        CREATE,
+        { after: CREATE },
       );
       expect(slow.sent(CREATE)).toHaveLength(1);
       expect(slow.sent(DROP)).toHaveLength(0);
@@ -871,10 +1035,16 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       yield* p.file("schema/src.sql", src);
       yield* p.file("schema/d.sql", d.replace("300", "400"));
       yield* p.run(["schema", "push"], /change or drop a dictionary with/);
-      yield* p.run(
-        ["migrate", "generate", "next"],
-        /cannot change a dictionary yet/,
+      yield* p.run(["migrate", "check"], /^.*d: .*migrate generate/s);
+      const uuid = p.rows(
+        "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'd'",
       );
+      const old = yield* uuid;
+      yield* p.run(["migrate", "generate", "next"]);
+      yield* p.apply();
+      yield* p.clean;
+      yield* p.run(["migrate", "check"]);
+      expect(yield* uuid).not.toEqual(old);
 
       yield* p.fs.remove(p.dir + "/schema/d.sql");
       yield* p.file("schema/a.sql", t(""));
@@ -937,12 +1107,15 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
     }),
   );
 
-  it.effect("sends nothing of a refused definition to the server", () =>
+  it.effect.each([
+    ["new", dictionary],
+    ["replacing", (source: string) => replace(dictionary(source))],
+  ] as const)("sends nothing of a refused %s definition", ([, define]) =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.addMigration(
         "secret",
-        `CREATE TABLE t (id UInt8) ENGINE=Memory;\n${dictionary(`CLICKHOUSE(TABLE 'src' PASSWORD '${marker}')`)}`,
+        `CREATE TABLE t (id UInt8) ENGINE=Memory;\n${define(`CLICKHOUSE(TABLE 'src' PASSWORD '${marker}')`)}`,
       );
       const seen = yield* proxy(p.url, {});
       for (const command of ["plan", "apply", "status"]) {

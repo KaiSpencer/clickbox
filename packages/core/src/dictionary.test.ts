@@ -331,6 +331,21 @@ it.effect("reads what a server returns, and nothing with a hidden value", () =>
   }),
 );
 
+it.effect("reads the empty source of a replay, and only there", () =>
+  Effect.gen(function* () {
+    const read = (source: string, live: boolean) =>
+      Effect.map(
+        editorTokens(
+          `CREATE DICTIONARY d (id UInt64, a String) PRIMARY KEY id SOURCE(${source}) LAYOUT(FLAT()) LIFETIME(1)`,
+        ),
+        (tokens) => "refused" in readDictionary(tokens, live),
+      );
+    expect(yield* read("NULL()", true)).toBe(false);
+    expect(yield* read("NULL()", false)).toBe(true);
+    expect(yield* read("NULL(PASSWORD 'x')", true)).toBe(true);
+  }),
+);
+
 it.effect("knows what a new definition takes away", () =>
   Effect.gen(function* () {
     const read = (columns: string, key: string, layout: string, rest = "") =>

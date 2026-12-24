@@ -412,6 +412,18 @@ test("dictionaries are created without their source", async () => {
   expect(offered).toMatchObject({ code: 1, stdout: "" });
   expect(offered.stderr).toContain("this CREATE DICTIONARY runs only");
   expect(offered.stderr).not.toContain("is empty here");
+  await write(
+    third,
+    dictionary("here", "CLICKHOUSE(USER 'x' TABLE 'events')").replace(
+      "CREATE",
+      "CREATE OR REPLACE",
+    ),
+  );
+  const replacing = await dev(project, ...sql(rows));
+  expect(replacing).toMatchObject({ code: 1, stdout: "" });
+  expect(replacing.stderr).toContain(
+    "runs only in a new database: CREATE OR REPLACE DICTIONARY here",
+  );
   await rm(join(project.root, dirname(third)), { recursive: true });
   // Only the local server gets the empty source. The history, a new migration
   // and the migration check have the real one.

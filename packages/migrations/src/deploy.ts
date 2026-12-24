@@ -221,11 +221,18 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
         ? target + " exists, but no migration created it"
         : `${target} is not the ${engine === "Dictionary" ? "dictionary" : "view"} that was planned`) +
         (mayReplace(step)
-          ? `, and CREATE OR REPLACE ${engine === "Dictionary" ? "DICTIONARY" : "VIEW"} would delete it.`
+          ? engine === "View"
+            ? ", and CREATE OR REPLACE VIEW would delete it."
+            : ", and CREATE OR REPLACE DICTIONARY would replace another dictionary."
           : ".") +
         " Review the change again.",
     );
 });
+// ClickHouse refuses to replace a table or a view with a dictionary.
+const lateEffect = (step: MigrationSteps[number]) =>
+  step.kind === "dictionary"
+    ? "replace the dictionary with this name"
+    : "delete whatever has this name";
 export const createdIdentity = Effect.fn("Migration.createdIdentity")(
   function* (name: string) {
     const uuid = yield* tableUuid(name);
@@ -2206,7 +2213,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   if (old && present === old)
     return yield* fault(
       path,
-      `${step.target} is still the ${step.kind === "dictionary" ? "dictionary" : "view"} from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
+      `${step.target} is still the ${step.kind === "dictionary" ? "dictionary" : "view"} from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then ${lateEffect(step)}. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
     );
   const compared = new Map<string, string>();
   const replay = yield* openReplay(root);
@@ -2233,7 +2240,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       "Cannot prove the intended change is present." +
         (mayReplace(step)
-          ? " The request may still arrive and would then delete whatever has this name. See the recovery guide before you run it yourself."
+          ? ` The request may still arrive and would then ${lateEffect(step)}. See the recovery guide before you run it yourself.`
           : "") +
         (created && !old
           ? " A rejected CREATE can be cleared once " +
