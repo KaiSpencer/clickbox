@@ -1465,7 +1465,11 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
     ),
   );
   for (const dep of deps)
-    if (!dep.local_db || !checked.has(dep.dependency))
+    if (
+      !dep.local_db ||
+      // Validation also checks which defaults use a dictionary.
+      !(dropped.has(dep.name) ? own : checked).has(dep.dependency)
+    )
       return yield* fault(
         targets.get(dep.name) ?? dep.name,
         "Live dependency on " +

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { cli, clickbox, clickboxJson } from "./fixtures.ts";
@@ -428,7 +428,7 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
         ["migrate", "plan"],
         /is used by the DEFAULT expression of o\.again/,
       );
-      yield* p.fs.remove(early.replace(/\/migration.sql$/, ""), {
+      yield* p.fs.remove(join(p.migrations, dirname(early)), {
         recursive: true,
       });
       // The same run removes every use first.
