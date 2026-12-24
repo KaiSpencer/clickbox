@@ -6,4 +6,4 @@
 
 In projects with `schema/`, a change no longer runs if you made a table, column, index or projection of the same name in the local database yourself, or changed the type of a column that it modifies. Clickbox names it instead.
 
-An ordinary view with the name of one in your definitions belongs to the definitions. If you replaced it by hand in the local database, the next change to it replaces or drops yours. New tables, views, columns, indexes and projections are created without `IF NOT EXISTS` there, so ClickHouse refuses a name that you took while a change was running.
+An ordinary view with the name of one in your definitions belongs to the definitions. If you replaced it by hand in the local database, the next change to it replaces or drops yours. New tables and views are created without `IF NOT EXISTS` there, so ClickHouse refuses a name that you took while a change was running.

@@ -105,9 +105,6 @@ const single = (statements: Planned) =>
  * Tables, views, columns, indexes and projections that the planned statements
  * create. A column has the name that its statement declares. For a Nested one, no column is stored under
  * that name, but ClickHouse looks for it.
- *
- * `creates` has each statement or action that creates something by these
- * definitions, so its IF NOT EXISTS could only find something of the user.
  */
 const additions = Effect.fn("Schema.additions")(function* (
   statements: Planned,
@@ -124,16 +121,8 @@ const additions = Effect.fn("Schema.additions")(function* (
   const known = new Map(
     from.map(({ name, columns }) => [name, columns.map(([column]) => column)]),
   );
-  const creates = new Set<Planned[number]>();
-  const objects = new Set(known.keys());
-  for (const statement of single(statements)) {
-    const { kind, target, sql } = statement;
+  for (const { kind, target, sql } of single(statements)) {
     const columns = known.get(target);
-    if (/^(create|view|ordinaryView)$/.test(kind) && !objects.has(target)) {
-      creates.add(statement);
-      objects.add(target);
-    }
-    if (kind === "dropView") objects.delete(target);
     // A later statement can drop this view, so it is not always in the result.
     if (
       kind === "ordinaryView" &&
@@ -148,17 +137,7 @@ const additions = Effect.fn("Schema.additions")(function* (
       // The definitions themselves can have it, or drop it right before.
       const own = (part === "index" ? indexes : projections)(table);
       for (const column of declaredParts(yield* parseSql(sql)))
-        if (!own.has(column)) {
-          // The first one counts. Another one of that name changes nothing.
-          if (
-            !added.some(
-              (a) =>
-                a.table === target && a.column === column && a.part === part,
-            )
-          )
-            creates.add(statement);
-          added.push({ table: target, column, part });
-        }
+        if (!own.has(column)) added.push({ table: target, column, part });
     }
     if (kind !== "addColumn") continue;
     const ast = yield* parseSql(sql);
@@ -167,54 +146,37 @@ const additions = Effect.fn("Schema.additions")(function* (
       (column) => !columns.some((name) => names(name, column)),
     );
     if (!fresh.length) continue;
-    creates.add(statement);
     added.push(...fresh.map((column) => ({ table: target, column })));
     columns.push(...storedColumns(ast));
   }
-  return { added, creates };
+  return added;
 });
 
 /**
- * A statement as `clickbox dev` sends it: without IF NOT EXISTS wherever it
- * creates something. ClickHouse then refuses a name that somebody took after the
- * plan was made, instead of silently keeping what has it.
+ * These statements as `clickbox dev` sends them: without IF NOT EXISTS wherever
+ * they create a table or view that the definitions did not have. ClickHouse then
+ * refuses a name that somebody took after the plan was made. It would silently
+ * keep their table, and a refreshable view could delete its rows.
  */
 const createOnly = Effect.fn("Schema.createOnly")(function* (
-  statement: Planned[number],
-  creates: ReadonlySet<Planned[number]>,
-  sql = statement.sql,
+  statements: Planned,
+  from: Snapshot,
 ) {
-  const adds = single([statement]).filter(({ kind }) =>
-    /^add(Column|Index|Projection)$/.test(kind),
-  );
-  const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
-  const word = (i: number) => tokens[i]?.text.toUpperCase();
-  const guards: number[] = [];
-  let depth = 0;
-  let add = 0;
-  for (const [i, { text }] of tokens.entries()) {
-    if (["(", "[", "{"].includes(text)) depth++;
-    if ([")", "]", "}"].includes(text)) depth--;
-    if (depth) continue;
-    // CREATE [MATERIALIZED] TABLE or VIEW starts the statement, and ADD an action.
-    const starts =
-      i === 0
-        ? word(0) === "CREATE" && creates.has(statement)
-        : word(i) === "ADD" &&
-          (i === 3 || word(i - 1) === ",") &&
-          creates.has(adds[add++]!);
-    const guard = i + (word(i + 1) === "MATERIALIZED" ? 3 : 2);
-    if (
-      starts &&
-      word(guard) === "IF" &&
-      word(guard + 1) === "NOT" &&
-      word(guard + 2) === "EXISTS"
-    )
-      guards.push(guard);
-  }
-  return guards.reduceRight(
-    (text, i) => splice(text, [tokens[i]!.begin, tokens[i + 3]!.begin], ""),
-    sql,
+  const objects = new Set(from.map(({ name }) => name));
+  return yield* Effect.forEach(
+    statements,
+    Effect.fnUntraced(function* ({ kind, target, sql }) {
+      if (kind === "dropView") objects.delete(target);
+      if (!/^(create|view|ordinaryView)$/.test(kind) || objects.has(target))
+        return sql;
+      objects.add(target);
+      const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
+      const word = (i: number) => tokens[i]?.text.toUpperCase();
+      const i = word(1) === "MATERIALIZED" ? 3 : 2;
+      return word(i) === "IF" && word(i + 1) === "NOT"
+        ? splice(sql, [tokens[i]!.begin, tokens[i + 3]!.begin], "")
+        : sql;
+    }),
   );
 });
 
@@ -318,20 +280,20 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       };
     const replaced = yield* replacedIn(to);
     const created = result.changes.filter((change) => change.kind === "view");
-    const { added, creates } = yield* additions(result.changes, from, to);
-    const statements = yield* Effect.forEach(result.changes, (change) => {
-      const last = wanted.findLast((step) => step.target === change.target);
-      // A migration makes a new view wait for its schedule. Here it runs at
-      // once, as it does when the whole database is created.
-      return createOnly(
-        change,
-        creates,
-        change.kind === "view" && last?.kind === "view" ? last.sql : change.sql,
-      );
-    });
+    const statements = yield* createOnly(
+      result.changes.map((change) => {
+        const last = wanted.findLast((step) => step.target === change.target);
+        // A migration makes a new view wait for its schedule. Here it runs at
+        // once, as it does when the whole database is created.
+        return change.kind === "view" && last?.kind === "view"
+          ? { ...change, sql: last.sql }
+          : change;
+      }),
+      from,
+    );
     return {
       safe: true as const,
-      adds: added,
+      adds: yield* additions(result.changes, from, to),
       modifies: yield* modified(result.changes, from),
       engines: engines(result.changes, from),
       statements,
@@ -550,8 +512,7 @@ const review = (steps: MigrationSteps, places: MigrationSteps) =>
 
 /**
  * How a disposable database that was built from one list of statements gets to
- * another. Only new statements at the end run, as they are written except for
- * IF NOT EXISTS. Nobody
+ * another. Only new statements at the end run, as `createOnly` has them. Nobody
  * can tell from the tables what an earlier statement did to the rows, so any
  * other difference needs a reset.
  */
@@ -617,22 +578,16 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         : [];
     });
     const sent = fresh.filter((step) => !needless(step));
-    const { added, creates } = yield* additions(
-      planned,
-      from,
-      yield* replay.at(steps),
-    );
     return {
       safe: true as const,
-      adds: added,
+      adds: yield* additions(planned, from, yield* replay.at(steps)),
       modifies: [],
       engines: engines(
         sent.map((step) => classify(step)),
         from,
       ),
-      statements: yield* Effect.forEach(
-        planned.filter((_, i) => !needless(fresh[i]!)),
-        (step) => createOnly(step, creates),
+      statements: (yield* createOnly(planned, from)).filter(
+        (_, i) => !needless(fresh[i]!),
       ),
       views: sent
         .filter((step) => reviewed.ordinary.has(step.at))

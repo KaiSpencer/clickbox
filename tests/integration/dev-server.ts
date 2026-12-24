@@ -29,6 +29,7 @@ export const devServer = Effect.fn(function* (
   };
   const objects: { name: string; engine: string; uuid: string }[] = [];
   let failing: string | undefined;
+  let failure = "";
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
     const body = await text(request);
@@ -79,35 +80,16 @@ export const devServer = Effect.fn(function* (
       );
     if (sql.startsWith("SELECT")) return row({ name: "it" });
     // As ClickHouse does, unless the statement has IF NOT EXISTS.
-    const refuse = (code: string) => {
-      response.statusCode = 500;
-      response.end(`Code: 1. DB::Exception: It already exists. (${code})`);
-    };
     const [, made] =
       /^CREATE (?:TABLE|MATERIALIZED VIEW) (?!IF )(\w+)/.exec(sql) ?? [];
-    if (made && objects.some((o) => o.name === made))
-      return refuse("TABLE_ALREADY_EXISTS");
+    if (made && objects.some((o) => o.name === made)) {
+      response.statusCode = 500;
+      return response.end(
+        `Code: 57. DB::Exception: Table dev.${made} already exists. (TABLE_ALREADY_EXISTS)`,
+      );
+    }
     if (made && !sql.startsWith("CREATE TABLE clickbox_dev"))
       objects.push({ name: made, engine: "Made", uuid: "u" + writes.length });
-    const actions = sql.startsWith("ALTER") ? sql : "";
-    for (const [, kind, name] of actions.matchAll(
-      /DROP (INDEX|PROJECTION) (\w+)/gi,
-    )) {
-      const at = parts.findIndex(
-        (p) => p.part === kind!.toLowerCase() && p.name === name,
-      );
-      if (at >= 0) parts.splice(at, 1);
-    }
-    for (const [, kind, name] of actions.matchAll(
-      /ADD (COLUMN|INDEX|PROJECTION) (?!IF )(\w+)/g,
-    )) {
-      if (kind === "COLUMN" && columns.some((c) => c.name === name))
-        return refuse("DUPLICATE_COLUMN");
-      if (parts.some((p) => p.part === kind!.toLowerCase() && p.name === name))
-        return refuse(
-          kind === "INDEX" ? "ILLEGAL_COLUMN" : "ILLEGAL_PROJECTION",
-        );
-    }
     if (sql.startsWith("DROP DATABASE")) objects.length = 0;
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
     const [, change, view] =
@@ -129,7 +111,7 @@ export const devServer = Effect.fn(function* (
       loads.push([sql.trim(), ...batch].filter(Boolean).join(" "));
       if (failing && sql.includes("INTO " + failing)) {
         response.statusCode = 500;
-        return response.end("Code: 27. DB::Exception: No. (CANNOT_PARSE)");
+        return response.end(failure);
       }
     }
     if (sql.startsWith("ALTER"))
@@ -162,7 +144,13 @@ export const devServer = Effect.fn(function* (
     /** What has the name of an ordinary view. */
     objects,
     /** From now on an INSERT into this table fails. */
-    fail: (table: string) => void (failing = table),
+    fail: (
+      table: string,
+      error = "Code: 27. DB::Exception: No. (CANNOT_PARSE)",
+    ) => {
+      failing = table;
+      failure = error;
+    },
     /** `on` runs before the answer to each SELECT, with its number. */
     reads,
     /** From now on this is another project's server on the same port. */

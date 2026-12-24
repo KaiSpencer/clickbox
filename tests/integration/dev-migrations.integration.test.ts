@@ -892,7 +892,7 @@ it.live(
 );
 
 it.live(
-  "what the definitions create is sent without IF NOT EXISTS",
+  "a new table or view is sent without IF NOT EXISTS",
   () =>
     Effect.gen(function* () {
       const table = events.replace(
@@ -923,36 +923,48 @@ it.live(
           ["CREATE VIEW IF NOT EXISTS n AS SELECT 1 AS x"],
           ["CREATE VIEW n AS SELECT 1 AS x"],
         ],
-        [
-          [alter + "COLUMN IF NOT EXISTS b String"],
-          [alter + "COLUMN b String"],
-        ],
-        // This one is there already, so it must stay without effect.
+        // These hold no rows, and the definitions can have the name already.
         [
           [
             alter +
-              "COLUMN IF NOT EXISTS a String, ADD COLUMN IF NOT EXISTS b String DEFAULT concat('ADD COLUMN IF NOT EXISTS', 'x'), ADD INDEX IF NOT EXISTS i id TYPE minmax, ADD INDEX IF NOT EXISTS k (id, a) TYPE minmax",
+              "COLUMN IF NOT EXISTS a String, ADD INDEX IF NOT EXISTS i id TYPE minmax",
           ],
           [
             alter +
-              "COLUMN IF NOT EXISTS a String, ADD COLUMN b String DEFAULT concat('ADD COLUMN IF NOT EXISTS', 'x'), ADD INDEX IF NOT EXISTS i id TYPE minmax, ADD INDEX k (id, a) TYPE minmax",
+              "COLUMN IF NOT EXISTS a String, ADD INDEX IF NOT EXISTS i id TYPE minmax",
           ],
-        ],
-        [
-          [alter + "PROJECTION IF NOT EXISTS p (SELECT id ORDER BY a)"],
-          [alter + "PROJECTION p (SELECT id ORDER BY a)"],
         ],
       ] as const)
         expect(
           yield* changes([table], [table, ...fresh]),
           fresh.join(),
         ).toMatchObject({ safe: true, statements: sent });
-      // The name of a dropped view is free.
+      // The name of a dropped view is free. Its columns say nothing about the
+      // table, which has this one already.
+      const rest = [
+        "ALTER TABLE o ADD COLUMN IF NOT EXISTS id UInt64",
+        "ALTER TABLE o ADD COLUMN IF NOT EXISTS x UInt64",
+      ];
+      const kept = maybe.replace("Memory", "MergeTree ORDER BY id");
       expect(
-        yield* changes([table, old], [table, old, "DROP VIEW o", maybe]),
+        yield* changes(
+          [table, old],
+          [table, old, "DROP VIEW o", kept, ...rest],
+        ),
       ).toMatchObject({
-        statements: ["DROP VIEW o", maybe.replace("IF NOT EXISTS ", "")],
+        statements: [
+          "DROP VIEW o",
+          kept.replace("IF NOT EXISTS ", ""),
+          ...rest,
+        ],
       });
+      // A refused CREATE changed nothing, because none can also copy rows.
+      expect(
+        yield* changes(
+          [table],
+          [table, "CREATE TABLE c ENGINE = Memory AS SELECT id FROM events"],
+        ),
+      ).toMatchObject({ safe: false });
       // The same with schema/, where a new view is sent as written.
       const at = (...list: string[]) =>
         list.map((sql, i) => ({ path: `../schema/${i}.sql`, sql }));
@@ -964,6 +976,36 @@ it.live(
       ).toMatchObject({ safe: true, statements: [view] });
     }).pipe(Effect.provide(NodeServices.layer)),
   20_000,
+);
+
+it.live("an INSERT that fails is never taken for a refused name", () =>
+  Effect.gen(function* () {
+    const { server, history, fail } = yield* devServer(
+      "/project",
+      steps(events),
+      (_, answer) => answer(),
+    );
+    // A view can throw this after the table has stored the rows.
+    fail(
+      "events",
+      "Code: 57. DB::Exception: The customer already exists. (TABLE_ALREADY_EXISTS)",
+    );
+    const error = yield* apply(
+      server,
+      {
+        statements: steps(events, insert),
+        notes: [],
+        tables: [],
+        source: "migrations",
+      },
+      "keep",
+      () => true,
+    ).pipe(connected(server), Effect.flip);
+    expect(String(error)).toContain("The database is incomplete.");
+    expect(String(error)).not.toContain("A reset deletes it too");
+    // So a restart does not send it again.
+    expect(history.at(-1)!.phase).toBe("creating");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live(

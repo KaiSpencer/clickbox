@@ -393,13 +393,14 @@ const describe = (error: DatabaseError) =>
 const because = (error: Error) =>
   error instanceof InvalidMigration ? error.reason : error.message;
 
-/** ClickHouse refused to create this, because something has the name by now. */
-const collided = ({ reason, cause }: DatabaseError) =>
-  /^(TABLE_ALREADY_EXISTS|DUPLICATE_COLUMN|ILLEGAL_COLUMN|ILLEGAL_PROJECTION)$/.test(
-    reason ?? "",
-  ) &&
-  cause instanceof Error &&
-  cause.message.includes("already exists");
+/**
+ * ClickHouse refused to create this, because something has the name by now. Any
+ * other statement can fail with the same code after it stored rows, such as an
+ * INSERT whose rows reach a view that throws it.
+ */
+const collided = (kind: string, { reason }: DatabaseError) =>
+  /^(create|view|ordinaryView)$/.test(kind) &&
+  reason === "TABLE_ALREADY_EXISTS";
 
 const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
   effect.pipe(
@@ -674,7 +675,7 @@ const alter = Effect.fn("Dev.alter")(function* (
       const sent = yield* Effect.result(checked.success.command(sql));
       if (sent._tag === "Failure") {
         const error = sent.failure;
-        const taken = collided(error);
+        const taken = collided(steps[i]!.kind, error);
         const reason =
           describe(error) +
           (taken
