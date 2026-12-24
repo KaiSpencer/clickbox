@@ -131,8 +131,13 @@ serverTests("Rebuild", (it) => {
         /Another run has started an insert.*batch 0.*Nothing was dropped/s,
       );
       expect(yield* p.uuid("events_new")).toBe(old);
-      const { next } = yield* p.rebuild("restart");
-      expect(next).toContain("earlier insert is unknown (batch 0)");
+      // The first approval did not name this insert.
+      const asked = yield* p.rebuild("restart", ["--confirm", confirmation]);
+      expect(asked).toMatchObject({
+        state: "confirm",
+        next: expect.stringContaining("earlier insert is unknown (batch 0)"),
+      });
+      expect(yield* p.uuid("events_new")).toBe(old);
       slow.release();
       yield* Effect.promise(() => run);
       yield* p.restart();
