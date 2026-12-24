@@ -16,7 +16,9 @@ export function driverError(cause: unknown, signal?: AbortSignal): never {
     throw new DatabaseRejected(
       "ClickHouse rejected the query" +
         (setting
-          ? (/ cannot be disabled/.test(cause.message)
+          ? (/\bSetting '(enable|allow_experimental)_analyzer' cannot be disabled\b/.test(
+              cause.message,
+            )
               ? ". The server does not allow turning off the setting "
               : ". This account may not change the setting ") +
             (setting[1] ?? setting[2])

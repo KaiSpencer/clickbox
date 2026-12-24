@@ -48,7 +48,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { resolve } from "node:path";
-import { InputError, project } from "./discovery.ts";
+import { MissingEntry, project } from "./discovery.ts";
 
 const usage = `Usage: clickbox migrate <command> [directory] [--json]
 
@@ -339,11 +339,9 @@ const execute = Effect.fn("CLI.execute")(function* (
       try: () => project(undefined, false, caller.cwd).migrations,
       catch: (error) =>
         new Error(
-          "Could not resolve migrations. " +
-            (error instanceof InputError
-              ? error.message.replace(/\.?$/, ". ")
-              : "") +
-            "You can also pass a directory explicitly.",
+          error instanceof MissingEntry
+            ? `Could not resolve migrations. ${error.message} Or pass a migrations directory.`
+            : "Could not resolve migrations. Pass a directory explicitly.",
         ),
     }));
   if (action === "backfill-create" && name) {

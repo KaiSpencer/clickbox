@@ -66,7 +66,7 @@ test("names clickbox init if tsconfig.json has no entry yet", () => {
     const file = join(root, "tsconfig.json");
     writeFileSync(file, "{}");
     expect(() => project(root)).toThrow(
-      `Expected clickbox-cli in ${file}. Run clickbox init to add it.`,
+      `Expected clickbox-cli in ${file}. To add it, run clickbox init in the directory of that file.`,
     );
   } finally {
     rmSync(root, { recursive: true });

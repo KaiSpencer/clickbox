@@ -59,7 +59,11 @@ export function refusedSetting({ operation, reason, cause }: DatabaseError) {
   const name = found?.[1] ?? found?.[2];
   if (!name) return undefined;
   // Newer servers have only one analyzer, whatever the account may change.
-  if (/ cannot be disabled/.test(cause.message))
+  if (
+    /\bSetting '(enable|allow_experimental)_analyzer' cannot be disabled\b/.test(
+      cause.message,
+    )
+  )
     return `This server does not accept ${name} = 0. Remove it wherever it is set: in CLICKBOX_URL, in the statement, or for the account and in its settings profile.`;
   const value =
     operation === "query"

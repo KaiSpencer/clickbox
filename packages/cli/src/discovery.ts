@@ -14,6 +14,8 @@ import { inside, mapperProject, sourceError } from "@clickbox/analyzer/project";
 
 export class InputError extends Error {}
 export class NoQueries extends InputError {}
+/** The tsconfig.json of the project has no entry for Clickbox. */
+export class MissingEntry extends InputError {}
 export const display = (root: string, file: string) =>
   relative(root, file).split(sep).join("/") || ".";
 
@@ -38,8 +40,8 @@ export function project(
   if (explicitPaths && input === undefined && !found?.directory)
     found = undefined;
   if (found && !found.directory)
-    throw new InputError(
-      `Expected clickbox-cli in ${found.path}. Run clickbox init to add it.`,
+    throw new MissingEntry(
+      `Expected clickbox-cli in ${found.path}. To add it, run clickbox init in the directory of that file.`,
     );
   return {
     root: found ? dirname(found.path) : root,
