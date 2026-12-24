@@ -7,7 +7,7 @@ import { readDictionary } from "@clickbox/core/dictionary";
 import { markedName, parseExact } from "@clickbox/core/exact";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
-import { declaredSettings } from "./facts.ts";
+import { declaredSettings, settingChanges, settingValue } from "./facts.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // Compare definitions as an engine renders them, token by token. Only
@@ -417,29 +417,39 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   };
 });
 
-// A query without its own values for enable_global_with_statement.
+// A query that sets enable_global_with_statement to 1 wherever it sets it. The
+// parser finds the setting, and tokens only show its place. So undefined means
+// that this would change something else or miss a value.
 export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
   select: string,
 ) {
+  const setting = "enable_global_with_statement";
+  if (!/settings/i.test(select)) return select;
+  const before = yield* Effect.option(parseSql(select));
+  if (before._tag === "None") return undefined;
+  if (!settingChanges(before.value, setting).length) return select;
   const tokens = yield* editorTokens(select);
-  const values: (readonly [number, number])[] = [];
-  for (const [start, token] of tokens.entries()) {
-    if (upper(token) !== "SETTINGS") continue;
-    // SETTINGS a = 1, b = -1
-    for (let i = start + 1; tokens[i + 1]?.text === "=";) {
-      const signed = /^[-+]$/.test(tokens[i + 2]?.text ?? "");
-      const value = tokens[signed ? i + 3 : i + 2];
-      if (
-        value &&
-        /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text)
-      )
-        values.push([tokens[i + 2]!.begin, value.end]);
-      i += signed ? 4 : 3;
-      if (tokens[i]?.text !== ",") break;
-      i++;
-    }
-  }
-  return values.reduceRight((query, at) => splice(query, at, "1"), select);
+  const query = tokens.reduceRight((text, token, i) => {
+    const signed = /^[-+]$/.test(tokens[i + 2]?.text ?? "");
+    const value = tokens[signed ? i + 3 : i + 2];
+    return settingName(token) === setting &&
+      tokens[i + 1]?.text === "=" &&
+      (tokens[i - 1]?.text === "," || upper(tokens[i - 1]) === "SETTINGS") &&
+      value &&
+      upper(value) !== "DEFAULT"
+      ? splice(text, [tokens[i + 2]!.begin, value.end], "1")
+      : text;
+  }, select);
+  const after = yield* Effect.option(parseSql(query));
+  if (after._tag === "None") return undefined;
+  const changes = settingChanges(after.value, setting);
+  if (!changes.every(({ value }) => /^(1|true)$/.test(settingValue(value))))
+    return undefined;
+  const others = (ast: unknown) => {
+    const own = new Set<unknown>(settingChanges(ast, setting));
+    return JSON.stringify(ast, (_, value) => (own.has(value) ? 1 : value));
+  };
+  return others(before.value) === others(after.value) ? query : undefined;
 });
 
 // The same view, with the columns that ClickHouse infers from its query.

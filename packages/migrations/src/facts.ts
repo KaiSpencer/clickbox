@@ -488,17 +488,26 @@ export function hasScalarSubquery(value: unknown): boolean {
   }
   return Object.values(value).some(hasScalarSubquery);
 }
+/** Where a query or something in it sets this setting. */
+export function settingChanges(value: unknown, name: string): Node[] {
+  if (Array.isArray(value))
+    return value.flatMap((v) => settingChanges(v, name));
+  if (!isNode(value)) return [];
+  if (value.type !== "SetQuery")
+    return Object.values(value).flatMap((v) => settingChanges(v, name));
+  return [value.changes]
+    .flat()
+    .filter(isNode)
+    .filter((change) => change.name === name);
+}
+export const settingValue = (value: unknown) =>
+  String(isNode(value) ? value.value : value);
 // ClickHouse 21.2 turned enable_global_with_statement on. With an older value
 // for compatibility, some servers turn it off again inside the query, whatever
 // the query around it sets. A value that is not a version counts as older.
-export function hidesOuterWith(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(hidesOuterWith);
-  if (!isNode(value)) return false;
-  if (value.type !== "SetQuery")
-    return Object.values(value).some(hidesOuterWith);
-  return [value.changes].flat().some((change) => {
-    if (!isNode(change) || change.name !== "compatibility") return false;
-    const version = isNode(change.value) ? text(change.value.value) : "";
+export function hidesOuterWith(query: unknown): boolean {
+  return settingChanges(query, "compatibility").some(({ value }) => {
+    const version = isNode(value) ? text(value.value) : "";
     const [, major, minor] = /^(\d+)\.(\d+)(\.\d+)*$/.exec(version) ?? [];
     if (!major) return true;
     return +major < 21 || (+major === 21 && Number(minor) < 2);

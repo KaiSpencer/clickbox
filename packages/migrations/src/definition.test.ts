@@ -766,6 +766,29 @@ it.effect.each([
     "SELECT 'é' FROM (SELECT 1 SETTINGS max_threads = 2, `enable_global_with_statement` = false) SETTINGS distributed_ddl_task_timeout = -1, enable_global_with_statement = 0, max_threads = 1",
     "SELECT 'é' FROM (SELECT 1 SETTINGS max_threads = 2, `enable_global_with_statement` = 1) SETTINGS distributed_ddl_task_timeout = -1, enable_global_with_statement = 1, max_threads = 1",
   ],
+  [
+    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement = 0",
+    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement = 1",
+  ],
+  [
+    "SELECT 1 SETTINGS additional_table_filters = {'t': 'x, y = 1'}, enable_global_with_statement = false",
+    "SELECT 1 SETTINGS additional_table_filters = {'t': 'x, y = 1'}, enable_global_with_statement = 1",
+  ],
+  [
+    "SELECT 1 SETTINGS enable_global_with_statement, max_threads = 2",
+    "SELECT 1 SETTINGS enable_global_with_statement, max_threads = 2",
+  ],
+  [
+    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS max_threads = 2",
+    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS max_threads = 2",
+  ],
+  // It would change the column too.
+  [
+    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS enable_global_with_statement = 0",
+    undefined,
+  ],
+  // The parser finds this name, and the tokens do not.
+  ["SELECT 1 SETTINGS `enable_global_with_stat\\x65ment` = 0", undefined],
 ] as const)("only changes the setting in %s", ([query, expected]) =>
   Effect.gen(function* () {
     expect(yield* withGlobalWith(query)).toBe(expected);
