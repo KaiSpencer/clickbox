@@ -306,6 +306,17 @@ ALTER TABLE extra ADD COLUMN note String;
   });
   await run("7\n", ...sql("SELECT id FROM own", "DROP VIEW own"));
 
+  // The same goes for one that took the place of a view from a migration.
+  const names = "CREATE OR REPLACE VIEW names AS SELECT 7 AS id";
+  await run("", ...sql(names));
+  await migration(4, "DROP VIEW names;\n");
+  const other = await dev(project, ...sql(rows));
+  expect(other).toMatchObject({ code: 1, stdout: "" });
+  expect(other.stderr).toContain("names: somebody replaced this view");
+  await rm(join(project.root, "migrations/20260104000000_m4"), {
+    recursive: true,
+  });
+  await run("7\n", ...sql("SELECT id FROM names"));
   // So must a table that has the name of a view.
   await run(
     "",

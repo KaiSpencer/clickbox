@@ -719,17 +719,23 @@ it.live(
       const drop = "DROP VIEW o";
       const mine = { name: "o", engine: "MergeTree", uuid: "mine" };
       const others = { name: "o", engine: "View", uuid: "others" };
+      const views = (...list: string[]) =>
+        steps(...list).map((step) => {
+          const view = / VIEW (?:IF NOT EXISTS )?(\w+) AS/.exec(step.sql)?.[1];
+          return view ? { ...step, view } : step;
+        });
+      const made = views(events, old).map((step) =>
+        "view" in step ? { ...step, uuid: "ours" } : step,
+      );
       const begin = Effect.fnUntraced(function* (...fresh: string[]) {
-        const found = yield* devServer(
-          "/project",
-          steps(events, old),
-          (_, answer) => answer(),
+        const found = yield* devServer("/project", made, (_, answer) =>
+          answer(),
         );
         found.objects.push({ name: "o", engine: "View", uuid: "ours" });
         const run = apply(
           found.server,
           {
-            statements: steps(events, old, ...fresh),
+            statements: views(events, old, ...fresh),
             notes: [],
             tables: [],
             source: "migrations",
@@ -746,9 +752,16 @@ it.live(
         [[replace, replace.replace("a FROM", "1 FROM"), drop], []],
         [[drop, old], ["o"]],
       ] as const) {
-        const { run, objects } = yield* begin(...fresh);
+        const { run, objects, history } = yield* begin(...fresh);
         expect(yield* run, fresh.join()).toMatchObject({ is: "altered" });
         expect(objects.map((o) => o.name)).toEqual(after);
+        // The next change must know the view that is there now.
+        const saved = JSON.parse(history.at(-1)!.statements) as {
+          uuid?: string;
+        }[];
+        expect(new Set(saved.flatMap(({ uuid }) => uuid ?? []))).toEqual(
+          new Set(objects.map((o) => o.uuid)),
+        );
       }
       // The user's own table has the name, so nothing runs at all.
       for (const sql of [replace, drop]) {
@@ -776,7 +789,7 @@ it.live(
           // The database is as it was, and complete.
           expect(history.at(-1)).toMatchObject({
             phase: "applied",
-            statements: JSON.stringify(steps(events, old)),
+            statements: JSON.stringify(made),
           });
         }
       // The same with only another kind.
@@ -789,19 +802,32 @@ it.live(
         expect(yield* run).toMatchObject({ is: "risky" });
         expect(objects).toEqual([late]);
       }
-      // A view that was dropped by hand could be another one by then.
-      for (const fresh of [[drop], [add, drop]]) {
-        const { run, objects, reads, writes } = yield* begin(...fresh);
-        objects.splice(0);
-        let looks = 0;
-        reads.on = () => {
-          if (++looks > 8) objects.splice(0, 1, others);
-        };
+      // The user has put another view there before the change was saved.
+      for (const fresh of [[replace], [drop], [add, drop]]) {
+        const { run, objects, writes } = yield* begin(...fresh);
+        objects.splice(0, 1, others);
         expect(yield* run).toMatchObject({
           is: "risky",
-          reasons: [expect.stringMatching(/^o: this view does not exist here/)],
+          reasons: [expect.stringMatching(/^o: somebody replaced this view/)],
         });
         expect(writes).toEqual([]);
+      }
+      // What was dropped by hand is not dropped again, because somebody can
+      // create another view with the name in the meantime.
+      for (const fresh of [[drop], [add, drop]]) {
+        const { run, objects, history, reads } = yield* begin(...fresh);
+        objects.splice(0);
+        reads.on = () => {
+          if (history.length > 1) objects.splice(0, 1, others);
+        };
+        expect(yield* run).toMatchObject({
+          is: "altered",
+          statements: fresh.slice(0, -1),
+          notes: ["o: not dropped, because it is already gone."],
+        });
+        reads.on = undefined;
+        if (fresh.length > 1) expect(objects).toEqual([others]);
+        expect(history.at(-1)!.phase).toBe("applied");
       }
       // The user's own view has the name of a new one, even of a short-lived one.
       for (const create of [

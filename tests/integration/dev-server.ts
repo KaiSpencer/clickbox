@@ -12,7 +12,12 @@ import { Effect } from "effect";
  */
 export const devServer = Effect.fn(function* (
   project: string,
-  statements: readonly { path: string; sql: string }[],
+  statements: readonly {
+    path: string;
+    sql: string;
+    view?: string;
+    uuid?: string;
+  }[],
   onAlter: (drop: () => void, answer: () => void) => void,
 ) {
   const history: { position: number; phase: string; statements: string }[] = [

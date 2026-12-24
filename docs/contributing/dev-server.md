@@ -81,7 +81,12 @@ A plan for `schema/` uses the same list for the kinds that depend on the engine:
 | `CREATE DICTIONARY`, `DROP DICTIONARY` | No, but both need a reset for now. |
 | Everything else | Yes, so it needs a reset. |
 
-Right before each statement that creates, replaces or drops an ordinary view, the kind and UUID of what has its name are checked, as in `migrate apply`. A view that a migration drops must exist when the change is planned, because otherwise its UUID is not known. A new one must not, even if a later statement drops it again. `CREATE OR REPLACE VIEW` would delete a table that somebody gave this name in the meantime. A view that somebody replaced before the plan was made is replaced like the planned one, because it holds no rows. The same goes for `schema/`.
+`CREATE OR REPLACE VIEW` deletes whatever has the name, even a table with its rows, and `DROP VIEW` also deletes a materialized view. So Clickbox replaces or drops only an ordinary view that it created itself. The history keeps the UUID of each one. This applies to `schema/` too.
+
+- **When the change is planned:** the name of a new view must be free, even if a later statement drops the view again. A view that is replaced or dropped must still have its UUID. If not, nothing runs.
+- **Right before each statement:** the kind and UUID are checked again, as in `migrate apply`. After each `CREATE`, the new UUID is read, and it must belong to an ordinary view.
+- **A view that somebody dropped by hand:** a new definition creates it again. A `DROP VIEW` is left out, because without a UUID it could delete a view that somebody creates in the meantime.
+- **A database from an earlier version:** its history has no UUIDs, so only the kind is checked when the change is planned. The UUID found then is the one that must still be there.
 
 A dictionary is created with `SOURCE(NULL())`, so it is empty. Its source can be another server, a named collection that the local server does not have makes `CREATE DICTIONARY` fail, and a `CLICKHOUSE` source without a user cannot log in to a server with a password. The history keeps the statement as written, so an edit of the source is an edit like any other.
 
