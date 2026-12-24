@@ -9,10 +9,10 @@ CLICKBOX_URL=https://insights:password@db.example.com:8443/app npx clickbox insi
 ```text
 db.example.com:8443, database app, last 7d, by total time
 
-File                        Runs  Failed    Total       p95   Rows       Read  Peak memory      Time per run vs previous 7d
-queries/daily_report.sql     168       2  14m 21s  ≤ 9.8 s  41.2B    612 GiB      3.1 GiB  +38% (new version 3 days ago)
-queries/events.sql        91,204       0    9m 7s    14 ms   747M   21.9 GiB     18.4 MiB                           same
-queries/search.sql         2,310      11     3m 2s   240 ms   5.1B   96.7 GiB      212 MiB                           -21%
+File                        Runs  Failed    Total      p95   Rows      Read  Peak memory    Time per run vs previous 7d
+queries/daily_report.sql     168       2  14m 21s  ≤ 9.8 s  41.2B   612 GiB      3.1 GiB  +38% (new version 3 days ago)
+queries/events.sql        91,204       0    9m 7s    14 ms   747M  21.9 GiB     18.4 MiB                           same
+queries/search.sql         2,310      11    3m 2s   240 ms   5.1B  96.7 GiB      212 MiB                           -21%
 
 Untagged: 1,872 queries, 23% of the query time in this database.
 No runs logged for 4 files of this project.
@@ -52,9 +52,9 @@ npx clickbox insights queries/daily_report.sql
 db.example.com:8443, database app, last 7d
 
 queries/daily_report.sql
-Version                               First seen  Runs  Failed    Total    p95   Rows       Read  Peak memory
-5f0c1d9a7be24e13 (current)  2026-12-19 09:12 UTC    72       2   7m 54s  9.8 s  17.7B    263 GiB      3.1 GiB
-c84b2e6f0a9d7715            2026-12-08 18:00 UTC    96       0   6m 27s    6 s  23.5B    350 GiB      2.2 GiB
+Version                               First seen  Runs  Failed   Total    p95   Rows     Read  Peak memory
+5f0c1d9a7be24e13 (current)  2026-12-19 09:12 UTC    72       2  7m 54s  9.8 s  17.7B  263 GiB      3.1 GiB
+c84b2e6f0a9d7715            2026-12-08 18:00 UTC    96       0  6m 27s    6 s  23.5B  350 GiB      2.2 GiB
 Failed: 0 before running, 2 while running.
 Time per run vs previous 7d: +38% (new version 3 days ago)
 
