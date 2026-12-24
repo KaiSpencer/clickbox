@@ -136,7 +136,7 @@ After this, `events` is the rebuilt table and `events_old` holds the original ro
 
 **What Clickbox checks.** Your migrations must have created or adopted both tables, and neither can use the `Memory` engine. If a managed view reads or writes either one, both need the same columns with the same types and defaults, in the same order, and the same constraints. The sorting key, partition key and engine can differ, unless the view's query uses `FINAL`, `SAMPLE` or a virtual column such as `_partition_id`. Otherwise, drop the view first and create it again after the swap, while writes are paused. A table that a view with `REFRESH` replaces cannot be swapped.
 
-**Objects Clickbox does not manage.** `plan` and `apply` stop if any of them uses either table, or if Clickbox cannot tell, and name it. This covers every database that your account can see, except `system`. Drop it before the swap and create it again afterwards, while writes are paused. You can [adopt](existing-database.md) a supported materialized view instead. Nothing else can be adopted, such as an ordinary view, a dictionary or a `Buffer`, `Merge`, `Distributed` or `Alias` table. Between the drop and the recreate, the object does not exist, so every query that uses it fails. This includes applications and dashboards that read an ordinary view. Save its definition with `SHOW CREATE` first, and plan for that gap.
+**Objects Clickbox does not manage.** `plan` and `apply` stop if any of them uses either table, or if Clickbox cannot tell, and name it. This covers every database that your account can see, except `system`. Drop it before the swap and create it again afterwards, while writes are paused. You can [adopt](existing-database.md) a supported materialized view instead. A `Buffer`, `Merge`, `Distributed` or `Alias` table cannot be adopted. Adopting a dictionary does not help, because Clickbox also refuses to swap a table that a dictionary in your migrations reads. Between the drop and the recreate, the object does not exist, so every query that uses it fails. This includes applications and dashboards that read an ordinary view. Save its definition with `SHOW CREATE` first, and plan for that gap.
 
 **Two deploys after a refreshing view.** If a view with `REFRESH` but without `APPEND` still replaces one of the tables on your target, you cannot drop the view and swap the table in the same `apply`. Every refresh gives the table a new UUID, so the approval cannot cover it. Deploy the migration that drops the view first. Then add the migration with the swap, and plan again. A new database, where all migrations run at once, does not need this.
 
@@ -436,7 +436,7 @@ The account that applies the migration needs a grant for the collection, for exa
 
 For example, `SOURCE(POSTGRESQL(NAME crm TABLE 'users'))`. Clickbox cannot recognise a password in a place that is meant for something else, such as a `COMMENT`, the value of `WHERE`, the default of an attribute or an SQL comment outside `SOURCE`. Do not write one there. If a password was in a file that you committed, change the password, because it stays in the Git history.
 
-The database of a target can have a dictionary that Clickbox would refuse, for example one that somebody created with a password. Clickbox shows its name and not its definition, also if the server is set to show passwords.
+`migrate adopt` can [take over existing dictionaries](existing-database.md#dictionaries). The database of a target can have a dictionary that Clickbox would refuse, for example one that somebody created with a password. Clickbox shows its name and not its definition, also if the server is set to show passwords.
 
 **The source is not tested.** Creating a dictionary does not contact its source. The first query that uses it does, and fails if the address or the password is wrong. To test it, run `SYSTEM RELOAD DICTIONARY countries` after you apply the migration. Clickbox refuses that statement in a migration, because its result depends on another system.
 
@@ -485,7 +485,6 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
-- `migrate adopt`
 
 #### Replace a dictionary
 
