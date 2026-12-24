@@ -193,6 +193,8 @@ ClickHouse refuses to drop tables above 50 GB by default. See `max_table_size_to
 
 `rebuild restart` drops the unfinished copy and creates an empty `events_new`. It asks for a `--confirm` token first. `events` keeps all its rows.
 
+Do not rename, drop or create `events_new` yourself while a rebuild is unfinished. Clickbox recognizes its copy by that table, and an insert that is still on its way could write to a table that you gave this name.
+
 ### Rows that are only in the old table
 
 If `apply` or `migrate resolve` says that the table was written to right before the swap, keep writes paused and add the missing rows:
