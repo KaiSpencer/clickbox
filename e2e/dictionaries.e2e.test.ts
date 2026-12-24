@@ -505,6 +505,9 @@ serverTests("Dictionaries", (it) => {
     }),
   );
 
+  // These releases create the dictionary without the grant. This fails if another
+  // one does so too, or if one of these does not any more.
+  const unchecked = /^26\.[4-7]\./;
   it.effect.runIf(createUsers)(
     "names a missing grant on a named collection, and can try again",
     () =>
@@ -514,6 +517,13 @@ serverTests("Dictionaries", (it) => {
           "d",
           dictionary("MYSQL(NAME no_such_collection TABLE 'users')"),
         );
+        const [server] = yield* p.rows("SELECT version() AS version");
+        if (unchecked.test((server as { version: string }).version)) {
+          yield* p.apply();
+          expect(yield* p.phases(path)).toEqual(["started", "succeeded"]);
+          expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 1 }]);
+          return;
+        }
         for (let i = 0; i < 2; i++)
           yield* p.apply(
             /ACCESS_DENIED.*Missing grant NAMED COLLECTION ON no_such_collection/,
