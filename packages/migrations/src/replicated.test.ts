@@ -72,6 +72,20 @@ it.effect.each([
   }),
 );
 
+it.effect.each([
+  "ReplicatedMergeTree ORDER BY (id, ver)",
+  "ReplicatedMergeTree() ORDER BY (id, ver)",
+  "ReplicatedReplacingMergeTree ORDER BY (id, ver)",
+  "ReplicatedSummingMergeTree((ver, sign)) ORDER BY id",
+  "ReplicatedSummingMergeTree(tuple(ver, sign)) ORDER BY id",
+])("finds no Keeper path in %s", (engine) =>
+  Effect.gen(function* () {
+    const sql = table("X").replace("X ORDER BY id", engine);
+    const [plain] = yield* plainSteps(yield* parse(sql));
+    expect(plain!.sql.trim()).toBe(sql.replace("Replicated", ""));
+  }),
+);
+
 it.effect("still analyses the Keeper paths of other tools", () =>
   Effect.gen(function* () {
     const steps = yield* parse(

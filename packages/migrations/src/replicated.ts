@@ -59,10 +59,12 @@ export const plainTable = Effect.fn("Replicated.plainTable")(function* (
       ...result,
       // An expression can only be a path. Columns are names, or a list of them.
       keeper:
-        (tokens[index + 2]?.word &&
-          part(3) === "(" &&
-          part(2).toLowerCase() !== "tuple") ||
-        (plain === "MergeTree" && part(1) === "(" && part(2) !== ")"),
+        part(1) === "(" &&
+        (plain === "MergeTree"
+          ? part(2) !== ")"
+          : /^\w+$/.test(part(2)) &&
+            part(3) === "(" &&
+            part(2).toLowerCase() !== "tuple"),
       sql: splice(step.sql, [begin, end], plain),
     };
   if (
