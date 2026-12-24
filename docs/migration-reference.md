@@ -492,7 +492,7 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 
 Put `CREATE DICTIONARY` in a file there, like a table. Defaults and views in `schema/` can then use it. `migrate generate` writes the statements in an order that works: a dictionary after the table that it reads, and a table after the dictionaries that its defaults use. If no order works for all changes, it says so. Make the changes in two migrations then.
 
-- **A removed file does not drop the dictionary.** `migrate generate`, `migrate check` and `schema push` stop and show its statement. Add it to `schema/`, or run `migrate generate` with `--drop-dictionary countries`. If you wrote the `CREATE DICTIONARY` by hand, add the same statement to `schema/`.
+- **A removed file does not drop the dictionary.** `migrate generate`, `migrate check` and `schema push` stop. They show its statement, or name what in `schema/` still uses it. Add the statement to `schema/`, or run `migrate generate` with `--drop-dictionary countries`. If you wrote the `CREATE DICTIONARY` by hand, add the same statement to `schema/`.
 - **To change a dictionary,** write a migration with `DROP DICTIONARY` and `CREATE DICTIONARY` by hand, and put the same definition in `schema/`. `migrate generate` cannot do this yet. It is not possible while a default or a view uses the dictionary, so remove that use first.
 - `schema push` cannot create, change or drop a dictionary. It can change everything else.
 
