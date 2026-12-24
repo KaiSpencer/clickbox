@@ -4,17 +4,20 @@
   "testedThrough": "26.12",
   "pins": {
     "26.3": {
-      "version": "26.3.80.13",
-      "digest": "sha256:d7081fb8a7aac97313b678696f5b88eb3a7f598c7520297992ac2eced6726577"
+      "version": "26.3.84.3",
+      "digest": "sha256:cc22f0708c1dd15ba2f43bcda44d4fd5de40ad2d3fa1a2237d387eb31307ed8c"
     },
     "26.8": {
-      "version": "26.8.68.13",
-      "digest": "sha256:9205f6c71a82f334da021f0cabfd8cfab1bdb0e5c249d36dbfc6d99f3801bceb"
+      "version": "26.8.74.6",
+      "digest": "sha256:c6b206e985659854706fa3b3f2d2c65811f0992401e759b409c569f2ac01715a"
     },
     "26.12": {
-      "version": "26.12.2.9",
-      "digest": "sha256:03f7c05aa9016fdb7abd05305a19a7cbd62d63e63d741f1f0f0899c36933b4d1"
+      "version": "26.12.5.12",
+      "digest": "sha256:30aaf1793584875cc525690af0bb7c8efe96523fc1346e03a29fd9345e1a292d"
     }
   },
-  "embedded": { "chdb": "3.6.0", "clickhouse": "26.11.1.1" }
+  "embedded": {
+    "chdb": "3.6.0",
+    "clickhouse": "26.11.1.1"
+  }
 }

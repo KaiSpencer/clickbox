@@ -67,6 +67,18 @@ export function sync(config, write = false) {
     );
   }
   update(compose, yaml);
+  // The image that clickbox/testing and clickbox dev start.
+  const docker = "packages/clickbox/src/testing/docker.ts";
+  const source = read(docker);
+  const pinned = /"clickhouse\/clickhouse-server:[^"]+"/;
+  assert(pinned.test(source), docker + " missing pinned image");
+  update(
+    docker,
+    source.replace(
+      pinned,
+      JSON.stringify(image(reference, pins[reference].digest)),
+    ),
+  );
   const statement = `<!-- server-range -->
 
 ## ClickHouse compatibility
