@@ -643,6 +643,10 @@ serverTests("Rebuild create", (it) => {
         `ALTER TABLE ${p.journal} DELETE WHERE path LIKE '${written}%' SETTINGS mutations_sync=1`,
       );
       yield* refused(/A mutation of events is still running/);
+      // The setting would leave out the row that shows it.
+      const later = new URL(p.url);
+      later.searchParams.set("clickhouse_setting_offset", "1");
+      yield* refused(/A mutation of events is still running/, later.href);
       yield* p.command("SYSTEM START MERGES events");
       yield* p.command(
         "ALTER TABLE events UPDATE name = 'x' WHERE id = 1 SETTINGS mutations_sync=1",

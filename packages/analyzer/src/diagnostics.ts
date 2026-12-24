@@ -1,4 +1,4 @@
-import { DatabaseError, isSchemaReason } from "@clickbox/core";
+import { DatabaseError, isSchemaReason, refusedSetting } from "@clickbox/core";
 import { SqlSyntaxError } from "@clickbox/core/parser";
 import { InvalidMigration } from "@clickbox/migrations/changes";
 import * as Schema from "effect/Schema";
@@ -24,11 +24,15 @@ export function diagnostic(error: unknown): AnalysisDiagnostic {
   }
   if (error instanceof Schema.SchemaError)
     return { code: "CB1002", message: error.message };
-  if (error instanceof DatabaseError)
+  if (error instanceof DatabaseError) {
+    const refused = refusedSetting(error);
     return {
       code: error.reason && isSchemaReason(error.reason) ? "CB1003" : "CB3002",
-      message: error.reason ?? "Database unavailable",
+      message:
+        (error.reason ?? "Database unavailable") +
+        (refused ? ". " + refused : ""),
     };
+  }
   if (error instanceof InvalidMigration)
     return { code: "CB2001", message: error.message };
   return {

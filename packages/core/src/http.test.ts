@@ -4,7 +4,13 @@ import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { expect, test, vi } from "vitest";
 import { connect, patient } from "./http.ts";
-import { connectionHint, Database } from "./index.ts";
+import {
+  connectionHint,
+  Database,
+  DatabaseError,
+  readSettings,
+  refusedSetting,
+} from "./index.ts";
 
 const hint = (url: string) => {
   try {
@@ -103,3 +109,118 @@ it.live("keeps ClickHouse error names that contain digits", () =>
     expect(error.reason).toBe("CANNOT_PARSE_IPV4");
   }),
 );
+
+// Answers with one row, or with what `answer` returns, and records the requests.
+const recording = Effect.fnUntraced(function* (
+  answer: (params: URLSearchParams) => [code: string, text: string] | undefined,
+) {
+  const seen: URLSearchParams[] = [];
+  const server = createServer((request, response) => {
+    const { searchParams } = new URL(request.url!, "http://localhost");
+    seen.push(searchParams);
+    const error = answer(searchParams);
+    if (error?.[0] === "cut") return void request.socket.destroy();
+    request.resume();
+    if (!error) return void response.end('{"a":1}\n');
+    response.writeHead(500);
+    response.end(`Code: 36. DB::Exception: ${error[1]}. (${error[0]})`);
+  });
+  yield* Effect.acquireRelease(
+    Effect.promise(
+      () => new Promise<void>((done) => server.listen(0, "127.0.0.1", done)),
+    ),
+    () =>
+      Effect.sync(() => {
+        server.closeAllConnections();
+        server.close();
+      }),
+  );
+  const { port } = server.address() as AddressInfo;
+  const client = yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      connect(
+        `http://127.0.0.1:${port}/?clickhouse_setting_filter=x&clickhouse_setting_final=1&clickhouse_setting_limit=5`,
+        true,
+      ),
+    ),
+    (client) => Effect.promise(() => client.close()),
+  );
+  const db = yield* Database.pipe(Effect.provide(Database.borrow(client)));
+  return { db, seen };
+});
+
+it.live("sends the safe settings with reads only", () =>
+  Effect.gen(function* () {
+    const { db, seen } = yield* recording(() => undefined);
+    yield* db.rows("SELECT 1");
+    yield* db.granted!("SELECT ON t");
+    for (const params of seen) {
+      for (const [name, value] of Object.entries(readSettings))
+        expect(params.getAll(name), name).toEqual([value]);
+      // An older server does not know these.
+      expect(params.has("page")).toBe(false);
+      expect(params.has("filter")).toBe(false);
+    }
+    yield* db.withSettings!({ final: undefined, limit: "3" }).rows("SELECT 1");
+    // The one of the connection.
+    expect(seen[2]!.get("final")).toBe("1");
+    expect(seen[2]!.get("limit")).toBe("3");
+    yield* db.command("INSERT INTO t SELECT 1");
+    yield* db.append("t", { a: "1" });
+    for (const params of seen.slice(3)) {
+      expect(params.get("limit")).toBe("5");
+      expect(params.has("offset")).toBe(false);
+    }
+    expect(seen).toHaveLength(5);
+  }).pipe(Effect.scoped),
+);
+
+it.live("reads again without a page only for the error about it", () =>
+  Effect.gen(function* () {
+    const paged = yield* recording((params) =>
+      params.has("page")
+        ? undefined
+        : [
+            "BAD_ARGUMENTS",
+            "Setting `page` requires `limit` to be set (got page=1, limit=0)",
+          ],
+    );
+    expect(yield* paged.db.rows("SELECT 1")).toEqual([{ a: 1 }]);
+    expect(paged.seen.map((params) => params.get("page"))).toEqual([null, "0"]);
+    for (const error of [
+      ["BAD_ARGUMENTS", "Something else"],
+      ["SETTING_CONSTRAINT_VIOLATION", "Setting limit should not be changed"],
+      ["cut", ""],
+    ] as [string, string][]) {
+      const { db, seen } = yield* recording(() => error);
+      const failure = yield* Effect.flip(db.rows("SELECT 1"));
+      expect(failure.reason).toBe(error[0] === "cut" ? undefined : error[0]);
+      expect(seen).toHaveLength(1);
+    }
+  }).pipe(Effect.scoped),
+);
+
+test("names the setting, its value and where to change it", () => {
+  const refused = (operation: string, message: string, reason?: string) =>
+    refusedSetting(
+      new DatabaseError({
+        operation,
+        reason: reason ?? "SETTING_CONSTRAINT_VIOLATION",
+        cause: new Error(message),
+      }),
+    );
+  const limit = "Setting limit should not be changed";
+  expect(refused("query", limit)).toMatch(
+    /Set limit = '0' for the account or in its settings profile/,
+  );
+  expect(
+    refused(
+      "query",
+      "Cannot modify 'offset' setting in readonly mode",
+      "READONLY",
+    ),
+  ).toMatch(/Set offset = '0' for the account/);
+  // A statement of the user can set a limit too.
+  expect(refused("command", limit)).not.toContain("'0'");
+  expect(refused("query", limit, "BAD_ARGUMENTS")).toBeUndefined();
+});
