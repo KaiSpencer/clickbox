@@ -128,9 +128,14 @@ export async function dropUser(client: ClickHouseClient, name: string) {
     await client.command({ query: "DROP USER IF EXISTS " + name });
   } catch (error) {
     // After CREATE OR REPLACE VIEW, ClickHouse 26.3 counts its definer as in
-    // use until the server restarts.
+    // use until the server restarts. Elsewhere a view really is left over.
     if ((error as { type?: string }).type !== "HAVE_DEPENDENT_OBJECTS")
       throw error;
+    const [server] = await rows<{ version: string }>(
+      client,
+      "SELECT version() AS version",
+    );
+    if (!server?.version.startsWith("26.3.")) throw error;
   }
 }
 
