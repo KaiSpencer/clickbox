@@ -2289,27 +2289,16 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
-  const live = yield* inspectAgainst(
-    after,
-    steps.slice(0, index + 1),
-    names,
-    compared,
-  );
   if (
     // Two tables with the same definition can swap, and a view can be replaced
     // by an equal one. The UUIDs prove it.
     (step.kind !== "exchangeTables" &&
       !old &&
       !differences(before, after).length) ||
-    differences(after, live).length ||
-    // If the server hides the key that changed, it looks the same either way.
-    (live.some((t) => t.shown !== undefined) &&
-      !old &&
-      step.kind !== "exchangeTables" &&
-      !differences(
-        before,
-        yield* inspectAgainst(before, steps.slice(0, index), names),
-      ).length) ||
+    differences(
+      after,
+      yield* inspectAgainst(after, steps.slice(0, index + 1), names, compared),
+    ).length ||
     // The definition must belong to a view with another UUID.
     (old &&
       (!present ||

@@ -40,7 +40,6 @@ import {
   type Rendering,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
-import { withDeclaredKeys } from "./hidden.ts";
 import { creates, objectOf, storedView } from "./objects.ts";
 
 const table = Schema.Struct({
@@ -48,9 +47,6 @@ const table = Schema.Struct({
   engine: Schema.String,
   sql: Schema.String,
   columns: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
-  // What the server returned, if sql has a declared key that it hides. Only this
-  // may be shown as the definition on the server.
-  shown: Schema.optional(Schema.String),
 });
 export const tables = Schema.Array(table);
 // Replacing a view gives it another UUID, so that is no identity.
@@ -58,7 +54,6 @@ export const isView = (engine: string | undefined) =>
   engine !== storedView &&
   ["view", "materialized view"].includes(objectOf(engine));
 export type Snapshot = typeof tables.Type;
-export const shownSql = (t: Snapshot[number] | undefined) => t?.shown ?? t?.sql;
 // ClickHouse keeps the rows of such a view in a table with one of these names,
 // and builds the result of a refresh in the last one.
 export const hiddenTable =
@@ -413,34 +408,11 @@ export const align = Effect.fn("Schema.align")(function* (
   );
 });
 
-// Gives each live definition the declared text if both mean the same.
-export const alignLive = Effect.fn("Schema.alignLive")(function* (
-  db: Pick<DatabaseShape, "rows">,
-  expected: Snapshot,
-  steps: MigrationSteps,
-  actual: Snapshot,
-) {
-  const aligned = yield* alignTypes(db, expected, steps, actual);
-  const declared = new Map(expected.map((t) => [t.name, t.sql]));
-  const keyed = yield* Effect.forEach(actual, (t) =>
-    withDeclaredKeys(t.sql, declared.get(t.name) ?? "").pipe(
-      Effect.map((sql) => (sql === t.sql ? t : { ...t, sql, shown: t.sql })),
-    ),
-  );
-  if (keyed.every((t, i) => t === actual[i])) return aligned;
-  // Such a key can also be another one. So if anything else differs, keep the
-  // definition as the server shows it, and no command writes or sends it.
-  const same = (yield* alignTypes(db, expected, steps, keyed)).filter(
-    (t) => t.sql === declared.get(t.name),
-  );
-  return aligned.map((t) => same.find((s) => s.name === t.name) ?? t);
-});
-
 // Without a declared column list, a view stores the types its own server
 // inferred. These can differ from local replay for the same query. Accept
 // them only if the server still infers exactly the stored list. A list that
 // the migration declares must match as written.
-const alignTypes = Effect.fn("Schema.alignTypes")(function* (
+export const alignLive = Effect.fn("Schema.alignLive")(function* (
   db: Pick<DatabaseShape, "rows">,
   expected: Snapshot,
   steps: MigrationSteps,

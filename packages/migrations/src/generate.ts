@@ -27,7 +27,6 @@ import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
 import { changesParts, classify, keptTables, singleSteps } from "./model.ts";
-import { shownSql } from "./catalog.ts";
 import { byHand, hiddenReason, hidingValues } from "./hidden.ts";
 import { dictionaryOf, usedDictionaries } from "./order.ts";
 import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
@@ -90,15 +89,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
         : [];
       // Replay could fail without saying why. No other order helps either.
       const hiding = yield* hidingValues(
-        parsed.map((s) => ({
-          target: s.target,
-          // An unchanged object that is written again only because of another
-          // one. The definition here has the declared key, not the server's.
-          sql:
-            after.find((t) => t.name === s.target)?.shown ??
-            instead(s) ??
-            s.sql,
-        })),
+        parsed.map((s) => ({ target: s.target, sql: instead(s) ?? s.sql })),
       );
       if (hiding.length)
         return { hiding: [...new Set(hiding.map((s) => s.target))] };
@@ -160,7 +151,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
         changes: parsed.map((s) => ({
           ...classify(s, reviewed),
           ...(instead(s) && { sql: instead(s)! }),
-          before: shownSql(before.find((t) => t.name === s.target)),
+          before: before.find((t) => t.name === s.target)?.sql,
           after: after.find(
             (t) => t.name === (s.kind === "renameTable" ? s.to : s.target),
           )?.sql,

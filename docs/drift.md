@@ -72,11 +72,21 @@ If a view migration declares no column list, its live column types may differ fr
 
 ### Keys and passwords
 
-`schema diff` prints definitions from the server, so treat its output like your schema. ClickHouse replaces the passwords of engines, sources and table functions, and the keys of functions such as `encrypt` and `HMAC`, with `[HIDDEN]`. It does not hide a literal in any other expression or in a comment. What it hides depends on the version. ClickHouse 26.4 to 26.7 show the key of `sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` in full, and a password in the URL of a dictionary. `schema diff`, `migrate adopt`, `schema accept` and `schema pull` then print or write such a `sipHash` key like any other number. They never do that with the definition of a dictionary that has a password. If the server has `display_secrets_in_show_and_select` on, the account has the `displaySecretsInShowAndSelect` grant and its profile sets `format_display_secrets_in_show_and_select`, nothing is hidden. Do not use such an account for Clickbox.
+`schema diff` prints definitions from the server, so treat its output like your schema. ClickHouse replaces the passwords of engines, sources and table functions, and the keys of functions such as `encrypt` and `HMAC`, with `[HIDDEN]`. It does not hide a literal in any other expression or in a comment. ClickHouse 26.4 to 26.7 hide less: they show the key of `sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed`, and a password in the URL of a dictionary. `schema diff`, `migrate adopt`, `schema accept` and `schema pull` then print or write such a `sipHash` key like any other number. They never do that with a dictionary that has a password. If the server has `display_secrets_in_show_and_select` on, the account has the `displaySecretsInShowAndSelect` grant and its profile sets `format_display_secrets_in_show_and_select`, nothing is hidden. Do not use such an account for Clickbox.
 
-**`schema diff` cannot see a changed key that the server hides.** The old and the new definition look the same. For most functions, such as `HMAC` and `encrypt`, `migrate generate` and `migrate check` cannot see it either, so write a migration by hand when you change one. They do see a changed key of the three `sipHash` functions. If an `ALTER` changes only a hidden key and its reply is lost, `migrate resolve` cannot prove that it ran.
+**`schema diff` cannot see a changed key that the server hides.** The old and the new definition look the same. For most functions, such as `HMAC` and `encrypt`, `migrate generate` and `migrate check` cannot see it either, so write a migration by hand when you change one.
 
-Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends a statement that has it. If one would need the value, `accept`, `restore`, `push`, `pull` and `migrate adopt` stop and name the object. Objects that do not change are not affected. If an earlier release already used that text as a key, see [a key that became hidden](recovery.md#a-key-that-became-hidden).
+Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends a definition that has it. `accept`, `restore`, `push`, `pull` and `migrate adopt` stop and name the object. Objects that do not change are not affected. If an earlier release already used that text as a key, see [a key that became hidden](recovery.md#a-key-that-became-hidden).
+
+**Known limit: `sipHash64Keyed`, `sipHash128Keyed` and `sipHash128ReferenceKeyed` stop `migrate apply`.** On ClickHouse 26.3, 26.8 and 26.12, a table or view that uses one of them always counts as changed. `apply` creates it correctly, then fails with `Target verification failed after apply`, and later runs stop with `Managed schema drift`. Until Clickbox can compare these definitions, keep such an object out of your migrations. If you are stuck already:
+
+1. If you have pending migrations, move them out of `migrations/`.
+2. Give each view another name by hand, for example `RENAME TABLE v TO v_kept`. Queries that read the view by its name fail until step 4. For a column with such a default, run `ALTER TABLE t MODIFY COLUMN h REMOVE DEFAULT`. From then on, your inserts have to send the value.
+3. Record the change with `npx clickbox schema accept --allow-destructive --drop-view v`, and repeat it with `--confirm <token>`. The new migration has a `DROP VIEW`, but `accept` does not run it on this database. Remove the view and the default from `schema/` too.
+4. Give the view its old name back: `RENAME TABLE v_kept TO v`. Clickbox no longer manages it, and refuses to drop a column of a table that it reads until you drop the view by hand.
+5. Write the migrations from step 1 again with `npx clickbox migrate create <name>`, because they have to come after the new one.
+
+On a new database, create the view by hand after `migrate apply`.
 
 ### Replaced tables
 
