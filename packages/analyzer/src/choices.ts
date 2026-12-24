@@ -1,11 +1,9 @@
+import { isNode, type Node } from "@clickbox/core/tree";
 import { definition, type Definition, type Fields } from "clickbox/sql";
 
-type Node = Record<string, unknown>;
 // As ClickHouse text. `null` is a missing value.
 export type Choice = Record<string, string | null>;
 
-const isNode = (value: unknown): value is Node =>
-  !!value && typeof value === "object" && !Array.isArray(value);
 const args = (node: Node): unknown[] =>
   isNode(node.arguments) && Array.isArray(node.arguments.children)
     ? node.arguments.children
@@ -30,10 +28,6 @@ export function literalNames(node: unknown): string[] | undefined {
 }
 
 type Result = string | boolean | null | undefined;
-// ClickHouse skips the branch of an if() that a constant rules out, so one
-// DESCRIBE hides the mistakes in the others. List every value that an Enum or
-// Bool parameter can have where it decides an if(), multiIf() or CASE WHEN.
-// CASE x WHEN checks all of its branches.
 // The names that a lambda gives to its arguments.
 function lambdaNames(node: unknown): string[] {
   if (!isNode(node) || node.type !== "Function" || node.name !== "lambda")
@@ -92,6 +86,10 @@ function renamed(query: unknown, columns: unknown): [string, Node][] {
   });
 }
 
+// ClickHouse skips the branch of an if() that a constant rules out, so one
+// DESCRIBE hides the mistakes in the others. List every value that an Enum or
+// Bool parameter can have where it decides an if(), multiIf() or CASE WHEN.
+// CASE x WHEN checks all of its branches.
 export function findChoices(
   tree: unknown,
   params: Fields,

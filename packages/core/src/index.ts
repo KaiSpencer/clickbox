@@ -231,10 +231,7 @@ export function connectionHint(cause: unknown) {
 }
 
 // Each client closes with its scope.
-const opener = Effect.fn("Database.opener")(function* (
-  quiet: boolean,
-  ignored?: RegExp,
-) {
+const opener = Effect.fn("Database.opener")(function* (ignored?: RegExp) {
   const url = yield* Config.Redacted("CLICKBOX_URL");
   const { connect, withoutParameters } = yield* Effect.tryPromise(
     () => import("./http.ts"),
@@ -246,7 +243,6 @@ const opener = Effect.fn("Database.opener")(function* (
           const text = Redacted.value(url);
           return connect(
             ignored ? withoutParameters(text, ignored) : text,
-            quiet,
             timeout,
           );
         },
@@ -261,7 +257,6 @@ const opener = Effect.fn("Database.opener")(function* (
 export const reader = Effect.gen(function* () {
   // Parameters that add settings to every request.
   const client = yield* (yield* opener(
-    true,
     /^(compression_response$|ch_|clickhouse_setting_)/,
   ))();
   return Effect.fn("Database.read")(function* (
@@ -293,13 +288,12 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
   // server fails fast. "write" waits for migration and backfill statements.
   // "apply" adds a client for synchronous column rewrites.
   static connection(
-    quiet: boolean,
     joinUseNulls?: boolean,
     work: "read" | "write" | "apply" | "explain" = "write",
   ) {
     return Layer.effect(Database)(
       Effect.gen(function* () {
-        const open = yield* opener(quiet);
+        const open = yield* opener();
         // Keep the driver defaults for analysis.
         const client = yield* open(
           joinUseNulls === undefined && work !== "read" ? 3_600_000 : undefined,
@@ -326,7 +320,6 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
       }),
     );
   }
-  static live = Database.connection(false);
 }
 
 // Only metadata reads are available to the analyzer.
@@ -362,7 +355,5 @@ export class AnalysisEngine extends Context.Service<
             disabledFunctions.add(fn.name.toLowerCase());
         return { rows: db.rows, disabledFunctions };
       }),
-    ).pipe(
-      Layer.provide(Database.connection(true, joinUseNulls ?? false, work)),
-    );
+    ).pipe(Layer.provide(Database.connection(joinUseNulls ?? false, work)));
 }

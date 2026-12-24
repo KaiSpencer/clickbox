@@ -63,12 +63,6 @@ import {
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
-export {
-  loadDefinition,
-  planDefinition,
-  verified,
-} from "./backfill/planner.ts";
-export { params } from "./backfill/ranges.ts";
 import { checkFilter, unchecked } from "./backfill/scaffold.ts";
 export { scaffoldJob } from "./backfill/scaffold.ts";
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));

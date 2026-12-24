@@ -30,7 +30,7 @@ export const checkServer = Effect.gen(function* () {
     String((row as { version?: unknown } | undefined)?.version ?? ""),
   );
 }).pipe(
-  Effect.provide(Database.connection(true)),
+  Effect.provide(Database.connection()),
   Effect.timeout("3 seconds"),
   Effect.catch(() => Effect.succeed(warning(""))),
   Effect.flatMap((message) =>

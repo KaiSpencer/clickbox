@@ -13,7 +13,8 @@
     "./data-file": "./src/data-file.ts",
     "./docker": "./src/docker.ts",
     "./benchmark": "./src/benchmark.ts",
-    "./platform": "./src/platform.ts"
+    "./platform": "./src/platform.ts",
+    "./tree": "./src/tree.ts"
   },
   "dependencies": {
     "@clickhouse/client": "1.26.0",

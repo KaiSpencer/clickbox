@@ -46,7 +46,7 @@ export const connected = (server: Server, name = "default") => {
   url.pathname = "/" + name;
   return <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     effect.pipe(
-      Effect.provide(Database.connection(true)),
+      Effect.provide(Database.connection()),
       Effect.provideService(
         ConfigProvider.ConfigProvider,
         ConfigProvider.fromEnvRecord({ CLICKBOX_URL: url.href }),

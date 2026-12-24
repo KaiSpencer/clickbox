@@ -18,7 +18,7 @@ import { snapshot, workload, type Workload } from "../bench/workload.ts";
 import type { Options } from "../config.ts";
 import { display, type project } from "../discovery.ts";
 import type { TableInfo, Usage } from "./log.ts";
-import { percent } from "./report.ts";
+import { number, percent } from "./report.ts";
 
 // Our own numbers. They only decide what is worth a trial.
 const minRuns = 20;
@@ -252,8 +252,6 @@ export const asSent = Effect.fn("Suggest.asSent")(
   // An application cannot import this one either.
   (effect, sql) => Effect.catch(effect, () => Effect.succeed(sql)),
 );
-
-const number = (value: number) => value.toLocaleString("en-US");
 
 /** The trial of one index, and whether it helped the file. */
 export function judge(
