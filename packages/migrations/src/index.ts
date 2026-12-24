@@ -108,6 +108,9 @@ type Live = {
   managed: (step: MigrationSteps[number]) => ReturnType<typeof managedAfter>;
   // The ones that the approval of a drop covers.
   others: Effect.Success<ReturnType<typeof preflight>>["others"];
+  // What was approved to exist before a statement that takes something away from
+  // who uses a dictionary.
+  before: Effect.Success<ReturnType<typeof preflight>>["before"];
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   replacedDictionaries: Reviewed["replacedDictionaries"];
@@ -352,7 +355,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (
         step.kind === "dropDictionary" ||
         (step.kind === "dictionary" && replacesDictionary?.takes)
-          ? checkDictionaryDrop(step, live.managed(step), live.others)
+          ? checkDictionaryDrop(
+              step,
+              live.managed(step),
+              live.others,
+              live.before?.get(step.path),
+            )
           : Effect.void
       ).pipe(
         Effect.andThen(
@@ -738,6 +746,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         ),
       ),
     others: approved.others,
+    before: approved.before,
     ordinary: reviewed.ordinary,
     replacedDictionaries: reviewed.replacedDictionaries,
     attempts: new Set(history.map((e) => e.attempt)),

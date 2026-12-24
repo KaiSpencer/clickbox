@@ -65,6 +65,7 @@ import {
   reviewDictionaries,
   liveDependencies,
   managedAfter,
+  type StateBefore,
   deploymentIdentity,
   rewriteState,
 } from "./deploy.ts";
@@ -190,6 +191,8 @@ const send = Effect.fn("Schema.send")(function* (
   // other dictionaries that were approved with them.
   drops: MigrationSteps,
   others: Effect.Success<ReturnType<typeof reviewDictionaries>>,
+  // What has to be there before each of these.
+  before: ReadonlyMap<string, StateBefore>,
 ) {
   const db = yield* Database;
   const parsed = (all: typeof statements) =>
@@ -245,6 +248,7 @@ const send = Effect.fn("Schema.send")(function* (
             step,
             managedAfter(parsed(statements.slice(0, i)), actual),
             others,
+            before.get(step.path),
           );
         yield* asPlanned(step, uuid, "Dictionary");
         return db;
@@ -768,6 +772,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       `View ${view} replaces this table on every refresh, which can undo this change. Review and drop that view first.`,
     );
   let drops: MigrationSteps = [];
+  const before = new Map<string, StateBefore>();
   let others: Effect.Success<ReturnType<typeof reviewDictionaries>>;
   if (verified.sql.length) {
     const parsed = yield* Effect.scoped(parseChanges(verified.sql));
@@ -785,6 +790,17 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           s.kind === "dropDictionary" ||
           replacedDictionaries.get(s.path)?.takes,
       );
+      for (const drop of drops) {
+        if (drop.kind !== "dictionary") continue;
+        const steps = [
+          ...base,
+          ...parsed
+            .slice(0, parsed.indexOf(drop))
+            // The base has no such view.
+            .filter((s) => s.kind !== "dropView" || !replaced.has(s.target)),
+        ];
+        before.set(drop.path, { steps, expected: yield* replay.at(steps) });
+      }
       others = yield* reviewDictionaries(drops, actual);
       yield* liveDependencies(
         parsed,
@@ -920,6 +936,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     listed,
     drops,
     others,
+    before,
   );
   const managed = new Set([...current, ...desired].map((t) => t.name));
   if (

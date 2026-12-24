@@ -357,6 +357,92 @@ serverTests("Dictionaries that somebody changed", (it) => {
     }),
   );
 
+  // The view v is in the migrations, and somebody replaces it during the run.
+  const lookup = (call: string) =>
+    `CREATE VIEW v AS SELECT ${call} AS x FROM src`;
+  const plain = lookup("dictGet('d', 'name', id)");
+  const broken = replace(lookup("dictGet('d', 'more', id)"));
+  const complex = d
+    .replace("id UInt64", "id String")
+    .replace("HASHED", "COMPLEX_KEY_HASHED");
+  const REFUSED =
+    /v uses d, and its definition is not the approved one any more.*was not sent/s;
+  it.effect.each([
+    ["apply", "a broken view", dictionary(both), plain, broken],
+    ["restore", "a broken view", dictionary(both), plain, broken],
+    ["push", "a broken view", dictionary(both), plain, broken],
+    [
+      "restore",
+      "another key",
+      complex,
+      "CREATE VIEW v AS SELECT id FROM src",
+      replace(lookup("dictGet('d', 'name', toString(id))")),
+    ],
+  ] as const)("%s stops before it leaves %s", ([action, , live, view, other]) =>
+    Effect.gen(function* () {
+      const apply = action === "apply";
+      // For apply and push, the target still agrees with the migrations.
+      const p = yield* project(src, action === "restore" ? d : live, view);
+      if (apply) yield* p.addMigration("next", replace(d));
+      else if (action === "restore") yield* p.command(replace(live));
+      else {
+        yield* p.fs.makeDirectory(p.dir + "/schema");
+        for (const [i, sql] of [src, d, view].entries())
+          yield* p.file(`schema/${i}.sql`, sql);
+      }
+      const command = apply ? ["migrate", "apply"] : ["schema", action];
+      const { confirmation } = yield* p.run(
+        apply ? ["migrate", "plan"] : command,
+      );
+      const args = [...command, "--confirm", confirmation];
+      const slow = yield* during(p, /\(\?i\)dict/, 2, [other], (url) =>
+        p.run(args, REFUSED, url),
+      );
+      expect(slow.sent(REPLACE)).toEqual([]);
+    }),
+  );
+
+  it.effect("accepts a view that a later statement gives the right types", () =>
+    Effect.gen(function* () {
+      const n = "SELECT dictGet('d', 'name', id) AS x, n FROM t";
+      const p = yield* project(
+        src,
+        dictionary(both),
+        table("t", "id UInt64, n UInt8"),
+        "CREATE VIEW v AS " + n,
+      );
+      yield* p.addMigration(
+        "next",
+        [
+          "ALTER TABLE t MODIFY COLUMN n UInt16",
+          "CREATE VIEW w AS " + n,
+          replace(d),
+          "CREATE OR REPLACE VIEW v AS " + n,
+        ].join(";\n"),
+      );
+      const { confirmation } = yield* p.run(["migrate", "plan"]);
+      yield* p.run(["migrate", "apply", "--confirm", confirmation]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("reports a view that changes after the last check", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, dictionary(both), plain);
+      yield* p.addMigration("next", replace(d));
+      const { confirmation } = yield* p.run(["migrate", "plan"]);
+      const slow = yield* during(p, REPLACE, 1, [broken], (url) =>
+        p.run(
+          ["migrate", "apply", "--confirm", confirmation],
+          /Target verification failed after apply/,
+          url,
+        ),
+      );
+      expect(slow.sent(REPLACE)).toHaveLength(1);
+      yield* p.run(["schema", "diff"], /"name":"v"/);
+    }),
+  );
+
   it.effect("never sends a statement twice, and says what ran", () =>
     Effect.gen(function* () {
       const p = yield* project(src, d);

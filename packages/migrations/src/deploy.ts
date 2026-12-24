@@ -1,3 +1,4 @@
+import type { Snapshot } from "./catalog.ts";
 import {
   DefinitionText,
   definitionText,
@@ -1096,13 +1097,14 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
     // Objects whose use of it was already checked in the migrations.
     checked: ReadonlySet<string> = new Set(),
   ) {
-    if (!dropped.size) return;
+    // The checked objects that use it.
+    const known = new Set<string>();
+    if (!dropped.size) return known;
     const db = yield* Database;
     const rows = yield* readable(
       Effect.flatMap(db.rows(dictionaryCalls(own)), viewRows),
     );
     for (const row of rows) {
-      if (row.db === row.local && checked.has(row.name)) continue;
       const ast = yield* Effect.option(parseExact(row.sql));
       for (const [target, step] of dropped) {
         if (row.db === row.local && row.name === target) continue;
@@ -1110,7 +1112,9 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
           ast._tag === "None"
             ? "unclear"
             : callsDictionary(ast.value, row.local, target);
-        if (use)
+        if (use && row.db === row.local && checked.has(row.name))
+          known.add(row.name);
+        else if (use)
           return yield* fault(
             step.path,
             (use === "unclear"
@@ -1122,8 +1126,14 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
           );
       }
     }
+    return known;
   },
 );
+/** The migrations before a statement, and what they create. */
+export type StateBefore = {
+  readonly steps: MigrationSteps;
+  readonly expected: Snapshot;
+};
 /**
  * The dictionaries that no migration created. Their query can use another one in
  * ways that no definition shows, so Clickbox does not look for that. The approval
@@ -1241,15 +1251,29 @@ export const checkDictionaryDrop = Effect.fn("Migration.checkDictionaryDrop")(
     // What exists right now from migrations.
     managed: ReturnType<typeof managedAfter>,
     approved: OtherDictionaries | undefined,
+    before: StateBefore | undefined,
   ) {
     const own = dictionariesOf(managed);
-    yield* checkDictionaryUses(
+    const users = yield* checkDictionaryUses(
       new Map([[step.target, step]]),
       own,
       // Validation knows which attributes these use. Nothing may use a dropped
       // one.
       new Set(step.kind === "dictionary" ? managed.map((t) => t.name) : []),
     );
+    // Somebody can have changed one of these since the approval.
+    const [changed] =
+      before && users.size
+        ? differences(
+            before.expected.filter((t) => users.has(t.name)),
+            yield* inspectAgainst(before.expected, before.steps, users),
+          )
+        : Array.from(users, (name) => ({ name }));
+    if (changed)
+      return yield* fault(
+        step.path,
+        `${changed.name} uses ${step.target}, and its definition is not the approved one any more. The new definition of the dictionary could break it. Run clickbox schema diff.`,
+      );
     yield* liveDependencies([step], managed, new Set([step.path]));
     yield* sameDictionaries(step.path, own, approved);
   },
@@ -1792,6 +1816,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         proposed: undefined,
         views: undefined,
         others: undefined,
+        before: undefined,
       };
     // This path has no drift check, and pending statements can use a table that
     // no migration created. The token therefore includes live definitions.
@@ -1813,6 +1838,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       proposed: undefined,
       views: undefined,
       others: undefined,
+      before: undefined,
     };
   }
   // One engine replays the applied history, then continues with the pending
@@ -1913,6 +1939,16 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       names.add(step.to);
     }
   }
+  const before = new Map<string, StateBefore>();
+  for (const [i, step] of pending.entries())
+    if (reviewed.replacedDictionaries.get(step.path)?.takes) {
+      const earlier = steps.slice(0, applied.length + i);
+      before.set(step.path, {
+        steps: earlier,
+        // Only the whole migration has to leave every view right.
+        expected: i ? yield* replay.at(earlier) : expected,
+      });
+    }
   const proposed = pending.length
     ? yield* expectedFrom(replay, steps, pending)
     : current;
@@ -1953,6 +1989,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     proposed,
     views,
     others,
+    before,
   };
 }, Effect.scoped);
 
