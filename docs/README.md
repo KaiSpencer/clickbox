@@ -17,6 +17,7 @@ Read these guides on the [documentation site](https://clickbox.dev/docs/), which
 | [Local development](dev.md) | A local ClickHouse with your tables, seed data and saved changes |
 | [Existing databases](existing-database.md) | Adopting a database, and tables you do not manage |
 | [Backfills](backfills.md) | Filling materialized views with historical rows |
+| [Table rebuilds](rebuilds.md) | Changing the sorting, primary or partition key of a table with rows |
 | [Schema drift](drift.md) | Finding and fixing changes made outside migrations |
 | [Recovery](recovery.md) | Failed migrations and long-running statements |
 | [Testing](testing.md) | Test materialized views with Promise or Effect |
