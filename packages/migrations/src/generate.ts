@@ -31,13 +31,12 @@ import { byHand, hiddenReason, hidingValues } from "./hidden.ts";
 import { dictionaryOf, usedDictionaries } from "./order.ts";
 import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
 import {
-  changes,
   InvalidMigration,
   unsupportedChange,
   verifiedPlan,
   type Options,
 } from "./changes.ts";
-export { changes, verifiedPlan, type Options };
+export type { Options };
 
 export const parseChanges = Effect.fn("Schema.parseChanges")(function* (
   sql: string[],

@@ -159,9 +159,8 @@ export function pack(temp: string) {
   return artifacts;
 }
 if (import.meta.main) {
-  if (process.argv[2] === "build") build(output);
-  else if (process.argv[2] === "pack") pack(output);
-  else throw Error("Expected build or pack");
+  if (process.argv[2] === "pack") pack(output);
+  else throw Error("Expected pack");
 }
 
 export function artifactsAt(dir: string): Record<string, string> {

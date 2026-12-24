@@ -8,12 +8,12 @@ import {
   comparison,
   ownedBy,
   type PR,
+  short,
 } from "../github.ts";
 
 // The commits a run compared. A checkout of GitHub's merge commit measures that
 // commit, not the head of the pull request.
 type Measured = { base: string; head: string };
-const short = (sha: string) => "`" + sha.slice(0, 8) + "`";
 export const body = (pr: PR, message: string, measured?: Measured) =>
   benchMarker +
   ["## Clickbox Bench", "", comparison(pr, measured), "", message].join("\n");

@@ -119,7 +119,6 @@ export const localAnalysis = (
     }),
   );
 
-export { validateReplay };
 const missing = (path: string, name: string) =>
   new InvalidMigration({ path, reason: "Missing view dependency " + name });
 // Share discovery with generation without invoking its DDL planner.
@@ -172,7 +171,6 @@ export {
   checkOwnership,
   earlyLookups,
   readSchema,
-  reconstruct,
   replayed,
   type Snapshot,
 } from "./schema.ts";
