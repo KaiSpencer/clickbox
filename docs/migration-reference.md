@@ -151,7 +151,7 @@ A swap and a backfill that overlap also look for each other before they change a
 - an older version of Clickbox, which does not look for the other side, so use the same version everywhere
 - a backfill of a project with another ID that uses the same database
 
-Some settings of a ClickHouse user, such as `read_overflow_mode = 'break'` or `additional_table_filters`, leave out rows without an error. With a part of the history, an applied statement would look pending. So Clickbox changes such a setting when it reads the history. If the server does not allow that, the command stops before it sends or records anything, and names the setting to correct for that user. It also stops if `offset`, `page` or a filter for results leaves nothing of the answer. `limit` has no effect on the history.
+Some settings of a ClickHouse user, such as `read_overflow_mode = 'break'` or `additional_table_filters`, leave out rows without an error. With a part of the history, an applied statement would look pending. So the query for the history also returns the values of the settings that it ran with. If one could hide rows, Clickbox reads again with only that setting changed. If the server does not allow the change, or the setting `filter` removes the answer, the command stops before it sends or records anything, and names the setting to correct for that user. `limit` has no effect on the history.
 
 **Where it works.** The database must use the `Atomic` engine, so ClickHouse Cloud is not supported. The deploying account needs `SELECT`, `INSERT`, `CREATE TABLE` and `DROP TABLE` on both names.
 
