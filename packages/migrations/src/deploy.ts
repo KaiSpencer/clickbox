@@ -1,4 +1,4 @@
-import type { Snapshot } from "./catalog.ts";
+import { exact, isView, type Snapshot } from "./catalog.ts";
 import {
   DefinitionText,
   definitionText,
@@ -27,7 +27,13 @@ import {
   expectedFrom,
   differences,
 } from "./schema.ts";
-import { definedViews, replacedBy } from "./definition.ts";
+import {
+  definedViews,
+  ordinaryParts,
+  replacedBy,
+  sameViewQuery,
+  viewParts,
+} from "./definition.ts";
 import {
   checkReplacingViews,
   checkReplacedTables,
@@ -1134,6 +1140,28 @@ export type StateBefore = {
   readonly steps: MigrationSteps;
   readonly expected: Snapshot;
 };
+// The names of those that do not have their approved definition any more. Leave
+// out the columns of a view: a setting of the target can give them other types
+// than replay, and no lookup depends on them.
+const changedSince = Effect.fn("Migration.changedSince")(function* (
+  names: ReadonlySet<string>,
+  { expected, steps }: StateBefore,
+) {
+  const live = yield* inspectAgainst(expected, steps, names);
+  return yield* Effect.filter([...names], (name) =>
+    Effect.gen(function* () {
+      const [before, after] = [expected, live].map((tables) =>
+        tables.find((t) => t.name === name),
+      );
+      if (!before || !after || before.engine !== after.engine) return true;
+      if (before.sql === after.sql) return false;
+      if (!isView(before.engine)) return true;
+      const partsOf = before.engine === "View" ? ordinaryParts : viewParts;
+      const [a, b] = [yield* partsOf(before.sql), yield* partsOf(after.sql)];
+      return !a || !b || !(yield* sameViewQuery(a, b, exact));
+    }),
+  );
+});
 /**
  * The dictionaries that no migration created. Their query can use another one in
  * ways that no definition shows, so Clickbox does not look for that. The approval
@@ -1263,16 +1291,11 @@ export const checkDictionaryDrop = Effect.fn("Migration.checkDictionaryDrop")(
     );
     // Somebody can have changed one of these since the approval.
     const [changed] =
-      before && users.size
-        ? differences(
-            before.expected.filter((t) => users.has(t.name)),
-            yield* inspectAgainst(before.expected, before.steps, users),
-          )
-        : Array.from(users, (name) => ({ name }));
+      before && users.size ? yield* changedSince(users, before) : users;
     if (changed)
       return yield* fault(
         step.path,
-        `${changed.name} uses ${step.target}, and its definition is not the approved one any more. The new definition of the dictionary could break it. Run clickbox schema diff.`,
+        `${changed} uses ${step.target}, and its definition is not the approved one any more. The new definition of the dictionary could break it. Run clickbox schema diff.`,
       );
     yield* liveDependencies([step], managed, new Set([step.path]));
     yield* sameDictionaries(step.path, own, approved);

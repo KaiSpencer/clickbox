@@ -402,28 +402,58 @@ serverTests("Dictionaries that somebody changed", (it) => {
     }),
   );
 
-  it.effect("accepts a view that a later statement gives the right types", () =>
-    Effect.gen(function* () {
-      const n = "SELECT dictGet('d', 'name', id) AS x, n FROM t";
-      const p = yield* project(
-        src,
-        dictionary(both),
-        table("t", "id UInt64, n UInt8"),
-        "CREATE VIEW v AS " + n,
-      );
-      yield* p.addMigration(
-        "next",
-        [
-          "ALTER TABLE t MODIFY COLUMN n UInt16",
-          "CREATE VIEW w AS " + n,
-          replace(d),
-          "CREATE OR REPLACE VIEW v AS " + n,
-        ].join(";\n"),
-      );
-      const { confirmation } = yield* p.run(["migrate", "plan"]);
-      yield* p.run(["migrate", "apply", "--confirm", confirmation]);
-      yield* p.clean;
-    }),
+  // toStartOfMonth returns Date32 on this target, and Date in local replay.
+  const month =
+    "SELECT dictGet('d', 'name', id) AS x, toStartOfMonth(ts) AS m, n FROM t";
+  const stamped = table("t", "id UInt64, ts DateTime64(3), n UInt8");
+  const extended = Effect.gen(function* () {
+    const p = yield* project(src, dictionary(both), stamped);
+    yield* p.command(
+      `ALTER USER ${new URL(p.url).username} SETTINGS enable_extended_results_for_datetime_functions = 1`,
+    );
+    yield* p.addMigration("view", "CREATE VIEW v AS " + month);
+    yield* p.run(["migrate", "apply"]);
+    return p;
+  });
+  it.effect.skipIf(!createUsers)(
+    "applies next to a view with other types than in replay",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* extended;
+        // The last statement gives v the new type of n.
+        yield* p.addMigration(
+          "next",
+          [
+            "ALTER TABLE t MODIFY COLUMN n UInt16",
+            replace(d),
+            "CREATE OR REPLACE VIEW v AS " + month,
+          ].join(";\n"),
+        );
+        const { confirmation } = yield* p.run(["migrate", "plan"]);
+        yield* p.run(["migrate", "apply", "--confirm", confirmation]);
+        yield* p.clean;
+      }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "restores and pushes next to a view with other types than in replay",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* extended;
+        const nullable = "name String, more Nullable(String) DEFAULT 'x'";
+        yield* p.command(replace(dictionary(nullable)));
+        expect((yield* p.schema(["restore"])).sql).toEqual([
+          expect.stringMatching(REPLACE),
+        ]);
+        yield* p.clean;
+
+        yield* p.fs.makeDirectory(p.dir + "/schema");
+        const all = [src, d, stamped, "CREATE VIEW v AS " + month];
+        for (const [i, sql] of all.entries())
+          yield* p.file(`schema/${i}.sql`, sql);
+        expect((yield* p.schema(["push"])).sql).toEqual([
+          expect.stringMatching(REPLACE),
+        ]);
+      }),
   );
 
   it.effect("reports a view that changes after the last check", () =>
