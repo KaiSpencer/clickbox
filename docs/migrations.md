@@ -164,7 +164,7 @@ During a confirmed `apply`, each statement first checks that its table is still 
 
 ## Save SQL files as UTF-8
 
-Clickbox reads SQL files as UTF-8. Any byte that is not UTF-8 becomes the character `�`, and ClickHouse then stores that. No command warns about it, so check the encoding of files that come from another tool or an old system.
+Clickbox reads SQL files as UTF-8. Invalid byte sequences become `�`, which ClickHouse can then store in place of the intended value. No command warns about it, so check the encoding of files that come from another tool or an old system.
 
 - **No statement of the migration has run yet:** save the file as UTF-8. If you want a single byte in a string, write it as an escape, such as `'\xFF'`.
 - **Any statement of the migration has run:** leave all its files as they are, even those that are still pending. The first statement that succeeds fixes the checksum of the whole migration, so `migrate plan` and `apply` would stop after an edit. If a wrong value was stored, correct it with a new migration.
