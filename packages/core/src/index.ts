@@ -13,6 +13,13 @@ import {
   type FileFormat,
 } from "./database.ts";
 import { sendRows } from "./send-rows.ts";
+import {
+  needsNoPage,
+  newerReadSettings,
+  readSettings,
+  refusedSetting,
+} from "./read-settings.ts";
+export { newerReadSettings, readSettings, refusedSetting };
 export { DatabaseError, type DatabaseShape, type FileFormat };
 // Promise interop lives at the official driver's boundary. Keep SQL and
 // credentials out of the operation names used for tracing.
@@ -36,6 +43,13 @@ function request<A>(
       }),
   });
 }
+// The driver stops watching the signal once the headers are here. Without this, an
+// interrupted read would keep its connection until the server has sent the rest.
+const body = <A>(response: { json: () => Promise<A>; close: () => void }) =>
+  request("read", (signal) => {
+    signal.addEventListener("abort", () => response.close(), { once: true });
+    return response.json();
+  });
 // DESCRIBE can evaluate scalar subqueries. Bound metadata work independently
 // of application reads and migration execution.
 const analysisLimits = {
@@ -84,8 +98,35 @@ function adapter(
   joinUseNulls?: boolean,
   mutationClient = client,
   planning = false,
-  settings: Record<string, string> = {},
+  settings: Record<string, string | undefined> = {},
 ): DatabaseShape {
+  // Without its value, the one from CLICKBOX_URL or of the user applies.
+  const given = (all: Record<string, string | undefined>) =>
+    Object.fromEntries(
+      Object.entries(all).flatMap(([name, value]) =>
+        value === undefined ? [] : [[name, value]],
+      ),
+    ) as Record<string, string>;
+  // Only for reads. Statements that write keep the settings of the user.
+  const read = (
+    send: (
+      settings: ClickHouseSettings,
+      signal: AbortSignal,
+    ) => ReturnType<typeof client.query<"JSONEachRow">>,
+  ) => {
+    const safe = {
+      ...given({ ...readSettings, ...settings }),
+      // Leaves out one from CLICKBOX_URL. Nothing can clear one of the user.
+      filter: undefined,
+    };
+    return request("query", (signal) => send(safe, signal)).pipe(
+      Effect.catchIf(needsNoPage, () =>
+        request("query", (signal) =>
+          send({ ...safe, ...newerReadSettings }, signal),
+        ),
+      ),
+    );
+  };
   return {
     withSettings: (more) =>
       adapter(client, joinUseNulls, mutationClient, planning, {
@@ -93,17 +134,15 @@ function adapter(
         ...more,
       }),
     granted: Effect.fn("Database.granted")(function* (grant: string) {
-      const response = yield* request("query", (abort_signal) =>
+      const response = yield* read((clickhouse_settings, abort_signal) =>
         client.query({
           query: "CHECK GRANT " + grant,
           format: "JSONEachRow",
           abort_signal,
-          clickhouse_settings: settings,
+          clickhouse_settings,
         }),
       );
-      const [row] = yield* request("read", () =>
-        response.json<{ result: number }>(),
-      );
+      const [row] = (yield* body(response)) as { result: number }[];
       return row?.result === 1;
     }),
     rows: Effect.fn("Database.rows")(function* (
@@ -113,7 +152,7 @@ function adapter(
       query_id?: string,
     ) {
       const query_params = http ? yield* request("bindings", http) : bindings;
-      const response = yield* request("query", (abort_signal) =>
+      const response = yield* read((safe, abort_signal) =>
         client.query({
           query,
           query_id,
@@ -121,7 +160,7 @@ function adapter(
           format: "JSONEachRow",
           abort_signal,
           clickhouse_settings: {
-            ...settings,
+            ...safe,
             readonly: "2",
             ...(joinUseNulls === undefined
               ? {}
@@ -133,7 +172,7 @@ function adapter(
           },
         }),
       );
-      return yield* request("read", () => response.json<unknown>());
+      return yield* body<unknown[]>(response);
     }),
     command: (
       query: string,
@@ -148,7 +187,7 @@ function adapter(
           query_params,
           abort_signal,
           clickhouse_settings: {
-            ...settings,
+            ...given(settings),
             wait_end_of_query: 1,
             ...direct,
             ...(synchronousMutation ? { mutations_sync: "1" as const } : {}),
@@ -162,13 +201,13 @@ function adapter(
           values: [event],
           abort_signal,
           format: "JSONEachRow",
-          clickhouse_settings: { ...settings, ...direct },
+          clickhouse_settings: { ...given(settings), ...direct },
         }),
       ).pipe(Effect.asVoid),
     insert: (table, values, format) =>
       request("insert", (abort_signal) =>
         sendRows(client, table, values, format, abort_signal, {
-          ...settings,
+          ...given(settings),
           wait_end_of_query: 1,
           ...direct,
         }),
@@ -266,12 +305,24 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
           joinUseNulls === undefined && work !== "read" ? 3_600_000 : undefined,
         );
         // Use a separate inactivity timeout for synchronous column mutations.
-        return adapter(
+        const db = adapter(
           client,
           joinUseNulls,
           work === "apply" ? yield* open(30 * 60 * 1000) : client,
           work === "explain",
         );
+        // A caller can reword the error of its own read, and would then hide which
+        // setting the server refused. So ask once before all of them. Any other
+        // error is left to the first real request. The short limit keeps a server
+        // that does not answer from costing its timeout twice.
+        yield* db.rows("SELECT 1").pipe(
+          Effect.timeoutOption("5 seconds"),
+          Effect.catchIf(
+            (error) => refusedSetting(error) === undefined,
+            () => Effect.void,
+          ),
+        );
+        return db;
       }),
     );
   }

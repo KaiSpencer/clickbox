@@ -1,13 +1,16 @@
-import { DatabaseError, connectionHint } from "@clickbox/core";
+import { DatabaseError, connectionHint, refusedSetting } from "@clickbox/core";
 import type { AnalysisDiagnostic } from "@clickbox/analyzer/diagnostics";
 import type { PerformanceNote } from "@clickbox/analyzer/performance";
 
-// The driver rejects a bad URL before any request is sent.
+// Why no query can run: the driver rejects a bad URL before any request is sent,
+// and the server can refuse the settings of every read.
 export const connectionMessage = (error: unknown) =>
-  error instanceof DatabaseError && error.operation === "connect"
-    ? "Cannot use CLICKBOX_URL. " +
-      (connectionHint(error.cause) ?? "Check its format and parameters.")
-    : undefined;
+  !(error instanceof DatabaseError)
+    ? undefined
+    : error.operation === "connect"
+      ? "Cannot use CLICKBOX_URL. " +
+        (connectionHint(error.cause) ?? "Check its format and parameters.")
+      : refusedSetting(error);
 
 export function range(
   sql: string,

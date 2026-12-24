@@ -9,7 +9,8 @@ export const remoteSchema = Effect.gen(function* () {
     unexpected = 0;
   const http = createServer(async (req, res) => {
     const query = await text(req);
-    if (query.includes("system.functions")) {
+    // Asks whether the server refuses a setting.
+    if (query.startsWith("SELECT 1") || query.includes("system.functions")) {
       res.end();
       return;
     }

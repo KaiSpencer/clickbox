@@ -218,7 +218,7 @@ serverTests("Rebuild", (it) => {
       // The first statement remembers which columns the journal has.
       const net = yield* faulty(p.url, {
         match: /name IN \('duration_ms','table_ids'\)/,
-        fault: { status: 200, body: '{"wrong":[],"names":[]}\n' },
+        fault: { status: 200, body: '{"filter":"","names":[]}\n' },
         once,
       });
       yield* p.apply(net.url, once ? /statements applied/ : /Unknown outcome/);

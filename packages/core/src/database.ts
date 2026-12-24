@@ -36,8 +36,10 @@ export interface DatabaseShape {
     format: FileFormat,
   ) => Effect.Effect<void, DatabaseError>;
   // The same connection, with these settings on every statement. Only a server
-  // connection has it.
-  readonly withSettings?: (settings: Record<string, string>) => DatabaseShape;
+  // connection has it. `undefined` reads with the user's own value.
+  readonly withSettings?: (
+    settings: Record<string, string | undefined>,
+  ) => DatabaseShape;
   // Whether the user has a privilege. `rows` is read-only, and ClickHouse then
   // denies every privilege that writes.
   readonly granted?: (grant: string) => Effect.Effect<boolean, DatabaseError>;

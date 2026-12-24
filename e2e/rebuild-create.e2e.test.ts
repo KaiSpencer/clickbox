@@ -643,6 +643,10 @@ serverTests("Rebuild create", (it) => {
         `ALTER TABLE ${p.journal} DELETE WHERE path LIKE '${written}%' SETTINGS mutations_sync=1`,
       );
       yield* refused(/A mutation of events is still running/);
+      // The setting would leave out the row that shows it.
+      const later = new URL(p.url);
+      later.searchParams.set("clickhouse_setting_offset", "1");
+      yield* refused(/A mutation of events is still running/, later.href);
       yield* p.command("SYSTEM START MERGES events");
       yield* p.command(
         "ALTER TABLE events UPDATE name = 'x' WHERE id = 1 SETTINGS mutations_sync=1",
@@ -957,6 +961,7 @@ serverTests("Rebuild create", (it) => {
         yield* status("limit = 0"),
       );
       yield* status("filter = 'blockSize() < 100'", /Set filter = '' for this/);
+      yield* status("limit = 1000 READONLY", /Set limit = '0' for the account/);
     }),
   );
   it.effect("refuses a byte limit of the account until the copy starts", () =>
