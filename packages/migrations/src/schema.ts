@@ -17,7 +17,7 @@ import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
 import { validateReplay } from "./validate.ts";
-import { exchange } from "./model.ts";
+import { batchKey, exchange } from "./model.ts";
 import { creationOrder } from "./order.ts";
 import {
   checkExchange,
@@ -369,14 +369,13 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     const probe =
       replay.length === ddl.length &&
       steps.some((s) => s.kind === "dictionary");
-    // Nobody can edit the rest of a file once a part of it is applied.
-    const file = (s: { path: string }) => s.path.replace(/#\d+$/, "");
+    // Nobody can edit the rest of a migration once a part of it is applied.
     const pending = new Set(fresh.map((s) => s.path));
-    const begun = new Set(steps.filter((s) => !pending.has(s.path)).map(file));
+    const begun = new Set(
+      steps.filter((s) => !pending.has(s.path)).map((s) => batchKey(s.path)),
+    );
     const refused = new Set(
-      (probe ? fresh : [])
-        .filter((s) => !begun.has(file(s)))
-        .map((s) => s.path),
+      probe ? [...pending].filter((path) => !begun.has(batchKey(path))) : [],
     );
     let current: Engine = engine ?? (yield* start());
     const frozen = viewChecks(steps, [...created, ...unapplied]);

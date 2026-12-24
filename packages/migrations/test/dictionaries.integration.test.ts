@@ -494,20 +494,20 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("accepts the rest of a migration that is partly applied", () =>
+  it.effect.each([
+    ["last/migration.sql#1", "last/migration.sql#2"],
+    ["last/001_y.sql", "last/002_x.sql"],
+  ])("accepts the rest of a migration after %s is applied", (paths) =>
     Effect.gen(function* () {
       const steps = (yield* cases(
         "ALTER TABLE t ADD COLUMN y UInt8",
         "ALTER TABLE t ADD COLUMN x String DEFAULT dictGet('d', 'name', 1)",
-      )).map((s, i) => ({
-        ...s,
-        path: i < 3 ? s.path : `last/migration.sql#${i - 2}`,
-      }));
+      )).map((s, i) => ({ ...s, path: paths[i - 3] ?? s.path }));
       const replay = yield* openReplay();
       const error: any = yield* Effect.flip(
         replay.checked(steps, steps.slice(3)),
       );
-      expect(error.path).toBe("last/migration.sql#2");
+      expect(error.path).toBe(paths[1]);
       yield* replay.checked(steps, steps.slice(4));
     }).pipe(Effect.scoped),
   );
