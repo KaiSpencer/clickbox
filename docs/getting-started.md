@@ -4,7 +4,7 @@ Check a ClickHouse query without a database, then import it into TypeScript with
 
 ## Check a query
 
-In your project, install the CLI and create a migration. A migration is a SQL file that describes your tables, so Clickbox can check queries against them.
+In your project, install the CLI and create a migration. A migration is a SQL file that describes your tables, so Clickbox can check queries against them. If your project already has a `tsconfig.json`, run `npx clickbox init` right after the install. The other commands stop until that file has the Clickbox entry. If its `include` is a list, also add `queries/**/*.sql` to it. If `init` stops, [add the entry by hand](imports.md#configure-typescript).
 
 ```sh
 npm install -D clickbox-cli

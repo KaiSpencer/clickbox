@@ -26,7 +26,7 @@ The variable means different things to different tools, so that a development sh
 | `clickbox check` | Uses it only for live analysis: `--live`, `--source live`, `--compare live` or a mapper `source` of `live`. Offline is the default. |
 | `clickbox explain` | Requires it, and plans the query on that server without running it |
 | `clickbox insights` | Requires it, and reads the query log of that server for the database it names. With `--suggest`, benchmark files do not get it. |
-| `clickbox migrate`, `schema`, `backfill` | Commands that read or write the target require it. `migrate check`, `create` and `generate` work offline. |
+| `clickbox migrate`, `schema`, `backfill`, `rebuild` | Commands that read or write the target require it. `migrate init`, `create`, `generate`, `check` and `revert` work offline, and so does `backfill create`. `rebuild create` uses it only if it is set. |
 | Mapper and language server | Use live analysis when the variable is set and no `source` option is configured |
 
 Append query parameters to adjust the connection, for example `?request_timeout=600000`. See [long-running statements](recovery.md#long-running-statements). A parameter the client does not recognise is rejected before any request is sent, and the error names it. `clickbox insights` does not name it, because its output is meant to be shared.
@@ -37,7 +37,7 @@ Keep credentials in your shell or a secret manager, not in committed files. Use 
 
 ### Settings of the account
 
-Some ClickHouse settings leave out rows without an error, for example `limit`, `offset`, `page`, `final`, `additional_table_filters`, overflow modes such as `read_overflow_mode = 'break'`, and the query cache. So Clickbox sends the default of ClickHouse with everything it reads, whatever your user, its settings profile or `CLICKBOX_URL` say. This also applies to queries that you analyze or explain on a server. A `SETTINGS` clause in a query still wins. Your migration statements keep the settings of your user. `clickbox insights` handles [its own settings](insights.md).
+Some ClickHouse settings leave out rows without an error, for example `limit`, `offset`, `page`, `final`, `additional_table_filters`, overflow modes such as `read_overflow_mode = 'break'`, and the query cache. So Clickbox sends the default of ClickHouse with everything it reads, whatever your user, its settings profile or `CLICKBOX_URL` say. This also applies to queries that you analyze or explain on a server. Clickbox refuses queries with a `SETTINGS` clause. Your migration statements keep the settings of your user. `clickbox insights` handles [its own settings](insights.md).
 
 If the server does not let the account change such a setting and it has another value, every command that reads from the server stops before it changes anything. This is also true for a high value such as `limit = 1000`. The error names the setting and the value to set, for the account or in its settings profile. A setting that is locked at its default is fine.
 
@@ -71,7 +71,7 @@ Both options are optional. The mapper and the SQL language server read them from
 
 ## Project configuration
 
-The CLI loads an optional `clickbox.config.ts` from the working directory, or from the selected project root for `clickbox check`.
+The CLI loads an optional `clickbox.config.ts` from the working directory, or from the selected project root for `clickbox check`, `bench`, `ci` and `insights`.
 
 ```ts
 import { defineConfig } from "clickbox";
