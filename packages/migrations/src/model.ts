@@ -78,7 +78,10 @@ const givesName: { readonly [K in Written["kind"]]: boolean } = {
   dropView: false,
   dropDictionary: false,
 };
-/** Every name that an object has had in this history, even if it is gone. */
+/**
+ * Every name that an object has had in this history. Without the journal, nobody
+ * knows if a target has run a later drop or rename, so a name stays in the list.
+ */
 export const namesGiven = (steps: MigrationSteps) =>
   steps.flatMap((step) =>
     step.kind === "renameTable"
