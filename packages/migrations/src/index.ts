@@ -187,8 +187,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const unchanged = Effect.fnUntraced(function* (
     name: string,
     uuid: string | undefined,
+    wanted = live?.identities.get(name),
   ) {
-    const wanted = live?.identities.get(name);
     if (wanted !== undefined && uuid !== wanted)
       return yield* new InvalidMigration({
         path: step.path,
@@ -341,12 +341,19 @@ const execute = Effect.fn("Migrator.execute")(function* (
       ),
     );
   }
+  // Writing to the journal takes time. So right before Clickbox sends a statement
+  // that changes, renames or drops something, or replaces its rows, that must
+  // still be what was recorded. A swap is checked above, and an insert before
+  // the attempt.
   if (
     live &&
-    (step.kind === "ordinaryView" ||
+    !nothing &&
+    step.kind !== "insert" &&
+    step.kind !== "exchangeTables" &&
+    (!creates(step) ||
+      step.kind === "ordinaryView" ||
       (step.kind === "dictionary" && step.replace) ||
-      (/^drop(View|Dictionary|Table|Column)$|^alter$/.test(step.kind) &&
-        !nothing))
+      (step.kind === "view" && step.replaces))
   )
     yield* (
       // Something can use what it takes away since the plan. This needs several
@@ -372,9 +379,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
                   step.kind === "dropDictionary" ? approved : old,
                   step.kind === "ordinaryView" ? "View" : "Dictionary",
                 )
-              : // Again, because writing to the journal takes time.
-                Effect.flatMap(tableUuid(step.target), (uuid) =>
-                  unchanged(step.target, uuid),
+              : Effect.flatMap(tableUuid(table), (uuid) =>
+                  unchanged(
+                    table,
+                    uuid,
+                    live.identities.get(table) ?? identity,
+                  ),
                 ),
         ),
         Effect.catch((error) =>

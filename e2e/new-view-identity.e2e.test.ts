@@ -66,7 +66,13 @@ const project = Effect.fn("NewView.project")(function* (
       Effect.forEach(changes, (sql) => p.command(sql)),
       (url) =>
         clickboxJson(
-          ["migrate", "apply", p.migrations, "--confirm", confirmation],
+          [
+            "migrate",
+            "apply",
+            p.migrations,
+            // A plan that needs no approval has none.
+            ...(confirmation ? ["--confirm", confirmation] : []),
+          ],
           url,
           failure,
           p.cwd,
@@ -144,6 +150,79 @@ serverTests("What a run creates and then drops", (it) => {
         ]);
       }),
     );
+  // These would delete no rows, but their outcome was unknown afterwards.
+  for (const change of [
+    "ALTER TABLE x MODIFY TTL toDate(c) + INTERVAL 1 DAY",
+    "ALTER TABLE x MODIFY COLUMN c UInt16",
+    "ALTER TABLE x COMMENT COLUMN c 'note'",
+    "ALTER TABLE x ADD COLUMN e UInt8",
+    "RENAME TABLE x TO y",
+  ])
+    it.effect(`another table is not changed: ${change}`, () =>
+      Effect.gen(function* () {
+        const p = yield* project([table, change]);
+        const slow = yield* p.race(
+          second,
+          ["DROP TABLE x", table, "INSERT INTO x VALUES (42, 7)"],
+          /x was replaced after approval.* This statement was not sent/,
+        );
+        expect(slow.requests.some((r) => r.sql === change)).toBe(false);
+        expect(yield* p.rows("SELECT id, c FROM x")).toEqual([
+          { id: 42, c: 7 },
+        ]);
+        // The attempt did not stay open.
+        const status = yield* p.exec(["migrate", "status"]);
+        expect(status).toMatchObject({ pending: 1 });
+        expect(status).not.toHaveProperty("blocked");
+      }),
+    );
+  it.effect("a table from an earlier run without an approval, too", () =>
+    Effect.gen(function* () {
+      const p = yield* project(["ALTER TABLE d COMMENT COLUMN id 'note'"]);
+      expect(yield* p.exec(["migrate", "plan"])).not.toHaveProperty(
+        "confirmation",
+      );
+      const slow = yield* p.race(
+        /_view[^]*"phase":"started"/,
+        [
+          "DROP TABLE d",
+          "CREATE TABLE d (id UInt32) ENGINE = MergeTree ORDER BY id",
+        ],
+        /d was replaced after approval.* This statement was not sent/,
+      );
+      expect(slow.requests.some((r) => r.sql.startsWith("ALTER"))).toBe(false);
+    }),
+  );
+  it.effect("a view that refreshes does not replace the rows of another", () =>
+    Effect.gen(function* () {
+      const change =
+        "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 YEAR TO x AS SELECT id, toUInt8(1) AS c FROM t";
+      const p = yield* project([table, change]);
+      const slow = yield* p.race(
+        second,
+        ["DROP TABLE x", table, "INSERT INTO x VALUES (42, 7)"],
+        /x was replaced after approval.* This statement was not sent/,
+      );
+      expect(slow.requests.some((r) => r.sql === change)).toBe(false);
+      expect(yield* p.rows("SELECT id, c FROM x")).toEqual([{ id: 42, c: 7 }]);
+    }),
+  );
+  it.effect("another view gets no new query", () =>
+    Effect.gen(function* () {
+      const change = "ALTER TABLE v MODIFY QUERY SELECT id + 1 AS id FROM t";
+      const p = yield* project([
+        "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t",
+        change,
+      ]);
+      const slow = yield* p.race(
+        second,
+        swap,
+        /v was replaced after approval.* This statement was not sent/,
+      );
+      expect(slow.requests.some((r) => r.sql === change)).toBe(false);
+      expect(yield* p.rows("SELECT id FROM v")).toEqual([{ id: 42 }]);
+    }),
+  );
   it.effect("a table from an earlier run, too", () =>
     Effect.gen(function* () {
       const p = yield* project(["DROP TABLE d"]);
