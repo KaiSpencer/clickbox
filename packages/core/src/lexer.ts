@@ -6,6 +6,7 @@ import {
   TokenType,
 } from "@clickhouse/lexer";
 import * as Effect from "effect/Effect";
+import { hidesSource, readDictionary } from "./dictionary.ts";
 
 // Token offsets are UTF-8 bytes. Keep single-statement files byte-identical
 // to the POC, including trailing comments and their terminator.
@@ -132,9 +133,28 @@ const alterActions = Effect.fn("SQL.alterActions")(function* (sql: string) {
   };
 });
 
-export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
-  sql: string,
-) {
+export const classifyMigration = (sql: string) =>
+  classifyActions(sql).pipe(
+    // Any part of a refused statement can be the source of a dictionary. This
+    // only replaces the message, because an index can have the name source. A
+    // statement that is accepted here still has to parse, and that error has no
+    // SQL either: see syntaxMessage.
+    Effect.catch((reason) =>
+      Effect.tryPromise(() => tokenize(sql)).pipe(
+        Effect.orElseSucceed(() => []),
+        Effect.flatMap((tokens) => {
+          const read = readTokens(tokens.filter((t) => isSignificant(t.type)));
+          return Effect.fail(
+            hidesSource(read) && !startsDictionary(read)
+              ? "This statement contains the definition of a dictionary, so Clickbox does not show it. End the statement before it with a semicolon, and start the definition with CREATE DICTIONARY."
+              : reason,
+          );
+        }),
+      ),
+    ),
+    Effect.withSpan("SQL.classifyMigration"),
+  );
+const classifyActions = Effect.fnUntraced(function* (sql: string) {
   const several = yield* alterActions(sql);
   if (!several) return yield* classifyStatement(sql);
   const { target, settings } = several;
@@ -152,12 +172,16 @@ export const classifyMigration = Effect.fn("SQL.classifyMigration")(function* (
 const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
   sql: string,
 ) {
-  const tokens = (yield* Effect.tryPromise(() => tokenize(sql))).filter((t) =>
-    isSignificant(t.type),
-  );
+  const all = yield* Effect.tryPromise(() => tokenize(sql));
+  const tokens = all.filter((t) => isSignificant(t.type));
   if (tokens.at(-1)?.type === TokenType.Semicolon) tokens.pop();
   if (tokens.some((t) => isError(t.type) || t.type === TokenType.Semicolon))
     return yield* Effect.fail("Expected one complete SQL statement");
+  // Before anything else can repeat a part of it.
+  const dictionary = dictionaryStatement(all, tokens);
+  if (dictionary && "refused" in dictionary)
+    return yield* Effect.fail(dictionary.refused);
+  if (dictionary) return dictionary;
   // The settings of MODIFY QUERY belong to the query, and those of MODIFY
   // REFRESH to the schedule.
   const settings =
@@ -254,8 +278,10 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
       target: names[2]!,
       to: names[4]!,
     } as const;
-  if (words[0] === "DROP" && (words[1] === "TABLE" || words[1] === "VIEW")) {
+  if (words[0] === "DROP" && /^(TABLE|VIEW|DICTIONARY)$/.test(words[1]!)) {
     const { name: target, ...options } = dropped(2) ?? {};
+    if (target && words[1] === "DICTIONARY")
+      return { kind: "dropDictionary", target, ...options } as const;
     if (target && words[1] === "TABLE")
       return { kind: "dropTable", target, ...options } as const;
     if (target) return { kind: "dropView", target, ...options } as const;
@@ -434,6 +460,48 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
   return yield* Effect.fail(refusedStatement(words, names));
 });
 
+// A comment is not checked, and one in a source is likely to be an old address or
+// password.
+const readTokens = (tokens: readonly Token[]) =>
+  tokens.map(({ text, type }) => ({
+    text,
+    word: type === TokenType.BareWord,
+    number: type === TokenType.Number,
+  }));
+const startsDictionary = (read: ReturnType<typeof readTokens>) =>
+  /^CREATE (OR REPLACE )?DICTIONARY\b/i.test(
+    read
+      .slice(0, 4)
+      .map((t) => (t.word ? t.text : "?"))
+      .join(" "),
+  );
+function dictionaryStatement(all: readonly Token[], tokens: readonly Token[]) {
+  const read = readTokens(tokens);
+  if (!startsDictionary(read)) return undefined;
+  const found = readDictionary(read);
+  if ("refused" in found) return found;
+  const [from, to] = found.source;
+  if (
+    all.some(
+      (t) =>
+        t.type === TokenType.Comment &&
+        t.begin > tokens[from]!.begin &&
+        t.end < tokens[to - 1]!.end,
+    )
+  )
+    return {
+      refused:
+        "Move the comment out of SOURCE. Clickbox does not check comments for credentials.",
+    };
+  return {
+    kind: "dictionary",
+    target: found.name,
+    columns: found.columns,
+    ...(found.table !== undefined && { source: found.table }),
+    ...(found.collection !== undefined && { collection: found.collection }),
+  } as const;
+}
+
 // These only explain a refusal. The checks above decide it.
 function refusedSettings(words: readonly string[], names: readonly string[]) {
   // The clause is always followed by name = value. Column settings add a
@@ -502,7 +570,9 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
     return "RENAME TABLE supports one unqualified table without options";
   if (verb === "EXCHANGE" && object === "TABLES")
     return "EXCHANGE TABLES supports two unqualified tables without options";
-  if (verb === "DROP" && (object === "TABLE" || object === "VIEW"))
+  if (verb === "SYSTEM" && words.includes("DICTIONARY"))
+    return `SYSTEM RELOAD DICTIONARY is not supported in a migration, because it changes no definition and its result depends on another system. A new dictionary loads when it is first used. To load it now, run this yourself: SYSTEM RELOAD DICTIONARY ${words.length === 4 && /^[a-z_]\w*$/i.test(names[3]!) ? names[3] : "<name>"}`;
+  if (verb === "DROP" && /^(TABLE|VIEW|DICTIONARY)$/.test(object))
     return (
       "DROP " +
       object +

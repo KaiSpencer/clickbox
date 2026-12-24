@@ -12,7 +12,7 @@ import {
   MigrationJournal,
 } from "./journal.ts";
 import { jobKind, rebuildOf } from "./model.ts";
-import { Event, newAttempts, withoutRejections } from "./plan.ts";
+import { Event, isZone, newAttempts, withoutRejections } from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
 // If either reconciliation request fails, leave the attempt unresolved.
@@ -23,8 +23,9 @@ export const startAttempt = Effect.fn("Attempt.start")(function* (
   yield* journal.append({ ...event, phase: "started" }).pipe(
     Effect.tapError(() =>
       Effect.gen(function* () {
+        // The time zone of the insert has the same attempt.
         const rows = (yield* journal.read).filter(
-          (e) => e.attempt === event.attempt,
+          (e) => e.attempt === event.attempt && !isZone(e),
         );
         if (
           rows.length === 1 &&

@@ -299,6 +299,72 @@ serverTests("Backfill faults", (it) => {
       }),
   );
 
+  // The time zone of the first insert is in the journal with the same attempt.
+  it.effect(
+    "reconciles a lost started acknowledgement of a job that follows the server's days",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project();
+        yield* p.addMigration(
+          "days",
+          "CREATE TABLE sales (ts DateTime) ENGINE=MergeTree ORDER BY ts;\nCREATE TABLE days (day Date) ENGINE=MergeTree ORDER BY day",
+        );
+        yield* p.exec(["migrate", "apply"]);
+        yield* p.command(
+          "INSERT INTO sales SELECT toDateTime('2026-01-01 12:00:00') + 86400 * number FROM numbers(2)",
+        );
+        const where = "toDate(ts) >= {from:Date} AND toDate(ts) < {to:Date}";
+        yield* p.file(
+          "backfills/copy/backfill.json",
+          JSON.stringify({
+            version: 2,
+            source: "sales",
+            destination: "days",
+            strategy: "range",
+            range: {
+              column: "ts",
+              type: "Date",
+              toDate: true,
+              from: "2026-01-01",
+              to: "2026-01-03",
+            },
+            batchSize: { unit: "day", count: 1 },
+          }),
+        );
+        yield* p.file(
+          "backfills/copy/backfill.sql",
+          `INSERT INTO days SELECT toDate(ts) AS day FROM sales WHERE ${where}`,
+        );
+        yield* p.file(
+          "backfills/copy/verify.sql",
+          `SELECT (SELECT arraySort(groupArray(day)) FROM days WHERE day >= {from:Date} AND day < {to:Date}) = (SELECT arraySort(groupArray(toDate(ts))) FROM sales WHERE ${where}) AS ok`,
+        );
+        const faulty = yield* proxy(p.url, {
+          rules: [
+            {
+              match: append("copy/v2/insert/0", "started"),
+              fault: "loseResponse",
+              once: true,
+            },
+          ],
+        });
+        expect((yield* p.run("copy", faulty.url)).code).toBe(1);
+        expect(faulty.sent(/^INSERT INTO days /)).toEqual([]);
+        expect(yield* p.entries).toEqual([
+          "copy/v2/insert/0 failed",
+          "copy/v2/insert/0 started",
+          expect.stringMatching(/^copy\/v2\/zone\/.+ accepted$/),
+        ]);
+        expect((yield* p.resume()).json).toMatchObject({
+          state: "verified",
+          completed: 2,
+        });
+        expect(
+          yield* p.rows("SELECT toString(day) AS day FROM days ORDER BY day"),
+        ).toEqual([{ day: "2026-01-01" }, { day: "2026-01-02" }]);
+      }),
+  );
+
   it.effect(
     "blocks a batch the network rejected before it reached ClickHouse",
     () =>

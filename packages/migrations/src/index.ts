@@ -37,11 +37,14 @@ import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
   ownIdentity,
-  viewIdentity,
   awaitRewrite,
   preflight,
   provenAbsent,
   asPlanned,
+  checkDictionaryDrop,
+  createdUuid,
+  managedAfter,
+  dropWarning,
   nothingCreated,
   tableIdentity,
   tableUuid,
@@ -62,6 +65,7 @@ import {
   correction,
   pinned,
   plan,
+  rejectedCollection,
   rejectedGrant,
   UnresolvedAttempt,
   newAttempts,
@@ -99,6 +103,10 @@ type Live = {
   cleared: Effect.Success<ReturnType<typeof clearedLater>>;
   // The statements that ran before this run.
   earlier: ReadonlySet<string>;
+  // What exists from migrations before a statement.
+  managed: (step: MigrationSteps[number]) => ReturnType<typeof managedAfter>;
+  // The ones that the approval of a drop covers.
+  others: Effect.Success<ReturnType<typeof preflight>>["others"];
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   // Attempts in the journal at plan time, and those of this process.
@@ -190,6 +198,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
     : [table])
     if (live?.identities.has(name))
       yield* unchanged(name, yield* tableUuid(name));
+  // Before the attempt is recorded. So if its outcome is lost, nothing had this
+  // name when it started, and a dictionary with the same definition is its own.
+  if (live && step.kind === "dictionary") yield* asPlanned(step, undefined);
+  if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
+    yield* asPlanned(step, approved, "Dictionary");
+    // Something can use it since the plan.
+    yield* checkDictionaryDrop(step, live.managed(step), live.others);
+  }
   const identified = !!live?.fresh.has(step.path);
   if (identified) yield* recordsTables(step.path);
   const nothing = live?.absent.has(step.path);
@@ -409,7 +425,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
       rejectedGrant(error, step.target, step.kind === "insert") ??
       (step.kind === "exchangeTables"
         ? rejectedGrant(error, step.to, false)
-        : undefined);
+        : step.kind === "dictionary"
+          ? rejectedCollection(error, step.collection)
+          : undefined);
     if (grant !== undefined) {
       yield* record("failed");
       return yield* new InvalidMigration({
@@ -446,7 +464,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     if (
       refused ||
       (live &&
-        /^(create|view|ordinaryView)$/.test(step.kind) &&
+        /^(create|view|ordinaryView|dictionary)$/.test(step.kind) &&
         serverException(error) &&
         (yield* createAbsent(attempt, step.target, old)) &&
         (yield* nothingCreated(step, old))) ||
@@ -544,10 +562,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
   yield* record("succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
-  if (step.kind === "ordinaryView" && live)
+  if ((step.kind === "ordinaryView" || step.kind === "dictionary") && live)
     live.identities.set(
       step.target,
-      yield* viewIdentity(step.path, step.target),
+      yield* createdUuid(
+        step.path,
+        step.target,
+        step.kind === "dictionary" ? "Dictionary" : "View",
+      ),
     );
   if (step.kind === "view" && step.replaces) {
     live?.replaced.set(step.target, step.destination);
@@ -562,6 +584,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   if (
     step.kind === "renameTable" ||
     step.kind === "dropTable" ||
+    step.kind === "dropDictionary" ||
     step.kind === "dropView"
   ) {
     live?.identities.delete(step.target);
@@ -679,6 +702,14 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     earlier: new Set(
       steps.slice(0, steps.length - pending.length).map((step) => step.path),
     ),
+    managed: (step: MigrationSteps[number]) =>
+      managedAfter(
+        steps.slice(
+          0,
+          steps.findIndex((s) => s.path === step.path),
+        ),
+      ),
+    others: approved.others,
     ordinary: reviewed.ordinary,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
@@ -759,7 +790,9 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
   }
   // IF NOT EXISTS keeps a view that somebody created after the last check, and
   // nothing else would report it.
-  const views = pending.some((step) => step.kind === "ordinaryView");
+  const views = pending.some((step) =>
+    /^(ordinaryView|dictionary|dropDictionary)$/.test(step.kind),
+  );
   // An earlier run can have stopped right before this check.
   if (
     approved.views?.kept.size ||
@@ -924,6 +957,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     old.get(path),
                     older.get(path),
                     viewWarnings.get(path),
+                    kind === "dropDictionary" &&
+                    approved?.others &&
+                    !views.absent.has(path)
+                      ? dropWarning(target, approved.others)
+                      : undefined,
                   ]
                     .filter(Boolean)
                     .join(" ") || undefined,

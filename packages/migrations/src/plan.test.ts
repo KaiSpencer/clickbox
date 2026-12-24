@@ -4,6 +4,7 @@ import {
   correction,
   pinned,
   plan,
+  rejectedCollection,
   UnresolvedAttempt,
   type Event,
 } from "./plan.ts";
@@ -222,3 +223,28 @@ test("pins a migration's files only once a statement has run", () => {
   expect(correction(true)).toMatch(/files cannot change/);
   expect(correction(undefined)).toMatch(/only if none of its statements ran/);
 });
+
+const denied = (grant: string, code = "497") => ({
+  reason: "ACCESS_DENIED",
+  cause: Object.assign(
+    new Error(
+      `u: Not enough privileges. To execute this query, it's necessary to have the grant ${grant}. `,
+    ),
+    { code },
+  ),
+});
+test.each([
+  [denied("NAMED COLLECTION ON lc"), "lc", "NAMED COLLECTION ON lc"],
+  [denied("NAMED COLLECTION ON `my-lc`"), "my-lc", "NAMED COLLECTION ON my-lc"],
+  // One that a view behind the source uses.
+  [denied("NAMED COLLECTION ON other"), "lc", undefined],
+  [denied("NAMED COLLECTION ON lc2"), "lc", undefined],
+  [denied("NAMED COLLECTION ON lc"), undefined, undefined],
+  [denied("NAMED COLLECTION ON lc", "1"), "lc", undefined],
+  [denied("SELECT ON lc"), "lc", undefined],
+] as const)(
+  "reads a missing grant on a collection %#",
+  (error, name, grant) => {
+    expect(rejectedCollection(error, name)).toBe(grant);
+  },
+);

@@ -21,6 +21,7 @@ Clickbox never retries a statement whose outcome is unknown. Use `npx clickbox m
 | The response to `CREATE OR REPLACE VIEW` is lost | The attempt stays blocked | See [recover from a lost view replacement](#recover-from-a-lost-view-replacement). |
 | A rejected `CREATE` left an uncertain attempt | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>` with the original files after the query log flushes. It records the rejection when `system.query_log` holds the exception and the object is absent. |
 | The response to `MATERIALIZE PROJECTION` or `CLEAR PROJECTION` is lost | `apply` watches the mutation and continues when it is done | If the attempt stays blocked, see [projections of stored rows](#projections-of-stored-rows). |
+| The response to `CREATE DICTIONARY` or `DROP DICTIONARY` is lost | The attempt stays blocked | Run `npx clickbox migrate resolve <attempt-id>`. It records the statement when the target has the dictionary with the same definition, or no longer has it. |
 | Other server errors and interrupted writes | The attempt stays blocked | Inspect the target before continuing. |
 
 A DROP refused by the table size guard is recorded as failed. Review the guard and plan again. If the journal loses the acknowledgement for a start record, the same process can mark that attempt failed after reading it back, before dispatching SQL. An interrupted process cannot make that guarantee. An empty query log never authorizes a retry.
@@ -275,6 +276,9 @@ If the message says that an earlier mutation fails, your statement waits for tha
 On a replicated table, Clickbox records the statement when the replica that it is connected to is done. The others do the same work themselves. Until they have built a projection, queries on them are right but slower. To see whether they are done, run this on each of them, or use `clusterAllReplicas`:
 
 ```sql
-SELECT mutation_id, parts_to_do FROM system.mutations
-WHERE database = 'app' AND table = 'events' AND NOT is_done;
+SELECT mutation_id, create_time, command, is_done, parts_to_do FROM system.mutations
+WHERE database = 'app' AND table = 'events' AND command LIKE '%PROJECTION%'
+ORDER BY create_time DESC;
 ```
+
+A replica is done when the row for your statement has `is_done = 1`. Do not look only for unfinished mutations: a mutation that was killed is no longer listed, so an empty list does not prove that a `CLEAR PROJECTION` has finished. If the row is missing on a replica, look at whether its parts still have the projection, in the `projections` column of `system.parts`. If you are not sure, run the statement again there, because both are safe to run twice.

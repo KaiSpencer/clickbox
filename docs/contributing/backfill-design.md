@@ -40,6 +40,8 @@ ClickHouse stores values that it computed when a row was written or a part was m
 
 **Rows that ClickHouse skips.** `checkFindsAll` counts the rows of the whole job with and without `WHERE`, before the first batch and right before the final check. This needs no list of features: whatever skips rows makes the count with `WHERE` smaller. That includes the files of a dropped index that a new one with the same name reads. It only accepts a query in which the name of the range column can mean nothing else (`unclear`), and refuses every `WITH` that names a query, because it can replace the source, and every `APPLY`, because its prefix can form the name. A second filter is refused as well: `PREWHERE k >= …` can skip an old partition that the wider range still finds, so the comparison would pass. An alias wins over a column in most cases, but that depends on settings and scopes, and a wrong guess would compare the wrong rows. An unclear job that has already started stops before its next batch. It runs for every type of range, because a source can also turn an integer into a day. Skip indexes therefore stay on, and batches stay fast. The order at the end matters: compare the counts, then run the final check. As long as the time zone stays, merges only repair stored days, so rows that the comparison finds are found by the final check too. That check then finds every row that an earlier batch missed. A comparison that did not finish proves nothing, so the job stops and never becomes `verified`. It only reads, so it leaves no attempt in the journal and can always run again, whatever stopped it.
 
+**Days that follow the server.** With `toDate(ts)` of a `DateTime` without a time zone, a new time zone moves the edges of the batches, so a day can lose rows between two of them. The job reads the zone of the column before it compares its rows. It compares it before each batch, after each insert, and before and after the final check. Just before the start of its first insert it records the zone as `v2/zone/<zone>`, with the attempt ID of that insert. The row counts exactly as long as the insert does: a rejected insert, or a crash before its start, ties the job to nothing, so it can run again in another zone. An insert with an unknown outcome counts. If two inserts count and their zones differ, or if none has a zone, the job is blocked. A read of the journal without the table, as in `unfinished`, knows such a job by this row. With a time zone in the column or the key, the days can't move and nothing is recorded.
+
 **Work on each partition alone.** ClickHouse can run `FINAL`, `DISTINCT` and window functions for each partition, which assumes that all rows of a key or a day lie in one. After a new time zone they can lie in two, so `FINAL` keeps two versions of a row, `DISTINCT` writes a day twice and a window sees only some of its rows. No row is skipped, so the comparison passes, and the check of the job agrees. The setting `final` adds `FINAL` to every query, so jobs turn it off, and stop first if it is on for the connection. The settings behind this are `enable_automatic_decision_for_merging_across_partitions_for_final`, `do_not_merge_across_partitions_select_final`, `defer_partition_pruning_after_final` and `use_skip_indexes_if_final_exact_mode` for `FINAL`, and from 26.8 on `allow_distinct_partitions_independently` and `allow_window_partitions_independently`. Clickbox refuses these clauses instead of setting them: every version can add another setting, and a name that a server doesn't know makes the request for all safe settings fail. `GROUP BY` gives the right result, also inside aggregates such as `count(DISTINCT x)`.
 
 **Answers and values that ClickHouse kept.** These settings are off for every query of a job, in `safeSettings`, together with those that limit or filter a result:
@@ -50,6 +52,7 @@ ClickHouse stores values that it computed when a row was written or a part was m
 | `ignore_cold_parts_seconds` | Leaves out new parts in ClickHouse Cloud. |
 | `parallel_replicas_count` | An internal setting. With parallel replicas on, a query then returns only one share of the rows. |
 | `optimize_using_constraints` | ClickHouse doesn't check old rows when a constraint is added, and then leaves out those that break it. |
+| `empty_result_for_aggregation_by_empty_set` | A count of no rows gives no row instead of 0, so a job can't read its pause requests or compare an empty range. |
 | `use_query_condition_cache` | The cache remembers which rows of a part match a filter, also after their values changed. |
 | `optimize_use_projections` | A projection can answer a query with days that it stored. |
 | `optimize_use_implicit_projections` | The same for the values of the partition key. The first setting turns these off too, so this one is a precaution. |
@@ -67,7 +70,16 @@ This part is a list, so look at it for every new ClickHouse version: search `sys
 
 **Settings that only change values** are not covered, for example `aggregate_functions_null_for_empty`, `session_timezone` or `use_columns_cache`. A batch and its check use the same ones.
 
-The condition cache keeps the old answer for an added column whose default changed on 26.8 and 26.12, but not on 26.3. It gave correct answers in all three versions for a filter on `ts` after a new time zone, and after an `UPDATE`, a new type, another `ALIAS`, a replaced SQL function or a reloaded dictionary.
+The versions differ, so test each one:
+
+| After a change | 26.3 | 26.8 | 26.12 |
+| --- | --- | --- | --- |
+| Time zone: the condition cache for `toDate(ts)` on a table sorted by `ts` that was attached again | Old answer | Correct | Correct |
+| Another default for an added column: the condition cache for that column | Correct | Old answer | Old answer |
+| Time zone: rows skipped for `toDate(ts)` by a partition key `toYYYYMM(ts)` or `toYYYYMMDD(ts)` | No | No | Yes |
+| Time zone: rows skipped for `toDate(ts)` by a `set` index on `toDate(ts)` | Yes | Yes | No |
+
+The condition cache gave correct answers in all three versions for a filter on `ts` itself after a new time zone, and after an `UPDATE`, a new type, another `ALIAS`, a replaced SQL function or a reloaded dictionary. On 26.3 it also kept the answer for `toDate(toDateTime(id))` when the next session had another `session_timezone`. The `WHERE` of a job can't have such an expression.
 
 **Rebuilds** use the same settings. They also turn skip indexes off, because they read every row anyway: a batch and its check would otherwise both miss rows that an index hides. The final check of a rebuild compares both tables without a filter, so it finds rows that any batch missed.
 

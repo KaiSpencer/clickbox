@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { createClient } from "@clickhouse/client";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
@@ -854,47 +855,59 @@ serverTests("Rows that ClickHouse skips", (it) => {
     }),
   );
 
-  it.effect.skipIf(!createUsers)(
-    "stops if final is on for the connection",
-    () =>
-      Effect.gen(function* () {
-        const f = yield* versions(
-          "CREATE MATERIALIZED VIEW mv TO copied AS SELECT id, count() AS n FROM visits GROUP BY id",
-        );
-        yield* f.exec(
-          "backfill create job --view mv --from 1735600000 --to 1735800000 --batch-size 100000".split(
-            " ",
-          ),
-        );
-        const user = yield* role(f.url, [
-          `SELECT, INSERT ON ${f.database}.*`,
-          `SELECT ON ${f.journal}`,
-          `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
-          "CREATE DATABASE ON clickbox.*",
-        ]);
-        yield* f.command(`ALTER USER ${user.name} SETTINGS final = 1`);
-        const off = new URL(user.url);
-        off.search = "?clickhouse_setting_final=0";
-        const final =
-          /The setting final is on .* add clickhouse_setting_final=0 to CLICKBOX_URL/;
-        yield* f.run(
-          user.url,
-          new RegExp("Nothing was copied\\. " + final.source),
-        );
-        yield* f.run(off.href, undefined, "run", "--batches 1");
-        yield* f.run(
-          user.url,
-          new RegExp("copied already has rows of this job.*" + final.source),
-          "resume",
-        );
-        expect((yield* f.run(off.href, undefined, "resume")).state).toBe(
-          "verified",
-        );
-        expect(
-          yield* f.rows("SELECT toUInt32(sum(n)) AS n FROM copied"),
-        ).toEqual([{ n: 2000 }]);
-      }),
-  );
+  // A job for numbers has a version only with an option such as --concurrency.
+  for (const [version, options] of [
+    [undefined, ""],
+    [2, " --concurrency 1"],
+  ] as const)
+    it.effect.skipIf(!createUsers)(
+      `stops a job with version ${version} if final is on for the connection`,
+      () =>
+        Effect.gen(function* () {
+          const f = yield* versions(
+            "CREATE MATERIALIZED VIEW mv TO copied AS SELECT id, count() AS n FROM visits GROUP BY id",
+          );
+          yield* f.exec(
+            `backfill create job --view mv --from 1735600000 --to 1735800000 --batch-size 100000${options}`.split(
+              " ",
+            ),
+          );
+          expect(
+            JSON.parse(
+              yield* Effect.promise(() =>
+                readFile(join(f.cwd, "backfills/job/backfill.json"), "utf8"),
+              ),
+            ).version,
+          ).toBe(version);
+          const user = yield* role(f.url, [
+            `SELECT, INSERT ON ${f.database}.*`,
+            `SELECT ON ${f.journal}`,
+            `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
+            "CREATE DATABASE ON clickbox.*",
+          ]);
+          yield* f.command(`ALTER USER ${user.name} SETTINGS final = 1`);
+          const off = new URL(user.url);
+          off.search = "?clickhouse_setting_final=0";
+          const final =
+            /The setting final is on .* add clickhouse_setting_final=0 to CLICKBOX_URL/;
+          yield* f.run(
+            user.url,
+            new RegExp("Nothing was copied\\. " + final.source),
+          );
+          yield* f.run(off.href, undefined, "run", "--batches 1");
+          yield* f.run(
+            user.url,
+            new RegExp("copied already has rows of this job.*" + final.source),
+            "resume",
+          );
+          expect((yield* f.run(off.href, undefined, "resume")).state).toBe(
+            "verified",
+          );
+          expect(
+            yield* f.rows("SELECT toUInt32(sum(n)) AS n FROM copied"),
+          ).toEqual([{ n: 2000 }]);
+        }),
+    );
 
   it.effect("says where to look if it cannot tell the cause", () =>
     Effect.gen(function* () {
@@ -1159,6 +1172,43 @@ serverTests("Rows that ClickHouse skips", (it) => {
         yield* f.rows("SELECT kind, toUInt32(n) AS n FROM counts"),
       ).toEqual([{ kind: 6, n: 1000 }]);
     }),
+  );
+
+  it.effect("finishes a job whose range has no rows, whatever is set", () =>
+    Effect.gen(function* () {
+      const f = yield* counted({
+        type: "DateTime",
+        storage: "ORDER BY ts",
+        create: january,
+      });
+      const url = new URL(f.url);
+      url.search =
+        "?clickhouse_setting_empty_result_for_aggregation_by_empty_set=1";
+      expect((yield* f.job("run", url.href)).state).toBe("verified");
+      expect(yield* f.copied).toBe(0);
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "names a setting that the server does not let the user change",
+    () =>
+      Effect.gen(function* () {
+        const f = yield* fresh("DateTime", january, 1000);
+        const user = yield* role(f.url, [
+          `SELECT, INSERT ON ${f.database}.*`,
+          `SELECT ON ${f.journal}`,
+          `SELECT, INSERT, CREATE TABLE ON ${f.backfills}`,
+          "CREATE DATABASE ON clickbox.*",
+        ]);
+        yield* f.command(
+          `ALTER USER ${user.name} SETTINGS force_primary_key = 1 CONST`,
+        );
+        yield* f.job("run", user.url, [
+          nothing,
+          /doesn't let this user change the setting force_primary_key, which this read needs\. It found nothing wrong\. Allow that change .* Then run the same command again\./,
+        ]);
+        expect(yield* f.copied).toBe(0);
+      }),
   );
 
   // Such a profile refuses a query that reads a whole table.

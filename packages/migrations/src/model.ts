@@ -586,7 +586,7 @@ function classifySingle(
     kind === "renameTable" ||
     kind === "exchangeTables" ||
     kind === "renameColumn" ||
-    (drops && kind === "dropView");
+    (drops && (kind === "dropView" || kind === "dropDictionary"));
   return {
     kind,
     target,
@@ -601,7 +601,7 @@ function classifySingle(
     dataImpact: destructive ? "destructive" : rewrite ? "rewrite" : "none",
     approval:
       destructive ||
-      (drops && kind === "dropView") ||
+      (drops && (kind === "dropView" || kind === "dropDictionary")) ||
       requery ||
       kind === "modifyQuery" ||
       kind === "modifyRefresh" ||

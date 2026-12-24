@@ -2,7 +2,13 @@ import { parseSql } from "@clickbox/core/parser";
 import { expect, it } from "@effect/vitest";
 import { Database } from "@clickbox/core";
 import { Effect, Layer } from "effect";
-import { additionBreaks, liveDependencies, reads } from "./deploy.ts";
+import {
+  additionBreaks,
+  liveDependencies,
+  reads,
+  dropWarning,
+  sameDictionaries,
+} from "./deploy.ts";
 import { checkReplacingViews, replacingViews } from "./live-views.ts";
 
 // Definitions as system.tables renders them. Each row lists the object's
@@ -1218,4 +1224,59 @@ it.effect.each(["EXCHANGE TABLES v AND t", "EXCHANGE TABLES t AND v"])(
       );
       expect(String(error)).toContain("replaces t on every refresh");
     }),
+);
+
+const named = (name: string, uuid = "1") => ({ db: "app", name, uuid });
+it.each([
+  [[], true, undefined],
+  [[named("a")], true, /created these dictionaries: app\.a\. Clickbox did not/],
+  [[{ ...named("cfg"), db: "" }], true, /dictionaries: cfg\. /],
+  [
+    Array.from({ length: 12 }, (_, i) => named("n" + i)),
+    true,
+    /app\.n9 and 2 more\. .*old values or errors/,
+  ],
+  [[], false, /may not see every .*there can be dictionaries .*uses d\./],
+  [[named("a")], false, /app\.a\. .*there can be more\./],
+] as const)(
+  "warns about other dictionaries %#",
+  (found, complete, expected) => {
+    const warning = dropWarning("d", { found: [...found], complete });
+    if (expected) expect(warning).toMatch(expected);
+    else expect(warning).toBeUndefined();
+  },
+);
+
+it.effect.each<
+  readonly [string, ReturnType<typeof named>[], boolean, RegExp | undefined]
+>([
+  ["the same ones", [named("a")], true, undefined],
+  ["fewer", [], true, undefined],
+  ["another one", [named("a"), named("b")], true, /app\.b is new/],
+  ["another one with the same name", [named("a", "2")], true, /app\.a is new/],
+  ["less access", [named("a")], false, /can see less/],
+])("a drop right before the statement with %s", ([, found, complete, reason]) =>
+  Effect.gen(function* () {
+    const checked = sameDictionaries("m", new Set(), {
+      found: [named("a")],
+      complete: true,
+    }).pipe(
+      Effect.provide(
+        Layer.succeed(Database)({
+          rows: (query: string) =>
+            Effect.succeed(
+              query.startsWith("CHECK GRANT")
+                ? [{ result: complete || query.includes("system.") ? 1 : 0 }]
+                : query.includes("FROM system.dictionaries")
+                  ? []
+                  : found,
+            ),
+          command: () => Effect.die("Unexpected write"),
+          append: () => Effect.die("Unexpected write"),
+        }),
+      ),
+    );
+    if (!reason) return yield* checked;
+    expect(String(yield* Effect.flip(checked))).toMatch(reason);
+  }),
 );

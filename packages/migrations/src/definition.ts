@@ -3,6 +3,7 @@ import {
   viewTarget,
   type EditorToken,
 } from "@clickbox/core/lexer";
+import { readDictionary } from "@clickbox/core/dictionary";
 import { markedName, parseExact } from "@clickbox/core/exact";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
@@ -655,6 +656,20 @@ export const localView = Effect.fn("Definition.localView")(function* (
   const fixed = (yield* viewParts(sql))?.security;
   return yield* emptyView(fixed ? yield* withSecurity(sql, "") : sql);
 });
+// A dictionary for a local analysis, which must never contact its source.
+export const emptyDictionary = Effect.fn("Definition.emptyDictionary")(
+  function* (sql: string) {
+    const tokens = yield* editorTokens(sql);
+    const read = readDictionary(tokens);
+    if ("refused" in read) return sql;
+    const [from, to] = read.source;
+    return splice(
+      sql,
+      [tokens[from]!.begin, tokens[to - 1]!.end],
+      "SOURCE(NULL())",
+    );
+  },
+);
 // The ordinary views whose last definition lists its columns.
 export const declaredViews = Effect.fn("Definition.declaredViews")(function* (
   steps: MigrationSteps,
