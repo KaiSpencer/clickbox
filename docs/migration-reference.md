@@ -640,4 +640,6 @@ Clickbox supports the journal layouts created by published releases. It never al
 
 Clickbox compares the visible row count across all projects with `system.tables.total_rows` before reading migration or backfill history. A mismatch after a second check or missing totals stops the command. Check for row policies and concurrent writes. This check cannot detect a policy that currently hides no rows.
 
+Some settings of a ClickHouse user, such as `read_overflow_mode = 'break'` or `additional_table_filters`, leave out rows without an error. With a part of the history, an applied statement would look pending. So the query for the history also returns the values of the settings that it ran with. If one could hide rows, Clickbox reads again with only that setting changed. If the server does not allow the change, or the setting `filter` removes the answer, the command stops before it sends or records anything, and names the setting to correct for that user. `limit` has no effect on the history.
+
 To store the journal somewhere other than `clickbox.migrations`, see [configuration](configuration.md#project-configuration).

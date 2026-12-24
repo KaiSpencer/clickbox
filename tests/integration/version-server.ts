@@ -12,6 +12,8 @@ export const versionServer = Effect.fn(function* (version: string) {
       if (!version) response.writeHead(403);
       response.end(JSON.stringify({ version }) + "\n");
     } else if (sql.startsWith("EXISTS TABLE")) response.end('{"result":0}\n');
+    // The settings of the user hide nothing from the history.
+    else if (sql.endsWith(" AS wrong")) response.end('{"wrong":[]}\n');
     else response.end();
   });
   yield* Effect.addFinalizer(() =>

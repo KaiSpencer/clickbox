@@ -927,6 +927,38 @@ serverTests("Rebuild create", (it) => {
       ]);
     }),
   );
+  it.effect("changes page and refuses a filter for results", () =>
+    Effect.gen(function* () {
+      const p = yield* project();
+      // Only newer servers know these.
+      const known = yield* p.rows(
+        "SELECT 1 FROM system.settings WHERE name = 'page'",
+      );
+      if (!known.length) return;
+      yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      const status = Effect.fn(function* (settings: string, expected?: RegExp) {
+        const account = yield* role(p.url, [
+          `ALL ON ${p.database}.*`,
+          "SELECT ON system.*",
+          `SELECT, INSERT ON ${p.journal}`,
+          `SELECT, INSERT ON ${p.backfills}`,
+          "SHOW ROW POLICIES ON *.*",
+        ]);
+        yield* p.command(`ALTER USER ${account.name} SETTINGS ${settings}`);
+        return yield* run(
+          [process.execPath, cli, "rebuild", "status", "events", p.migrations],
+          account.url,
+          expected,
+          p.cwd,
+        );
+      });
+      expect(yield* status("page = 1, limit = 1000")).toEqual(
+        yield* status("limit = 0"),
+      );
+      yield* status("filter = 'blockSize() < 100'", /Set filter = '' for this/);
+    }),
+  );
   it.effect("refuses a byte limit of the account until the copy starts", () =>
     Effect.gen(function* () {
       const p = yield* project();
