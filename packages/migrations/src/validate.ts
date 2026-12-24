@@ -502,6 +502,15 @@ function refusedCopy(
     // copy compares the tables by the partitions of the old one.
     if (other.type !== column.type && from.partition.has(name))
       return `${name} is in the partition key of the old table, so a rebuild cannot change its type.`;
+    // The new table checks every row again, and bitNot(id) or a hash of id can
+    // have another value then.
+    const check = to.uses.find(
+      (use) =>
+        use.clause.startsWith("CONSTRAINT ") &&
+        [...use.columns].some((c) => names(c, name)),
+    );
+    if (other.type !== column.type && check)
+      return `${check.clause} uses ${name}, so a rebuild cannot change its type.`;
   }
   const added = [...to.columns.keys()].find((name) => !from.columns.has(name));
   if (added) return `A rebuild cannot add a column. ${added} is new.`;

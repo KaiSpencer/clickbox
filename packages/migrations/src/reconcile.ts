@@ -68,6 +68,7 @@ import {
   parseChanges,
   nameFaults,
   type Options,
+  withKept,
 } from "./generate.ts";
 
 // Whether a view writes to a table of its own choice. Any other view stores its
@@ -422,7 +423,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     };
   }
   const source = push
-    ? yield* definitions(yield* desiredDirectory(root))
+    ? yield* withKept(
+        yield* definitions(yield* desiredDirectory(root)),
+        steps,
+        expected,
+        options,
+      )
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
   if (push) {
@@ -960,7 +966,11 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
     unpublished,
   );
   const desired = yield* replay.at(
-    yield* definitions(yield* desiredDirectory(root)),
+    yield* withKept(
+      yield* definitions(yield* desiredDirectory(root)),
+      [...rest, ...unpublished],
+      next,
+    ),
   );
   if (differences(next, desired).length)
     return yield* fault(

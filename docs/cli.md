@@ -23,6 +23,7 @@ For a one-off check without installing, use `npx --package=clickbox-cli clickbox
 | [`clickbox migrate`](#migrate) | Create, generate, check, plan and apply migrations |
 | [`clickbox schema`](#schema) | Detect drift and manage external definitions |
 | [`clickbox backfill`](#backfill) | Plan, run and resume backfills |
+| [`clickbox rebuild`](#rebuild) | Change the keys of a table that holds rows |
 | [`clickbox lsp`](editor.md#sql-language-server) | Start the SQL language server over stdio |
 
 Commands that connect to a database read its HTTP URL from `CLICKBOX_URL`. See [configuration](configuration.md) for every environment variable. Run only one writing command per target at a time.
@@ -376,3 +377,36 @@ clickbox backfill reverify <job> --ingestion-paused
 | `--ingestion-paused` | `run`, `resume`, `reverify` | Your confirmation that nothing is writing to the source table. Required. |
 
 See [backfills](backfills.md) for the job files and recovery rules.
+
+## rebuild
+
+```text Usage
+clickbox rebuild create <table> [--preview]
+clickbox rebuild run | resume <table> --ingestion-paused
+                     [--batches N] [--confirm TOKEN]
+clickbox rebuild status | pause <table>
+clickbox rebuild resolve <table> [--batch INDEX] [--confirm TOKEN]
+clickbox rebuild restart <table> [--confirm TOKEN]
+```
+
+Needs `clickbox-cli` 0.10.0 or later.
+
+| Command | Purpose | Connects |
+| --- | --- | --- |
+| `create` | Write the migration that gives a table the keys in `schema/` | Only if `CLICKBOX_URL` is set, to check the target and look for rows that do not fit |
+| `run` | Copy and compare the rows in batches | Yes |
+| `status` | Show the progress and the next step | Yes |
+| `pause` | Request a stop between batches | Yes |
+| `resume` | Continue after a pause | Yes |
+| `resolve` | Settle an insert or a restart whose outcome is unknown | Yes |
+| `restart` | Drop an unfinished copy and start with an empty table | Yes |
+
+| Option | Applies to | Effect |
+| --- | --- | --- |
+| `--preview` | `create` | Print the SQL without writing a migration |
+| `--ingestion-paused` | `run`, `resume` | Your confirmation that nothing is writing to the table. Required. Keep writes paused until `migrate apply` has swapped the tables. |
+| `--batches N` | `run`, `resume` | Stop after N batches |
+| `--batch INDEX` | `resolve` | The batch to check. Needed when more than one is uncertain. |
+| `--confirm <token>` | `run`, `resume`, `resolve`, `restart` | Approve what the command printed before |
+
+See [rebuild a table](rebuilds.md) for the steps in order.

@@ -272,7 +272,7 @@ serverTests("Rebuild", (it) => {
       yield* p.rebuild(
         "status",
         [],
-        /rebuild is done\. Writes are safe again, unless/,
+        /rebuild is done\..*no changes to it since the copy\."/,
       );
     }),
   );
@@ -373,7 +373,11 @@ serverTests("Rebuild", (it) => {
         fault: "loseResponse",
       });
       yield* p.apply(net.url, /Unknown outcome/);
-      yield* p.rebuild("status", [], /Writes are safe again.*events_old_1/);
+      yield* p.rebuild(
+        "status",
+        [],
+        /old rows in events_old_1.*no changes to it since/,
+      );
       const attempt = net.sent(/^\s*CREATE VIEW/)[0]!.queryId!;
       yield* p.cmd(["migrate", "resolve", attempt]);
       expect(
@@ -838,7 +842,7 @@ serverTests("Rebuild", (it) => {
       const p = yield* created();
       yield* p.command("SYSTEM STOP MERGES events");
       yield* p.command("ALTER TABLE events UPDATE v = 'x' WHERE id = 1");
-      yield* p.rebuild("run", paused, /mutation is still running/);
+      yield* p.rebuild("run", paused, /mutation of events is still running/);
       yield* p.command("SYSTEM START MERGES events");
       yield* p.command(
         "ALTER TABLE events UPDATE v = 'y' WHERE id = 1 SETTINGS mutations_sync = 1",
@@ -873,7 +877,7 @@ serverTests("Rebuild", (it) => {
     Effect.gen(function* () {
       const p = yield* created();
       yield* p.finish();
-      yield* p.rebuild("status", [], /Writes are safe again/);
+      yield* p.rebuild("status", [], /This rebuild is done/);
       const second = yield* p.addMigration(
         "second",
         rebuildSql().replace("events_old_1", "events_old_2"),
@@ -932,21 +936,20 @@ serverTests("Rebuild", (it) => {
 
   it.effect("restarts after an insert that failed on the server", () =>
     Effect.gen(function* () {
-      const names = Array.from({ length: 40 }, (_, i) => "c" + i);
       const definition = (key: string) =>
-        `(id UInt32, ${names.map((c) => c + " UInt8").join(", ")}) ENGINE=MergeTree ORDER BY ${key}`;
+        `(id UInt32, n UInt64) ENGINE=MergeTree ORDER BY ${key}`;
       const p = yield* created({
         table: "CREATE TABLE events " + definition("id"),
-        rows: "INSERT INTO events (id) SELECT number FROM numbers(4)",
-        sql: rebuildSql(definition("(c0, id)"), ["id", ...names].join(", ")),
+        rows: "INSERT INTO events SELECT number, number FROM numbers(1000000)",
+        sql: rebuildSql(definition("(n, id)"), "id, n"),
       });
-      // Only the copy reads this many columns.
+      // Only the copy reads this much.
       const url = new URL(p.url);
-      url.searchParams.set("clickhouse_setting_max_columns_to_read", "30");
+      url.searchParams.set("clickhouse_setting_max_rows_to_read", "500000");
       yield* p.rebuild(
         "run",
         paused,
-        /Unknown outcome for batch 0.*TOO_MANY_COLUMNS/,
+        /Unknown outcome for batch 0.*TOO_MANY_ROWS/,
         url.href,
       );
       yield* p.command("SYSTEM FLUSH LOGS query_log");
@@ -958,7 +961,7 @@ serverTests("Rebuild", (it) => {
       yield* p.restart(p.url, /nobody recorded the end/);
       yield* p.rebuild("resolve");
       yield* p.restart();
-      yield* p.finish();
+      yield* p.finish(1_000_000);
     }),
   );
 
@@ -1469,7 +1472,13 @@ serverTests("Rebuild", (it) => {
         late ? /events was written to right before it/ : undefined,
       );
       expect(yield* p.cmd(["migrate", "status"])).toMatchObject({ pending: 0 });
-      yield* p.rebuild("status", [], /This rebuild is done/);
+      yield* p.rebuild(
+        "status",
+        [],
+        late
+          ? /events_old_1.*has changed since the copy.*keep writes paused/
+          : /no changes to it since the copy/,
+      );
     }),
   );
 

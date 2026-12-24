@@ -1,6 +1,7 @@
 import { checkServer } from "./server-version.ts";
 import { Caller } from "./command.ts";
 import { config } from "./config.ts";
+import { serverException } from "@clickbox/migrations/attempt";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseArgs } from "node:util";
 import {
@@ -20,7 +21,8 @@ import {
 } from "@clickbox/migrations";
 import { reconcile, rebase } from "@clickbox/migrations/reconcile";
 import { checkResolved, runRebuild } from "@clickbox/migrations/rebuild";
-import { jobLabel, rebuildsIn } from "@clickbox/migrations/model";
+import { createRebuild } from "@clickbox/migrations/rebuild-create";
+import { afterRebuild, jobLabel, rebuildsIn } from "@clickbox/migrations/model";
 import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
@@ -68,6 +70,11 @@ clickbox schema diff | push | accept | restore
 clickbox schema pull --external --table <name>
 clickbox backfill create <job> --view <name> --from START --to END [--range-column COLUMN] [--strategy range|partition] [--batch-size N] [--unit hour|day|month] [--concurrency N]
 clickbox backfill plan | status | run | pause | resume | resolve | reverify <job> [--ingestion-paused] [--batches N] [--concurrency N] [--batch INDEX]
+clickbox rebuild create <table> [--preview]
+clickbox rebuild run | resume <table> --ingestion-paused [--batches N] [--confirm TOKEN]
+clickbox rebuild status | pause <table>
+clickbox rebuild resolve <table> [--batch INDEX] [--confirm TOKEN]
+clickbox rebuild restart <table> [--confirm TOKEN]
 
 Live commands require CLICKBOX_URL. Only run one writer per target.`;
 
@@ -79,16 +86,32 @@ const live = Effect.fn("CLI.migrate")(function* (
   const runner = yield* Migrator;
   if (action === "apply") {
     const paths = yield* runner.apply(root, confirm);
-    const swapped = rebuildsIn(yield* load(root)).filter((r) =>
-      paths.includes(r.rename.path),
-    );
+    const steps = yield* load(root);
+    // Later statements of this run can have moved or dropped a table again.
+    const swapped = rebuildsIn(steps)
+      .filter((r) => paths.includes(r.rename.path))
+      .map((r) => ({
+        r,
+        now: afterRebuild(
+          r,
+          steps
+            .slice(steps.indexOf(r.rename) + 1)
+            .filter((s) => paths.includes(s.path)),
+        ),
+      }));
     return {
       data: { applied: paths },
       text: [
         paths.length ? "Applied\n" + paths.join("\n") : "Up to date",
-        ...swapped.map(
-          (r) =>
-            `${r.table} has its new layout. Writes to it are safe again. The rebuild kept the old rows in ${r.old}.`,
+        ...swapped.map(({ r, now }) =>
+          [
+            now.table === r.table
+              ? `${r.table} has its new layout. Writes to it are safe again.`
+              : `Rebuild ${r.migration} is done.`,
+            now.old ? `The rebuild kept the old rows in ${now.old}.` : "",
+          ]
+            .filter(Boolean)
+            .join(" "),
         ),
       ].join("\n"),
     };
@@ -223,7 +246,8 @@ const execute = Effect.fn("CLI.execute")(function* (
     !action ||
     action.endsWith("--help") ||
     action === "schema-" ||
-    action === "backfill-"
+    action === "backfill-" ||
+    action === "rebuild-"
   )
     return { text: usage, data: { usage } };
   const generation = [
@@ -260,6 +284,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     "backfill-reverify": ["ingestion-paused"],
     "backfill-run": ["ingestion-paused", "batches", "concurrency"],
     "backfill-resume": ["ingestion-paused", "batches", "concurrency"],
+    "rebuild-create": ["preview"],
     "rebuild-run": ["ingestion-paused", "batches", "confirm"],
     "rebuild-resume": ["ingestion-paused", "batches", "confirm"],
     "rebuild-resolve": ["batch", "confirm"],
@@ -282,7 +307,6 @@ const execute = Effect.fn("CLI.execute")(function* (
     "backfill-resume",
     "backfill-status",
   ].includes(action);
-  // Not in the usage yet, because `rebuild create` is still missing.
   const rebuild = /^rebuild-(run|status|pause|resume|resolve|restart)$/.exec(
     action,
   )?.[1];
@@ -291,6 +315,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     !!rebuild ||
     [
       "backfill-create",
+      "rebuild-create",
       "create",
       "generate",
       "revert",
@@ -333,6 +358,38 @@ const execute = Effect.fn("CLI.execute")(function* (
     return {
       data,
       text: "Created " + data.dir + "\n" + data.sql + "\n" + data.verify,
+    };
+  }
+  if (action === "rebuild-create" && name) {
+    const { check, write, ...plan } = yield* createRebuild(root, name, {
+      preview: values.preview,
+    });
+    // An unreachable server must not stop somebody who works offline. Any answer
+    // that is not a pass does: apply would stop at it later.
+    const target = caller.env.CLICKBOX_URL
+      ? yield* check.pipe(
+          Effect.provide(Database.connection(true, undefined, "read")),
+          Effect.catch((error) =>
+            error instanceof DatabaseError && !serverException(error)
+              ? Effect.succeed(
+                  "Could not check the database behind CLICKBOX_URL. " +
+                    diagnostic(error),
+                )
+              : Effect.fail(error),
+          ),
+        )
+      : "CLICKBOX_URL is not set, so no database was checked. Clickbox checks grants, row policies, other objects and disk space when you run clickbox migrate plan.";
+    const path = yield* write;
+    return {
+      data: { ...plan, target, path },
+      text: [
+        ...plan.sql,
+        ...plan.notes,
+        target,
+        path
+          ? `Created ${path}\nReview it, then run clickbox migrate plan. Writes to ${name} can continue until you start the copy.`
+          : "Preview only",
+      ].join("\n"),
     };
   }
   if ((action === "generate" || action === "revert") && name) {

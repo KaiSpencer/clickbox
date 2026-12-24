@@ -174,7 +174,15 @@ It covers only `EXCHANGE TABLES`. A rename or drop does not look for running bac
 
 ### Rebuilds
 
-A rebuild gives a table another sorting or partition key. It is one migration with exactly four statements: create `t_new`, copy `t` into it, swap the names, and rename the old table. If the rebuild changes the type of a column, no managed view may read the table during the swap, because views keep the types that they were created with. Drop such a view in an earlier migration and create it again in a later one. The commands are not documented for users yet, because nothing generates the migration.
+A rebuild gives a table another sorting or partition key. It is one migration with exactly four statements: create `t_new`, copy `t` into it, swap the names, and rename the old table. If the rebuild changes the type of a column, no managed view may read the table during the swap, because views keep the types that they were created with. Drop such a view in an earlier migration and create it again in a later one. `clickbox rebuild create` writes the migration from `schema/`, and the [guide](../rebuilds.md) has the steps.
+
+`rebuild create` compares the two definitions of the table and allows only a change of the keys, the settings and integer types. Anything else would hide in a long `CREATE TABLE`, so it is named and refused. It then replays the migration and compares every object with `schema/`. With a connection, it runs the checks of `migrate plan` and the ones before the copy that do not need the new table.
+
+**The rehearsal.** `create` and the `apply` that waits for the copy read the rows and compute what an insert into the new table computes (`rehearsal.ts`): keys, `CHECK` constraints, index expressions and projections, as the definition lists them. It is a help and can miss things, so no text may promise more. The guide lists what it is known to miss. What matters is that a copy that stops loses no rows and leaves the old table in use.
+
+One statement reads the old table twice, because the last comparison of the copy reads both tables in one statement and row limits count both. `ignore()` keeps the optimizer from leaving an expression out, and an `ORDER BY` of a projection becomes a selected value for the same reason. What cannot be computed outside of a table is named in the message. Limits on bytes and columns are refused at any size (`checkLimits`), because the bytes of the new table depend on how ClickHouse stores it, and each estimate missed a case. Do not bring an estimate back. An `EXPLAIN` with the real condition of the longest batch tests limits on the size of a statement.
+
+The old table stays in the history but not in `schema/`. So every comparison with `schema/` adds the tables that rebuilds have kept (`withKept`), until a migration drops, renames or swaps one.
 
 `migrate apply` never sends the `INSERT … SELECT`. If the old table has rows, it stops there, and `clickbox rebuild run` copies them in batches. The user pauses writes from the start of the copy until the swap has succeeded.
 

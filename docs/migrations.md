@@ -162,6 +162,13 @@ The token is bound to the reviewed SQL and the target. Plan again if either chan
 
 During a confirmed `apply`, each statement first checks that its table is still the one you approved. If a table was replaced after the plan, that statement does not run and `apply` stops. Earlier statements stay applied, so review the target and plan again.
 
+## Save SQL files as UTF-8
+
+Clickbox reads SQL files as UTF-8. Invalid byte sequences become `�`, which ClickHouse can then store in place of the intended value. No command warns about it, so check the encoding of files that come from another tool or an old system.
+
+- **No statement of the migration has run yet:** save the file as UTF-8. If you want a single byte in a string, write it as an escape, such as `'\xFF'`.
+- **Any statement of the migration has run:** leave all its files as they are, even those that are still pending. The first statement that succeeds fixes the checksum of the whole migration, so `migrate plan` and `apply` would stop after an edit. If a wrong value was stored, correct it with a new migration.
+
 ## Apply only the plan you reviewed
 
 Without `--confirm`, `apply` runs every pending migration unless one of them needs approval. A migration merged after your review runs too.
@@ -182,13 +189,21 @@ A token covers one plan. If `apply` stops part way, or a migration has to wait f
 
 ## When a table needs rebuilding
 
-Changes to an existing sorting key, primary key, partition key, engine or key column require a rebuild. Clickbox reports the requirement and no flag enables automatic reconstruction. It never starts a copy or swaps tables unless you write that yourself.
+ClickHouse cannot change the sorting key, primary key or partition key of an existing table. `migrate generate` stops at such a change and names the command that writes the migration:
+
+```sh
+npx clickbox rebuild create events
+```
+
+The migration creates a table with the new keys and swaps the names. `migrate apply` never copies stored rows by itself: it stops before the swap and tells you to pause writes and copy the rows with `rebuild run`. See [rebuild a table](rebuilds.md) for the steps, the time and disk space that it needs, and what it cannot do.
+
+A rebuild works for plain `MergeTree` tables. For another engine, or a change that a rebuild does not support:
 
 1. Create a side-by-side replacement table. Plan explicit column mappings and conversions.
-2. Pause ingestion or establish a separately verified delta strategy. Copy bounded batches with a [backfill](backfills.md) where it fits.
+2. Pause writes and copy the rows yourself, or with a [backfill](backfills.md) where it fits.
 3. Verify coverage, counts and value invariants. Review dependent views, queries and writers before cutover.
 4. Cut over in a separate migration with [`EXCHANGE TABLES`](migration-reference.md#swapping-two-tables), while writes are still paused. Keep the original table for recovery.
-5. Clean up only after validation, with a separately approved destructive migration.
+5. Drop it only after validation, with a separately approved destructive migration.
 
 ## Project layout
 
@@ -215,6 +230,7 @@ A project with no `.clickbox.json` uses the original layout of numbered single-s
 
 ## Next steps
 
+- [Rebuild a table](rebuilds.md) to change its sorting, primary or partition key.
 - [Backfills](backfills.md) fill a new materialized view with historical rows.
 - [Fix schema drift](drift.md) when a database was changed by hand.
 - [Recover from failures](recovery.md) when a migration stops part way.
