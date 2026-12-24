@@ -382,6 +382,15 @@ it.live.each<
     },
     "done",
   ],
+  [
+    "it has a line separator that is not \\n",
+    {
+      version: 5,
+      mutations: ["0000000003@5@(CLEAR PROJECTION p /*\u2028*/)"],
+      replicas: at("0000000003", "0000000003"),
+    },
+    "done",
+  ],
   ...(
     [
       ["it is an older one", "0000000002@5@(CLEAR PROJECTION p)"],
@@ -525,6 +534,44 @@ it.live("notices another mutation with the same command during the check", () =>
       NodeServices.layer,
     ]),
   ),
+);
+
+it.live.each<readonly [string, State, "done" | RegExp]>([
+  [
+    "the old version",
+    { version: 4, replicas: at("", "") },
+    /replica1 still has an older definition/,
+  ],
+  [
+    "the new version",
+    {
+      version: 5,
+      mutations: ["0000000001@5"],
+      replicas: at("0000000001", "0000000001"),
+    },
+    "done",
+  ],
+])("a rewrite needs a new version of the table: %s", ([, state, wanted]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE events (id UInt64, n UInt8) ENGINE = ReplicatedMergeTree ORDER BY id;",
+      "ALTER TABLE events MODIFY COLUMN n UInt16;",
+    ]);
+    const step = steps[1]!;
+    const views = Object.assign(new Map(), { rewrites: new Set([step.path]) });
+    const active = yield* onCluster(
+      { steps, external: [], views },
+      "id",
+      ActiveCluster,
+    );
+    const found = yield* active!.follow(step, "mine:v4", true, 0);
+    if (wanted === "done") expect(found).toEqual({ is: "done" });
+    else
+      expect(found).toMatchObject({
+        is: "open",
+        reason: expect.stringMatching(wanted),
+      });
+  }).pipe(Effect.scoped, Effect.provide([keeper([state]), NodeServices.layer])),
 );
 
 it("counts a type change as a rewrite unless something shows that it is not", () => {

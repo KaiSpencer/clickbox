@@ -36,7 +36,7 @@ const sameCommand = Effect.fn("Cluster.sameCommand")(function* <
   if (!wanted) return found;
   for (const node of all) {
     const command = unescaped(
-      /^commands: (.*)$/m.exec(node.value)?.[1] ?? "",
+      /^commands: ([^\n]*)/m.exec(node.value)?.[1] ?? "",
     ).replace(/^\(([^]*)\)$/, "$1");
     const is = yield* readParts("ALTER TABLE t " + command);
     if (is?.name === wanted.name && is.clears === wanted.clears)
@@ -182,7 +182,7 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
       { sql: step.sql.replace(/[\s;]+$/, "") },
     ),
   );
-  const logged = unescaped(/^query: (.*)$/m.exec(entry!.value)?.[1] ?? "");
+  const logged = unescaped(/^query: ([^\n]*)/m.exec(entry!.value)?.[1] ?? "");
   // Only Clickbox sends this random ID, and only once, so it identifies the
   // statement. The kind and the name are a check against mistakes. The text of a
   // logged CREATE is not ours: the server adds a UUID, and columns to a view.
@@ -619,10 +619,18 @@ const make = (
       all.find((n) => n.path === root && n.name === name);
     // A row policy could hide some, but not from this number. It can also change
     // between the two reads.
+    // A type change that rewrites values always gives the table a new version. A
+    // server that has just come back to Keeper could still show the old one.
+    const old = () =>
+      !!own &&
+      partsOf(own.step).some(
+        (s) => s.kind === "modifyColumn" && views?.rewrites?.has(s.path),
+      ) &&
+      !(Number(top("metadata")?.version) > own.since);
     const whole = () =>
       Number(top("mutations")?.children) ===
       all.filter((n) => n.path !== root).length;
-    for (let look = 0; look < 5 && !whole(); look++) {
+    for (let look = 0; look < 5 && (!whole() || old()); look++) {
       if (look) yield* Effect.sleep("100 millis");
       all = yield* keeper([root, root + "/mutations"]);
     }
@@ -635,7 +643,7 @@ const make = (
     const version = Number(metadata.version);
     const known = all.filter((n) => n.path !== root);
     const by = (n: { readonly value: string }) =>
-      Number(/^alter version: (-?\d+)$/m.exec(n.value)?.[1]);
+      Number(/\nalter version: (-?\d+)(?:\n|$)/.exec(n.value)?.[1]);
     const commanded = !!own && isCommand(own.step);
     const same = commanded ? yield* sameCommand(own.step, known) : [];
     const needed = !own
@@ -694,7 +702,7 @@ const make = (
           values.find((n) => n.path === path && n.name === name)?.value;
         const own = Number(value("metadata_version") || NaN);
         const replica = path.slice(path.lastIndexOf("/") + 1);
-        return !(own >= version)
+        return old() || !(own >= version)
           ? [`${replica} still has an older definition of ${table}`]
           : pointer(path) < mutation
             ? [changing(path)]
