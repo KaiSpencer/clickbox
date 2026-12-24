@@ -727,8 +727,9 @@ it.live(
       const made = views(events, old).map((step) =>
         "view" in step ? { ...step, uuid: "ours" } : step,
       );
+      let before: typeof made = made;
       const begin = Effect.fnUntraced(function* (...fresh: string[]) {
-        const found = yield* devServer("/project", made, (_, answer) =>
+        const found = yield* devServer("/project", before, (_, answer) =>
           answer(),
         );
         found.objects.push({ name: "o", engine: "View", uuid: "ours" });
@@ -847,6 +848,29 @@ it.live(
         });
         expect(writes).toEqual([]);
       }
+      // Clickbox 0.9.0 kept no UUIDs. The one found for the plan must stay.
+      before = steps(events, old);
+      for (const sql of [replace, drop]) {
+        const kept = yield* begin(sql);
+        expect(yield* kept.run).toMatchObject({ is: "altered" });
+        expect(kept.objects.length).toBe(sql === drop ? 0 : 1);
+        for (const [when, reason] of [
+          [0, "not an ordinary view"],
+          [1, "not the view that was planned"],
+        ] as const) {
+          const late = when ? others : mine;
+          const { run, objects, history, reads } = yield* begin(sql);
+          reads.on = () => {
+            if (history.length > when) objects.splice(0, 1, late);
+          };
+          expect(yield* run).toMatchObject({
+            is: "risky",
+            reasons: [expect.stringContaining(reason)],
+          });
+          expect(objects).toEqual([late]);
+        }
+      }
+      before = made;
       // A reset keeps the UUID of the view that it creates.
       const fresh = yield* begin();
       yield* apply(
