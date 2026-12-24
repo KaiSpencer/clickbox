@@ -37,6 +37,9 @@ it.live("applies what keeps every row", () =>
     // Only the text differs.
     expect(yield* plan([events()], ["-- a comment\n" + events()])).toEqual({
       safe: true,
+      adds: [],
+      modifies: [],
+      engines: [],
       statements: [],
       views: [],
       notes: [],
@@ -67,6 +70,9 @@ it.live("a new view runs as written and says what it misses", () =>
       yield* plan([events(), totals], [events(), totals, counts()]),
     ).toEqual({
       safe: true,
+      adds: [{ table: "counts" }],
+      modifies: [],
+      engines: [],
       statements: [counts()],
       views: [],
       notes: ["counts: only rows inserted from now on reach it."],
@@ -75,10 +81,12 @@ it.live("a new view runs as written and says what it misses", () =>
     const scheduled = counts(undefined, "REFRESH EVERY 1 DAY APPEND");
     expect(
       yield* plan([events(), totals], [events(), totals, scheduled]),
-    ).toEqual({ safe: true, statements: [scheduled], views: [], notes: [] });
+    ).toMatchObject({ safe: true, statements: [scheduled], notes: [] });
     // The table is new too, so the refresh has no rows to delete.
     const replacing = counts(undefined, "REFRESH EVERY 1 DAY");
-    expect(yield* plan([events()], [events(), totals, replacing])).toEqual({
+    expect(
+      yield* plan([events()], [events(), totals, replacing]),
+    ).toMatchObject({
       safe: true,
       statements: [expect.stringContaining("CREATE TABLE totals"), replacing],
       views: [],
@@ -232,7 +240,7 @@ it.live("changes ordinary views in place", () =>
       ],
       [[events(), view], [events()], ["DROP VIEW names;"]],
     ] as const)
-      expect(yield* plan([...before], [...after])).toEqual({
+      expect(yield* plan([...before], [...after])).toMatchObject({
         safe: true,
         statements: statements.map((sql) => expect.stringContaining(sql)),
         // What to look at in the database first.
@@ -245,4 +253,60 @@ it.live("changes ordinary views in place", () =>
       reasons: ["events.city: stored values will be lost."],
     });
   }),
+);
+
+const expiry = "TTL at + INTERVAL 1 DAY";
+it.live.each([
+  ["MergeTree", true, true, ""],
+  ["ReplacingMergeTree(version)", true, false, ""],
+  ["SummingMergeTree", false, false, ""],
+  ["AggregatingMergeTree", false, false, ""],
+  ["CollapsingMergeTree(sign)", false, false, ""],
+  ["VersionedCollapsingMergeTree(sign, version)", false, false, ""],
+  // Its merges combine rows, whatever the engine.
+  ["MergeTree", false, false, expiry + " GROUP BY id"],
+] as const)(
+  "needs a reset where a merge could change rows: %j",
+  ([engine, column, projection, ttl]) =>
+    Effect.gen(function* () {
+      const table = (more = "", rest: string = ttl) =>
+        events(
+          "id UInt64, at DateTime, sign Int8, version UInt8" + more,
+          `ENGINE = ${engine} ORDER BY id ${rest} SETTINGS deduplicate_merge_projection_mode = 'rebuild'`,
+        );
+      const projected = table(", PROJECTION p (SELECT at ORDER BY at)");
+      for (const [name, before, after, safe] of [
+        ["ADD COLUMN", table(), table(", n UInt64"), column],
+        ["ADD PROJECTION", table(), projected, projection],
+        ["DROP PROJECTION", projected, table(), projection],
+      ] as const)
+        expect(yield* plan([before], [after]), name).toMatchObject(
+          safe
+            ? { safe, statements: [expect.stringContaining(name)] }
+            : {
+                safe,
+                reasons: [
+                  expect.stringContaining(
+                    `events: this ${name} can change what local rows return after a merge: ALTER TABLE events ${name}`,
+                  ),
+                ],
+              },
+        );
+      // The table has no rows yet.
+      expect(yield* plan([], [projected])).toMatchObject({ safe: true });
+      // This deletes nothing, while a reset would delete every row.
+      expect(yield* plan([table("", expiry)], [table("", "")])).toMatchObject({
+        safe: true,
+        statements: [expect.stringContaining("REMOVE TTL")],
+        notes: ["events: its rows no longer expire."],
+      });
+      // The rows of the table still expire.
+      const values = (rule: string) =>
+        table(", note String" + rule, expiry + " + INTERVAL 9 DAY");
+      expect(yield* plan([values(" " + expiry)], [values("")])).toMatchObject({
+        safe: true,
+        notes: ["events.note: its values no longer expire."],
+      });
+    }),
+  30_000,
 );

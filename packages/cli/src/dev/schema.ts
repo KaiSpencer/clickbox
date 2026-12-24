@@ -1,18 +1,32 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { withFile } from "@clickbox/core/data-file";
+import { DefinitionText, definitionText } from "@clickbox/core/exact";
+import { editorTokens } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
-import { fault } from "@clickbox/migrations/changes";
-import { inPlaceChanges } from "@clickbox/migrations/desired";
-import { viewParts, withSecurity } from "@clickbox/migrations/definition";
+import { fault, InvalidMigration } from "@clickbox/migrations/changes";
+import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
+import {
+  emptyDictionary,
+  viewParts,
+  withSecurity,
+} from "@clickbox/migrations/definition";
 import { blockedBy, separately, waiting } from "@clickbox/migrations/leftovers";
-import { desiredSteps, localAnalysis } from "@clickbox/migrations/local";
-import { externalSteps } from "@clickbox/migrations/source";
+import {
+  checkOwnership,
+  desiredSteps,
+  localAnalysis,
+} from "@clickbox/migrations/local";
+import { activeTables } from "@clickbox/migrations/model";
+import { externalSteps, load } from "@clickbox/migrations/source";
+import { groupsRows } from "@clickbox/migrations/validate";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { runInside, type Server } from "./container.ts";
+import type { Source } from "./files.ts";
 import type { Seed } from "./seeds.ts";
 
 export const database = "dev";
@@ -125,10 +139,30 @@ CREATE TABLE ${meta}.project ENGINE = MergeTree ORDER BY id AS SELECT ${text(ser
 
 const Statement = Schema.Struct({ path: Schema.String, sql: Schema.String });
 
+export type Desired = {
+  readonly statements: readonly (typeof Statement.Type)[];
+  readonly notes: readonly string[];
+  /** Notes that are only true once the database has these definitions. */
+  readonly remarks?: readonly string[];
+  /** The tables that exist in the end. */
+  readonly tables: readonly string[];
+  /** Tables, views and dictionaries, if that is not the number of statements. */
+  readonly objects?: number;
+  readonly source?: Source;
+};
+
 /** The saved definitions as a single server can run them, checked offline. */
-export const desired = Effect.fn("Dev.desired")(function* (migrations: string) {
+export const desired = Effect.fn("Dev.desired")(function* (
+  migrations: string,
+  source: Source = "schema",
+) {
   const external = yield* externalSteps(migrations);
-  const steps = yield* desiredSteps(migrations, external);
+  const history = source === "migrations" ? yield* load(migrations) : [];
+  yield* checkOwnership(external, history);
+  const steps =
+    source === "migrations"
+      ? [...external, ...history]
+      : yield* desiredSteps(migrations, external);
   const { local, adaptations } = yield* adaptLocal(steps);
   yield* AnalysisEngine.pipe(
     Effect.provide(localAnalysis(local, undefined, true, external.length > 0)),
@@ -138,23 +172,57 @@ export const desired = Effect.fn("Dev.desired")(function* (migrations: string) {
   );
   const statements: (typeof Statement.Type)[] = [];
   for (const [i, step] of steps.entries()) {
-    let sql = local[i]!.sql;
+    let { sql } = local[i]!;
+    // The history keeps the source of a dictionary, so that an edit is noticed.
+    if (step.kind === "dictionary") sql = step.sql;
     // Replay also removes the schedule of a view, which a real server can run.
     if (step.kind === "view") {
       sql = step.sql;
-      if ((yield* viewParts(sql))?.security) {
+      if ((yield* viewParts(sql))?.securityAt.length) {
         sql = yield* withSecurity(sql, "");
         notes.push(
           step.target + ": runs without its DEFINER or SQL SECURITY clause",
         );
       }
     }
+    // A migration starts with a comment that names it. Messages show the first
+    // line of a statement, so leave that out.
+    if (history.length) {
+      const [first] = yield* editorTokens(sql);
+      sql = Buffer.from(sql).subarray(first!.begin).toString();
+    }
     statements.push({ path: step.path, sql });
   }
-  const tables = steps.filter((s) => s.kind === "create").map((s) => s.target);
-  return { statements, notes, tables };
+  for (const { path, requires } of steps)
+    if (requires)
+      notes.push(
+        path.split("/")[0] +
+          ": its backfill " +
+          requires +
+          " does not run here, so tables can lack rows",
+      );
+  const tables = [...activeTables(steps)];
+  // Views and dictionaries.
+  const others = new Set<string>();
+  for (const { kind, target } of steps)
+    if (/^(view|ordinaryView|dictionary)$/.test(kind)) others.add(target);
+    else if (/^drop(View|Dictionary)$/.test(kind)) others.delete(target);
+  const remarks = steps
+    .filter(({ kind, target }) => kind === "dictionary" && others.has(target))
+    .map(
+      ({ target }) =>
+        target +
+        ": this dictionary is empty here, because clickbox dev does not connect to its source. Lookups return the default values",
+    );
+  return {
+    statements,
+    notes: [...new Set(notes)],
+    remarks: [...new Set(remarks)],
+    tables,
+    objects: tables.length + others.size,
+    source,
+  } satisfies Desired;
 });
-export type Desired = Effect.Success<ReturnType<typeof desired>>;
 
 const Row = Schema.Struct({
   position: Schema.Union([Schema.String, Schema.Number]),
@@ -177,6 +245,129 @@ export const same = (
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
 
+/** What these statements come from. `external/` belongs to both sources. */
+const sourceOf = (statements: Statements): Source | undefined => {
+  const own = statements.find(({ path }) => !path.startsWith("../external/"));
+  return own && (own.path.startsWith("../schema/") ? "schema" : "migrations");
+};
+
+const Column = Schema.Struct({
+  part: Schema.optional(Schema.Literals(["index", "projection"])),
+  table: Schema.String,
+  name: Schema.String,
+  type: Schema.String,
+});
+type Planned = {
+  readonly table: string;
+  /** Or the name of an index or a projection, if `part` says so. */
+  readonly column?: string;
+  readonly part?: "index" | "projection";
+};
+/**
+ * What the user changed in the database so that this plan could do something
+ * else than planned. IF NOT EXISTS would silently take a column of theirs for
+ * the planned one, and a new default would also change another type back.
+ */
+const conflicts = Effect.fn("Dev.conflicts")(function* (
+  adds: readonly Planned[],
+  modifies: readonly (Planned & { readonly type: string })[],
+) {
+  if (!adds.length && !modifies.length) return [];
+  const found: (typeof Column.Type)[] = [];
+  found.push(
+    ...(yield* (yield* Database)
+      .rows(
+        `SELECT table, name, type FROM system.columns WHERE database = '${database}'`,
+      )
+      .pipe(Effect.flatMap(decode(Column)))),
+  );
+  if (adds.some((add) => add.part))
+    for (const [part, source] of [
+      ["index", "data_skipping_indices"],
+      ["projection", "projections"],
+    ] as const)
+      found.push(
+        ...(yield* (yield* Database)
+          .rows(
+            `SELECT '${part}' AS part, table, name, '' AS type FROM system.${source} WHERE database = '${database}'`,
+          )
+          .pipe(Effect.flatMap(decode(Column)))),
+      );
+  const has = ({ table, column, part }: Planned) =>
+    found.find(
+      ({ table: other, name, part: kind }) =>
+        other === table &&
+        kind === part &&
+        // A column x.a also takes the name x.
+        (!column ||
+          name === column ||
+          (!part && name.startsWith(column + "."))),
+    );
+  return [
+    ...adds.flatMap((add) =>
+      has(add)
+        ? [
+            (add.part ? add.part + " " : "") +
+              (add.column ? add.table + "." + add.column : add.table) +
+              ": this already exists here, but these definitions did not create it. To keep all other rows, remove or rename it yourself and restart clickbox dev.",
+          ]
+        : [],
+    ),
+    ...modifies.flatMap((change) => {
+      const type = found.find(
+        (c) => c.table === change.table && c.name === change.column,
+      )?.type;
+      return type === change.type
+        ? []
+        : [
+            `${change.table}.${change.column}: this ${type ? "has the type " + type : "does not exist"} here, but the definitions made it ${change.type}. To continue without a reset, change it back yourself and restart clickbox dev. That can change values that do not fit.`,
+          ];
+    }),
+  ];
+});
+
+const Table = Schema.Struct({
+  name: Schema.String,
+  engine: Schema.String,
+  sql: DefinitionText,
+});
+/**
+ * Tables that the user replaced or changed so that merges could now change rows
+ * after a statement of this plan. The plan knows only the definitions.
+ */
+const merging = Effect.fn("Dev.merging")(function* (
+  expected: readonly { readonly table: string; readonly engine: string }[],
+) {
+  if (!expected.length) return [];
+  const live = yield* (yield* Database)
+    .rows(
+      `SELECT name, engine, ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database = '${database}' AND name IN (${expected.map(({ table }) => text(table)).join(", ")})`,
+    )
+    .pipe(Effect.flatMap(decode(Table)));
+  return yield* Effect.forEach(
+    expected,
+    Effect.fnUntraced(function* ({ table, engine }) {
+      const found = live.find(({ name }) => name === table);
+      if (found?.engine !== engine)
+        return [
+          `${table}: this ${found ? "has the engine " + found.engine : "does not exist"} here, but the definitions made it ${engine}. To continue without a reset, change it back yourself and restart clickbox dev.`,
+        ];
+      const groups = yield* parseSql(found.sql).pipe(
+        Effect.map(groupsRows),
+        // Nobody knows what its merges do.
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      return groups === false
+        ? []
+        : [
+            groups
+              ? `${table}: this has a TTL with GROUP BY here, but not in the definitions. To continue without a reset, remove it yourself and restart clickbox dev.`
+              : `${table}: Clickbox cannot read the definition that this has here, so merges could change rows.`,
+          ];
+    }),
+  ).pipe(Effect.map((reasons) => reasons.flat()));
+});
+
 /** A write failed, so the database matches no definitions. Never repeat it. */
 export class Unfinished extends Schema.TaggedError<Unfinished>()("Unfinished", {
   path: Schema.String,
@@ -195,6 +386,9 @@ const describe = (error: DatabaseError) =>
   (error.reason === undefined
     ? ". ClickHouse may have run this statement."
     : "");
+
+const because = (error: Error) =>
+  error instanceof InvalidMigration ? error.reason : error.message;
 
 const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
   effect.pipe(
@@ -339,7 +533,12 @@ const recreate = Effect.fn("Dev.recreate")(
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const { path, sql } of statements)
-        yield* write(server, path, target.command(sql));
+        yield* write(
+          server,
+          path,
+          // The source of a dictionary can be another server.
+          target.command(yield* emptyDictionary(sql)),
+        );
       for (const { path, table, inserts } of loads)
         for (const insert of inserts)
           yield* write(
@@ -402,7 +601,10 @@ const finishing = <A, E, R>(
     }),
   );
 
-/** Run statements that keep every row. */
+/**
+ * Run statements that neither delete nor rewrite rows. Gives a reason if the
+ * first one cannot run after all, and nothing has changed then.
+ */
 const alter = Effect.fn("Dev.alter")(function* (
   progress: Progress,
   server: Server,
@@ -416,10 +618,10 @@ const alter = Effect.fn("Dev.alter")(function* (
   const db = yield* Database;
   const applied = entry(db, wanted.statements, position + 2, "applied");
   yield* verify(server, false);
-  if (!current()) return false;
+  if (!current()) return "superseded";
   if (!statements.length) {
     yield* run("history", applied);
-    return true;
+    return "done";
   }
   const steps = yield* separately(statements);
   yield* begin(
@@ -431,18 +633,28 @@ const alter = Effect.fn("Dev.alter")(function* (
       const path = sql.trim().split("\n")[0]!;
       yield* identified(server, path);
       // To undo an edit that was applied can cost all rows, so look once more.
-      if (i === 0 && !current()) return false;
-      const sender = yield* waiting(steps[i]!);
-      if (sender.refused !== undefined)
-        return yield* fault(path, sender.refused);
-      yield* run(path, sender.db.command(sql));
+      if (i === 0 && !current()) return "superseded";
+      const checked = yield* Effect.result(
+        Effect.gen(function* () {
+          const sender = yield* waiting(steps[i]!);
+          if (sender.refused !== undefined)
+            return yield* fault(path, sender.refused);
+          return sender.db;
+        }),
+      );
+      if (checked._tag === "Failure") {
+        const reason = because(checked.failure);
+        if (i === 0) return { refused: path + ": " + reason };
+        return yield* new Unfinished({ path, reason });
+      }
+      yield* run(path, checked.success.command(sql));
     }
-    return true;
+    return "done";
   }).pipe(connected(server, database));
   yield* write(
     server,
     "history",
-    done ? applied : entry(db, whole, position + 2, "applied"),
+    done === "done" ? applied : entry(db, whole, position + 2, "applied"),
   );
   return done;
 }, finishing);
@@ -477,7 +689,12 @@ export type Outcome =
       /** Every table with seed files, and its number of rows. */
       readonly seeded: readonly string[];
     }
-  | { readonly is: "risky"; readonly reasons: readonly string[] }
+  | {
+      readonly is: "risky";
+      readonly reasons: readonly string[];
+      /** How to keep the rows, if there is another way than a reset. */
+      readonly advice?: string | undefined;
+    }
   | {
       readonly is: "altered";
       readonly statements: readonly string[];
@@ -505,34 +722,62 @@ export const apply = Effect.fn("Dev.apply")(function* (
     state?.phase === "applied" && present ? state.statements : undefined;
   if (!reset) {
     if (whole) {
-      if (same(whole, wanted.statements))
+      const { source = "schema" } = wanted;
+      const switched = (sourceOf(whole) ?? source) !== source;
+      if (!switched && same(whole, wanted.statements))
         return outcome({ is: current() ? "unchanged" : "superseded" });
-      const plan = yield* inPlaceChanges(whole, wanted.statements);
+      const plan = switched
+        ? {
+            safe: false as const,
+            reasons: [
+              source === "schema"
+                ? "The database was created from your migrations, but Clickbox now uses schema/."
+                : "The database was created from schema/, but Clickbox now uses your migrations.",
+            ],
+            advice:
+              source === "schema"
+                ? "To keep them, stop this and remove schema/ again."
+                : "To keep them, stop this and restore schema/.",
+          }
+        : yield* (source === "migrations" ? migrationChanges : inPlaceChanges)(
+            whole,
+            wanted.statements,
+          );
       const reasons = plan.safe
         ? [
-            ...(yield* taken(plan.views)),
-            ...(yield* blockedBy(plan.statements).pipe(
+            ...(yield* conflicts(plan.adds, plan.modifies)),
+            ...(yield* merging(plan.engines)),
+            ...(yield* taken(
+              plan.views.filter((v) => !plan.adds.some((a) => a.table === v)),
+            )),
+            ...(yield* blockedBy(plan.statements, plan.adds).pipe(
               connected(server, database),
             )),
           ]
         : plan.reasons;
       if (!current()) return outcome({ is: "superseded" });
       if (reasons.length && mode === "keep")
-        return outcome({ is: "risky", reasons });
-      if (plan.safe && !reasons.length)
-        return outcome(
-          (yield* alter(
-            progress,
-            server,
-            wanted,
-            position,
-            plan.statements,
-            current,
-            whole,
-          ))
-            ? { is: "altered", ...plan }
-            : { is: "superseded" },
+        return outcome({
+          is: "risky",
+          reasons,
+          advice: "advice" in plan ? plan.advice : undefined,
+        });
+      if (plan.safe && !reasons.length) {
+        const done = yield* alter(
+          progress,
+          server,
+          wanted,
+          position,
+          plan.statements,
+          current,
+          whole,
         );
+        if (typeof done === "object")
+          return outcome({ is: "risky", reasons: [done.refused] });
+        return outcome(
+          done === "done" ? { is: "altered", ...plan } : { is: "superseded" },
+        );
+      }
       const seeded = yield* recreate(
         progress,
         server,

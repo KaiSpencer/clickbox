@@ -931,7 +931,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
             c +
             ": values that have expired will be replaced with the column's default.",
         );
-      else warnings.push(name + "." + c + ": nothing expires any more.");
+      else warnings.push(name + "." + c + ": its values no longer expire.");
     }
     const count = ttls.length;
     compare(
@@ -942,7 +942,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     if (ttls.length > count)
       if (written.ttl)
         risks.push(name + ": rows that have expired will be deleted.");
-      else warnings.push(name + ": nothing expires any more.");
+      else warnings.push(name + ": its rows no longer expire.");
     // So an old TTL must go before another one changes, or it could still
     // delete what the new one keeps. It must also go before a change to a
     // column that it uses.

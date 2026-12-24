@@ -50,6 +50,8 @@ export const configV2 = Schema.Struct({
     ]),
   ),
   concurrency: Schema.optional(Schema.Int),
+  // The WHERE of the view. Only `create` writes it, together with `checked`.
+  filter: Schema.optional(Schema.String),
   checked: Schema.optional(checkedDefinitions),
 });
 export type Spec = Omit<typeof configV2.Type, "checked">;
@@ -98,6 +100,9 @@ export const predicate = (range: Range) => {
     zone === undefined ? range.column : dayOf(range.column, zone),
   );
 };
+// What a job reads: its range, and the filter of its view.
+export const filtered = (range: string, filter: string | undefined) =>
+  filter === undefined ? range : `(${range}) AND (${filter})`;
 export function bounds(type: Range["type"], key: string) {
   const bind = (name: string) =>
     type === "DateTime"

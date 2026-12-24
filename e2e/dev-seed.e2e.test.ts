@@ -116,7 +116,9 @@ test("a seed file that fails needs a reset, and a wrong name deletes nothing", a
   await writeFile(join(project.root, "seed/evnets.csv"), "1,a\n");
   const refused = await dev(project, "--reset", ...count);
   expect(refused).toMatchObject({ code: 1, stdout: "" });
-  expect(refused.stderr).toContain("There is no table evnets in schema/.");
+  expect(refused.stderr).toContain(
+    "There is no table evnets in the saved definitions.",
+  );
   expect(await dev(project, ...count)).toMatchObject({
     code: 0,
     stdout: "2\n",

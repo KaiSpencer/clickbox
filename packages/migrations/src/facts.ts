@@ -189,6 +189,14 @@ export const projections = (ast: unknown) =>
     ]),
   );
 
+/** The names of the indexes and projections that an ALTER TABLE adds. */
+export const declaredParts = (ast: unknown) =>
+  children(node(ast).command_list).flatMap((command) =>
+    [command.index_decl, command.projection_decl].flatMap((part) =>
+      part ? [text(node(part).name)] : [],
+    ),
+  );
+
 export const storageOf = (ast: unknown) => node(node(ast).storage);
 
 // Whether a projection of this CREATE TABLE or ALTER TABLE has a WHERE.

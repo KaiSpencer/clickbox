@@ -568,12 +568,18 @@ export const separately = (statements: readonly string[]) =>
 /** Why these statements cannot run on what the database holds now. */
 export const blockedBy = Effect.fn("Leftovers.blockedBy")(function* (
   statements: readonly string[],
+  // Tables that these statements create, so nothing is left in them.
+  created: readonly { readonly table: string; readonly column?: string }[] = [],
 ) {
   if (!statements.length) return [];
+  const fresh = new Set(
+    created.flatMap(({ table, column }) => (column ? [] : [table])),
+  );
   const steps = yield* separately(statements);
   const added = yield* additions(steps);
   const reasons: string[] = [];
   for (const { path, target } of steps) {
+    if (fresh.has(target)) continue;
     // The statement before it waits until the files are gone.
     const parts = (added.get(path) ?? []).filter((part) => !part.known);
     const reason = yield* notReady(target, unrecorded(parts));

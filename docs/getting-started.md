@@ -119,7 +119,15 @@ npx tsrs --noEmit --runExternalCode
 
 ## Run it
 
-Set `CLICKBOX_URL` to a ClickHouse database that has the `events` table, then start the app.
+With Docker running, let Clickbox start a local ClickHouse, create the table from your migration and run the app against it. This needs `clickbox-cli` 0.10.0 or later.
+
+```sh
+npx clickbox dev -- node --import clickbox-cli/register app.ts
+```
+
+The table is empty, so the app prints no names. [Add seed data](dev.md#add-seed-data) to change that.
+
+To use your own database instead, set `CLICKBOX_URL` to one that has the `events` table, then start the app.
 
 ```sh
 export CLICKBOX_URL='http://user:password@localhost:8123/my_database'
