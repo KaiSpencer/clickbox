@@ -291,11 +291,14 @@ const shapes: readonly Shape[] = [
   },
   {
     name: "a view of merge()",
+    // ClickHouse 26.3 stores the view with `currentDatabase()`, so Clickbox
+    // takes it for a reader of any table with this name on the server. No other
+    // test may use the name, because the files run in parallel.
     ddl: [
-      tableOf("name String"),
-      "CREATE VIEW merged AS SELECT name FROM merge(currentDatabase(), '^t$')",
+      "CREATE TABLE adopt_merged (id UInt32, name String) ENGINE = MergeTree ORDER BY id",
+      "CREATE VIEW merged AS SELECT name FROM merge(currentDatabase(), '^adopt_merged$')",
     ],
-    seed: seedT,
+    seed: ["INSERT INTO adopt_merged (id) VALUES (1), (2), (3)"],
     refused: /\bmerged: .*merge.* Select only supported objects with --table/,
   },
   {
