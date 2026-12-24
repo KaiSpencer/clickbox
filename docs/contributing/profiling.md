@@ -31,7 +31,7 @@ The editor uses an in-memory journal scoped to a disposable database. The direct
 
 ## Measuring migration commands on large schemas
 
-Run `nub run bench:migrations small`, `medium` or `large`. [schema-gen.ts](../../tests/perf/schema-gen.ts) writes a seeded, byte-identical project for the tier. It contains MergeTree and Memory tables with a mix of column types, a materialized view on about a tenth of the tables, a migration history and a matching `schema/` directory. The history creates every table and seeds the base tables, then adds, widens, renames and drops columns. Rows stay tiny: three per base table. The destinations of the views start empty. Two further shapes isolate width and history length. `wide` is one table with 2,000 columns, and `add-columns` is one table followed by 5,000 `ADD COLUMN` statements.
+Run `nub run bench:migrations small`, `medium` or `large`. [schema-gen.ts](../../tests/perf/schema-gen.ts) writes a seeded, byte-identical project for the tier. It contains MergeTree and Memory tables with a mix of column types, a materialized view on about a tenth of the tables, a migration history and a matching `schema/` directory. The history creates every table, seeds the base tables, and in between adds, widens, renames and drops columns. Rows stay tiny: three per base table. The destinations of the views start empty. Two further shapes isolate width and history length. `wide` is one table with 2,000 columns, and `add-columns` is one table followed by 5,000 `ADD COLUMN` statements.
 
 | Tier   | Tables (views) | Columns | Statements | DDL replayed | Backfill batches |
 | ------ | -------------- | ------- | ---------- | ------------ | ---------------- |
@@ -55,7 +55,7 @@ Small and medium take the median of three samples per read-only command, and lar
 Two results from December 2026 explain the design:
 
 - **Replaying the history takes most of the time.** A pass over the migrations or over `schema/` costs a few milliseconds for each DDL statement, and `migrate check` made three passes. So a command continues one replay instead of starting again for each check, and an unchanged history is read from `.clickbox/cache/`.
-- **Many `ADD COLUMN` statements on one table are slow.** Each takes time in proportion to the columns that the table has already, in chDB and on the server. A replay of the `add-columns` shape is therefore quadratic in its length. `migrate check` took 13.7 minutes for it, before there was a cache.
+- **Many `ADD COLUMN` statements on one table are slow.** Each takes time in proportion to the columns that the table has already, in chDB and on the server. Applying the `add-columns` shape is therefore quadratic in its length. So was its replay, and `migrate check` took 13.7 minutes. Now [replay.ts](../../packages/migrations/src/replay.ts) joins up to 512 plain additions in a row to the same table into one statement in chDB. The server still gets each statement on its own.
 
 Applying costs a fixed number of requests for each statement, and a backfill for each batch. Compare these counts first when you change either.
 
