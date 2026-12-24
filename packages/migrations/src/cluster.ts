@@ -779,7 +779,8 @@ const make = (
     return yield* (yield* Database).rows(
       "SELECT zookeeper_path AS path, (SELECT toString(arraySort(groupArray((host_name, port, database_shard_name, database_replica_name)))) FROM system.clusters WHERE cluster=currentDatabase() AND database_replica_name!='') AS hosts FROM system.database_replicas WHERE database=currentDatabase()",
     );
-  }).pipe(Effect.orElseSucceed(() => "unknown"));
+    // Nothing can confirm a preview that does not know its target.
+  }).pipe(Effect.orElseSucceed(() => crypto.randomUUID()));
   return {
     check,
     checkSources,

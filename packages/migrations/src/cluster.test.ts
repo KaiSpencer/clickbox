@@ -419,6 +419,17 @@ it.live("waits while a server can still run it", () =>
   ),
 );
 
+it.effect("never names two unknown targets the same", () =>
+  Effect.gen(function* () {
+    const { active } = yield* cluster;
+    const denied = Effect.provideService(active.servers, Database, {
+      ...(yield* Database),
+      rows: () => Effect.fail(server("ACCESS_DENIED")),
+    });
+    expect(yield* denied).not.toEqual(yield* denied);
+  }).pipe(Effect.provide(keeper([none]))),
+);
+
 it("does not read an error without a code as an answer", () => {
   expect(refusal(server("DUPLICATE_COLUMN"))).toBe(true);
   expect(
