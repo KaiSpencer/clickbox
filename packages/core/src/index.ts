@@ -43,6 +43,13 @@ function request<A>(
       }),
   });
 }
+// The driver stops watching the signal once the headers are here. Without this, an
+// interrupted read would keep its connection until the server has sent the rest.
+const body = <A>(response: { json: () => Promise<A>; close: () => void }) =>
+  request("read", (signal) => {
+    signal.addEventListener("abort", () => response.close(), { once: true });
+    return response.json();
+  });
 // DESCRIBE can evaluate scalar subqueries. Bound metadata work independently
 // of application reads and migration execution.
 const analysisLimits = {
@@ -135,9 +142,7 @@ function adapter(
           clickhouse_settings,
         }),
       );
-      const [row] = yield* request("read", () =>
-        response.json<{ result: number }>(),
-      );
+      const [row] = (yield* body(response)) as { result: number }[];
       return row?.result === 1;
     }),
     rows: Effect.fn("Database.rows")(function* (
@@ -167,7 +172,7 @@ function adapter(
           },
         }),
       );
-      return yield* request("read", () => response.json<unknown>());
+      return yield* body<unknown[]>(response);
     }),
     command: (
       query: string,

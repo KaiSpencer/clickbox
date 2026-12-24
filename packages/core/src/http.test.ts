@@ -260,7 +260,7 @@ const opened = Effect.fnUntraced(function* (
     Effect.provideService(
       ConfigProvider.ConfigProvider,
       ConfigProvider.fromEnvRecord({
-        CLICKBOX_URL: `http://127.0.0.1:${port}/`,
+        CLICKBOX_URL: `http://127.0.0.1:${port}/?max_open_connections=1`,
       }),
     ),
     Effect.result,
@@ -299,15 +299,22 @@ it.live("stops a new connection only if the server refuses a setting", () =>
   }).pipe(Effect.scoped),
 );
 
-it.effect("does not wait for the whole timeout of a server twice", () =>
-  Effect.gen(function* () {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    const fiber = yield* Effect.forkChild(opened(() => {}, resolve));
-    yield* Effect.promise(() => promise);
-    yield* TestClock.adjust("5 seconds");
-    expect(yield* Fiber.join(fiber)).toMatchObject({
-      result: { success: [{ a: 1 }] },
-      requests: 2,
-    });
-  }).pipe(Effect.scoped),
-);
+for (const [name, first] of [
+  ["nothing", () => {}],
+  // The headers and a part of the body.
+  ["half an answer", (response: ServerResponse) => response.write('{"a":')],
+] as const)
+  it.effect(`waits 5 seconds for a server that sends ${name}`, () =>
+    Effect.gen(function* () {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      const fiber = yield* Effect.forkChild(opened(first, resolve));
+      yield* Effect.promise(() => promise);
+      // Let the client read what is there.
+      yield* Effect.promise(() => new Promise((done) => setTimeout(done, 100)));
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Fiber.join(fiber)).toMatchObject({
+        result: { success: [{ a: 1 }] },
+        requests: 2,
+      });
+    }).pipe(Effect.scoped),
+  );

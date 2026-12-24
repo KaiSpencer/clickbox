@@ -1,4 +1,4 @@
-import { DatabaseError } from "@clickbox/core";
+import { DatabaseError, refusedSetting } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import { basename } from "node:path";
 import { checkSaved } from "../check.ts";
@@ -23,7 +23,8 @@ export const say = (line: string) => print("clickbox: " + line);
 export const explain = (error: unknown) =>
   error instanceof DatabaseError
     ? "ClickHouse request failed: " +
-      (error.cause instanceof Error ? error.cause.message : error.reason)
+      (refusedSetting(error) ??
+        (error.cause instanceof Error ? error.cause.message : error.reason))
     : error instanceof Error
       ? error.message
       : String(error);
