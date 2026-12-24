@@ -538,7 +538,10 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
         "Live definition differs from the baseline. Review the target before adopting.\n- " +
           step.sql.trim() +
           "\n+ " +
-          (obj?.sql ?? "missing"),
+          // Nothing has checked its query yet, which can hold a password.
+          (obj?.engine === storedView
+            ? "a materialized view that keeps its own rows, with another definition"
+            : (obj?.sql ?? "missing")),
       );
   }
   const external = yield* externalSteps(root);

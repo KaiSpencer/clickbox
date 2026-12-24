@@ -279,16 +279,24 @@ serverTests("Materialized views that keep their own rows", (it) => {
   );
   it.effect("shows no part of the query", () =>
     Effect.gen(function* () {
-      const project = yield* existing([
-        table,
-        "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY c AS SELECT c FROM t WHERE c NOT IN (SELECT * FROM values('x String', 'sentinel'))",
-      ]);
+      const unsupported =
+        "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY c AS SELECT c FROM t WHERE c NOT IN (SELECT * FROM values('x String', 'sentinel'))";
+      const project = yield* existing([table, unsupported]);
       const hidden = yield* project.hidden;
       yield* project.command(`ALTER TABLE ${hidden} ADD COLUMN extra UInt8`);
       const { exitCode, stdout } = yield* project.output(["migrate", "adopt"]);
       expect(exitCode).toBe(1);
       expect(stdout).toMatch(/counts: The view has .*MODIFY QUERY with/);
       expect(stdout).not.toContain("sentinel");
+      // Also if it takes the place of the one in the baseline.
+      const other = yield* existing();
+      yield* other.exec(["migrate", "adopt"]);
+      yield* other.command("DROP VIEW counts");
+      yield* other.command(unsupported);
+      const applied = yield* other.output(["migrate", "adopt", "--apply"]);
+      expect(applied.exitCode).toBe(1);
+      expect(applied.stdout).toContain("with another definition");
+      expect(applied.stdout).not.toContain("sentinel");
     }),
   );
   it.effect("prints no fix for a column that is gone", () =>
