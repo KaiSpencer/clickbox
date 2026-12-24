@@ -14,7 +14,11 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
-import { plainSteps, withReplicated } from "./replicated.ts";
+import {
+  plainSteps,
+  refuseReplicatedSteps,
+  withReplicated,
+} from "./replicated.ts";
 import { validateReplay } from "./validate.ts";
 import { batchKey, exchange, type ReplacedDictionary } from "./model.ts";
 import { readDictionary, takenAway } from "@clickbox/core/dictionary";
@@ -342,8 +346,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   root?: string,
   useCache = true,
 ) {
-  const contractSteps = root ? yield* externalSteps(root) : [];
-  const external = yield* plainSteps(contractSteps);
+  const external = root ? yield* externalSteps(root) : [];
+  yield* refuseReplicatedSteps(external);
   const names = new Set(external.map((s) => s.target));
   const parent = yield* Effect.scope;
   type Engine = {
@@ -377,10 +381,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       return {
         version,
         contracts: external.length
-          ? yield* withReplicated(
-              yield* replayed(yield* inspectSchema(), external),
-              contractSteps,
-            )
+          ? yield* replayed(yield* inspectSchema(), external)
           : [],
       };
     }).pipe(
@@ -603,7 +604,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       );
     },
     contracts,
-    external: contractSteps,
+    external,
     /** The first statement that needs the rows of each dictionary. */
     early: Effect.fnUntraced(function* (steps: MigrationSteps) {
       yield* run(steps);

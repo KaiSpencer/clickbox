@@ -15,21 +15,18 @@ const engine =
   /^Replicated((?:Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)?MergeTree)$/;
 export const isReplicated = (name: string) => engine.test(name);
 
-/** Where CREATE TABLE names its engine. Nothing else can be at this depth. */
+/** Where CREATE TABLE names its engine: the first ENGINE after the columns. */
 const engineAt = Effect.fn("Replicated.engineAt")(function* (sql: string) {
   const tokens = yield* editorTokens(sql);
   let depth = 0;
-  const at = tokens.findIndex((t, i) => {
+  let columns = false;
+  const at = tokens.findIndex((t) => {
     if (t.text === "(") depth++;
-    if (t.text === ")") depth--;
-    if (depth || !t.word || t.text.toUpperCase() !== "ENGINE") return false;
-    // A table can have this name too.
-    return (
-      tokens[i + 1]?.text === "=" || engine.test(tokens[i + 1]?.text ?? "")
-    );
+    if (t.text === ")" && !--depth) columns = true;
+    return columns && !depth && t.word && t.text.toUpperCase() === "ENGINE";
   });
   if (at < 0) return undefined;
-  const index = at + (tokens[at + 1]!.text === "=" ? 2 : 1);
+  const index = at + (tokens[at + 1]?.text === "=" ? 2 : 1);
   return tokens[index] && { tokens, index, name: tokens[index].text };
 });
 

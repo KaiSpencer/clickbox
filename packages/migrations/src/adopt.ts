@@ -31,7 +31,7 @@ import {
   projectId,
   readSteps,
 } from "./source.ts";
-import { adviseReplicas, checkReplicas, refuseExternal } from "./replicas.ts";
+import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { plainSteps, refuseReplicatedSteps } from "./replicated.ts";
 import { engines, validateDeployment } from "./validate.ts";
 
@@ -478,7 +478,6 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
     );
   const steps = yield* readSteps(root, [first]);
   yield* refuseReplicatedSteps(steps);
-  yield* refuseExternal(root);
   const names = steps.map((s) => s.target);
   const { objects, live } = yield* inspect(names);
   yield* checkReplaced(objects);
@@ -556,7 +555,7 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
     snapshots.push({ file, old, sql: obj.sql + "\n" });
   }
   const steps = yield* Effect.scoped(parseChanges(objects.map((o) => o.sql)));
-  yield* validateDeployment(yield* plainSteps(steps));
+  yield* validateDeployment(steps);
   const changed = snapshots.filter((s) => s.old !== s.sql);
   const token = hash(snapshots).slice(0, 20);
   if (changed.some((s) => s.old !== undefined) && confirm !== token)

@@ -4,8 +4,6 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import { backfillTable, JournalName } from "./journal.ts";
-import { refuseReplicatedSteps } from "./replicated.ts";
-import { externalSteps } from "./source.ts";
 
 // A Replicated database copies table definitions to every replica, but not the
 // rows of a table without a Replicated engine. Clickbox deploys no Replicated
@@ -233,11 +231,3 @@ export const adviseReplicas = Effect.fn("Replicas.advise")(function* (
           : ""),
     );
 }, unchecked);
-
-/**
- * For everything that starts to write. A job that runs can still be paused, and
- * an earlier attempt resolved. Rows that reach an external table through another
- * replica would not run a view on this one.
- */
-export const refuseExternal = (root: string) =>
-  Effect.flatMap(externalSteps(root), refuseReplicatedSteps);

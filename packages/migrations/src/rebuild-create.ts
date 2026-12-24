@@ -38,7 +38,7 @@ import {
 } from "./rebuild.ts";
 import { declared } from "./rehearsal.ts";
 import { changedClauses } from "./rejection.ts";
-import { checkReplicas, refuseExternal } from "./replicas.ts";
+import { checkReplicas } from "./replicas.ts";
 import {
   checkOwnership,
   definitions,
@@ -435,7 +435,6 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
   r: Rebuild,
 ) {
   return yield* Effect.gen(function* () {
-    yield* refuseExternal(root);
     yield* checkReplicas({ project: true, jobs: true });
     const journal = yield* MigrationJournal.pipe(
       Effect.provide(MigrationJournal.clickhouse(id)),

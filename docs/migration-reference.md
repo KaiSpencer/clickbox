@@ -650,16 +650,13 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 | `migrate generate`, `migrate check`, `ci` and `check` | Replay them in chDB with the plain engine, because chDB has no Keeper. This tests the SQL, not the replication. `ci` also reports that the migration cannot be deployed. That is an error if Clickbox could deploy the base branch, because `migrate apply` would fail after the merge. |
 | [`clickbox dev`](dev.md) | Uses the plain engine, on its single server |
 | `migrate adopt` | Writes the definitions from a server to `schema/` and a baseline. It cannot record the baseline yet. |
-| `schema pull --external`, `schema diff` | Read them as tables that [something else manages](existing-database.md) |
 
 These commands are refused, and change nothing:
 
 - `migrate plan`, `migrate status` and `migrate apply`, if any migration has a replicated table
 - `migrate adopt --apply`, and `schema push`, `accept` and `restore`
 - `backfill create`, `run`, `resume` and `reverify`, and all `rebuild` commands that create or copy a table
-- all of the commands above that write, in any project with a replicated table in `external/`. A view runs only on the replica that receives an insert, so it could miss rows.
-
-You can still pause a backfill or rebuild that is running, and use the `resolve` commands to settle one.
+- `schema pull --external`, and commands that read a replicated table from `external/`. A view runs only on the replica that receives an insert, so it could miss rows. `check`, `ci` and `dev` accept such a table.
 
 Some definitions and changes are refused earlier, by `migrate generate`:
 

@@ -65,7 +65,7 @@ import {
   type Event,
 } from "./plan.ts";
 import { computedOnInsert, rehearse } from "./rehearsal.ts";
-import { checkReplicas, refuseExternal } from "./replicas.ts";
+import { checkReplicas } from "./replicas.ts";
 import { drift, fault, hash, recordedIdentities } from "./schema.ts";
 import { load, projectId, type MigrationSteps } from "./source.ts";
 import { validateDeployment } from "./validate.ts";
@@ -1285,10 +1285,8 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
 ) {
   const id = yield* projectId(root);
   if (!id) return yield* fault(table, "A project UUID is required.");
-  if (["run", "resume", "restart"].includes(action)) {
-    yield* refuseExternal(root);
+  if (["run", "resume", "restart"].includes(action))
     yield* checkReplicas({ project: true, jobs: true });
-  }
   const journal = jobJournal(id);
   const history = yield* journal.read;
   const picked = yield* pick(root, id, table, history);

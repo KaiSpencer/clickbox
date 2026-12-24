@@ -137,6 +137,17 @@ it.effect("leaves the word alone outside the engine", () =>
   }),
 );
 
+it.effect("reads the engine clause, and not a column named engine", () =>
+  Effect.gen(function* () {
+    const create = (engine: string) =>
+      `CREATE TABLE engine (engine UInt64, ReplicatedMergeTree UInt64, MergeTree UInt64) ENGINE ${engine} ORDER BY engine = ReplicatedMergeTree;`;
+    const plain = yield* parse(create("MergeTree"));
+    expect(yield* plainSteps(plain)).toEqual(plain);
+    const steps = yield* parse(create("ReplicatedMergeTree"));
+    expect((yield* plainSteps(steps))[0]!.sql.trim()).toBe(create("MergeTree"));
+  }),
+);
+
 it.effect("refuses to swap or replace a replicated table, and says why", () =>
   Effect.gen(function* () {
     const next = table("MergeTree", "next");
