@@ -565,3 +565,34 @@ CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events;
   expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "7\n1\ta\n" });
   expect(requests).toBe(0);
 }, 180_000);
+
+test("an adopted view without a TO table", async () => {
+  const view =
+    "CREATE MATERIALIZED VIEW counts (name String, n UInt64) ENGINE = SummingMergeTree ORDER BY name AS SELECT name, count() AS n FROM events GROUP BY name";
+  const project = await createProject({ events, counts: view });
+  const baseline = join(project.root, "migrations/20260101000000_adopt");
+  await mkdir(baseline, { recursive: true });
+  await writeFile(
+    join(baseline, "migration.sql"),
+    events + ";\n" + view + ";\n",
+  );
+  await mkdir(join(project.root, "seed"), { recursive: true });
+  await writeFile(join(project.root, "seed/events.csv"), '1,"seeded"\n');
+  const counts = sql("SELECT name, n FROM counts");
+  const created = await dev(project, ...counts);
+  expect(created, created.stderr).toMatchObject({
+    code: 0,
+    stdout: "seeded\t1\n",
+  });
+  // A change to its source keeps the rows of both.
+  await writeFile(
+    join(project.root, "schema/events.sql"),
+    events.replace("name String", "name String, extra UInt8") + ";\n",
+  );
+  const changed = await dev(project, ...counts);
+  expect(changed, changed.stderr).toMatchObject({
+    code: 0,
+    stdout: "seeded\t1\n",
+  });
+  expect(changed.stderr).not.toMatch(/reset|\.inner/i);
+});

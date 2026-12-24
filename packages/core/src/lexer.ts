@@ -447,6 +447,10 @@ const classifyStatement = Effect.fn("SQL.classifyStatement")(function* (
         // Without APPEND, every refresh replaces the TO table.
         ...(refresh && words[to - 1] !== "APPEND" ? { replaces: refresh } : {}),
       } as const;
+    // Only adoption writes this, always with the columns. The caller refuses it
+    // everywhere else.
+    if (name === 3 && names[4] === "(")
+      return { kind: "storedView", target: names[3] ?? "" } as const;
   }
   const replace = words.slice(0, 4).join(" ") === "CREATE OR REPLACE VIEW";
   if (replace || (words[0] === "CREATE" && words[1] === "VIEW")) {
@@ -539,6 +543,8 @@ const alterObjects = new Set([
   "DEFINER",
   "SQL",
 ]);
+export const needsTarget =
+  "CREATE MATERIALIZED VIEW needs an explicit TO table straight after its name";
 function refusedStatement(words: readonly string[], names: readonly string[]) {
   const expected =
     "Expected CREATE TABLE, ALTER TABLE ADD COLUMN, CREATE VIEW, CREATE MATERIALIZED VIEW ... TO or literal INSERT";
@@ -551,7 +557,7 @@ function refusedStatement(words: readonly string[], names: readonly string[]) {
       return "Database qualifiers are not supported on CREATE MATERIALIZED VIEW";
     if (words[next] === "REFRESH")
       return "A view with REFRESH needs an explicit TO table after its schedule";
-    return "CREATE MATERIALIZED VIEW needs an explicit TO table straight after its name";
+    return needsTarget;
   }
   if (verb === "CREATE" && object === "OR")
     return refuse("CREATE OR REPLACE " + (words[3] ?? ""));

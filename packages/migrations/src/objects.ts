@@ -11,6 +11,7 @@ export type ObjectKind = "table" | "view" | "materialized view" | "dictionary";
 const created = {
   create: "table",
   view: "materialized view",
+  storedView: "materialized view",
   ordinaryView: "view",
   dictionary: "dictionary",
   // Gives an object another name, which is not the target.
@@ -68,9 +69,28 @@ export const creates = <
   );
 };
 
+type CreateView = Extract<
+  MigrationSteps[number],
+  { readonly kind: Creating<"materialized view"> }
+>;
+/** Where a materialized view writes: to its TO table, or to itself. */
+export const destinationOf = (view: CreateView) =>
+  view.kind === "view" ? view.destination : view.target;
+
+/**
+ * The engine that Clickbox gives a materialized view without a TO table. Its rows
+ * are its own, so it has an identity like a table, and it must not be dropped and
+ * created again.
+ */
+export const storedView = "StoredView";
+
+/** The name that ClickHouse has for an engine of a snapshot, for messages. */
+export const shownEngine = (engine: string) =>
+  engine === storedView ? "MaterializedView" : engine;
+
 /** The object that has this engine, in a snapshot or a list of managed objects. */
 export const objectOf = (engine: string | undefined): ObjectKind =>
-  engine === "MaterializedView"
+  engine === "MaterializedView" || engine === storedView
     ? "materialized view"
     : engine === "View"
       ? "view"

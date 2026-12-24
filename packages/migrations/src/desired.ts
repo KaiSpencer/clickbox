@@ -22,7 +22,7 @@ import {
 import { differences, openReplay, type Snapshot } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { groupsRows, validateReplay } from "./validate.ts";
-import { createdBy, creates } from "./objects.ts";
+import { createdBy, creates, destinationOf } from "./objects.ts";
 
 type Definition = { readonly path: string; readonly sql: string };
 
@@ -350,7 +350,9 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
                 creates(step, "materialized view"),
             );
             return (
-              !!step && creates(step, "materialized view") && !step.refresh
+              !!step &&
+              creates(step, "materialized view") &&
+              !(step.kind === "view" && step.refresh)
             );
           })
           .map((v) => onlyNew(v.target)),
@@ -414,6 +416,8 @@ const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   dropColumn: false,
   // Except for an ordinary view, which holds nothing.
   dropView: false,
+  // Only adoption writes one, so a database that is there already has it.
+  storedView: false,
   // A dictionary holds no rows either. A finer rule can come later.
   dictionary: false,
   dropDictionary: false,
@@ -584,7 +588,10 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         return [
           `${file(step.path)}: not run, because ${step.kind.startsWith("drop") ? "no migration before it creates this" : "it changes nothing"}: ${firstLine(step.sql)}`,
         ];
-      if (creates(step, "materialized view") && !step.refresh)
+      if (
+        creates(step, "materialized view") &&
+        !(step.kind === "view" && step.refresh)
+      )
         return [onlyNew(step.target)];
       if (reviewed.replacing.get(step.at)?.does !== "change")
         return (reviewed.notes.get(step.at) ?? []).map(
@@ -599,7 +606,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
         (s) => creates(s, "materialized view") && s.target === step.target,
       );
       return view && creates(view, "materialized view")
-        ? [replaces(step.target, view.destination)]
+        ? [replaces(step.target, destinationOf(view))]
         : [];
     });
     const sent = fresh.filter((step) => !needless(step));

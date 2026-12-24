@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseExact, unmarked } from "@clickbox/core/exact";
+import { needsTarget } from "@clickbox/core/lexer";
 import {
   clausesOf,
   written as quoteNames,
@@ -493,6 +494,13 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const name = previous.name;
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
+    if (previous.engine === "StoredView" || next?.engine === "StoredView")
+      return yield* fault(
+        name,
+        previous.engine === "StoredView"
+          ? `This materialized view keeps its own rows. Clickbox can read it and check it for drift, but not change or drop it. ${next ? "Undo the change to its definition." : "Restore its definition."}`
+          : `Clickbox cannot turn this into a materialized view that keeps its own rows. ${needsTarget}.`,
+      );
     if (previous.engine !== "Dictionary")
       starts.push({ name, at: edits.length });
     if (
@@ -1231,6 +1239,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
   for (const t of yield* creationOrder(after, ordered)) {
     const previous = before.find((o) => o.name === t.name);
     if (t.engine === "View") continue;
+    if (t.engine === "StoredView" && !previous)
+      return yield* fault(t.name, needsTarget);
     if (
       objectOf(t.engine) === "materialized view" &&
       (previous?.sql !== t.sql || recreated.has(t.name))

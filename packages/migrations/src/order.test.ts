@@ -10,7 +10,9 @@ const order = (definitions: readonly (readonly [string, string])[]) =>
     name,
     sql,
     kind: sql.startsWith("CREATE MATERIALIZED VIEW")
-      ? ("materialized view" as const)
+      ? sql.includes(" TO ")
+        ? ("materialized view" as const)
+        : ("stored view" as const)
       : sql.startsWith("CREATE VIEW")
         ? ("view" as const)
         : sql.startsWith("CREATE DICTIONARY")
@@ -202,4 +204,25 @@ it.effect("real tables and views stay in the order they always had", () =>
     }
     expect(checked).toBeGreaterThan(50);
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("views that keep their own rows come after what they read", () =>
+  Effect.gen(function* () {
+    const stored = (name: string, from: string) =>
+      [
+        name,
+        `CREATE MATERIALIZED VIEW ${name} (id UInt8) ENGINE = MergeTree ORDER BY id AS SELECT id FROM ${from}`,
+      ] as const;
+    expect(
+      yield* order([
+        stored("a", "z"),
+        ["b", "CREATE MATERIALIZED VIEW b TO t AS SELECT id FROM z"],
+        view("c", "SELECT id FROM z"),
+        stored("d", "e"),
+        view("e", "SELECT id FROM t"),
+        stored("z", "t"),
+        table("t"),
+      ]),
+    ).toEqual(["t", "z", "a", "e", "d", "c", "b"]);
+  }),
 );

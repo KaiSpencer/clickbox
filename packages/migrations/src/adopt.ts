@@ -1,17 +1,29 @@
 import { AnalysisEngine, Database } from "@clickbox/core";
-import { hasIdentity, isView, shownDictionary } from "./catalog.ts";
+import {
+  hasIdentity,
+  hiddenOf,
+  hiddenTable,
+  isView,
+  sameColumns,
+  shownDictionary,
+  storedDefinition,
+} from "./catalog.ts";
 import { kindOf } from "./changes.ts";
 import { withoutColumns } from "./definition.ts";
 import { drift, hash, openReplay, tableIds } from "./schema.ts";
 import { parseChanges } from "./generate.ts";
-import { DefinitionText, definitionText } from "@clickbox/core/exact";
+import {
+  DefinitionName,
+  DefinitionText,
+  definitionText,
+} from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { JournalName, backfillTable, MigrationJournal } from "./journal.ts";
-import { atomicOnly } from "./deploy.ts";
+import { atomicOnly, needsUuids } from "./deploy.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import { localAnalysis } from "./local.ts";
 import {
@@ -33,7 +45,7 @@ import {
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { engines, validateDeployment } from "./validate.ts";
-import { creates, objectOf } from "./objects.ts";
+import { creates, objectOf, storedView } from "./objects.ts";
 
 const metadata = Schema.decodeUnknownEffect(
   Schema.Array(
@@ -53,12 +65,23 @@ const adoptable: readonly string[] = [
   "View",
   "Dictionary",
 ];
-// Where ClickHouse builds the result of a refresh before it swaps in the table.
-// A crash can leave one behind.
-const temporary =
-  /^\.tmp\.inner_id\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const reject = (path: string, reason: string) =>
   new InvalidMigration({ path, reason });
+
+const columnsOf = Effect.fn("Adopt.columnsOf")(function* (table: string) {
+  const db = yield* Database;
+  const rows = yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({ column: Schema.Tuple([DefinitionName, DefinitionText]) }),
+    ),
+  )(
+    yield* db.rows(
+      `SELECT (${definitionText("c.name")}, ${definitionText("c.type")}) AS column FROM system.columns AS c WHERE database = currentDatabase() AND table = {table:String} ORDER BY position`,
+      { table },
+    ),
+  );
+  return rows.map(({ column }) => column);
+});
 
 const inspect = Effect.fn("Adopt.inspect")(function* (
   selected: readonly string[],
@@ -98,30 +121,28 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         name,
         "Missing or invisible on this target. Verify the database and metadata privileges.",
       );
-  for (const row of rows)
-    if (
-      row.engine === "MaterializedView" &&
-      (!selected.length || selected.includes(row.name)) &&
-      rows.some(
-        (inner) =>
-          inner.name === ".inner_id." + row.uuid ||
-          inner.name === ".inner." + row.name,
-      )
-    )
-      return yield* reject(
-        row.name,
-        "Materialized views without an explicit TO table are unsupported. Select supported objects with --table.",
-      );
+  const described = rows.map((row) => ({
+    ...row,
+    sql: row.create_table_query,
+  }));
+  // The tables that hold the rows of a view belong to that view.
+  const held = new Set(
+    described.flatMap((row) =>
+      row.engine === "MaterializedView"
+        ? (hiddenOf(row, described)?.name ?? [])
+        : [],
+    ),
+  );
   const unsupported: string[] = [];
   const skipped: string[] = [];
-  for (const row of rows) {
+  for (const row of described) {
     if (
       [journal, backfillTable(journal)].includes(row.database + "." + row.name)
     )
       continue;
     if (selected.length && !selected.includes(row.name)) continue;
-    if (!selected.length && temporary.test(row.name)) {
-      skipped.push(row.name);
+    if (!selected.length && hiddenTable.test(row.name)) {
+      if (!held.has(row.name)) skipped.push(row.name);
       continue;
     }
     // A table can have this engine too, to read a dictionary as a table.
@@ -143,17 +164,34 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         row.create_table_query
     )
       return yield* hidden;
-    const { sql, engine } = yield* portable(
-      row.create_table_query,
-      row.database,
-      row.engine,
-    );
+    const stored = yield* storedDefinition(row, described);
+    const hiddenRow = hiddenOf(row, described);
+    if (row.engine === "MaterializedView" && !stored && hiddenRow)
+      return yield* reject(
+        row.name,
+        "This materialized view has no explicit TO table. Clickbox supports that only without REFRESH. Select other objects with --table.",
+      );
+    if (stored && /^[0-]*$/.test(row.uuid))
+      return yield* reject(
+        row.name,
+        "This materialized view has no explicit TO table. Clickbox supports that only in a database that gives views a UUID, such as one with the Atomic engine. Select other objects with --table.",
+      );
+    // Any other name is refused below.
+    if (stored && hiddenRow && /^[a-z_]\w*$/i.test(row.name))
+      yield* sameColumns(
+        row.name,
+        yield* columnsOf(row.name),
+        yield* columnsOf(hiddenRow.name),
+      );
+    const { sql, engine } = stored
+      ? { sql: stored, engine: storedView }
+      : yield* portable(row.create_table_query, row.database, row.engine);
     // A migration takes less than a target can have, such as no NULL source.
     if (engine === "Dictionary" && !(yield* dictionaryOf(sql)))
       return yield* hidden;
     if (
       !/^[a-z_]\w*$/i.test(row.name) ||
-      !adoptable.includes(engine) ||
+      !(adoptable.includes(engine) || stored) ||
       !row.create_table_query
     ) {
       unsupported.push(row.name + " (" + row.engine + ")");
@@ -257,6 +295,22 @@ const capture = Effect.fn("Adopt.capture")(function* (
   yield* AnalysisEngine.pipe(
     Effect.provide(localAnalysis([...external, ...steps])),
   );
+  // No later migration could drop or change one that makes every insert fail.
+  const stored = steps.filter((s) => s.kind === "storedView");
+  if (stored.length)
+    yield* Effect.flatMap(openReplay(root, false), (replay) =>
+      replay.checked(steps, stored),
+    ).pipe(
+      // Only one embedded engine can be open at a time.
+      Effect.scoped,
+      Effect.catchTag("InvalidMigration", (error) =>
+        reject(
+          stored.find((s) => s.path === error.path)?.target ?? error.path,
+          error.reason +
+            " Correct the view first, or select other objects with --table.",
+        ),
+      ),
+    );
   const saved = yield* desiredViews(root, steps);
   yield* initialize(root);
   yield* fs.makeDirectory(schema);
@@ -398,7 +452,7 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
       )
         return yield* reject(
           name,
-          `Include dependency --table ${used} or exclude this ${isView(engine) ? "view" : "table"}.`,
+          `Include dependency --table ${used} or exclude this ${isView(engine) || engine === storedView ? "view" : "table"}.`,
         );
   }
   // The validator needs the table of such a view to be there.
@@ -446,6 +500,7 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   if (steps.length !== objects.length)
     return yield* reject("adopt", "Incomplete schema export.");
   yield* atomicOnly(steps).pipe(
+    Effect.andThen(needsUuids(steps)),
     Effect.andThen(checkReplacedTables(steps, objects)),
     Effect.mapError((error) => {
       const step =
@@ -483,7 +538,10 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
         "Live definition differs from the baseline. Review the target before adopting.\n- " +
           step.sql.trim() +
           "\n+ " +
-          (obj?.sql ?? "missing"),
+          // Nothing has checked its query yet, which can hold a password.
+          (obj?.engine === storedView
+            ? "a materialized view that keeps its own rows, with another definition"
+            : (obj?.sql ?? "missing")),
       );
   }
   const external = yield* externalSteps(root);
@@ -540,7 +598,11 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
   const { objects } = yield* inspect(names);
   const snapshots = [];
   for (const obj of objects) {
-    if (!hasIdentity(obj.engine) || managed.some((s) => s.target === obj.name))
+    if (
+      !hasIdentity(obj.engine) ||
+      obj.engine === storedView ||
+      managed.some((s) => s.target === obj.name)
+    )
       return yield* reject(obj.name, "Select an unmanaged source table.");
     const file = path.join(dir, obj.name + ".sql");
     const old = (yield* fs.exists(file))
