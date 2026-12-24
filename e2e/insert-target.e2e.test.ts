@@ -4,6 +4,17 @@ import { randomUUID } from "node:crypto";
 import { Database } from "@clickbox/core";
 import { database, serverTests } from "./server.ts";
 
+const SETTINGS = [
+  "",
+  "enable_analyzer = 0",
+  // Clickbox sends these. Otherwise ClickHouse can queue this insert.
+  "async_insert = 0, async_insert_max_data_size = 0, wait_for_async_insert = 1",
+  "enable_scalar_subquery_optimization = 0",
+  "optimize_trivial_insert_select = 1, max_insert_threads = 4",
+  "parallel_distributed_insert_select = 2",
+  "use_query_cache = 1, query_cache_nondeterministic_function_handling = 'save', query_cache_system_table_handling = 'save'",
+];
+
 // The copy of a rebuild names its table, so an insert that arrives late could
 // write to the next copy. A condition on the UUID can only stop that if the
 // server picks the target before it evaluates the condition. If a version of
@@ -26,7 +37,58 @@ serverTests("Target of an INSERT", (it) => {
     return { db, create, count };
   });
 
-  it.effect("is chosen before the condition is evaluated", () =>
+  // Together with the next test: the condition starts after the server has found
+  // the target, and the server does not look for it again later.
+  it.effect("is found before the condition starts", () =>
+    Effect.gen(function* () {
+      const { db, create } = yield* fixture;
+      yield* create("present");
+      const condition =
+        "(SELECT throwIf(sum(sleepEachRow(0.01)) = 0, 'evaluated') FROM numbers(5) SETTINGS max_block_size = 1) = 0";
+      const sent = yield* Effect.forEach(
+        SETTINGS.flatMap((settings) =>
+          ["missing", "present"].map((table) => ({ settings, table })),
+        ),
+        ({ settings, table }) =>
+          Effect.gen(function* () {
+            const id = randomUUID();
+            const suffix = settings && " SETTINGS " + settings;
+            yield* Effect.flip(
+              db.command(
+                `INSERT INTO ${table} (n) SELECT n FROM t WHERE ${condition}${suffix}`,
+                id,
+              ),
+            );
+            return { settings, table, id };
+          }),
+        { concurrency: 4 },
+      );
+      yield* db.command("SYSTEM FLUSH LOGS query_log");
+      const results = yield* Effect.forEach(sent, ({ settings, table, id }) =>
+        Effect.map(
+          db.rows(
+            "SELECT exception_code AS code, toUInt32(ProfileEvents['SleepFunctionCalls']) AS slept FROM system.query_log WHERE query_id = {id:String} AND type != 'QueryStart'",
+            { id },
+          ),
+          (rows) => ({ settings, table, rows }),
+        ),
+      );
+      // UNKNOWN_TABLE without a single sleep. With the table, the condition ran.
+      expect(results).toEqual(
+        sent.map(({ settings, table }) => ({
+          settings,
+          table,
+          rows: [
+            table === "missing"
+              ? { code: 60, slept: 0 }
+              : { code: 395, slept: 5 },
+          ],
+        })),
+      );
+    }),
+  );
+
+  it.effect("is not chosen again while the condition is evaluated", () =>
     Effect.gen(function* () {
       const { db, create, count } = yield* fixture;
       // True, but it takes about four seconds.
@@ -62,16 +124,7 @@ serverTests("Target of an INSERT", (it) => {
       });
       // One failure does not hide the others.
       const results = yield* Effect.forEach(
-        [
-          "",
-          "enable_analyzer = 0",
-          // Clickbox sends these. Otherwise ClickHouse can queue this insert.
-          "async_insert = 0, async_insert_max_data_size = 0, wait_for_async_insert = 1",
-          "enable_scalar_subquery_optimization = 0",
-          "optimize_trivial_insert_select = 1, max_insert_threads = 4",
-          "parallel_distributed_insert_select = 2",
-          "use_query_cache = 1, query_cache_nondeterministic_function_handling = 'save', query_cache_system_table_handling = 'save'",
-        ],
+        SETTINGS,
         (settings, i) =>
           Effect.gen(function* () {
             const table = "t_" + i;

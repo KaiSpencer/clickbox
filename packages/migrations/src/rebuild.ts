@@ -1635,24 +1635,17 @@ const resolve = Effect.fn("Rebuild.resolve")(function* (
   };
 });
 
-const asideName = (r: Rebuild, attempt: string) =>
-  r.fresh + "_drop_" + attempt.slice(0, 8);
-const isAside = (r: Rebuild, name: string) =>
-  name.startsWith(asideName(r, "")) &&
-  /^[0-9a-f]{8}$/.test(name.slice(asideName(r, "").length));
-// Where the recorded table is now, if the account can see it. A UUID stays the
-// same when somebody renames the table, also into another database.
-const findTable = Effect.fn("Rebuild.findTable")(function* (uuid: string) {
+const asideName = (r: Rebuild) => r.fresh + "_drop_";
+const setAside = Effect.fn("Rebuild.setAside")(function* (
+  r: Rebuild,
+  uuid: string,
+) {
   const [found] = yield* read(
-    {
-      name: DefinitionName,
-      database: DefinitionName,
-      here: Schema.String,
-    },
-    `SELECT ${definitionText("t.name")} AS name, ${definitionText("t.database")} AS database, toString(t.database = currentDatabase()) AS here FROM system.tables AS t WHERE toString(t.uuid)={uuid:String}`,
-    { uuid },
+    { name: Schema.String },
+    "SELECT name FROM system.tables WHERE database=currentDatabase() AND toString(uuid)={uuid:String} AND startsWith(name,{prefix:String})",
+    { uuid, prefix: asideName(r) },
   );
-  return found;
+  return found?.name;
 });
 // Gives up a copy and creates an empty table for the next one. Every step can be
 // the last one before a crash, and the next `restart` continues from there. The
@@ -1682,31 +1675,14 @@ const restart = Effect.fn("Rebuild.restart")(function* (
       r.table,
       "This is not the table that the migrations recorded. Nothing was dropped. Review schema diff.",
     );
-  const place = yield* findTable(tracked.uuid);
-  const ours = place?.here === "1" ? place.name : undefined;
   // Where a restart that did not finish has put the old copy.
-  const aside = ours !== undefined && isAside(r, ours) ? ours : undefined;
-  // Create nothing while the old copy has a name that Clickbox did not give it.
-  // Otherwise the next restart could not tell whose table has the name.
-  if (place && !aside && ours !== r.fresh) {
-    const other = `${place.here === "1" ? "" : quote(place.database) + "."}${quote(place.name)}`;
-    return yield* fault(
-      r.fresh,
-      `The unfinished copy is now called ${other}, and Clickbox did not rename it. Nothing was dropped. ${live ? `Another table has the name ${r.fresh}. Rename or drop that one first. Then` : "To continue,"} rename the copy back: RENAME TABLE ${other} TO ${r.fresh}.${closed ? ` Or drop ${other} if you do not need it.` : ""} Then run this command again.`,
-    );
-  }
+  const aside = yield* setAside(r, tracked.uuid);
   if (live !== tracked.uuid && !closed)
     return yield* fault(
       r.fresh,
       aside
         ? `A restart that came late has renamed this table to ${aside}. Nothing was dropped. If ${r.fresh} does not exist, rename it back: RENAME TABLE ${aside} TO ${r.fresh}.`
         : "Something other than Clickbox dropped or replaced this table. Nothing was dropped. Review schema diff.",
-    );
-  // A restart creates the new table only after it has dropped the old copy.
-  if (live !== undefined && live !== tracked.uuid && aside)
-    return yield* fault(
-      r.fresh,
-      `Something other than Clickbox created this table. The copy that was given up is now called ${aside}. Nothing was dropped. Rename or drop ${r.fresh}, then run this command again.`,
     );
   const done = (state: string, next: string, confirmation?: string) => ({
     table: r.table,
@@ -1823,7 +1799,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
     if (
       (yield* recordedIdentities(applied, now)).get(r.fresh) !== tracked.uuid ||
       (yield* tableUuid(r.fresh)) !== live ||
-      JSON.stringify(yield* findTable(tracked.uuid)) !== JSON.stringify(place)
+      (yield* setAside(r, tracked.uuid)) !== aside
     )
       return yield* fault(
         r.fresh,
@@ -1839,7 +1815,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
       // belong to a table with live rows by the time the statement arrives. So
       // move the table to a name that nothing else uses, and drop it only if it
       // is ours.
-      const name = asideName(r, attempt);
+      const name = asideName(r) + attempt.slice(0, 8);
       yield* send(
         `RENAME TABLE ${r.fresh} TO ${name}`,
         "rename",
