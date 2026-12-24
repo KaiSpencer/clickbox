@@ -1,6 +1,6 @@
 # Migration design
 
-[Project spec](project-spec.md) · [Architecture](architecture.md) · [POC 1](poc-1.md) · [User guide](../migrations.md)
+[Project spec](project-spec.md) · [Architecture](architecture.md) · [User guide](../migrations.md)
 
 These notes describe the intended product, including work beyond the current CLI. The [migration guide](../migrations.md) documents what ships today.
 
@@ -139,11 +139,11 @@ Use a configurable append-only journal defaulting to `clickbox.migrations`. Scop
 | Succeeded with matching history | Skip that statement |
 | Conflicting events or changed digests | Block execution |
 
-A failed journal write before dispatch means no SQL is sent. A failed journal write after dispatch leaves the attempt unresolved. Never infer that an INSERT was harmless from a transport failure or a query ID. Disable automatic write retries. Initially restrict execution to tested synchronous operations. Defer asynchronous mutations and distributed DDL.
+A failed journal write before dispatch means no SQL is sent. A failed journal write after dispatch leaves the attempt unresolved. Never infer that an INSERT was harmless from a transport failure or a query ID. Never retry a write automatically. Clickbox waits for each statement to end before it sends the next one.
 
 `MATERIALIZE PROJECTION` and `CLEAR PROJECTION` change no definition, so comparing schemas proves nothing. `MATERIALIZE` waits by `mutations_sync` and `CLEAR` by `alter_sync`. Clickbox always sends `1`, and refuses `2`, so the mutation on the connected server is the only thing to follow. The attempt ID holds the number of the last mutation of the table before the statement. A finished mutation with the same command and a higher number is the proof, or a `QueryFinish` record in the query log. The query log is read before `system.mutations`, so a mutation that ends in between is not missed. A failed or killed mutation is recorded as failed only when no unfinished one is left, so the next explicit `apply` sends a new attempt. Both statements are safe to run twice.
 
-**Recovery example.** The table creation succeeded, then the connection dropped during the seed INSERT. The next plan reports the table as complete and the INSERT as unresolved. It prints the attempt and query IDs. An operator must inspect the target before deciding whether the data landed. POC 1 stops here. Reconciliation commands, their evidence requirements and auditing need a separate design. Recreate a disposable fixture database for a clean test run.
+**Recovery example.** The table creation succeeded, then the connection dropped during the seed INSERT. The next plan reports the table as complete and the INSERT as unresolved. It prints the attempt and query IDs. `clickbox migrate resolve` then looks for proof that the data landed, and records it. Without proof, the attempt stays unresolved. The [recovery guide](../recovery.md) lists what counts as proof.
 
 Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
 
