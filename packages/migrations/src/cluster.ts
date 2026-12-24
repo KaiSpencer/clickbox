@@ -218,7 +218,8 @@ const replicasOf = Effect.fn("Cluster.replicas")(function* (
     if (!behind.length)
       return {
         names: members.map((m) => m.shard + "|" + m.replica),
-        // The same from every server, and different for every database.
+        // The same from every server. Two environments differ if their hosts or
+        // Keeper paths have different names.
         place: [total.root, ...members.map((m) => m.address)],
       };
     // Another statement can be on its way.
