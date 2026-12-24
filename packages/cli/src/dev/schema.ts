@@ -203,22 +203,22 @@ export const desired = Effect.fn("Dev.desired")(function* (
           " does not run here, so tables can lack rows",
       );
   const tables = [...activeTables(steps)];
-  // Views and dictionaries.
-  const others = new Set<string>();
+  // Views and dictionaries. One can take the name of another that was dropped.
+  const others = new Map<string, string>();
   for (const { kind, target } of steps)
-    if (/^(view|ordinaryView|dictionary)$/.test(kind)) others.add(target);
+    if (/^(view|ordinaryView|dictionary)$/.test(kind)) others.set(target, kind);
     else if (/^drop(View|Dictionary)$/.test(kind)) others.delete(target);
-  const remarks = steps
-    .filter(({ kind, target }) => kind === "dictionary" && others.has(target))
+  const remarks = [...others]
+    .filter(([, kind]) => kind === "dictionary")
     .map(
-      ({ target }) =>
-        target +
+      ([name]) =>
+        name +
         ": this dictionary is empty here, because clickbox dev does not connect to its source. Lookups return the default values",
     );
   return {
     statements,
     notes: [...new Set(notes)],
-    remarks: [...new Set(remarks)],
+    remarks,
     tables,
     objects: tables.length + others.size,
     source,

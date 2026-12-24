@@ -527,7 +527,8 @@ it.live("the history keeps the source of a dictionary", () =>
       `CREATE DICTIONARY ${name} (id UInt64) PRIMARY KEY id SOURCE(POSTGRESQL(NAME users TABLE 'users')) LAYOUT(HASHED()) LIFETIME(300)`;
     const { migrations } = yield* project({
       [first]: [events, create("kept"), create("gone")].join(";"),
-      [second + "/migration.sql"]: "DROP DICTIONARY gone",
+      [second + "/migration.sql"]:
+        "DROP DICTIONARY gone; CREATE VIEW gone AS SELECT 1 AS x",
     });
     const wanted = yield* desired(migrations, "migrations").pipe(
       using(take(migrations, "migrations")),
@@ -537,9 +538,10 @@ it.live("the history keeps the source of a dictionary", () =>
         { sql: events + ";" },
         { sql: create("kept") + ";" },
         { sql: create("gone") },
-        { sql: "DROP DICTIONARY gone" },
+        { sql: "DROP DICTIONARY gone;" },
+        { sql: "CREATE VIEW gone AS SELECT 1 AS x" },
       ],
-      objects: 2,
+      objects: 3,
       tables: ["events"],
       notes: [],
       remarks: [
