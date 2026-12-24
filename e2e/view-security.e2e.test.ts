@@ -604,6 +604,43 @@ serverTests("who runs a materialized view", (it) => {
   );
 
   it.effect.skipIf(!createUsers)(
+    "pushes a view without losing its clause, and needs none with REFRESH",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* feeding;
+        for (const name of ["users", "totals"])
+          yield* p.file(
+            `schema/${name}.sql`,
+            `CREATE TABLE ${name} (id UInt32) ENGINE = MergeTree ORDER BY id;`,
+          );
+        const save = (clause: string, schedule = "") =>
+          p.file("schema/mv.sql", materialized(clause, schedule) + ";");
+        const push = ["schema", "push", "--preserve-history"];
+        // The server shows the account that created it, which nobody chose.
+        yield* p.command(materialized("", refresh));
+        yield* save("", refresh);
+        yield* p.exec(push, /mv: Existing unmanaged object/);
+        yield* p.command("DROP VIEW mv SYNC");
+        yield* p.migrate(materialized("", refresh));
+        expect((yield* p.exec(push)).sql).toEqual([]);
+        yield* p.migrate("DROP VIEW mv", materialized(as(p.owner.name)));
+        yield* save("");
+        yield* p.exec(
+          push,
+          RegExp(`mv has ${as(p.owner.name)}, and its definition in schema/`),
+        );
+        yield* p.command("DROP VIEW mv SYNC");
+        yield* save(as(p.owner.name));
+        const plan = yield* p.exec(push);
+        expect(plan.risks.join(" ")).toContain(
+          `mv is created with ${as(p.owner.name)}.`,
+        );
+        yield* p.exec([...push, "--confirm", plan.confirmation]);
+        yield* p.clean;
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
     "keeps a baseline with a clause, and notices a user with a host",
     () =>
       Effect.gen(function* () {

@@ -735,7 +735,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         )
       : [];
   if (push) {
-    const lost = yield* checkStated(source, lastViews(steps), actual);
+    const lost = yield* checkStated(source, [...actual, ...lastViews(steps)]);
     if (lost) return yield* fault(lost.path, lost.reason);
   }
   const declared = accept ? new Set<string>() : yield* declaredViews(source);

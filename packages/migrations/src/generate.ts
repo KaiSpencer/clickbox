@@ -339,7 +339,10 @@ export const generate = Effect.fn("Schema.generate")(function* (
       );
   if (!revert) {
     yield* checkSources(root, desired).pipe(namesView(desired));
-    const lost = yield* checkStated(desired, lastViews(history), before);
+    const lost = yield* checkStated(desired, [
+      ...before,
+      ...lastViews(history),
+    ]);
     if (lost) return yield* fault(lost.path, lost.reason);
   }
   const after = yield* reconstructChecked(desired, root).pipe(

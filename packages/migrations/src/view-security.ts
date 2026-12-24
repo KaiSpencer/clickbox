@@ -226,20 +226,18 @@ export const lostClause = Effect.fn("ViewSecurity.lostClause")(function* (
 });
 
 /**
- * The first view that loses its clause because schema/ does not have it. Every
- * view with REFRESH shows a user on a server, so only `before`, from the migrations, tells
- * whether somebody chose that one.
+ * The first view that loses its clause because schema/ does not have it. A
+ * snapshot shows the user of a view with REFRESH only if a migration names one.
  */
 export const checkStated = Effect.fn("ViewSecurity.checkStated")(function* (
   desired: MigrationSteps,
   before: readonly { readonly name: string; readonly sql: string }[],
-  live: typeof before = [],
 ) {
   for (const step of desired) {
     if (creates(step, "materialized view")) {
       const parts = yield* materializedParts(step.sql);
       if (!parts || parts.securityAt.length) continue;
-      for (const { name, sql } of [...(parts.refresh ? [] : live), ...before]) {
+      for (const { name, sql } of before) {
         if (name !== step.target) continue;
         const was = yield* materializedParts(sql);
         if (was?.securityAt.length)
@@ -251,7 +249,7 @@ export const checkStated = Effect.fn("ViewSecurity.checkStated")(function* (
       continue;
     }
     if (step.kind !== "ordinaryView") continue;
-    for (const { name, sql } of [...live, ...before]) {
+    for (const { name, sql } of before) {
       if (name !== step.target) continue;
       const reason = yield* notStated(step, sql);
       if (reason) return { path: step.target, reason };
