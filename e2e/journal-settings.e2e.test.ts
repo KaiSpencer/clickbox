@@ -4,14 +4,23 @@ import { Database } from "@clickbox/core";
 import { JournalName, MigrationJournal } from "@clickbox/migrations/journal";
 import { clickboxJson } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
-import { connect, createUsers, fixture, role, serverTests } from "./server.ts";
+import {
+  connect,
+  createUsers,
+  emptyProject,
+  fixture,
+  role,
+  serverTests,
+} from "./server.ts";
 
 // Settings of the user can cut a result short without an error. With a part of
 // the history, a statement looks pending although it was applied.
 serverTests("Journals and user settings", (it) => {
   const test = it.effect.skipIf(!createUsers);
-  const project = Effect.gen(function* () {
-    const p = yield* fixture;
+  const projectOn = Effect.fnUntraced(function* (
+    start: typeof fixture | typeof emptyProject,
+  ) {
+    const p = yield* start;
     const admin = yield* connect(p.url);
     const run = (
       url: string,
@@ -46,6 +55,16 @@ serverTests("Journals and user settings", (it) => {
       }),
     };
   });
+  const project = projectOn(fixture);
+  // Without a journal.
+  const fresh = Effect.gen(function* () {
+    const p = yield* projectOn(emptyProject);
+    yield* p.addMigration(
+      "first",
+      "CREATE TABLE events (id UInt32) ENGINE=MergeTree ORDER BY id",
+    );
+    return p;
+  });
   const seeded = Effect.gen(function* () {
     const p = yield* project;
     yield* p.addMigration("seed", "INSERT INTO events VALUES (1)");
@@ -64,16 +83,32 @@ serverTests("Journals and user settings", (it) => {
       expect(yield* p.rows("SELECT id FROM events")).toEqual([{ id: 1 }]);
     }));
 
+  // Other queries of apply stop for this user before the first statement. So
+  // this uses only the journal.
   test("records the duration and the table", () =>
     Effect.gen(function* () {
       const p = yield* project;
       const url = yield* p.user("limit = 1");
-      yield* p.run(url, ["migrate", "apply"]);
+      const id = crypto.randomUUID();
+      yield* Effect.flatMap(MigrationJournal, (journal) =>
+        journal.append({
+          path: "a",
+          digest: "d",
+          attempt: "1",
+          phase: "succeeded",
+          duration_ms: "5",
+          table_ids: "ids",
+        }),
+      ).pipe(
+        Effect.provide(MigrationJournal.clickhouse(id)),
+        Effect.provideService(JournalName, p.journal),
+        Effect.provide(Database.borrow(yield* connect(url))),
+      );
       expect(
         yield* p.rows(
-          `SELECT max(notEmpty(table_ids)) AS ids, max(isNotNull(duration_ms)) AS duration FROM ${p.journal}`,
+          `SELECT toString(duration_ms) AS duration, table_ids FROM ${p.journal} WHERE project = '${id}'`,
         ),
-      ).toEqual([{ ids: 1, duration: 1 }]);
+      ).toEqual([{ duration: "5", table_ids: "ids" }]);
     }));
 
   test("does not record a refused attempt as done", () =>
@@ -152,6 +187,26 @@ serverTests("Journals and user settings", (it) => {
         expect(yield* p.history).toEqual(history);
       }));
   }
+
+  test("names a wrong setting before the first statement of a project", () =>
+    Effect.gen(function* () {
+      const p = yield* fresh;
+      const net = yield* proxy(
+        yield* p.user("read_overflow_mode = 'break' READONLY"),
+      );
+      for (const action of ["status", "apply"])
+        yield* p.run(
+          net.url,
+          ["migrate", action],
+          /Set read_overflow_mode = 'throw' \(now 'break'\) for this user/,
+        );
+      expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
+      expect(
+        yield* p.rows(
+          "SELECT name FROM system.tables WHERE database = currentDatabase()",
+        ),
+      ).toEqual([]);
+    }));
 
   test("does not take a missing row for an empty history", () =>
     Effect.gen(function* () {

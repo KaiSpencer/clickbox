@@ -131,6 +131,13 @@ function persistent(project?: string, jobs = false) {
   );
   // Each persistent journal is scoped to one command and target.
   let layout: Set<string> | undefined;
+  // The first statement must not be sent if the history cannot be read after it.
+  const nothing = Effect.gen(function* () {
+    yield* readWhole(yield* name, (db) =>
+      Effect.flatMap(db.rows("SELECT " + wrongSettings), decodeRows),
+    );
+    return [];
+  });
   const history = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
     const journal = yield* name;
@@ -138,12 +145,12 @@ function persistent(project?: string, jobs = false) {
       const [database] = yield* decodeExists(
         yield* db.rows("EXISTS DATABASE " + journal.split(".")[0]),
       );
-      if (!database.result) return [];
+      if (!database.result) return yield* nothing;
     }
     const [table] = yield* decodeExists(
       yield* db.rows("EXISTS TABLE " + journal),
     );
-    if (!table.result) return [];
+    if (!table.result) return yield* nothing;
     const scope = project
       ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
       : "";
