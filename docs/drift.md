@@ -49,7 +49,7 @@ If a table was renamed outside Clickbox, restore the original name before genera
 Some definitions need your decision first:
 
 - **Inline credentials, or something else that Clickbox does not support.** No command shows, records or replaces this dictionary, because the only copy of a password could be lost. To keep it, put its address and credentials in a [named collection](https://clickhouse.com/docs/operations/named-collections), create it again with that collection and run `schema accept`. Otherwise replace it yourself with the statement in the message.
-- **A table or a column that your migrations do not have.** `restore` and `push` show the statement to run yourself, and `accept` refuses the definition.
+- **A table that your migrations do not have, or a column that the table on the target does not have.** `restore` and `push` show the statement to run yourself, and `accept` refuses the definition.
 - **A table or a view with the name of the dictionary.** All three commands stop. Find out who created it.
 
 ## If restore or push stops halfway

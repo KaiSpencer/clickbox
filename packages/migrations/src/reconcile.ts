@@ -142,14 +142,15 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
   return { base, resets };
 });
 
-// What has each name. Nothing changes a dictionary in place, so its UUID also
-// stands for the definition. Another object only matters if it takes the name.
+// The names in use, with the UUID of each dictionary. Nothing changes one in
+// place, so its UUID also stands for the definition. Another object only matters
+// if it takes the name.
 const dictionaryIds = Effect.gen(function* () {
   const rows = yield* Schema.decodeUnknownEffect(
     Schema.Array(Schema.Struct({ name: Schema.String, id: Schema.String })),
   )(
     yield* (yield* Database).rows(
-      "SELECT name, if(engine='Dictionary', toString(uuid), engine) AS id FROM system.tables WHERE database=currentDatabase()",
+      "SELECT name, if(engine='Dictionary', toString(uuid), '') AS id FROM system.tables WHERE database=currentDatabase()",
     ),
   );
   return new Map(rows.map((row) => [row.name, row.id]));
@@ -356,8 +357,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     );
   const replay = yield* openReplay(root);
   const known = yield* expectedFrom(replay, steps);
-  const seen = yield* dictionaryIds;
   const observed = yield* drift(steps, root, [], events, known);
+  // From the same read as the definitions.
+  const seen = new Map(
+    observed.actual.map((t) => [
+      t.name,
+      t.engine === "Dictionary" ? observed.identities.get(t.name) : "",
+    ]),
+  );
   for (const { name } of observed.changes) {
     const [recorded, found] = [observed.expected, observed.actual].map(
       (tables) => tables.find((t) => t.name === name),
@@ -378,7 +385,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       : action !== "schema-accept" &&
           definition.table !== undefined &&
           !definition.columns.every((column) => columns.has(column))
-        ? "reads a table or a column that your migrations do not have, so Clickbox cannot check its replacement"
+        ? "reads a table that your migrations do not have, or a column that its table does not have, so Clickbox cannot check its replacement"
         : undefined;
     if (problem)
       return yield* fault(
@@ -803,7 +810,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const identities = identity.objects.filter(
     Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String })),
   );
-  // The definition is from before that, so it has to be the same dictionary.
+  // The definitions are from before that, so these have to be the same objects.
   const sameDictionaries = Effect.fnUntraced(function* (rest: string) {
     const now = yield* dictionaryIds;
     for (const { name } of [...observed.changes, ...actual])

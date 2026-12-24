@@ -764,7 +764,9 @@ export const drift = Effect.fn("Schema.drift")(function* (
   const actual = yield* inspectAgainst(expected, applied, owned, live);
   const recorded = yield* recordedIdentities(applied, events);
   const replacements = [...recorded].flatMap(([name, before]) => {
-    const after = live.get(name);
+    const after = actual.some((t) => t.name === name && hasIdentity(t.engine))
+      ? live.get(name)
+      : undefined;
     return after && before !== after
       ? [{ name, change: "replaced", before, after }]
       : [];
@@ -774,7 +776,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     actual,
     replacements,
     changes: [...differences(expected, actual), ...replacements],
-    // The UUIDs of the tables that were compared.
+    // The UUIDs of the tables and dictionaries, from the read of their definitions.
     identities: live,
   };
 });

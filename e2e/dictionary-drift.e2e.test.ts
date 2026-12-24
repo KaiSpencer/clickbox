@@ -177,9 +177,9 @@ serverTests("Dictionaries that somebody changed", (it) => {
   );
 
   it.effect.each([
-    [2, /while Clickbox read it\. Preview again/, 1],
-    [3, /Nothing was written\. Preview again/, 1],
-    [4, /Nothing was recorded\. Delete \S+ and preview again/, 2],
+    [1, /while Clickbox read it\. Preview again/, 1],
+    [2, /Nothing was written\. Preview again/, 1],
+    [3, /Nothing was recorded\. Delete \S+ and preview again/, 2],
   ] as const)(
     "does not accept one that changes before step %i",
     ([n, reason, files]) =>
@@ -210,7 +210,7 @@ serverTests("Dictionaries that somebody changed", (it) => {
       yield* p.command("DROP DICTIONARY d");
       const args = ["schema", "accept", "--drop-dictionary", "d"];
       const { confirmation } = yield* p.run(args);
-      yield* during(p, IDS, 3, [table("d")], (url) =>
+      yield* during(p, IDS, 2, [table("d")], (url) =>
         p.run(
           [...args, "--confirm", confirmation],
           /Nothing was written\. Preview again/,
@@ -258,7 +258,7 @@ serverTests("Dictionaries that somebody changed", (it) => {
       yield* p.command(replace(dictionary(undefined, "extra")));
       yield* p.run(
         ["schema", "restore"],
-        /reads a table or a column that your migrations do not have.*CREATE OR REPLACE DICTIONARY d .*TABLE 'src'/s,
+        /reads a table that your migrations do not have.*CREATE OR REPLACE DICTIONARY d .*TABLE 'src'/s,
       );
     }),
   );
