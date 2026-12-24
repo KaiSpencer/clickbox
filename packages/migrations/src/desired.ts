@@ -1,11 +1,27 @@
-import { classifyMigration } from "@clickbox/core/lexer";
+import { classifyMigration, editorTokens } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
+import { declaredViews, replacedIn, splice } from "./definition.ts";
 import { isView } from "./catalog.ts";
-import { declaredViews, replacedIn } from "./definition.ts";
+import {
+  declaredColumns,
+  declaredParts,
+  indexes,
+  names,
+  projections,
+  storedColumns,
+} from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
-import type { classify } from "./model.ts";
+import {
+  activeTables,
+  classify,
+  rebuildsIn,
+  type SingleStep,
+} from "./model.ts";
 import { openReplay, type Snapshot } from "./schema.ts";
+import type { MigrationSteps } from "./source.ts";
+import { validateReplay } from "./validate.ts";
 
 type Definition = { readonly path: string; readonly sql: string };
 
@@ -18,6 +34,15 @@ const parsed = (definitions: readonly Definition[]) =>
       ),
     ),
   );
+const refused = (error: InvalidMigration) =>
+  Effect.succeed({
+    safe: false as const,
+    reasons: [error.path + ": " + plain(error.reason)],
+  });
+const onlyNew = (view: string) =>
+  view + ": only rows inserted from now on reach it.";
+const replaces = (view: string, table: string) =>
+  `${view}: each refresh deletes all rows in ${table}, and the next one may now come sooner.`;
 
 /** Advice about migrations, which a database without any cannot follow. */
 const plain = (reason: string) =>
@@ -69,6 +94,79 @@ function reasons(
   return [...losses, ...dropped, ...others];
 }
 
+type Planned = readonly Pick<
+  ReturnType<typeof classify>,
+  "kind" | "target" | "sql" | "actions"
+>[];
+const single = (statements: Planned) =>
+  statements.flatMap((statement) => statement.actions ?? [statement]);
+
+/**
+ * Tables, views, columns, indexes and projections that the planned statements
+ * create. A column has the name that its statement declares. For a Nested one, no column is stored under
+ * that name, but ClickHouse looks for it.
+ */
+const additions = Effect.fn("Schema.additions")(function* (
+  statements: Planned,
+  from: Snapshot,
+  to: Snapshot,
+) {
+  const added: {
+    table: string;
+    column?: string;
+    part?: "index" | "projection";
+  }[] = to
+    .filter(({ name }) => !from.some((table) => table.name === name))
+    .map(({ name }) => ({ table: name }));
+  const known = new Map(
+    from.map(({ name, columns }) => [name, columns.map(([column]) => column)]),
+  );
+  for (const { kind, target, sql } of single(statements)) {
+    const columns = known.get(target);
+    if (!columns) continue;
+    if (kind === "addIndex" || kind === "addProjection") {
+      const part = kind === "addIndex" ? "index" : "projection";
+      const table = yield* parseSql(from.find((t) => t.name === target)!.sql);
+      // The definitions themselves can have it, or drop it right before.
+      const own = (part === "index" ? indexes : projections)(table);
+      for (const column of declaredParts(yield* parseSql(sql)))
+        if (!own.has(column)) added.push({ table: target, column, part });
+    }
+    if (kind !== "addColumn") continue;
+    const ast = yield* parseSql(sql);
+    // The definitions themselves skip it if they have it by then.
+    const fresh = declaredColumns(ast).filter(
+      (column) => !columns.some((name) => names(name, column)),
+    );
+    if (!fresh.length) continue;
+    added.push(...fresh.map((column) => ({ table: target, column })));
+    columns.push(...storedColumns(ast));
+  }
+  return added;
+});
+
+/**
+ * The columns whose type these statements repeat, with the type that the plan
+ * expects them to have. With another type, they could rewrite values.
+ */
+const modified = Effect.fn("Schema.modified")(function* (
+  statements: Planned,
+  from: Snapshot,
+) {
+  const found: { table: string; column: string; type: string }[] = [];
+  for (const { kind, sql } of single(statements)) {
+    if (kind !== "modifyColumn") continue;
+    const [step] = yield* parsed([{ path: firstLine(sql), sql }]);
+    if (step?.kind !== "modifyColumn" || !step.dataType) continue;
+    const { target: table, column } = step;
+    const type = from
+      .find(({ name }) => name === table)
+      ?.columns.find(([name]) => name === column)?.[1];
+    if (type) found.push({ table, column, type });
+  }
+  return found;
+});
+
 /**
  * How a disposable database gets from one set of definitions to another without
  * losing or rewriting a row, or why it cannot. The definitions must be what one
@@ -109,15 +207,17 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       };
     const replaced = yield* replacedIn(to);
     const created = result.changes.filter((change) => change.kind === "view");
+    const statements = result.changes.map(({ kind, target, sql }) => {
+      const last = wanted.findLast((step) => step.target === target);
+      // A migration makes a new view wait for its schedule. Here it runs at
+      // once, as it does when the whole database is created.
+      return kind === "view" && last?.kind === "view" ? last.sql : sql;
+    });
     return {
       safe: true as const,
-      statements: result.changes.map((change) =>
-        // A migration makes a new view wait for its schedule. Here it runs at
-        // once, as it does when the whole database is created.
-        change.kind === "view"
-          ? wanted.find((step) => step.target === change.target)!.sql
-          : change.sql,
-      ),
+      adds: yield* additions(result.changes, from, to),
+      modifies: yield* modified(result.changes, from),
+      statements,
       // These statements delete whatever has the name of the view.
       views: result.changes
         .filter(
@@ -133,9 +233,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
           result.changes.flatMap(({ kind, target }) => {
             const table = replaced.get(target);
             return table && /^modify(Query|Refresh)$/.test(kind)
-              ? [
-                  `${target}: each refresh deletes all rows in ${table}, and the next one may now come sooner.`,
-                ]
+              ? [replaces(target, table)]
               : [];
           }),
         ),
@@ -146,25 +244,268 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
             ![...ordinary].some((name) => note.startsWith(name + ": ")),
         ),
         ...created
-          .filter((view) =>
-            wanted.some(
-              (step) =>
-                step.target === view.target &&
-                step.kind === "view" &&
-                !step.refresh,
-            ),
-          )
-          .map((v) => v.target + ": only rows inserted from now on reach it."),
+          .filter((view) => {
+            const step = wanted.findLast(
+              (step) => step.target === view.target && step.kind === "view",
+            );
+            return step?.kind === "view" && !step.refresh;
+          })
+          .map((v) => onlyNew(v.target)),
       ],
     };
   },
   Effect.scoped,
   Effect.catchIf(
     (error): error is InvalidMigration => error instanceof InvalidMigration,
-    (error) =>
-      Effect.succeed({
+    refused,
+  ),
+);
+
+type Kind = SingleStep["kind"];
+/**
+ * Whether every row stays in place and keeps returning the same values, now and
+ * after a merge, as long as the impact on the data is none. Where that depends
+ * on the engine, this lists the engines for which it is certain. The design
+ * notes for `clickbox dev` have the answer for each kind. Decide this for every
+ * new kind: one that is not here does not compile, and would need a reset. A
+ * setting needs one, because it can change what an engine does with rows. An
+ * INSERT only adds rows. What the engine does with them later is the rule of
+ * that table.
+ */
+const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
+  create: true,
+  view: true,
+  insert: true,
+  // These keep or remove a row as a whole. Others combine the columns of several
+  // rows, so SummingMergeTree deletes a row whose only number is a new 0.
+  addColumn: ["MergeTree", "ReplacingMergeTree"],
+  addIndex: true,
+  // ClickHouse does not merge parts with different projections, so an engine that
+  // removes or combines rows when it merges would keep them.
+  addProjection: ["MergeTree"],
+  materializeProjection: ["MergeTree"],
+  clearProjection: ["MergeTree"],
+  dropIndex: true,
+  dropProjection: ["MergeTree"],
+  // A row from before the column has no value for it, only the default that
+  // applies when it is read, until a merge stores that. So another default
+  // changes some rows, and only merges decide which.
+  modifyColumn: false,
+  modifyCodec: true,
+  commentColumn: true,
+  modifyComment: true,
+  modifyQuery: true,
+  modifyRefresh: true,
+  // The next merge would have deleted what has expired, and now keeps it.
+  removeTTL: false,
+  removeColumnTTL: false,
+  modifyTTL: false,
+  modifyColumnTTL: false,
+  modifySetting: false,
+  resetSetting: false,
+  renameTable: false,
+  renameColumn: false,
+  exchangeTables: false,
+  dropTable: false,
+  dropColumn: false,
+  dropView: false,
+  // It holds no rows, but its name can belong to a table of the user by now.
+  ordinaryView: false,
+  // A dictionary holds no rows either. A finer rule can come later.
+  dictionary: false,
+  dropDictionary: false,
+};
+type Reviewed = Effect.Success<ReturnType<typeof validateReplay>>;
+/** The kind of the first action that is not known to leave every row. */
+const riskyKind = (step: MigrationSteps[number], reviewed: Reviewed) => {
+  const { actions, ...whole } = classify(step, reviewed);
+  if (!actions && reviewed.absent.has(step.path)) return undefined;
+  const engine = reviewed.engines.get(step.path) ?? "";
+  return (actions ?? [whole]).find(({ kind, dataImpact }) => {
+    const keeps = keepsRows[kind as Kind];
+    const safe = typeof keeps === "object" ? keeps.includes(engine) : keeps;
+    return !safe || dataImpact !== "none";
+  })?.kind;
+};
+/** A file with several statements numbers them after a #. */
+const file = (path: string) => path.split("#")[0]!.replace("../", "");
+const firstLine = (sql: string) => sql.trim().split("\n")[0]!;
+/** A kind as in SQL: `modifyColumnTTL` is MODIFY COLUMN TTL. */
+const label = (kind: string) =>
+  kind
+    .replace(/^d(?=ictionary)/, "createD")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toUpperCase();
+const why = (path: string, kind: string, sql: string) =>
+  `${file(path)}: this ${label(kind)} ${
+    kind === "dropView"
+      ? "removes a view"
+      : kind === "ordinaryView" || /dictionary$/i.test(kind)
+        ? "runs only in a new database"
+        : kind.endsWith("Setting")
+          ? "can change which rows the table keeps"
+          : kind === "modifyColumn"
+            ? "can change the values in local rows"
+            : /^(add|materialize|clear)|^remove|^dropProjection/.test(kind)
+              ? "can change what local rows return after a merge"
+              : "can delete, move or rewrite local rows"
+  }: ${firstLine(sql)}`;
+
+/** Equal for two statements that differ only in comments, space or a `;`. */
+const signature = (sql: string) =>
+  editorTokens(sql).pipe(
+    Effect.map((tokens) => {
+      const texts = tokens.map(({ text }) => text);
+      if (texts.at(-1) === ";") texts.pop();
+      return JSON.stringify(texts);
+    }),
+    Effect.mapError(
+      () => new InvalidMigration({ path: firstLine(sql), reason: "Not SQL." }),
+    ),
+  );
+
+/**
+ * What happened to the first statement that is not as it was when it ran, or
+ * nothing if there are only new ones at the end.
+ */
+const edit = Effect.fn("Schema.edit")(function* (
+  before: readonly Definition[],
+  after: readonly Definition[],
+) {
+  const done = yield* Effect.forEach(before, (s) => signature(s.sql));
+  const all = yield* Effect.forEach(after, (s) => signature(s.sql));
+  const at = done.findIndex((key, i) => key !== all[i]);
+  if (at < 0) return undefined;
+  const later = (list: readonly string[], key: string | undefined) =>
+    key === undefined || list.includes(key, at + 1);
+  const [{ path }, happened] = later(done, all[at])
+    ? [before[at]!, "was removed after it ran here"]
+    : all.length > done.length && later(all, done[at])
+      ? [
+          after[at]!,
+          "is new, but comes before statements that already ran here",
+        ]
+      : [after[at]!, "was edited after it ran here"];
+  const number = path.split("#")[1];
+  return `${file(path)}${number ? `, statement ${Number(number)},` : ""} ${happened}.`;
+});
+
+/**
+ * A table counts as empty in the migration that creates it. The first statements
+ * already ran, so any table from there can have rows. The rest counts as one
+ * migration, however the files divide it.
+ *
+ * A table with IF NOT EXISTS could be older in a deployment. Here nothing runs
+ * if the user made a table of that name, so it is new, unless it is in the list.
+ */
+const placed = Effect.fn("Schema.placed")(function* (
+  steps: MigrationSteps,
+  ran: number,
+) {
+  const places: MigrationSteps[number][] = [];
+  for (const [i, step] of steps.entries()) {
+    let { sql } = step;
+    if (step.kind === "create" && !activeTables(places).has(step.target)) {
+      const tokens = yield* editorTokens(sql).pipe(Effect.orDie);
+      if (tokens[2]?.text.toUpperCase() === "IF")
+        sql = splice(sql, [tokens[2].begin, tokens[5]!.begin], "");
+    }
+    places.push({ ...step, sql, path: (i < ran ? "before/" : "new/") + i });
+  }
+  return places;
+});
+
+/** Messages name the file, and not the place from above. */
+const review = (steps: MigrationSteps, places: MigrationSteps) =>
+  validateReplay(places).pipe(
+    Effect.mapError((error) => {
+      if (!(error instanceof InvalidMigration)) return error;
+      const at = places.findIndex((step) => step.path === error.path);
+      const { path } = steps[at] ?? error;
+      return new InvalidMigration({ path, reason: error.reason });
+    }),
+  );
+
+/**
+ * How a disposable database that was built from one list of statements gets to
+ * another. Only new statements at the end run, and as they are written. Nobody
+ * can tell from the tables what an earlier statement did to the rows, so any
+ * other difference needs a reset.
+ */
+export const migrationChanges = Effect.fn("Schema.migrationChanges")(
+  function* (before: readonly Definition[], after: readonly Definition[]) {
+    const edited = yield* edit(before, after);
+    if (edited)
+      return {
         safe: false as const,
-        reasons: [error.path + ": " + plain(error.reason)],
-      }),
+        reasons: [edited],
+        advice:
+          "To keep them, undo this edit and add your change as a new statement at the end.",
+      };
+    const ran = before.length;
+    const steps = yield* parsed(after);
+    // Its first statement ran alone, so Clickbox no longer sees a whole rebuild.
+    const partly = rebuildsIn(steps).find(
+      (r) => steps.indexOf(r.create) < ran && steps.indexOf(r.copy) >= ran,
+    );
+    if (partly)
+      return {
+        safe: false as const,
+        reasons: [
+          `${file(partly.copy.path)}: this rebuild already created ${partly.fresh} here, and the rest runs only in a new database: ${firstLine(partly.copy.sql)}`,
+        ],
+      };
+    const places = yield* placed(steps, ran);
+    const reviewed = yield* review(steps, places);
+    const fresh = steps
+      .map((step, i) => ({ ...step, at: places[i]!.path }))
+      .slice(ran);
+    const risks = fresh.flatMap((step) => {
+      const kind = riskyKind({ ...step, path: step.at }, reviewed);
+      return kind ? [why(step.path, kind, step.sql)] : [];
+    });
+    if (risks.length) return { safe: false as const, reasons: risks };
+    const replay = yield* openReplay();
+    const from = yield* replay.at(steps.slice(0, ran));
+    const planned = fresh.map((step) => classify(step));
+    // The migrations never made what this drops, but the user may have.
+    const needless = (step: (typeof fresh)[number]) =>
+      reviewed.absent.has(step.at);
+    const notes = fresh.flatMap((step) => {
+      if (needless(step))
+        return [
+          `${file(step.path)}: not run, because ${step.kind.startsWith("drop") ? "no migration before it creates this" : "it changes nothing"}: ${firstLine(step.sql)}`,
+        ];
+      if (step.kind === "view" && !step.refresh) return [onlyNew(step.target)];
+      if (reviewed.replacing.get(step.at)?.does !== "change")
+        return (reviewed.notes.get(step.at) ?? []).map(
+          (note) =>
+            `${file(step.path)}: ${note.replace(
+              /\b(?:before|new)\/(\d+)\b/g,
+              (place, i) =>
+                places[i]?.path === place ? file(steps[i]!.path) : place,
+            )}`,
+        );
+      const view = steps.findLast(
+        (s) => s.kind === "view" && s.target === step.target,
+      );
+      return view?.kind === "view"
+        ? [replaces(step.target, view.destination)]
+        : [];
+    });
+    const sent = fresh.filter((step) => !needless(step));
+    return {
+      safe: true as const,
+      adds: yield* additions(planned, from, yield* replay.at(steps)),
+      modifies: [],
+      statements: sent.map((step) => step.sql),
+      views: [],
+      notes: [...new Set(notes)],
+    };
+  },
+  Effect.scoped,
+  Effect.catchIf(
+    (error): error is InvalidMigration => error instanceof InvalidMigration,
+    refused,
   ),
 );

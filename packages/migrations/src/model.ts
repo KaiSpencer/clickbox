@@ -532,6 +532,9 @@ export type Reviewed = {
   // Statements that give a table its first projection, so that DELETE FROM
   // fails, and whether something can already depend on it.
   undeletable: ReadonlyMap<string, boolean>;
+  // The engine of the table that a statement changes, if its rows change only by
+  // the rules of that engine. A TTL with GROUP BY combines rows in any engine.
+  engines: ReadonlyMap<string, string>;
   // What else to say about a statement, as it depends on the table.
   notes: ReadonlyMap<string, readonly string[]>;
   // IF [NOT] EXISTS for a projection that makes the action do nothing, by path

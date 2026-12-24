@@ -63,7 +63,10 @@ export const readSeeds = Effect.fn("Dev.seeds")(function* (
         "Expected <table>.sql, .csv, .jsonl, .ndjson or .parquet, with an optional number such as 01_ in front.",
       );
     if (!tables.includes(table))
-      return yield* fault(shown, "There is no table " + table + " in schema/.");
+      return yield* fault(
+        shown,
+        "There is no table " + table + " in the saved definitions.",
+      );
     const file = join(path, name);
     const seed = yield* Effect.try({
       try: () => {

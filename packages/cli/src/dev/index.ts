@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import { makeRunMain } from "effect/Runtime";
 import { existsSync, realpathSync } from "node:fs";
 import { constants } from "node:os";
-import { dirname } from "node:path";
+import { basename, dirname } from "node:path";
 import { parseArgs } from "node:util";
 import { config } from "../config.ts";
 import { project } from "../discovery.ts";
@@ -22,15 +22,17 @@ import {
   stopped,
   stopServer,
 } from "./container.ts";
-import { settled, take, using } from "./files.ts";
+import { settled, sourceOf, take, using } from "./files.ts";
 import { guard, startGuard } from "./guard.ts";
 import { acquire, lockPath } from "./lock.ts";
 import { readSeeds, seedKey } from "./seeds.ts";
 import {
+  consequences,
   explain,
   follow,
   forget,
   objects,
+  offerKey,
   pause,
   report,
   resetRequests,
@@ -52,10 +54,10 @@ const usage = `Usage: clickbox dev [--reset] [--reset-on-change] [-- command]
        clickbox dev remove [--yes]
 
   Starts a local ClickHouse in Docker for this project, creates the objects in
-  schema/ and loads the rows in seed/. The command after -- runs with CLICKBOX_URL
-  set to that database. Saved changes that keep all rows are applied at once. For
-  any other change it explains why and waits. Ctrl+C stops the server and keeps
-  its data.
+  schema/, or in migrations/ if there is no schema/, and loads the rows in seed/.
+  The command after -- runs with CLICKBOX_URL set to that database. Saved changes
+  that delete or rewrite no rows are applied at once. For any other change it
+  explains why and waits. Ctrl+C stops the server and keeps its data.
 
   --reset            Delete all local rows and create the database again
   --reset-on-change  Do that for every schema change that needs a new database
@@ -102,9 +104,15 @@ const serve = Effect.fn("Dev.serve")(function* (
 ) {
   const { migrations, root, dev } = yield* settings();
   yield* locked(root);
+  const source = sourceOf(migrations);
+  yield* say(
+    "Using the definitions in " +
+      (source === "schema" ? "schema" : basename(migrations)) +
+      "/",
+  );
   // Check the definitions before anything starts.
-  let files = yield* settled(migrations);
-  let wanted = yield* desired(migrations).pipe(using(files));
+  let files = yield* settled(migrations, source);
+  let wanted = yield* desired(migrations, source).pipe(using(files));
   const notes = new Set(wanted.notes);
   for (const note of notes) yield* say(note);
   const image = serverImage(dev?.version);
@@ -163,12 +171,12 @@ const serve = Effect.fn("Dev.serve")(function* (
         wanted,
         resets.now ? "reset" : resets.onChange ? "resetRisky" : "keep",
         // Starting can take minutes, and an old version must not delete rows.
-        () => take(migrations).key === files.key,
+        () => take(migrations, source).key === files.key,
         readSeeds(migrations, wanted.tables),
       );
       if (outcome.is !== "superseded") return outcome;
-      files = yield* settled(migrations);
-      wanted = yield* desired(migrations).pipe(using(files));
+      files = yield* settled(migrations, source);
+      wanted = yield* desired(migrations, source).pipe(using(files));
       for (const note of wanted.notes)
         if (!notes.has(note)) {
           notes.add(note);
@@ -184,19 +192,22 @@ const serve = Effect.fn("Dev.serve")(function* (
   );
   yield* forget(keys);
   const waiting = outcome.is === "risky" || outcome.is === "damaged";
+  const about =
+    outcome.is === "risky" ? consequences(outcome, source) : undefined;
   if (waiting && !keys?.open())
     return yield* Effect.fail(
       Error(
         (outcome.is === "risky"
           ? "The saved definitions changed since this database was created, and it needs to be created again:\n  " +
             outcome.reasons.join("\n  ") +
-            "\n"
+            "\n" +
+            (about ? about + " " : "")
           : "The database is incomplete, or does not match its history. ") +
           "Nothing was changed." +
           again,
       ),
     );
-  if (waiting) yield* pause(outcome, keys);
+  if (waiting) yield* pause(outcome, keys, source);
   else if (outcome.is === "unchanged")
     yield* say("Ready with the data of the last run · " + objects(wanted));
   else yield* report(outcome, wanted);
@@ -214,6 +225,7 @@ const serve = Effect.fn("Dev.serve")(function* (
     seeds,
     applied: waiting ? undefined : wanted,
     damaged: outcome.is === "damaged",
+    asked: offerKey(outcome, source),
     notes,
     resetRisky: resets.onChange,
     keys,

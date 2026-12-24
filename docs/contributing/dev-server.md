@@ -8,7 +8,7 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
 | Command | Effect |
 | --- | --- |
-| `clickbox dev [-- command]` | Start the server, create the objects in `external/` and `schema/`, load `seed/`, then run the command with `CLICKBOX_URL` set |
+| `clickbox dev [-- command]` | Start the server, create the objects in `external/` and in `schema/` or the migrations, load `seed/`, then run the command with `CLICKBOX_URL` set |
 | `clickbox dev --reset` | Delete all local rows and create the database again |
 | `clickbox dev --reset-on-change` | Do that for every valid schema change that is not applied in place |
 | `clickbox dev url` | Print the address of the running database |
@@ -17,11 +17,9 @@ The code is in [packages/cli/src/dev](../../packages/cli/src/dev).
 
 `dev: { version: "26.3" }` in `clickbox.config.ts` selects a release or an exact version. The default is the reference release. Each release has its own data volume.
 
-Still to come: projects that only have migrations.
-
 ## Apply every save
 
-[loop.ts](../../packages/cli/src/dev/loop.ts) looks at `schema/` and `external/` four times a second and acts once the files stop changing. File events are not used, because they stop when a directory is replaced, as a Git checkout does. An edit that arrives while another one is applied changes the files again, so the next round picks it up.
+[loop.ts](../../packages/cli/src/dev/loop.ts) looks at `external/` and at `schema/` or the migrations four times a second and acts once the files stop changing. File events are not used, because they stop when a directory is replaced, as a Git checkout does. An edit that arrives while another one is applied changes the files again, so the next round picks it up.
 
 Each round takes one copy of the contents of all files ([files.ts](../../packages/cli/src/dev/files.ts)) and starts once two copies in a row are equal, because a single copy can mix two versions. Reading, planning and the query check use only that copy, so they always describe the same save. The files are compared with it again right before the first write, and once more right before the first statement that changes the database or deletes it. If they differ by then, the round is dropped, the history says again what the database holds, and the files are read afresh. A directory or file that exists but cannot be read makes the save invalid. It never counts as deleted. The same goes for a link to one of its own parent directories, which would never end. The start of a session does the same, because downloading the image can take minutes. Several quick saves can end up in one round.
 
@@ -31,7 +29,7 @@ Each round takes one copy of the contents of all files ([files.ts](../../package
 - **Rows or values would be lost or rewritten, or the planner refuses:** nothing changes, and the command says why. A deleted view also waits. The database is changed only by a reset, never by copying rows. A possible rename counts as a loss, because only the user knows whether it is one.
 - **The files are not valid:** nothing changes and the session goes on.
 
-After each valid save the project's queries are checked against `schema/`, as `clickbox check --source desired` does. Saving a query does not start a check, because the editor does that.
+After each valid save the project's queries are checked against the same definitions, as `clickbox check --source desired` or `--source history` does. Saving a query does not start a check, because the editor does that.
 
 A reset always deletes all local rows, so it needs a decision:
 
@@ -41,6 +39,48 @@ A reset always deletes all local rows, so it needs a decision:
 - A background job such as `clickbox dev &` has no key either, because the system suspends a background job that reads the terminal.
 
 A change to `dev.version` or `migrations` in `clickbox.config.ts` needs a restart.
+
+## Use migrations without `schema/`
+
+`sourceOf` in [files.ts](../../packages/cli/src/dev/files.ts) decides once, at the start. An existing `schema/` directory wins, even an empty one, which is then refused as in every other command. If it appears or disappears during a session, every save is refused until it is back as it was, or until a restart. Otherwise a Git checkout that removes it for a moment could lead to a reset.
+
+The history holds the statements that the database was built from: `external/`, then every statement of every migration. `migrationChanges` in [desired.ts](../../packages/migrations/src/desired.ts) compares that list with the saved one. It ignores comments, white space and a final `;`, because a second statement in a file changes those of the first.
+
+- **The old list is a prefix of the new one:** only the rest is new. It runs as written, except for a `DROP … IF EXISTS` of a table, view or column that no migration creates, because that could belong to the user. An index or a projection holds no rows of its own, so it is dropped. The rest runs only if each statement in it is of a kind that `keepsRows` lists as harmless and has no impact on data. The [table below](#which-new-statements-run) has the reason for each kind. The list must decide every kind, or it does not compile, and a kind that is missing at run time needs a reset. An `INSERT` always counts as keeping rows. What the engine of the table does with them later, such as replacing an older version, is the rule of that table, as for the rows of an application. The same goes for tables that it reaches through a view. A statement that changes such a rule needs a reset. Many settings of a table can do that, such as the limits of a `Memory` table or insert deduplication, so every change of a setting does. Each statement counts by itself, because dropping and creating a table, or swapping two, leaves the same schema and other rows. For the same reason a rebuild at the end needs a reset.
+- **Otherwise** the first statement that differs was edited, removed or added too early, and that always needs a reset.
+
+The second rule is strict on purpose. What an `INSERT` did depends on defaults, on views and on the views behind them, so to prove that an edit gives the same rows would need every rule of ClickHouse. Earlier versions tried, and each review found another case. A needless reset of local data costs little, while a wrong "nothing to do" makes the database useless for tests. The message names the statement and the way without a reset. While it stays edited, further saves do not repeat the offer. The history still holds the old list, so undoing the edit ends the offer.
+
+For `schema/` as well, nothing runs if the database already has a table, view, column, index or projection that the plan would create. Only the user can have made it, and `IF NOT EXISTS` would take it for the planned one. ClickHouse also skips a new column `x` if any column `x.a` exists, because that belongs to a `Nested` column `x`. A later change of its type could then rewrite values. For the same reason, a column that a plan for `schema/` modifies must still have the type that the applied definitions gave it. `MODIFY COLUMN` repeats the type. If the user has widened it, a new default would narrow it again and rewrite the values.
+
+### Which new statements run
+
+The question for each kind is: can it change what a stored row returns, now or after a merge? A merge does different things in each engine, so the list allows a kind either for all engines or only for the ones it names. Any other engine needs a reset, also one that Clickbox does not know yet, and also for a table that is still empty. A table whose `TTL` has a `GROUP BY` combines rows when it merges, so it counts as another engine.
+
+| Statement | Can it change stored rows? |
+| --- | --- |
+| `CREATE TABLE`, `CREATE MATERIALIZED VIEW` | No. A refreshable view that replaces the rows of a table that can have some counts as destructive, so it needs a reset. |
+| `INSERT` | It adds rows. The engine can then replace or sum older ones, which is the rule of that table. |
+| `ADD COLUMN` | No for `MergeTree` and `ReplacingMergeTree`, which keep or remove a row as a whole and never look at the new column. Its default is computed when a row is read, until a merge stores it. **Yes for every other engine.** `SummingMergeTree` deletes a row whose only number is the new 0, and adds up a default as if it had been inserted. `AggregatingMergeTree` and `CoalescingMergeTree` combine columns too. `Memory` has no merges, but no exception either. |
+| `MODIFY COLUMN` with a type or default, or `REMOVE DEFAULT` | **Yes.** Rows without a stored value return the new default, and only merges decide which rows those are. So every one needs a reset, also where no row could change. `schema/` applies a new default and prints a note about it. |
+| `MODIFY COLUMN … CODEC` | No. The next merge writes the values again, but without loss. Replay refuses the codecs that lose precision, `SZ3` and `Quantized`, because ClickHouse does not enable them by default. |
+| `COMMENT COLUMN`, `MODIFY COMMENT` | No |
+| `ADD` and `DROP INDEX` | No. An index only holds summaries of rows, and merges ignore it. Files that are left from an older one of that name could give wrong results, so Clickbox looks for them first. |
+| `ADD`, `MATERIALIZE`, `CLEAR` and `DROP PROJECTION` | No for `MergeTree`, where a projection only holds copies of rows. Clickbox looks for old files here too. **Yes for every other engine.** ClickHouse does not merge parts with different projections, so an old version of a row stays next to the new one. |
+| `REMOVE TTL`, for a table or a column | **Yes.** The next merge would have deleted what has expired, and now keeps it. Which rows are already gone depends on earlier merges. |
+| `MODIFY TTL`, for a table or a column | **Yes.** The next merge can delete rows or values. |
+| `MODIFY SETTING`, `RESET SETTING` | **Yes.** Some settings decide what a merge or an insert does with rows. |
+| `MODIFY QUERY`, `MODIFY REFRESH` | No, except in the table that a view replaces on every refresh. Those rows are only the last result of the view, so Clickbox says it and goes on. |
+| `CREATE DICTIONARY`, `DROP DICTIONARY` | No, but both need a reset for now. |
+| Everything else | Yes, or the name can belong to something of the user, as for an ordinary view. |
+
+In a project that uses only migrations, a statement that creates, replaces or drops an ordinary view needs a reset for now. `CREATE OR REPLACE VIEW` also deletes a table that has the name by then, so running it in place needs a check of the kind and UUID right before each one.
+
+A dictionary is created with `SOURCE(NULL())`, so it is empty. Its source can be another server, a named collection that the local server does not have makes `CREATE DICTIONARY` fail, and a `CLICKHOUSE` source without a user cannot log in to a server with a password. The history keeps the statement as written, so an edit of the source is an edit like any other.
+
+If the first statement cannot run after all, such as while files of an old index are left, nothing has changed and a reset is offered. If a later one cannot, the change is unfinished.
+
+If `schema/` takes over from migrations, or the other way around, the database needs a reset. The paths in the history tell which source built it.
 
 ## Load seed data
 

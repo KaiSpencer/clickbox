@@ -225,11 +225,12 @@ const analyze = <E>(
   );
 
 /**
- * Check this project's queries against the schema/ beside this migrations
- * directory. Nothing if it has none.
+ * Check this project's queries against these migrations, or the schema/ beside
+ * them. Nothing if it has no queries.
  */
 export const checkSaved = Effect.fn("Check.saved")(function* (
   migrations: string,
+  source: "desired" | "history",
   /** Decides which version of the definitions this reads. */
   using: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
@@ -254,10 +255,7 @@ export const checkSaved = Effect.fn("Check.saved")(function* (
   });
   if (!found) return undefined;
   const report = new Report();
-  yield* analyze(
-    using(run(found.target, found.files, "desired", report)),
-    report,
-  );
+  yield* analyze(using(run(found.target, found.files, source, report)), report);
   return report;
 });
 
