@@ -86,6 +86,12 @@ it.effect.each([
     true,
   ],
   [
+    "parentheses around a column of a replicated engine",
+    "CREATE TABLE t (`id` UInt32) ENGINE = ReplicatedSummingMergeTree((id)) ORDER BY id;",
+    "CREATE TABLE t (`id` UInt32) ENGINE = ReplicatedSummingMergeTree(id) ORDER BY id;",
+    true,
+  ],
+  [
     "parentheses that make a tuple",
     "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY (id, a);",
     "CREATE TABLE t (`id` UInt32) ENGINE = MergeTree ORDER BY id, a;",

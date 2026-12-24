@@ -347,7 +347,8 @@ it.effect("describes replicated tables, and does not change them yet", () =>
     const engines = {
       plain: "ReplicatedMergeTree",
       replacing: "ReplicatedReplacingMergeTree(ver, gone)",
-      summing: "ReplicatedSummingMergeTree((n))",
+      // Servers before 26.8 write ((n)) as (n).
+      summing: "ReplicatedSummingMergeTree(n)",
       aggregating: "ReplicatedAggregatingMergeTree",
       collapsing: "ReplicatedCollapsingMergeTree(sign)",
       versioned: "ReplicatedVersionedCollapsingMergeTree(sign, ver)",
