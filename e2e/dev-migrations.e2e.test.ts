@@ -61,7 +61,7 @@ test("new statements in a project with only migrations", async () => {
     "-- events\n" + events + ";\nINSERT INTO events VALUES (2, 'known');\n",
   );
   // A value can be a key, so none is shown.
-  await said("INSERT INTO events VALUES (2, '…')");
+  await said("INSERT INTO events VALUES (…, '…')");
   // Only the new migration has the table that this query reads.
   await write("queries/totals.sql", "SELECT id FROM totals\n");
   await write(

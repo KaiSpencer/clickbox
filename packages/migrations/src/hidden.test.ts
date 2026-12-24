@@ -40,6 +40,10 @@ it.effect("prints a statement without what can hold a key", () =>
         "ALTER TABLE t ADD COLUMN `é` String DEFAULT HMAC('…', s, '…')",
       ],
       ["SELECT 'a\nkey', $k$a key$k$, x'6b6579'", "SELECT '…', '…', '…'"],
+      [
+        "SELECT sipHash64Keyed((toUInt64(987), 0x3DB, -98.7e1), s) FROM t2",
+        "SELECT sipHash64Keyed((toUInt64(…), …, -…), s) FROM t2",
+      ],
       ["SELECT 'a key", "SELECT '…'"],
     ] as const)
       expect(yield* shownStatement(sql)).toBe(shown);

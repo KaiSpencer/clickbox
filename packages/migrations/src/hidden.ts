@@ -20,7 +20,8 @@ export const hidesValue = (sql: string) =>
 
 /**
  * The first line of a statement, to print it. It leaves out what can hold a key
- * in SQL that the user wrote: every literal, and comments.
+ * in SQL that the user wrote: every literal, and comments. Some functions, such
+ * as sipHash64Keyed, take numbers as their key.
  */
 export const shownStatement = (sql: string) =>
   editorTokens(sql).pipe(
@@ -32,7 +33,8 @@ export const shownStatement = (sql: string) =>
         const gap = bytes.toString("utf8", end, token.begin);
         if (gap.includes("\n")) return shown + " …";
         const literal = /^['$]|^[a-z]'/i.test(token.text);
-        shown += (gap && " ") + (literal ? "'…'" : token.text);
+        shown +=
+          (gap && " ") + (literal ? "'…'" : token.number ? "…" : token.text);
         end = token.end;
       }
       return shown;

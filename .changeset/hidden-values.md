@@ -8,4 +8,4 @@ In 0.9.0 this happened with `migrate adopt`, `migrate generate`, `migrate revert
 
 **Check your project:** search `migrations/`, `schema/` and `external/` for `[HIDDEN]`. If you used `schema push` or `schema restore`, also look at the values in the database. If a migration with the text was not applied yet, write the right key into it. If it was, the objects use the wrong key and rows written since then have wrong values. Correcting the definition does not correct those rows. [Recover from failures](https://clickbox.dev/docs/recovery#a-key-that-became-hidden) has the steps.
 
-`clickbox dev` also no longer keeps the old key when you change only the key in `schema/`. It asks for a reset. When it prints a statement, it shows `'…'` instead of each quoted value, because the value can be a key.
+`clickbox dev` also no longer keeps the old key when you change only the key in `schema/`. It asks for a reset. When it prints a statement, it shows `…` instead of each value, because the value can be a key.

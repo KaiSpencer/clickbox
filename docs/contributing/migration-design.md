@@ -99,7 +99,7 @@ Preserve original engine arguments, cluster clauses and settings for comparison 
 
 ### Hidden values
 
-A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` where the user wrote a key or a password. Comparing two such definitions is fine, but nothing made from one may be written, or sent as a change. The checks of types may still `DESCRIBE` such a query on the server: that stores nothing, and the text does not change a type. `hidden.ts` finds the text, and these places stop:
+A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` where the user wrote a key or a password. Comparing two such definitions is fine, but nothing made from one may be written, or sent as a change. The checks of types may still `DESCRIBE` such a query on the server: that stores nothing. The text could change a type only where a constant expression chooses the type by such a value, such as `toFixedString(s, if(HMAC('md5', 'x', 'a') = HMAC('md5', 'x', 'b'), 16, 32))`. Replay has the same problem there. `hidden.ts` finds the text, and these places stop:
 
 - `verifiedChanges`, for every planned statement of generate, revert, accept, push, restore and a change in place in `clickbox dev`
 - `createMigration`, for every generated migration. This is the second line for a new command.
@@ -107,7 +107,7 @@ A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` w
 
 SQL from the user's files is never checked, only named in a warning, because the text can be theirs. `backfill.json` can hold it too. Those definitions are only compared and never run.
 
-`clickbox dev` runs a new materialized view as the user wrote it, so it has the real key. `shownStatement` prints a statement without its literals and comments. Use it for every message there that names one.
+`clickbox dev` runs a new materialized view as the user wrote it, so it has the real key. `shownStatement` prints a statement without its literals, numbers and comments. The error texts of ClickHouse need nothing, because it hides keys there itself. Use it for every message there that names one.
 
 ## CLI behavior
 
