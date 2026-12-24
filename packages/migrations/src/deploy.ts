@@ -2604,11 +2604,12 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     {
       ...resolved,
       ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
-      // See statedBy. The same UUID as before, so older versions read it too.
+      // See statedBy. The same UUID as before, so older versions read it too. It
+      // comes from the attempt, because somebody can replace the table by now.
       ...(repaired
         ? {
             table_ids: tableIds([
-              { name: step.target, uuid: yield* tableIdentity(step.target) },
+              { name: step.target, uuid: attempt.split(":").at(-1)! },
             ]),
           }
         : {}),
