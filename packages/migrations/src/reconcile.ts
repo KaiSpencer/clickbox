@@ -58,11 +58,12 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { MigrationJournal, targetIdentity } from "./journal.ts";
-import { validateReplay } from "./validate.ts";
+import { validateDeployment, validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
-import { plan } from "./plan.ts";
+import { plan, type Event } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
 import { refuseReplicatedLive, refuseReplicatedSteps } from "./replicated.ts";
+import { ActiveCluster, isShared, onCluster, warnStop } from "./cluster.ts";
 import {
   asPlanned,
   atomicOnly,
@@ -339,13 +340,57 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   if (!id)
     return yield* fault(root, "Initialize a project before reconciling.");
   const steps = yield* load(root);
+  const project = { steps, external: yield* externalSteps(root) };
+  const reconciled = Effect.scoped(
+    reconcileLive(root, id, steps, action, options, confirm),
+  );
   // Also once the last one is dropped, because the history stays shared.
-  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...steps]);
-  if (confirm) yield* checkReplicas({ project: true });
+  if (action !== "schema-accept")
+    yield* refuseReplicatedSteps([...project.external, ...steps]);
+  else if (yield* isShared(project)) {
+    const views = yield* validateDeployment(steps);
+    return yield* onCluster({ ...project, views }, id, reconciled);
+  }
+  return yield* reconciled;
+});
+const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
+  root: string,
+  id: string,
+  steps: MigrationSteps,
+  action: string,
+  options: Options,
+  confirm?: string,
+) {
+  // Only accept has one.
+  const cluster = yield* ActiveCluster;
+  const shared = !!cluster;
+  const names = steps.flatMap((s) =>
+    s.kind === "renameTable" ? [s.target, s.to] : [s.target],
+  );
+  const hold = cluster?.hold(action, [...new Set(names)]);
+  const unchanged = hold && confirm ? yield* hold : Effect.void;
+  if (cluster && hold) {
+    if (!confirm) yield* hold.pipe(warnStop("schema accept --confirm"));
+    yield* cluster.advise(steps, []);
+  } else if (confirm) yield* checkReplicas({ project: true });
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
+  // With several servers, an error does not show whether the row is there.
+  const append = (event: Event, next: string) =>
+    journal
+      .append(event)
+      .pipe(
+        Effect.mapError((error) =>
+          shared && error._tag === "DatabaseError"
+            ? fault(
+                event.path,
+                `Not every replica confirmed this in the history, so it may be there or still arrive. Clickbox does not write it again. ${next} ${error.message}`,
+              )
+            : error,
+        ),
+      );
   const events = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(steps, events));
   if (pending.length)
@@ -398,7 +443,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const { expected } = observed;
   let actual: Snapshot = observed.actual;
   // Before a replacement is accepted, which records only its identity.
-  yield* refuseReplicatedLive(actual);
+  yield* refuseReplicatedLive(actual, shared);
   const accept = action === "schema-accept";
   const refreshed = new Set((yield* replacedIn(actual)).values());
   // Accepting a view that replaces its table also accepts its refreshes.
@@ -467,14 +512,19 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         r.after +
         "). Verify the data. Only the new identity will be accepted. Review remaining schema drift separately.",
     );
-    if (confirm)
-      yield* journal.append({
-        path: last.path,
-        digest: last.digest,
-        phase: "identity",
-        attempt: revision + ":" + crypto.randomUUID(),
-        table_ids: JSON.stringify(replacements.map((r) => [r.name, r.after])),
-      });
+    if (confirm) {
+      yield* unchanged;
+      yield* append(
+        {
+          path: last.path,
+          digest: last.digest,
+          phase: "identity",
+          attempt: revision + ":" + crypto.randomUUID(),
+          table_ids: JSON.stringify(replacements.map((r) => [r.name, r.after])),
+        },
+        "Check the replicas of the journal. Then run schema diff on each server: once none of them shows this table as replaced, it is recorded.",
+      );
+    }
     return {
       sql: [],
       risks,
@@ -492,7 +542,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       )
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
-  yield* refuseReplicatedLive(desired);
+  yield* refuseReplicatedLive(desired, shared);
   if (push) {
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)
@@ -781,6 +831,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     yield* Effect.gen(function* () {
       yield* atomicOnly(parsed);
       yield* checkReplacedTables(parsed, actual);
+      // Or the next command would refuse the migration that this writes.
+      if (shared) yield* validateDeployment([...steps, ...parsed]);
       if (accept) return;
       yield* checkReplacing(parsed.find(mayReplace));
       const { replacedDictionaries } = yield* validateReplay([
@@ -863,6 +915,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     );
   if (accept) {
     yield* sameDictionaries("Nothing was written. Preview again.");
+    yield* unchanged;
     const path = yield* createMigration(
       root,
       "accept_drift",
@@ -897,13 +950,26 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     yield* sameDictionaries(
       `Nothing was recorded. Delete ${path} and preview again.`,
     );
-    yield* journal.append({
-      ...(ids !== "[]" && { table_ids: ids }),
-      path: appended.length === 1 ? step.path : step.path.split("/")[0]!,
-      phase: "accepted",
-      digest: step.digest,
-      attempt: crypto.randomUUID(),
-    });
+    yield* unchanged.pipe(
+      Effect.mapError((error) =>
+        error._tag === "InvalidMigration"
+          ? fault(
+              action,
+              `${error.reason} Nothing was recorded. Delete ${path} first.`,
+            )
+          : error,
+      ),
+    );
+    yield* append(
+      {
+        ...(ids !== "[]" && { table_ids: ids }),
+        path: appended.length === 1 ? step.path : step.path.split("/")[0]!,
+        phase: "accepted",
+        digest: step.digest,
+        attempt: crypto.randomUUID(),
+      },
+      `Keep ${path}, and do not run migrate apply yet. Check the replicas of the journal, then look at migrate status: once it lists the migration as applied, it is recorded.`,
+    );
     return {
       ...result,
       path,

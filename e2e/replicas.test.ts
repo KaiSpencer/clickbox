@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { ConfigProvider, Effect, FileSystem, Layer, Schedule } from "effect";
 import { Database, DatabaseError, type DatabaseShape } from "@clickbox/core";
 import { Migrator } from "@clickbox/migrations";
+import { adopt } from "@clickbox/migrations/adopt";
 import { ReplicaWait } from "@clickbox/migrations/cluster";
 import { JournalName } from "@clickbox/migrations/journal";
 import range from "../compatibility.json" with { type: "json" };
@@ -463,13 +464,20 @@ it.live("describes replicated tables, and names what does not work yet", () =>
         expect(sql).toContain(text.trim());
       }
       expect((yield* found.at(server, "migrate check")).replayed).toBe(7);
-      const { stdout } = yield* clickbox(
+      // No server shares the default journal, so a preview says what is missing.
+      const missing = server
+        ? /database clickbox does not exist or is hidden/
+        : /clickbox\.migrations is not replicated/;
+      const { exitCode, stderr } = yield* clickbox(
         ["migrate", "adopt"],
         servers[server] + "/defined",
         (yield* start("text" + server)).cwd,
       );
-      expect(stdout).toContain("cannot record a baseline with replicated");
-      yield* found.at(server, "migrate adopt --apply", refused);
+      expect(exitCode).toBe(0);
+      expect(stderr).toMatch(missing);
+      expect(stderr).toMatch(/^Clickbox: migrate adopt --apply would stop\. /);
+      expect(stderr).not.toContain("plain tables");
+      yield* found.at(server, "migrate adopt --apply", missing);
     }
 
     // A view without a TO table keeps its rows in a hidden table.
@@ -1080,6 +1088,205 @@ it.live("sends nothing to a table that somebody replaced", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// Runs adopt in this process and loses the answer of its journal write. Returns
+// the write, which then arrives whenever the test sends it.
+const lostBaseline = (url: string, migrations: string) =>
+  Effect.gen(function* () {
+    const real = yield* Database;
+    const sent: Effect.Effect<void, DatabaseError>[] = [];
+    const broken = (db: DatabaseShape): DatabaseShape => ({
+      ...db,
+      withSettings: (more) => broken(db.withSettings!(more)),
+      append: (table, event) =>
+        Effect.suspend(() => {
+          sent.push(db.append(table, event));
+          return Effect.fail(
+            new DatabaseError({
+              operation: "command",
+              cause: new Error("socket hang up"),
+            }),
+          );
+        }),
+    });
+    const error = yield* Effect.flip(
+      adopt(migrations, true, []).pipe(
+        Effect.provideService(Database, broken(real)),
+      ),
+    );
+    expect(error).toMatchObject({
+      reason: expect.stringMatching(
+        /Not every replica confirmed the baseline.*run migrate adopt --apply again/,
+      ),
+    });
+    expect(sent).toHaveLength(1);
+    return sent[0]!;
+  }).pipe(
+    Effect.provideService(JournalName, "shared.migrations"),
+    Effect.provide(
+      Database.connection(undefined, "apply").pipe(
+        Layer.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromUnknown({ CLICKBOX_URL: url }),
+          ),
+        ),
+      ),
+    ),
+  );
+
+it.live("records existing tables, and changes made by hand", () =>
+  Effect.gen(function* () {
+    const { at, text, url, dir, fs } = yield* shared("taken", "");
+    const migrations = join(dir, "migrations");
+    const files = Effect.map(fs.readDirectory(migrations), (all) =>
+      all.filter((name) => /^\d/.test(name)).toSorted(),
+    );
+    yield* fs.remove(migrations, { recursive: true });
+    const run = (sql: string) => send(0, sql, "taken");
+    const queue = (action: "STOP" | "START") =>
+      send(1, `SYSTEM ${action} REPLICATION QUEUES taken.events`);
+    for (const sql of [
+      events,
+      "CREATE TABLE totals (id UInt64, n UInt64) ENGINE = ReplicatedSummingMergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW to_totals TO totals AS SELECT id, count() AS n FROM events GROUP BY id",
+    ])
+      yield* run(sql);
+    for (const server of [0, 1] as const)
+      for (const sql of [
+        "CREATE USER adopter IDENTIFIED BY 'clickbox'",
+        "GRANT SHOW, SELECT ON taken.* TO adopter",
+        "GRANT CREATE TABLE, INSERT, SELECT, SHOW ON shared.* TO adopter",
+        "GRANT SELECT ON system.clusters TO adopter",
+        "GRANT SELECT ON system.database_replicas TO adopter",
+        "GRANT SELECT ON system.replicas TO adopter",
+      ])
+        yield* send(server, sql);
+    const recorded = count(
+      0,
+      "merge('shared', '^migrations$') WHERE database_name = 'taken'",
+    );
+
+    // The second server has run the whole DDL log and still shows old columns.
+    yield* queue("STOP");
+    yield* run("ALTER TABLE events ADD COLUMN note String");
+    expect(yield* columnsOf(1, "taken.events")).toBe("id,old");
+    const behind = /replica2 still has an older definition of events/;
+    const early = yield* text(1, "migrate adopt");
+    expect(early).toMatchObject({ exitCode: 0 });
+    expect(early.stderr).toMatch(/migrate adopt --apply would stop\. /);
+    expect(early.stderr).toMatch(behind);
+    // That export has the old columns, and its own server agrees with it.
+    for (const server of [0, 1] as const)
+      yield* at(server, "migrate adopt --apply", behind);
+    yield* queue("START");
+    yield* waitFor(
+      Effect.filterOrFail(
+        columnsOf(1, "taken.events"),
+        (found) => found === "id,old,note",
+      ),
+    );
+    yield* at(1, "migrate adopt --apply", /events/);
+
+    yield* fs.remove(migrations, { recursive: true });
+    yield* fs.remove(join(dir, "schema"), { recursive: true });
+    const missing = /GRANT SELECT ON system\.zookeeper TO/;
+    const preview = yield* text(1, "migrate adopt", "adopter");
+    expect(preview).toMatchObject({ exitCode: 0 });
+    expect(preview.stderr).toMatch(missing);
+    yield* at(1, "migrate adopt --apply", missing, "adopter");
+    for (const server of [0, 1] as const)
+      yield* send(server, "GRANT SELECT ON system.zookeeper TO adopter");
+
+    // Nobody knows whether the first row arrives, so the second run looks and
+    // records the baseline again. Both rows state the same.
+    const first = yield* lostBaseline(url(0), migrations);
+    expect(yield* recorded).toBe(0);
+    const { objects } = yield* at(
+      1,
+      "migrate adopt --apply",
+      undefined,
+      "adopter",
+    );
+    expect(objects).toHaveLength(3);
+    const clean = Effect.gen(function* () {
+      for (const server of [0, 1] as const) {
+        const { pending, blocked } = yield* at(server, "migrate status");
+        expect({ pending, blocked }).toEqual({
+          pending: 0,
+          blocked: undefined,
+        });
+        expect((yield* at(server, "schema diff")).changes).toEqual([]);
+      }
+    });
+    yield* clean;
+
+    // Somebody replaces a table, and accept records the new one.
+    yield* run("DROP TABLE totals SYNC");
+    yield* run(
+      "CREATE TABLE totals (id UInt64, n UInt64) ENGINE = ReplicatedSummingMergeTree ORDER BY id",
+    );
+    yield* at(1, "schema diff", /"change":\s*"replaced"/);
+    const accept = Effect.fnUntraced(function* (server: 0 | 1, flags = "") {
+      const { confirmation } = yield* at(server, "schema accept" + flags);
+      return yield* at(
+        server,
+        `schema accept${flags} --confirm ${confirmation}`,
+      );
+    });
+    yield* accept(1);
+    yield* clean;
+    expect(yield* recorded).toBe(2);
+    // Only now the first row arrives, with the identity of the old table.
+    yield* first;
+    expect(yield* recorded).toBe(3);
+    yield* clean;
+    yield* at(0, "migrate adopt --apply", /migration history|already/);
+
+    // Changes that somebody made on the other server.
+    yield* send(
+      1,
+      "ALTER TABLE taken.events ADD COLUMN extra UInt64 DEFAULT 7",
+    );
+    yield* send(
+      1,
+      "ALTER TABLE taken.events MODIFY SETTING max_parts_in_total = 5000",
+    );
+    yield* send(1, "SYSTEM SYNC DATABASE REPLICA taken");
+    yield* send(0, "SYSTEM SYNC DATABASE REPLICA taken");
+    yield* send(0, "SYSTEM SYNC REPLICA taken.events");
+    const accepted = yield* accept(0);
+    expect(accepted.sql.join()).toMatch(/extra/);
+    expect(accepted.sql.join()).toMatch(/max_parts_in_total/);
+    yield* clean;
+
+    // A server that is behind does not write or record anything.
+    const before = yield* files;
+    const history = yield* recorded;
+    yield* queue("STOP");
+    yield* run("ALTER TABLE events ADD COLUMN last UInt64");
+    const { stderr } = yield* text(1, "schema accept");
+    expect(stderr).toMatch(/schema accept --confirm would stop\. /);
+    expect(stderr).toMatch(behind);
+    const { confirmation } = yield* at(0, "schema accept");
+    yield* at(0, "schema accept --confirm " + confirmation, behind);
+    yield* at(1, "schema accept --confirm any", behind);
+    expect(yield* files).toEqual(before);
+    expect(yield* recorded).toBe(history);
+    yield* queue("START");
+    yield* waitFor(at(0, "schema accept --confirm " + confirmation));
+    yield* send(1, "SYSTEM SYNC REPLICA taken.events");
+    yield* clean;
+
+    // Clickbox could not apply this to another database yet.
+    yield* run("ALTER TABLE events MODIFY COLUMN extra UInt256 DEFAULT 7");
+    yield* send(1, "SYSTEM SYNC REPLICA taken.events");
+    yield* at(
+      0,
+      "schema accept",
+      /cannot change the type of a column in a replicated table yet/,
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("finds out what became of a statement without an answer", () =>
   Effect.gen(function* () {
     const { at, migration, apply } = yield* shared(
@@ -1375,7 +1582,7 @@ it.live("does not trust a new server that still lacks history", () =>
     );
     const { confirmation } = yield* at(1, "migrate plan");
     yield* at(1, "migrate apply --confirm " + confirmation);
-    yield* at(1, "schema accept", /does not support replicated tables yet/);
+    yield* at(1, "schema push", /does not support replicated tables yet/);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

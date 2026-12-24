@@ -299,6 +299,10 @@ const sourceRow = Schema.Struct({
   members: Schema.Number,
 });
 
+/** Whether the servers share the history of this project. */
+export const isShared = (project: Project) =>
+  Effect.map(stateOf(project), (state) => state.ever);
+
 const make = (
   { plain, alters, local }: Effect.Success<ReturnType<typeof stateOf>>,
   views: Project["views"],
@@ -400,17 +404,14 @@ const make = (
     pending: MigrationSteps,
   ) {
     const applied = steps.slice(0, steps.length - pending.length);
+    // Also one that a pending statement drops or changes: its table can already
+    // lack rows.
     const existing = new Map<string, Step>();
-    const defines = (step: Step) =>
-      !!views?.has(step.path) && step.kind !== "modifyRefresh";
     for (const step of applied) {
       if (step.kind === "dropView") existing.delete(step.target);
-      else if (defines(step)) existing.set(step.target, step);
+      else if (views?.has(step.path) && step.kind !== "modifyRefresh")
+        existing.set(step.target, step);
     }
-    // These get another query, which the second check is about, or are dropped.
-    for (const step of pending)
-      if (step.kind === "dropView" || defines(step))
-        existing.delete(step.target);
     const warn = (prefix: string) =>
       Effect.catch((error: Unread) =>
         Console.error(
@@ -492,7 +493,7 @@ const make = (
     const mutation = all
       .filter((n) => n.path !== root)
       .reduce((last, n) => (n.name > last ? n.name : last), "");
-    return Effect.gen(function* () {
+    const left = Effect.gen(function* () {
       const paths = (yield* keeper([root + "/replicas"])).map(
         (n) => root + "/replicas/" + n.name,
       );
@@ -512,6 +513,68 @@ const make = (
         ? [...missing, `not every replica has ${table}`]
         : missing;
     });
+    // Both numbers only grow, so with the same ones nothing has changed.
+    return { left, mark: [root, version, mutation] };
+  });
+
+  /**
+   * For a command that records what this server shows. A server can be behind with
+   * an ALTER although it has run the whole DDL log, and then shows old columns. So
+   * every replica must have the last change of these tables. This gives the same
+   * check for after the read: it fails if anything has changed since. Settings
+   * and comments do not move the numbers of a table, but every statement moves the
+   * end of the DDL log.
+   */
+  const hold = Effect.fn("Cluster.hold")(function* (
+    path: string,
+    names: readonly string[],
+  ) {
+    const db = yield* Database;
+    const look = Effect.gen(function* () {
+      // First, so that what somebody runs from now on moves it.
+      const end = yield* position;
+      if (!end)
+        return yield* fault(
+          path,
+          "Clickbox cannot read the end of the DDL log. Check that this server can reach Keeper.",
+        );
+      yield* check(path);
+      const tables = names.length
+        ? yield* rowsOf(Schema.Struct({ name: Schema.String }))(
+            yield* db.rows(
+              `SELECT name FROM system.tables WHERE database=currentDatabase() AND engine LIKE 'Replicated%MergeTree' AND name IN (${names.map(literal).join(",")}) ORDER BY name`,
+            ),
+          )
+        : [];
+      if (tables.length && !(yield* db.granted!(keeperGrant)))
+        return yield* fault(
+          path,
+          `Only Keeper shows whether this server has the current definition of ${tables[0]!.name}. Run GRANT ${keeperGrant} TO the account that applies migrations. It can then read everything that ClickHouse keeps in Keeper. ${guide}`,
+        );
+      const marks = [];
+      for (const { name } of tables) {
+        const { left, mark } = yield* lacking(name);
+        const behind = yield* left;
+        if (behind.length)
+          return yield* fault(
+            path,
+            `Not every replica has the current definition of ${name}, so this server could show an old one. Replica ${behind.join(", and ")}. Check system.replication_queue and system.mutations there, then try again.`,
+          );
+        marks.push(mark);
+      }
+      // Behind a load balancer, another server can answer.
+      const log = (JSON.parse(end) as { position: string }).position;
+      return JSON.stringify([log, marks]);
+    });
+    const before = yield* look;
+    return Effect.flatMap(look, (now) =>
+      now === before
+        ? Effect.void
+        : fault(
+            path,
+            "Somebody changed this database while Clickbox read it. Try again.",
+          ),
+    );
   });
 
   /** Waits until nothing is left. Says what is, once the time is up. */
@@ -547,7 +610,7 @@ const make = (
     until: number,
   ): Effect.fn.Return<Outcome, Unread, Database> {
     if (!alters.has(step.path)) return { is: "done" };
-    const left = yield* wait(yield* lacking(step.target), until);
+    const left = yield* wait((yield* lacking(step.target)).left, until);
     return left === undefined
       ? { is: "done" }
       : open(
@@ -649,6 +712,7 @@ const make = (
     check,
     checkSources,
     advise,
+    hold,
     start,
     obstacle,
     follow,
@@ -707,6 +771,23 @@ export const readHistory = Effect.fn("Cluster.readHistory")(function* <A, E, R>(
   const { ever } = yield* stateOf(project);
   return yield* Effect.provideService(read, SharedJournal, ever);
 });
+
+/** For a preview of a command that checks the replicas before it writes. */
+export const warnStop =
+  (command: string) =>
+  <A, E extends object, R>(checks: Effect.Effect<A, E, R>) =>
+    checks.pipe(
+      Effect.timeout("8 seconds"),
+      Effect.asVoid,
+      Effect.catch((error) =>
+        Console.error(
+          `Clickbox: ${command} would stop. ` +
+            ("reason" in error && typeof error.reason === "string"
+              ? error.reason
+              : "Could not check the replicas."),
+        ),
+      ),
+    );
 
 /** Warns about what would stop `migrate apply`. False if this is another project. */
 export const adviseCluster = Effect.fn("Cluster.advise")(function* (

@@ -146,6 +146,26 @@ export const correction = (pinned: boolean | undefined) =>
 const revision = (event: Event) => Number(event.attempt.split(":")[0]);
 export const byRevision = (a: Event, b: Event) => revision(a) - revision(b);
 
+/**
+ * Two runs of `migrate adopt --apply` can record the same baseline, if the row of
+ * the first one arrives late. It only states a fact, so equal ones count once.
+ * Everything that they state must be equal.
+ */
+export const withoutCopies = (history: readonly Event[]) =>
+  history.filter(
+    (event, i) =>
+      event.phase !== "adopted" ||
+      !history
+        .slice(0, i)
+        .some(
+          (e) =>
+            e.phase === "adopted" &&
+            e.path === event.path &&
+            e.digest === event.digest &&
+            e.table_ids === event.table_ids,
+        ),
+  );
+
 // Journal reads are unordered. An incomplete attempt blocks replay, even if
 // the database may have committed the statement before losing the response.
 export function plan<S extends Step>(
@@ -178,14 +198,14 @@ export function plan<S extends Step>(
   }
   // One acknowledged event covers the entire immutable baseline. Never
   // simulate execution of individual DDL statements on an existing target.
-  const adopted = history.filter((e) => e.phase === "adopted");
+  const adopted = withoutCopies(history).filter((e) => e.phase === "adopted");
   const baseline = adopted[0];
   if (baseline) {
     const dir = baseline.path + "/";
     const prefix = source.filter((step) => step.path.startsWith(dir));
     if (
       adopted.length !== 1 ||
-      byPath.get(baseline.path)?.length !== 1 ||
+      byPath.get(baseline.path)?.some((e) => e.phase !== "adopted") ||
       !/^\d{14}_adopt$/.test(baseline.path) ||
       !prefix.length ||
       prefix.some(

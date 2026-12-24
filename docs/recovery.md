@@ -61,6 +61,14 @@ clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABL
 
 If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
 
+### Without an answer from `adopt --apply` or `accept`
+
+`migrate adopt --apply` and `schema accept` send no DDL, but every replica has to confirm what they write to the history. Without that, the row may be there or still arrive, and Clickbox does not send it again. Check the replicas of the journal first. Then:
+
+- **After `migrate adopt --apply`,** run it again. It reads the history and records the baseline only if it is not there. If the first row arrives later, both state the same and count as one.
+- **After `schema accept` wrote a migration,** keep the file and look at `migrate status`. Once it lists the migration as applied, the change is recorded. Do not run `migrate apply` before that, because it would send the statement.
+- **After `schema accept` of a [replaced table](drift.md#replaced-tables),** run `schema diff`. Once it no longer shows the table as replaced, the new identity is recorded.
+
 ## Recover from a lost table swap
 
 For a copy that stopped before the swap, see [rebuild a table](rebuilds.md#if-it-stops).

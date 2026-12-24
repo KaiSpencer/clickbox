@@ -34,7 +34,14 @@ import {
   ordered,
   usedDictionaries,
 } from "./order.ts";
-import { plan } from "./plan.ts";
+import { plan, withoutCopies } from "./plan.ts";
+import {
+  ActiveCluster,
+  isShared,
+  onCluster,
+  warnStop,
+  type Project,
+} from "./cluster.ts";
 import {
   discover,
   load,
@@ -45,12 +52,7 @@ import {
   readSteps,
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
-import {
-  isReplicated,
-  plainSteps,
-  refuseExternal,
-  refuseReplicatedSteps,
-} from "./replicated.ts";
+import { plainSteps, refuseExternal } from "./replicated.ts";
 import { engines, validateDeployment } from "./validate.ts";
 import { creates, objectOf, storedView } from "./objects.ts";
 
@@ -337,6 +339,21 @@ const capture = Effect.fn("Adopt.capture")(function* (
     );
   yield* fs.makeDirectory(path.join(root, dir));
   yield* fs.writeFileString(path.join(root, file), sql, { flag: "wx" });
+  const project = { steps, external };
+  if (yield* isShared(project)) {
+    const id = yield* projectId(root);
+    // The files are written, so this only says what recording them needs.
+    yield* onCluster(
+      project,
+      id,
+      Effect.flatMap(ActiveCluster, (cluster) =>
+        cluster!.hold(
+          dir,
+          steps.map((s) => s.target),
+        ),
+      ),
+    ).pipe(warnStop("migrate adopt --apply"));
+  } else yield* adviseReplicas({ project: true });
   return {
     baseline: file,
     objects: objects.map((o) => o.name),
@@ -345,7 +362,6 @@ const capture = Effect.fn("Adopt.capture")(function* (
       ? "Check the definitions of the dictionaries before you commit them. Clickbox cannot recognise a password in a COMMENT, a default or a WHERE."
       : undefined,
     schema,
-    recordable: objects.some((o) => isReplicated(o.engine)) ? false : undefined,
     recorded: false,
   };
 });
@@ -545,8 +561,24 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
       "Expected a generated baseline and project ID. Run migrate adopt first.",
     );
   const steps = yield* readSteps(root, [first]);
-  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...steps]);
+  const external = yield* externalSteps(root);
+  const project = { steps, external };
+  const recorded = recordBaseline(root, id, file, project);
+  if (!(yield* isShared(project))) return yield* recorded;
+  // What will never work goes first, because its message says what to change.
+  const views = yield* validateDeployment(steps);
+  return yield* onCluster({ ...project, views }, id, recorded);
+});
+const recordBaseline = Effect.fn("Adopt.recordBaseline")(function* (
+  root: string,
+  id: string,
+  file: string,
+  { steps, external }: Project,
+) {
+  const dir = file.split("/")[0]!;
   const names = steps.map((s) => s.target);
+  const cluster = yield* ActiveCluster;
+  const unchanged = cluster ? yield* cluster.hold(dir, names) : Effect.void;
   const { objects, live } = yield* inspect(names);
   yield* checkReplaced(objects);
   for (const [i, step] of steps.entries()) {
@@ -563,13 +595,12 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
             : (obj?.sql ?? "missing")),
       );
   }
-  const external = yield* externalSteps(root);
   yield* verifyDefinitions(steps, objects, external, live);
   if (external.length) yield* drift([], root);
-  const dir = file.split("/")[0]!;
+  if (cluster) yield* cluster.advise(steps, []);
   return yield* Effect.gen(function* () {
     const journal = yield* MigrationJournal;
-    const history = yield* journal.read;
+    const history = withoutCopies(yield* journal.read);
     if (history.length) {
       yield* Effect.fromResult(plan(steps, history));
       if (history.length !== 1 || history[0]?.phase !== "adopted")
@@ -577,17 +608,29 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
           dir,
           "Target already has migration history. Use migrate status.",
         );
-      yield* adviseReplicas({ project: true });
+      if (!cluster) yield* adviseReplicas({ project: true });
     } else {
-      yield* checkReplicas({ project: true });
+      if (!cluster) yield* checkReplicas({ project: true });
       yield* journal.prepare;
-      yield* journal.append({
-        path: dir,
-        digest: steps[0]!.digest,
-        phase: "adopted",
-        table_ids: tableIds(objects),
-        attempt: crypto.randomUUID(),
-      });
+      yield* unchanged;
+      yield* journal
+        .append({
+          path: dir,
+          digest: steps[0]!.digest,
+          phase: "adopted",
+          table_ids: tableIds(objects),
+          attempt: crypto.randomUUID(),
+        })
+        .pipe(
+          Effect.mapError((error) =>
+            cluster && error._tag === "DatabaseError"
+              ? reject(
+                  dir,
+                  `Not every replica confirmed the baseline in the history, so it may be there or still arrive. Check the replicas of the journal, then run migrate adopt --apply again. It reads the whole history first, and records the baseline only if it is not there. ${error.message}`,
+                )
+              : error,
+          ),
+        );
     }
     return {
       baseline: file,

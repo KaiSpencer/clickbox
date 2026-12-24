@@ -668,6 +668,22 @@ serverTests("Adopting existing databases", (it) => {
       yield* command(source.client, "EXCHANGE TABLES t AND replacement");
       yield* run(["schema", "diff"], /replaced/);
       yield* run(["migrate", "apply"], /Managed schema drift/);
+
+      // The row of another run can arrive late. It must not bring the identity
+      // of the old table back.
+      const { confirmation } = yield* run(["schema", "accept"]);
+      yield* run(["schema", "accept", "--confirm", confirmation]);
+      const late = (digest: string) =>
+        command(
+          source.client,
+          `INSERT INTO clickbox.migrations (project, database_name, path, digest, attempt, phase, table_ids) SELECT project, database_name, path, ${digest}, toString(generateUUIDv4()), phase, table_ids FROM clickbox.migrations WHERE database_name='${source.name}' AND phase='adopted' LIMIT 1`,
+        );
+      yield* late("digest");
+      expect((yield* run(["migrate", "status"])).pending).toBe(0);
+      expect(yield* run(["schema", "diff"])).toEqual({ changes: [] });
+      expect((yield* run(["migrate", "apply"])).applied).toEqual([]);
+      yield* late("'other'");
+      yield* run(["migrate", "status"], /differs|diverge/i);
     }),
   );
 
