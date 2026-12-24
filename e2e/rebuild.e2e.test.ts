@@ -788,8 +788,6 @@ serverTests("Rebuild", (it) => {
         [],
         /ended with an error.*rebuild restart events/,
       );
-      yield* p.restart(p.url, /nobody recorded the end/);
-      yield* p.rebuild("resolve");
       yield* p.restart();
       yield* p.finish(1_000_000);
     }),

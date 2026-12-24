@@ -52,7 +52,7 @@ Use a real process, through `run` and `cli` in [fixtures.ts](../../e2e/fixtures.
 
 Four workers are the default because the CI runners have four cores. On one runner, five and six workers finished within the noise of four and made every test slower, two took about 40% longer, and eight was no faster. That is why CI adds runners rather than workers.
 
-A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts). Rebuilds are split into the normal course, faults and identity, with their project in [rebuild-project.ts](../../e2e/rebuild-project.ts).
+A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts). Rebuilds are split into the normal course, faults, identity and restarts after an unknown insert, with their project in [rebuild-project.ts](../../e2e/rebuild-project.ts).
 
 In CI, the slowest file in the slower of the two E2E jobs usually decides how long the run takes. Vitest assigns a file to a job by a hash of its path, so a rename can move it to the other job. The log of each E2E job lists every file with its time.
 
