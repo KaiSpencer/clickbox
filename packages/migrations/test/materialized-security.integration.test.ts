@@ -283,6 +283,52 @@ it.effect("remembers the clause of both kinds of a view", () =>
   }),
 );
 
+const escaped = 'DEFINER = "de\\x66ault" SQL SECURITY DEFINER';
+const please = "Write the user without escapes, and a type for every column.";
+it.effect("says when it cannot read who runs a view, for every change", () =>
+  Effect.gen(function* () {
+    const other = 'DEFINER = "\\x62" SQL SECURITY DEFINER';
+    for (const [before, after] of [
+      [escaped, other],
+      [escaped, escaped],
+      [a, "(id) " + none],
+      ["(id) " + a, "(id) " + none],
+      ["", "(id) " + a],
+    ] as const) {
+      const steps = yield* history([[view(before)], [drop, view(after)]]);
+      const { security } = yield* validateDeployment(steps);
+      expect(security.get(steps.at(-1)!.path)).toEqual({
+        text: `Clickbox cannot read who runs v, so it did not check the user's rights. ${please}`,
+        changes: true,
+      });
+    }
+  }),
+);
+
+it.live("does not generate from a view in schema/ that it cannot read", () =>
+  Effect.gen(function* () {
+    const p = yield* project;
+    const named = "DEFINER = default SQL SECURITY DEFINER";
+    const plain = (clause = "") => view(clause, { rest: "" });
+    yield* p.next(plain(named));
+    for (const clause of ["(id)", "(id) " + named, escaped])
+      expect(String(yield* Effect.flip(p.next(plain(clause))))).toContain(
+        `v has ${named}, and Clickbox cannot read who runs it in schema/. ${please}`,
+      );
+    // Only the statement of a dropped view still has its clause.
+    const old = lastViews(yield* history([[plain("(id) " + named), drop]]));
+    const lost = yield* checkStated(yield* history([[plain()]]), old);
+    expect(lost?.reason).toContain(
+      "v has a clause that Clickbox cannot read, and its definition in schema/ does not say who runs it.",
+    );
+    // Without a clause, there is nothing to lose.
+    const never = lastViews(yield* history([[plain("(id)")]]));
+    expect(
+      yield* checkStated(yield* history([[plain("(id)")]]), never),
+    ).toBeUndefined();
+  }).pipe(Effect.provide(platform)),
+);
+
 it.live("keeps CURRENT_USER in what it generates", () =>
   Effect.gen(function* () {
     const p = yield* project;

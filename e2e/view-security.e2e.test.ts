@@ -721,6 +721,34 @@ serverTests("who runs a materialized view", (it) => {
     );
 
   it.effect.skipIf(!createUsers)(
+    "says before it drops a view that it cannot read who runs the new one",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* feeding;
+        yield* p.migrate(materialized(""));
+        for (const clause of [
+          'DEFINER = "de\\x66ault" SQL SECURITY DEFINER',
+          "(id) DEFINER = default SQL SECURITY DEFINER",
+        ]) {
+          yield* p.addMigration(
+            "unread",
+            `DROP VIEW mv;\n${materialized(clause)}`,
+          );
+          // This account has no grant for the user default.
+          const deployer = p.at(p.account.url);
+          const says =
+            "Clickbox cannot read who runs mv, so it did not check the user's rights.";
+          const plan = yield* deployer(["migrate", "plan"]);
+          expect(plan.statements.at(-1).warning).toContain(says);
+          yield* deployer(["migrate", "apply"], RegExp(says + ".*--confirm"));
+          // Who has the grant can still apply it.
+          yield* p.apply();
+          yield* p.clean;
+        }
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
     "keeps a baseline with a clause, and notices a user with a host",
     () =>
       Effect.gen(function* () {

@@ -108,16 +108,36 @@ export function securityNote(
 const nobody = "no clause";
 const deployer = "the account that deploys";
 const unread = "a clause that Clickbox cannot read";
+const readable = "Write the user without escapes, and a type for every column.";
+
+// The clause as it is written, and whether Clickbox can read it. The parser also
+// sees one behind an unusual column list, which only a view without REFRESH has.
+const writtenClause = Effect.fn("ViewSecurity.writtenClause")(function* (
+  sql: string,
+) {
+  const parts = yield* materializedParts(sql);
+  if (parts)
+    return {
+      clause: parts.securityAt.length
+        ? (parts.security ?? parts.unread ?? currentUser)
+        : undefined,
+      reads: !parts.unread,
+    };
+  const ast = (yield* parseSql(sql)) as {
+    readonly is_materialized_view?: unknown;
+    readonly sql_security?: unknown;
+  };
+  return {
+    clause: ast.is_materialized_view && ast.sql_security ? unread : undefined,
+    reads: false,
+  };
+});
 
 /** Who runs a materialized view, in words. */
 export const materializedRuns = Effect.fn("ViewSecurity.materializedRuns")(
   function* (sql: string) {
     const parts = yield* materializedParts(sql);
-    if (!parts) {
-      // An unusual column list, which a view with REFRESH cannot have.
-      const ast = (yield* parseSql(sql)) as { readonly sql_security?: unknown };
-      return ast.sql_security ? unread : nobody;
-    }
+    if (!parts) return (yield* writtenClause(sql)).clause ?? nobody;
     return (
       parts.security ??
       (parts.unread
@@ -137,6 +157,12 @@ export const materializedRuns = Effect.fn("ViewSecurity.materializedRuns")(
 export const materializedNote = Effect.fn("ViewSecurity.materializedNote")(
   function* (view: string, from: string | undefined, sql: string) {
     const to = yield* materializedRuns(sql);
+    // It can differ from an earlier one that Clickbox cannot read either.
+    if (to === unread)
+      return {
+        text: `Clickbox cannot read who runs ${view}, so it did not check the user's rights. ${readable}`,
+        changes: from !== undefined,
+      } satisfies SecurityNote;
     const parts = yield* materializedParts(sql);
     const changes = from !== undefined && from !== to;
     if (!changes && !parts?.securityAt.length) return undefined;
@@ -155,7 +181,7 @@ export const materializedNote = Effect.fn("ViewSecurity.materializedNote")(
           : `Its query reads nothing but the inserted rows, so whoever inserts into ${source} needs no other rights.`
         : to === "SQL SECURITY NONE"
           ? `ClickHouse checks nobody's rights on ${listed(tables)} and ${destination}.`
-          : `ClickHouse runs it with the rights of ${to === deployer ? deployer : to === unread ? "the user it names" : userIn(to)}, who needs ${
+          : `ClickHouse runs it with the rights of ${to === deployer ? deployer : userIn(to)}, who needs ${
               parts?.replaces
                 ? "SELECT, INSERT, CREATE TABLE and DROP TABLE on the whole database, because every refresh fills a new table. Without them, ClickHouse refuses the view."
                 : `SELECT on ${listed(tables)} and INSERT on ${destination}. Without them, ${parts?.refresh ? "its refreshes" : `inserts into ${source}`} fail.`
@@ -249,15 +275,20 @@ export const checkStated = Effect.fn("ViewSecurity.checkStated")(function* (
 ) {
   for (const step of desired) {
     if (creates(step, "materialized view")) {
-      const parts = yield* materializedParts(step.sql);
-      if (!parts || parts.securityAt.length) continue;
+      const now = yield* writtenClause(step.sql);
+      if (now.reads && now.clause) continue;
       for (const { name, sql } of before) {
         if (name !== step.target) continue;
-        const was = yield* materializedParts(sql);
-        if (was?.securityAt.length)
+        const { clause } = yield* writtenClause(sql);
+        if (clause && !now.reads)
           return {
             path: step.target,
-            reason: `${name} has ${was.security ?? was.unread ?? currentUser}, and its definition in schema/ does not say who runs it. Add the clause there to keep it. To remove it on purpose, write a migration by hand that drops the view and creates it without the clause.`,
+            reason: `${name} has ${clause}, and Clickbox cannot read who runs it in schema/. ${readable}`,
+          };
+        if (clause)
+          return {
+            path: step.target,
+            reason: `${name} has ${clause}, and its definition in schema/ does not say who runs it. Add the clause there to keep it. To remove it on purpose, write a migration by hand that drops the view and creates it without the clause.`,
           };
       }
       continue;

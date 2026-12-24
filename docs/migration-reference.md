@@ -323,7 +323,7 @@ If the view [replaces its table](#views-that-replace-their-table), the user need
 - If the migrations name a user and `schema/` now leaves it to the deploying account, `schema push` creates the view again for the account that pushes. While the two differ, a push by another account creates it again for that one, so the view can go back and forth between accounts. To stop that, name the user in `schema/` too, or run `migrate generate` and apply the migration.
 - Before the first statement, `apply` checks that a named user exists and that your account may use the clause, as for [ordinary views](#ordinary-views). It also stops if a view without `REFRESH` has no clause and the server setting `ignore_empty_sql_security_in_create_view_query` is off, because ClickHouse would then add one.
 
-`SQL SECURITY INVOKER` and a user with a host are not supported. To change the clause, drop the view and create it again. Rows inserted in between do not reach it, so pause writes first.
+Clickbox does not check who runs a view whose user name has escapes, such as `"de\x66ault"`, or whose column list has no types, such as `(id)`. `migrate plan` says so if it has a clause. `SQL SECURITY INVOKER` and a user with a host are not supported. To change the clause, drop the view and create it again. Rows inserted in between do not reach it, so pause writes first.
 
 ### Views with a schedule
 
