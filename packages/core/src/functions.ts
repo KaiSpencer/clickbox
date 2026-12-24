@@ -41,6 +41,10 @@ export const isLookup = (node: Node) =>
   node.type === "Function" &&
   typeof node.name === "string" &&
   lookup.test(node.name);
+/** Whether SQL has the name of such a function, also without a call. */
+export const namesLookup = (
+  tokens: readonly { readonly word: boolean; readonly text: string }[],
+) => tokens.some((t) => t.word && lookup.test(t.text));
 const list = (value: unknown): readonly unknown[] =>
   isNode(value) && Array.isArray(value.children) ? value.children : [];
 const string = (value: unknown) =>
