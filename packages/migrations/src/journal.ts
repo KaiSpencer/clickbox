@@ -18,8 +18,8 @@ const decodeVisibility = Schema.decodeUnknownEffect(
     }),
   ),
 );
-const decodeCount = Schema.decodeUnknownEffect(
-  Schema.Tuple([Schema.Struct({ n: Schema.String })]),
+const decodeCounts = Schema.decodeUnknownEffect(
+  Schema.Array(Schema.Struct({ n: Schema.String })),
 );
 const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(Event));
 
@@ -150,27 +150,22 @@ function persistent(project?: string, jobs = false) {
       : "";
     const params: Record<string, string> = project ? { id: project } : {};
     const all = Effect.fnUntraced(function* (db: DatabaseShape) {
-      // Rows are only ever added, so the read must return at least as many.
-      const [{ n }] = yield* decodeCount(
-        yield* db.rows(
-          "SELECT toString(count()) AS n FROM " + journal + scope + consistent,
-          params,
-        ),
+      const rows = yield* db.rows(
+        "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
+          (timing
+            ? ", ifNull(toString(duration_ms), '0') AS duration_ms"
+            : "") +
+          // Every row has the number of all of them, from the same moment. A
+          // count in another query could miss rows that were added in between.
+          ", toString(count() OVER ()) AS n FROM " +
+          journal +
+          scope +
+          consistent,
+        params,
       );
-      const events = yield* decodeEvents(
-        yield* db.rows(
-          "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
-            (timing
-              ? ", ifNull(toString(duration_ms), '0') AS duration_ms"
-              : "") +
-            " FROM " +
-            journal +
-            scope +
-            consistent,
-          params,
-        ),
-      );
-      return { n, events, complete: events.length >= Number(n) };
+      const n = Number((yield* decodeCounts(rows))[0]?.n ?? 0);
+      const events = yield* decodeEvents(rows);
+      return { n, events, complete: events.length >= n };
     });
     let result = yield* all(db);
     // The setting `limit` cuts it without an error. Nothing can ask for its value.

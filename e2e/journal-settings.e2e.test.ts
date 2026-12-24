@@ -108,7 +108,11 @@ serverTests("Journals and user settings", (it) => {
       "limit = 2",
       /returned only 2 of 4 rows of this history.*Set limit = '0' for your ClickHouse user/,
     ],
-    ["offset = 1", /Set offset = '0', additional_result_filter = '' for/],
+    ["offset = 1", /Set offset = '0' for this user/],
+    [
+      "additional_result_filter = 'phase != \\'verified\\''",
+      /Set additional_result_filter = '' for this user/,
+    ],
     [
       "read_overflow_mode = 'break'",
       /Set read_overflow_mode = 'throw' \(now 'break'\) for this user/,
@@ -136,11 +140,26 @@ serverTests("Journals and user settings", (it) => {
       }));
   }
 
+  test("reads every page", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      const known = yield* p.rows(
+        "SELECT 1 FROM system.settings WHERE name = 'page'",
+      );
+      if (!known.length) return;
+      for (const page of [1, 2]) {
+        const url = yield* p.user(`page = ${page}, limit = 2`);
+        expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
+          pending: 0,
+        });
+      }
+    }));
+
   test("works for a user who may not change these settings", () =>
     Effect.gen(function* () {
       const p = yield* seeded;
       const url = yield* p.user(
-        "limit = 1000 READONLY, offset = 0 READONLY, use_query_cache = 0 READONLY, read_overflow_mode = 'throw' READONLY, use_query_condition_cache = 1 READONLY, optimize_use_projections = 1 READONLY",
+        "limit = 1000 READONLY, offset = 0 READONLY, additional_result_filter = '' READONLY, skip_unavailable_shards = 1 READONLY, use_query_cache = 0 READONLY, read_overflow_mode = 'throw' READONLY, use_query_condition_cache = 1 READONLY, optimize_use_projections = 1 READONLY",
       );
       yield* p.addMigration("a", "ALTER TABLE events ADD COLUMN a String");
       expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({

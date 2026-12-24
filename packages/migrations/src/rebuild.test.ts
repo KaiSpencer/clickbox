@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { Database } from "@clickbox/core";
+import { Database, type DatabaseShape } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -236,8 +236,6 @@ it.live("finds a policy that comes while it reads a journal", () =>
               if (sql.startsWith("EXISTS")) return [{ result: 1 }];
               if (sql.includes("total_rows"))
                 return [{ total: "1", result: hidden ? 0 : 1 }];
-              if (sql.startsWith("SELECT toString(count())"))
-                return [{ n: "0" }];
               if (sql.startsWith("SELECT COLUMNS")) hidden = policy;
               return [];
             }),
@@ -253,30 +251,38 @@ it.live("finds a policy that comes while it reads a journal", () =>
   }),
 );
 
-it.effect("counts the rows of a journal before it reads them", () =>
+it.effect("compares the rows of a journal with their number", () =>
   Effect.gen(function* () {
     const event = { path: "a", digest: "d", attempt: "1", phase: "started" };
-    const read = (counted: number, returned: number) =>
-      jobJournal(crypto.randomUUID()).read.pipe(
-        Effect.provideService(Database, {
-          rows: (sql) =>
-            Effect.sync(() => {
-              if (sql.startsWith("EXISTS")) return [{ result: 1 }];
-              if (sql.includes("total_rows"))
-                return [{ total: String(counted), result: 1 }];
-              if (sql.startsWith("SELECT toString(count())"))
-                return [{ n: String(counted) }];
-              return sql.startsWith("SELECT COLUMNS")
-                ? Array.from({ length: returned }, () => event)
-                : [];
-            }),
-          command: () => Effect.void,
-          append: () => Effect.void,
+    // The server has three rows. `limit` cuts what each connection returns.
+    const connection = (limit: number, changed: number): DatabaseShape => ({
+      rows: (sql) =>
+        Effect.sync(() => {
+          if (sql.startsWith("EXISTS")) return [{ result: 1 }];
+          if (sql.includes("total_rows")) return [{ total: "3", result: 1 }];
+          if (sql.includes("getSettingOrDefault"))
+            return [
+              {
+                current: Array.from(
+                  sql.matchAll(/OrDefault\('\w+', '(.*?)'\)/g),
+                  ([, value]) => value,
+                ),
+              },
+            ];
+          return sql.startsWith("SELECT COLUMNS")
+            ? Array.from({ length: limit }, () => ({ ...event, n: "3" }))
+            : [];
         }),
+      command: () => Effect.void,
+      append: () => Effect.void,
+      withSettings: () => connection(changed, changed),
+    });
+    const read = (limit: number, changed: number) =>
+      jobJournal(crypto.randomUUID()).read.pipe(
+        Effect.provideService(Database, connection(limit, changed)),
       );
-    // Another process can add rows between the two.
     expect(yield* read(2, 3)).toHaveLength(3);
-    const error = yield* Effect.flip(read(3, 2));
+    const error = yield* Effect.flip(read(2, 2));
     expect(String("reason" in error ? error.reason : error)).toMatch(
       /returned only 2 of 3 rows/,
     );
