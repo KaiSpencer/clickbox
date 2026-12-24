@@ -215,8 +215,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
       : replaced(name);
   };
   // What has these names now. An object that does not exist has none, and one in
-  // an Ordinary database has only zeros. The attempt records this answer, and the
-  // last check before the statement must give the same one.
+  // an Ordinary database has only zeros. The last check before the statement must
+  // give the same answer. An attempt that needs a UUID as proof records this one.
   const seen = new Map<string, string | undefined>();
   for (const name of step.kind === "exchangeTables"
     ? [step.target, step.to]
