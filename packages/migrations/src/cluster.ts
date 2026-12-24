@@ -304,7 +304,12 @@ export const isShared = (project: Project) =>
   Effect.map(stateOf(project), (state) => state.ever);
 
 const make = (
-  { plain, alters, local }: Effect.Success<ReturnType<typeof stateOf>>,
+  {
+    tables: managed,
+    plain,
+    alters,
+    local,
+  }: Effect.Success<ReturnType<typeof stateOf>>,
   views: Project["views"],
 ) => {
   let first: string | undefined;
@@ -321,7 +326,7 @@ const make = (
       if (first !== undefined && first !== now)
         return yield* fault(
           path,
-          "The replicas changed during this run. Nothing more was sent. Check them, then run migrate apply again.",
+          "The replicas changed during this run. Nothing more was sent. Check them, then run the command again.",
         );
       if (first === undefined) yield* (yield* Database).rows("SELECT 1");
       first = now;
@@ -537,10 +542,10 @@ const make = (
    * and comments do not move the numbers of a table, but every statement moves the
    * end of the DDL log.
    */
-  const hold = Effect.fn("Cluster.hold")(function* (
-    path: string,
-    names: readonly string[],
-  ) {
+  const hold = Effect.fn("Cluster.hold")(function* (path: string) {
+    // Not one that a migration dropped or renamed. Its name can belong to a table
+    // of somebody else now.
+    const names = [...managed.keys(), ...plain];
     const db = yield* Database;
     const look = Effect.gen(function* () {
       // First, so that what somebody runs from now on moves it.

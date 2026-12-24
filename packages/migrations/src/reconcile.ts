@@ -368,10 +368,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   // Only accept has one.
   const cluster = yield* ActiveCluster;
   const shared = !!cluster;
-  const names = steps.flatMap((s) =>
-    s.kind === "renameTable" ? [s.target, s.to] : [s.target],
-  );
-  const hold = cluster?.hold(action, [...new Set(names)]);
+  const hold = cluster?.hold(action);
   const unchanged = hold && confirm ? yield* hold : Effect.void;
   if (hold && !confirm) yield* hold.pipe(warnStop("schema accept --confirm"));
   if (!cluster && confirm) yield* checkReplicas({ project: true });
@@ -379,20 +376,25 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  // With several servers, an error does not show whether the row is there.
-  const append = (event: Event, next: string) =>
-    journal
-      .append(event)
-      .pipe(
-        Effect.mapError((error) =>
-          shared && error._tag === "DatabaseError"
-            ? fault(
-                event.path,
-                `Not every replica confirmed this in the history, so it may be there or still arrive. Clickbox does not write it again. ${next} ${error.message}`,
-              )
-            : error,
-        ),
-      );
+  // Right after the last look at the replicas. With several servers, an error does
+  // not show whether the row is there. `undo` is for one that was not sent.
+  const append = (event: Event, next: string, undo = "") => {
+    const notSent = <E>(error: E) =>
+      shared && error instanceof InvalidMigration
+        ? fault(action, `${error.reason} Nothing was recorded.${undo}`)
+        : error;
+    return Effect.andThen(
+      Effect.mapError(unchanged, notSent),
+      Effect.mapError(journal.append(event), (error) =>
+        shared && error._tag === "DatabaseError"
+          ? fault(
+              event.path,
+              `Not every replica confirmed this in the history, so it may be there or still arrive. Clickbox does not write it again. ${next} ${error.message}`,
+            )
+          : notSent(error),
+      ),
+    );
+  };
   const events = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(steps, events));
   if (pending.length)
@@ -516,7 +518,6 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     );
     if (cluster) yield* cluster.advise(steps, []);
     if (confirm) {
-      yield* unchanged;
       yield* append(
         {
           path: last.path,
@@ -1029,16 +1030,6 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
           : error,
       ),
     );
-    yield* unchanged.pipe(
-      Effect.mapError((error) =>
-        error._tag === "InvalidMigration"
-          ? fault(
-              action,
-              `${error.reason} Nothing was recorded. Delete ${path} first.`,
-            )
-          : error,
-      ),
-    );
     yield* append(
       {
         ...(ids !== "[]" && { table_ids: ids }),
@@ -1048,6 +1039,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         attempt: crypto.randomUUID(),
       },
       `Keep ${path}, and do not run migrate apply yet. Check the replicas of the journal, then look at migrate status: once it lists the migration as applied, it is recorded.`,
+      ` Delete ${path} first.`,
     );
     return {
       ...result,

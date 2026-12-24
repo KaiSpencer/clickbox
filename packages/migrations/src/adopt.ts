@@ -346,12 +346,7 @@ const capture = Effect.fn("Adopt.capture")(function* (
     yield* onCluster(
       project,
       id,
-      Effect.flatMap(ActiveCluster, (cluster) =>
-        cluster!.hold(
-          dir,
-          steps.map((s) => s.target),
-        ),
-      ),
+      Effect.flatMap(ActiveCluster, (cluster) => cluster!.hold(dir)),
     ).pipe(warnStop("migrate adopt --apply"));
   } else yield* adviseReplicas({ project: true });
   return {
@@ -579,7 +574,7 @@ const recordBaseline = Effect.fn("Adopt.recordBaseline")(function* (
   const names = steps.map((s) => s.target);
   const cluster = yield* ActiveCluster;
   const verify = Effect.gen(function* () {
-    const unchanged = cluster ? yield* cluster.hold(dir, names) : Effect.void;
+    const unchanged = cluster ? yield* cluster.hold(dir) : Effect.void;
     const { objects, live } = yield* inspect(names);
     yield* checkReplaced(objects);
     for (const [i, step] of steps.entries()) {

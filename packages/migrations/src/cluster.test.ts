@@ -492,7 +492,7 @@ it.live.each<readonly [string, readonly State[], boolean, RegExp?]>([
             : real.rows(...args),
     };
     const result = yield* active
-      .hold("path", ["events"])
+      .hold("path")
       .pipe(
         Effect.flatten,
         Effect.provideService(Database, both),

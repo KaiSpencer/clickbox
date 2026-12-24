@@ -66,7 +66,7 @@ If a journal write is not confirmed by every replica, Clickbox stops and does no
 
 `migrate adopt --apply` and `schema accept` do not change your tables, but every replica has to confirm what they write to the history. Without that, the row may be there or still arrive, and Clickbox does not send it again. Check the replicas of the journal first. Then:
 
-- **After `migrate adopt --apply`,** run it again. It reads the history and records the baseline only if it is not there. If the first row arrives later, both state the same and count as one.
+- **After `migrate adopt --apply`,** run it again. It reads the history and records the baseline only if it is not there. If the first row arrives later, both state the same and count as one. Do not replace a table in between, because the two rows would then name different tables, and Clickbox stops at that history.
 - **After `schema accept` wrote a migration,** keep the file and look at `migrate status`. Once it lists the migration as applied, the change is recorded. Do not run `migrate apply` before that, because it would send the statement.
 - **After `schema accept` of a [replaced table](drift.md#replaced-tables),** run `schema diff`. Once it no longer shows the table as replaced, the new identity is recorded.
 

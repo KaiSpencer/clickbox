@@ -1417,7 +1417,7 @@ it.live("records on all servers that a view with its own rows is gone", () =>
 // Creating the journal is a statement in the DDL log that this command watches.
 it.live("records existing tables in a journal next to them", () =>
   Effect.gen(function* () {
-    const { at, dir, fs } = yield* shared("beside", "");
+    const { at, dir, fs, migration } = yield* shared("beside", "");
     yield* fs.writeFileString(
       join(dir, "clickbox.config.ts"),
       'export default { journal: "beside.migrations" };\n',
@@ -1429,7 +1429,31 @@ it.live("records existing tables in a journal next to them", () =>
     expect((yield* at(1, "migrate adopt --apply")).recorded).toBe(true);
     expect(yield* count(0, "beside.migrations")).toBe(1);
     expect((yield* at(0, "schema diff")).changes).toEqual([]);
-    expect((yield* at(0, "migrate status")).pending).toBe(0);
+
+    // Somebody else uses the old name of a table, and is not done with an ALTER.
+    yield* migration(
+      new Date(Date.now() + 1000)
+        .toISOString()
+        .replace(/\D/g, "")
+        .slice(0, 14) + "_rename",
+      "RENAME TABLE events TO kept;\nCREATE VIEW ids AS SELECT id FROM kept;\n",
+    );
+    const { confirmation } = yield* at(0, "migrate plan");
+    yield* at(0, "migrate apply --confirm " + confirmation);
+    yield* send(0, events, "beside");
+    yield* send(1, "SYSTEM STOP REPLICATION QUEUES beside.events");
+    yield* send(0, "ALTER TABLE beside.events ADD COLUMN note String");
+    yield* send(
+      0,
+      "CREATE OR REPLACE VIEW ids AS SELECT id, old FROM kept",
+      "beside",
+    );
+    const accept = yield* at(0, "schema accept");
+    yield* at(0, "schema accept --confirm " + accept.confirmation);
+    for (const server of [0, 1] as const) {
+      expect((yield* at(server, "schema diff")).changes).toEqual([]);
+      expect((yield* at(server, "migrate status")).pending).toBe(0);
+    }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
