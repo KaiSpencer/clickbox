@@ -22,10 +22,12 @@ import {
   type Snapshot,
 } from "./schema.ts";
 
+import { takenAway } from "@clickbox/core/dictionary";
 import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
 import { changesParts, classify, keptTables, singleSteps } from "./model.ts";
+import { dictionaryOf, usedDictionaries } from "./order.ts";
 import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
 import {
   changes,
@@ -208,6 +210,46 @@ const checkSources = Effect.fn("Schema.checkSources")(function* (
         );
 });
 
+// What uses a dictionary before and after the revert has to find the same there.
+// Generate would only say that it knows no order.
+const checkRevertedUses = Effect.fn("Schema.checkRevertedUses")(function* (
+  name: string,
+  before: Snapshot,
+  after: Snapshot,
+) {
+  for (const old of before) {
+    const next = after.find((t) => t.name === old.name);
+    if (old.engine !== "Dictionary" || !next || next.sql === old.sql) continue;
+    const [was, is] = yield* Effect.forEach([old, next], ({ sql, columns }) =>
+      dictionaryOf(sql, new Map(columns)),
+    );
+    if (!was || !is) continue;
+    const taken = takenAway(was, is);
+    for (const user of before) {
+      const kept = after.find((t) => t.name === user.name);
+      const [now, then] = yield* Effect.forEach([user.sql, kept?.sql], (sql) =>
+        sql === undefined
+          ? Effect.succeed(undefined)
+          : Effect.map(usedDictionaries(sql), (uses) => uses.get(old.name)),
+      );
+      if (!now || !then) continue;
+      const attribute = [...now].find(
+        (a) => then.has(a) && taken.attributes.has(a),
+      );
+      const { was, is } = taken.attributes.get(attribute ?? "") ?? {};
+      if (taken.key || attribute !== undefined)
+        return yield* fault(
+          name,
+          `Cannot revert ${name}, because ${user.name} uses the dictionary ${old.name}, and ` +
+            (taken.key
+              ? "its key, range or kind of layout would change."
+              : `its attribute ${attribute} would ${is === undefined ? "go away" : `change from ${was} to ${is}`}.`) +
+            " Remove that use in a migration first.",
+        );
+    }
+  }
+});
+
 export const generate = Effect.fn("Schema.generate")(function* (
   root: string,
   name: string,
@@ -290,6 +332,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
         : error;
     }),
   );
+  if (revert) yield* checkRevertedUses(name, before, after);
   // Published migrations may still have this, so nothing else refuses it.
   if (!revert)
     for (const table of after) {

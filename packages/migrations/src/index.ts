@@ -375,7 +375,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
               path: step.path,
               reason:
                 ("reason" in error && error._tag === "InvalidMigration"
-                  ? error.reason
+                  ? // It can be about another object.
+                    (error.path === step.path ? "" : error.path + ": ") +
+                    error.reason
                   : "Cannot check this change against the target. " +
                     error.message) +
                 " This statement was not sent." +

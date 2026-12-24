@@ -417,6 +417,14 @@ serverTests("Dictionaries", (it) => {
       [other],
       /Dictionary \S+\.other is new since the approval/,
     ],
+    [
+      "DROP of one that changes during the checks",
+      d,
+      "DROP DICTIONARY d",
+      ["DROP DICTIONARY d", d.replace("HASHED", "FLAT")],
+      /d is not the dictionary that was planned/,
+      /FROM system\.dictionaries/,
+    ],
     // Creating the view loads the dictionary, which needs a user of its own.
     ...(createUsers
       ? ([
@@ -429,7 +437,7 @@ serverTests("Dictionaries", (it) => {
           ],
         ] as const)
       : []),
-  ] as const)("does not send %s", ([, before, sql, changes, reason]) =>
+  ] as const)("does not send %s", ([, before, sql, changes, reason, during]) =>
     Effect.gen(function* () {
       const p = yield* project;
       if (before) {
@@ -438,7 +446,10 @@ serverTests("Dictionaries", (it) => {
       }
       const path = yield* p.add("change", sql);
       const started = DROP.test(sql);
-      const slow = yield* meanwhile(p, reason, changes, { started });
+      const slow = yield* meanwhile(p, reason, changes, {
+        started,
+        ...(during && { during }),
+      });
       expect(slow.sent(CREATE)).toHaveLength(0);
       expect(slow.sent(DROP)).toHaveLength(0);
       expect(yield* p.phases(path)).toEqual(

@@ -1342,7 +1342,25 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
         later.replace("x UInt8", "x String"),
       ]);
       expect(yield* retyped.fails(retyped.undo(2))).toMatch(
-        /Dictionary d is used by .*t\.x, and its attribute n changes from UInt8 to String/,
+        /because t uses the dictionary d, and its attribute n would change from UInt8 to String/,
+      );
+      // The query of the view stays the same, and it would return another type.
+      const old = `${src};\n${d.replace("name String", "n String")}`;
+      const next = coded.replace("name String, ", "");
+      const view =
+        "CREATE VIEW v AS SELECT id, dictGet('d', 'n', id) AS n FROM src";
+      const viewed = yield* undoing([old, next, view]);
+      expect(yield* viewed.fails(viewed.undo(2))).toMatch(
+        /Cannot revert 20260102000000_m, because v uses the dictionary d, and its attribute n would change from UInt8 to String/,
+      );
+      // The same if the kind of layout changes back.
+      const keyed = yield* undoing([
+        `${src};\n${d}`,
+        replace(d).replace("HASHED", "COMPLEX_KEY_HASHED"),
+        plainView,
+      ]);
+      expect(yield* keyed.fails(keyed.undo(2))).toMatch(
+        /because v uses the dictionary d, and its key, range or kind of layout would change/,
       );
     }).pipe(Effect.scoped),
   );
