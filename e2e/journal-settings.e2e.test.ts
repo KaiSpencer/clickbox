@@ -412,6 +412,8 @@ serverTests("Reads and user settings", (it) => {
         ["migrate", "plan"],
         ["migrate", "apply"],
         ["schema", "diff"],
+        // This rewords the error of its first read.
+        ["migrate", "adopt"],
       ])
         yield* p.run(net.url, args, refusal);
       expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
@@ -426,5 +428,53 @@ serverTests("Reads and user settings", (it) => {
         ["check", "--source", "desired", "--compare", "live", "q.sql"],
       ])
         yield* run([process.execPath, cli, ...args], net.url, refusal, p.dir);
+    }));
+
+  // The question about the settings must not change these.
+  test("words other errors of a connection as before", () =>
+    Effect.gen(function* () {
+      const p = yield* projectOn(emptyProject);
+      // adopt refuses to overwrite one before it reads anything.
+      yield* p.fs.remove(p.dir + "/schema", { recursive: true });
+      const login = new URL(p.url);
+      login.password = "wrong";
+      const unreachable = "http://127.0.0.1:1";
+      for (const url of [login.href, unreachable])
+        yield* p.run(
+          url,
+          ["migrate", "adopt"],
+          /Cannot verify database-wide SHOW TABLES\. Grant SHOW TABLES/,
+        );
+      yield* p.addMigration("a", "CREATE TABLE a (id UInt8) ENGINE = Memory");
+      yield* p.run(
+        login.href,
+        ["migrate", "status"],
+        /request failed \(\w+\)\. Check the target and credentials\./,
+      );
+      yield* p.run(
+        unreachable,
+        ["migrate", "status"],
+        /request failed\. Check the target and credentials\./,
+      );
+    }));
+
+  test("asks once for each connection, and never offline", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      const net = yield* proxy(p.url);
+      yield* p.run(net.url, ["migrate", "check"]);
+      expect(net.sent(/^/)).toEqual([]);
+      yield* p.run(net.url, ["migrate", "status"]);
+      // The command, the version check and the advice about replicas.
+      expect(net.sent(/^SELECT 1$/m)).toHaveLength(3);
+      expect(net.sent(/^/)).toHaveLength(9);
+      const { length } = net.sent(/^/);
+      yield* clickboxJson(
+        ["migrate", "create", "later"],
+        net.url,
+        undefined,
+        p.dir,
+      );
+      expect(net.sent(/^/)).toHaveLength(length);
     }));
 });

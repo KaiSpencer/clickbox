@@ -1,7 +1,10 @@
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import { TestClock } from "effect/testing";
 import { expect, test, vi } from "vitest";
 import { connect, patient } from "./http.ts";
 import {
@@ -224,3 +227,87 @@ test("names the setting, its value and where to change it", () => {
   expect(refused("command", limit)).not.toContain("'0'");
   expect(refused("query", limit, "BAD_ARGUMENTS")).toBeUndefined();
 });
+
+// Runs a query on a connection of its own. The server treats the first request
+// as `first` says.
+const opened = Effect.fnUntraced(function* (
+  first: (response: ServerResponse) => void,
+  arrived = () => {},
+) {
+  let requests = 0;
+  const server = createServer((request, response) => {
+    request.resume();
+    if (requests++) return void response.end('{"a":1}\n');
+    first(response);
+    arrived();
+  });
+  yield* Effect.acquireRelease(
+    Effect.promise(
+      () => new Promise<void>((done) => server.listen(0, "127.0.0.1", done)),
+    ),
+    () =>
+      Effect.sync(() => {
+        server.closeAllConnections();
+        server.close();
+      }),
+  );
+  const { port } = server.address() as AddressInfo;
+  const result = yield* Effect.flatMap(Database, (db) =>
+    // As a caller that words the errors of its reads itself.
+    db.rows("SELECT 2").pipe(Effect.mapError(() => "its own words")),
+  ).pipe(
+    Effect.provide(Database.connection(true, undefined, "read")),
+    Effect.provideService(
+      ConfigProvider.ConfigProvider,
+      ConfigProvider.fromEnvRecord({
+        CLICKBOX_URL: `http://127.0.0.1:${port}/`,
+      }),
+    ),
+    Effect.result,
+  );
+  return { result, requests };
+});
+const failing = (code: string, text: string) => (response: ServerResponse) => {
+  response.writeHead(500);
+  response.end(`Code: 1. DB::Exception: ${text}. (${code})`);
+};
+
+it.live("stops a new connection only if the server refuses a setting", () =>
+  Effect.gen(function* () {
+    const refused = yield* opened(
+      failing(
+        "SETTING_CONSTRAINT_VIOLATION",
+        "Setting limit should not be changed",
+      ),
+    );
+    expect(refused).toMatchObject({
+      result: {
+        failure: { operation: "query", reason: "SETTING_CONSTRAINT_VIOLATION" },
+      },
+      requests: 1,
+    });
+    // The first real request decides about every other error.
+    for (const first of [
+      failing("AUTHENTICATION_FAILED", "wrong password"),
+      failing("BAD_ARGUMENTS", "Setting limit is odd"),
+      (response: ServerResponse) => void response.socket!.destroy(),
+    ])
+      expect(yield* opened(first)).toMatchObject({
+        result: { success: [{ a: 1 }] },
+        requests: 2,
+      });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("does not wait for the whole timeout of a server twice", () =>
+  Effect.gen(function* () {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    const fiber = yield* Effect.forkChild(opened(() => {}, resolve));
+    yield* Effect.promise(() => promise);
+    yield* TestClock.adjust("5 seconds");
+    expect(yield* Fiber.join(fiber)).toMatchObject({
+      result: { success: [{ a: 1 }] },
+      requests: 2,
+    });
+  }).pipe(Effect.scoped),
+);

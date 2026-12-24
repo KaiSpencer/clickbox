@@ -300,12 +300,24 @@ export class Database extends Context.Service<Database, DatabaseShape>()(
           joinUseNulls === undefined && work !== "read" ? 3_600_000 : undefined,
         );
         // Use a separate inactivity timeout for synchronous column mutations.
-        return adapter(
+        const db = adapter(
           client,
           joinUseNulls,
           work === "apply" ? yield* open(30 * 60 * 1000) : client,
           work === "explain",
         );
+        // A caller can reword the error of its own read, and would then hide which
+        // setting the server refused. So ask once before all of them. Any other
+        // error is left to the first real request. The short limit keeps a server
+        // that does not answer from costing its timeout twice.
+        yield* db.rows("SELECT 1").pipe(
+          Effect.timeoutOption("5 seconds"),
+          Effect.catchIf(
+            (error) => refusedSetting(error) === undefined,
+            () => Effect.void,
+          ),
+        );
+        return db;
       }),
     );
   }
