@@ -131,19 +131,14 @@ test("applies safe saves in place and leaves the database alone otherwise", asyn
   );
   expect(await query("SELECT * FROM named")).toBe("42");
   await query("DROP TABLE named");
-  // The user made this view, so no save drops it, even with the same query.
   await query("CREATE VIEW named AS SELECT name FROM events");
   await rm(join(root, "schema/named.sql"));
-  expect(await said("Nothing was changed.")).toContain(
-    "named: somebody replaced this view here",
-  );
-  expect(await query("SELECT * FROM named")).toBe("a");
-  await query("DROP VIEW named");
+  await said("DROP VIEW named");
   await save(project, "CREATE VIEW other AS SELECT id FROM events", "other");
   await said("CREATE VIEW other");
-  await said("named: not dropped, because it is already gone.");
+  await query("DROP VIEW other");
   await rm(join(root, "schema/other.sql"));
-  await said("DROP VIEW other");
+  await said("other: not dropped, because it is already gone.");
 
   session.child.kill("SIGTERM");
   expect(await session.code).toBe(143);

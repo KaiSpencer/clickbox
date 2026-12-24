@@ -307,18 +307,12 @@ ALTER TABLE extra ADD COLUMN note String;
   });
   await run("7\n", ...sql("SELECT id FROM own(x=7)", "DROP VIEW own"));
 
-  // The same goes for one that took the place of a view from a migration.
-  const names = "CREATE OR REPLACE VIEW names AS SELECT 7 AS id";
-  await run("", ...sql(names));
-  await migration(4, "DROP VIEW names;\n");
-  const other = await dev(project, ...sql(rows));
-  expect(other).toMatchObject({ code: 1, stdout: "" });
-  expect(other.stderr).toContain("names: somebody replaced this view");
-  await rm(join(project.root, "migrations/20260104000000_m4"), {
-    recursive: true,
-  });
-  await run("7\n", ...sql("SELECT id FROM names"));
-  // So must a table that has the name of a view.
+  // A view of the user that took the place of one from a migration holds no
+  // rows, so the next change replaces it.
+  await run("", ...sql("CREATE OR REPLACE VIEW names AS SELECT 7 AS id"));
+  await migration(4, "CREATE OR REPLACE VIEW names AS SELECT * FROM events;\n");
+  await run(all, ...sql("SELECT id, name FROM names ORDER BY id"));
+  // A table that has the name must survive.
   await run(
     "",
     ...sql(
@@ -328,30 +322,46 @@ ALTER TABLE extra ADD COLUMN note String;
     ),
   );
   await migration(
-    4,
+    5,
     "CREATE OR REPLACE VIEW names AS SELECT id FROM events;\n",
   );
   const taken = await dev(project, ...sql(rows));
   expect(taken).toMatchObject({ code: 1, stdout: "" });
   expect(taken.stderr).toContain("names: something in the database has this");
-  await rm(join(project.root, "migrations/20260104000000_m4"), {
+  await rm(join(project.root, "migrations/20260105000000_m5"), {
     recursive: true,
   });
   await run("7\n", ...sql("SELECT id FROM names"));
-  await migration(4, "DROP VIEW names;\n");
+  await migration(5, "DROP VIEW names;\n");
   expect(await dev(project, ...sql(rows))).toMatchObject({ code: 1 });
+  await rm(join(project.root, "migrations/20260105000000_m5"), {
+    recursive: true,
+  });
+  // DROP VIEW would also delete a materialized view with its rows.
+  await run(
+    "7\n",
+    ...sql(
+      "SELECT id FROM names",
+      "DROP TABLE names",
+      "CREATE MATERIALIZED VIEW names ENGINE = MergeTree ORDER BY id AS SELECT id FROM events",
+      "INSERT INTO names VALUES (8)",
+    ),
+  );
+  await migration(5, "DROP VIEW names;\n");
+  expect(await dev(project, ...sql(rows))).toMatchObject({ code: 1 });
+  await rm(join(project.root, "migrations/20260105000000_m5"), {
+    recursive: true,
+  });
+  await run("8\n", ...sql("SELECT id FROM names"));
 
   await migration(
-    5,
+    6,
     `CREATE TABLE events_new (id UInt64, name String) ENGINE = MergeTree ORDER BY (name, id);
 INSERT INTO events_new (id, name) SELECT id, name FROM events;
 EXCHANGE TABLES events AND events_new;
 RENAME TABLE events_new TO events_old;
 `,
   );
-  await rm(join(project.root, "migrations/20260104000000_m4"), {
-    recursive: true,
-  });
   const refused = await dev(project, ...sql(rows));
   expect(refused).toMatchObject({ code: 1, stdout: "" });
   expect(refused.stderr).toContain("this EXCHANGE TABLES can delete, move");

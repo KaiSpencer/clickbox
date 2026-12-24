@@ -81,12 +81,12 @@ A plan for `schema/` uses the same list for the kinds that depend on the engine:
 | `CREATE DICTIONARY`, `DROP DICTIONARY` | No, but both need a reset for now. |
 | Everything else | Yes, so it needs a reset. |
 
-`CREATE OR REPLACE VIEW` deletes whatever has the name, even a table with its rows, and `DROP VIEW` also deletes a materialized view. So Clickbox replaces or drops only an ordinary view that it created itself. The history keeps the UUID of each one. This applies to `schema/` too.
+`CREATE OR REPLACE VIEW` deletes whatever has the name, even a table with its rows, and `DROP VIEW` also deletes a materialized view. So Clickbox replaces or drops only an ordinary view, never a table, a materialized view or a dictionary. This applies to `schema/` too.
 
-- **When the change is planned:** the name of a new view must be free, even if a later statement drops the view again. A view that is replaced or dropped must still have its UUID. If not, nothing runs.
-- **Right before each statement:** the kind and UUID are checked again, as in `migrate apply`. After each `CREATE`, the new UUID is read, and it must belong to an ordinary view.
-- **A view that somebody dropped by hand:** a new definition creates it again. A `DROP VIEW` is left out, because without a UUID it could delete a view that somebody creates in the meantime.
-- **A database from an earlier version:** its history has no UUIDs, so only the kind is checked when the change is planned. The UUID found then is the one that must still be there.
+- **When the change is planned:** the name of a new view must be free, even if a later statement drops the view again. What has the name of a view that is replaced or dropped must be an ordinary view. If not, nothing runs.
+- **Right before each statement:** the kind is checked again, and the UUID must be the one found when planning, as in `migrate apply`. A new name must still be free. After each `CREATE`, the new UUID is read for the next statement, and it must belong to an ordinary view.
+- **A view that somebody dropped by hand:** a new definition creates it again. A `DROP VIEW` is left out, because without a UUID it could delete something that somebody creates in the meantime.
+- **A view that somebody replaced by hand:** it belongs to the definitions, so the next change to it replaces or drops it. That loses its query, but no rows. The history does not keep UUIDs to prevent this, because the user can also replace a view between its `CREATE` and the read of its UUID.
 
 A dictionary is created with `SOURCE(NULL())`, so it is empty. Its source can be another server, a named collection that the local server does not have makes `CREATE DICTIONARY` fail, and a `CLICKHOUSE` source without a user cannot log in to a server with a password. The history keeps the statement as written, so an edit of the source is an edit like any other.
 

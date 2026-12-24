@@ -37,7 +37,7 @@ A new materialized view only processes rows that arrive after it, unless it has 
 
 If you made a table, column, index or projection in the local database yourself and then add it to a definition, Clickbox names it and changes nothing. To continue without a reset, remove or rename it and restart `clickbox dev`. If you changed the type of a column yourself, the same happens when a definition gives that column another default. To continue without a reset, change the type back, which can change values that do not fit it.
 
-If you replaced an ordinary view yourself, a change to that view is refused too, so that yours is not lost. To continue without a reset, drop or rename your view and restart `clickbox dev`.
+An ordinary view with the name of one in your definitions belongs to the definitions. If you replaced it yourself, the next change to it replaces or drops yours, which loses its query but no rows.
 
 If you replaced a table yourself with one of another engine, or gave it a `TTL` with `GROUP BY`, a new column or a change of a projection in that table is refused in the same way. To continue without a reset, undo that and restart `clickbox dev`.
 

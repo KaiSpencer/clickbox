@@ -719,24 +719,16 @@ it.live(
       const drop = "DROP VIEW o";
       const mine = { name: "o", engine: "MergeTree", uuid: "mine" };
       const others = { name: "o", engine: "View", uuid: "others" };
-      const views = (...list: string[]) =>
-        steps(...list).map((step) => {
-          const view = / VIEW (?:IF NOT EXISTS )?(\w+) AS/.exec(step.sql)?.[1];
-          return view ? { ...step, view } : step;
-        });
-      const made = views(events, old).map((step) =>
-        "view" in step ? { ...step, uuid: "ours" } : step,
-      );
-      let before: typeof made = made;
+      const made = steps(events, old);
       const begin = Effect.fnUntraced(function* (...fresh: string[]) {
-        const found = yield* devServer("/project", before, (_, answer) =>
+        const found = yield* devServer("/project", made, (_, answer) =>
           answer(),
         );
         found.objects.push({ name: "o", engine: "View", uuid: "ours" });
         const run = apply(
           found.server,
           {
-            statements: views(events, old, ...fresh),
+            statements: steps(events, old, ...fresh),
             notes: [],
             tables: [],
             source: "migrations",
@@ -756,25 +748,23 @@ it.live(
         const { run, objects, history } = yield* begin(...fresh);
         expect(yield* run, fresh.join()).toMatchObject({ is: "altered" });
         expect(objects.map((o) => o.name)).toEqual(after);
-        // The next change must know the view that is there now.
-        const saved = JSON.parse(history.at(-1)!.statements) as {
-          uuid?: string;
-        }[];
-        expect(new Set(saved.flatMap(({ uuid }) => uuid ?? []))).toEqual(
-          new Set(objects.map((o) => o.uuid)),
+        // The same format as in 0.9.0.
+        expect(history.at(-1)!.statements).toBe(
+          JSON.stringify(steps(events, old, ...fresh)),
         );
       }
-      // The user's own table has the name, so nothing runs at all.
-      for (const sql of [replace, drop]) {
-        const { run, objects, writes } = yield* begin(sql);
-        objects.splice(0, 1, mine);
-        expect(yield* run).toMatchObject({
-          is: "risky",
-          reasons: [expect.stringMatching(/^o: .*not an ordinary view/)],
-        });
-        expect(writes).toEqual([]);
-        expect(objects).toEqual([mine]);
-      }
+      // Something else of the user has the name, so nothing runs at all.
+      for (const sql of [replace, drop])
+        for (const engine of ["MergeTree", "MaterializedView", "Dictionary"]) {
+          const { run, objects, writes } = yield* begin(sql);
+          objects.splice(0, 1, { ...mine, engine });
+          expect(yield* run).toMatchObject({
+            is: "risky",
+            reasons: [expect.stringMatching(/^o: .*not an ordinary view/)],
+          });
+          expect(writes).toEqual([]);
+          expect(objects).toEqual([{ ...mine, engine }]);
+        }
       // It takes the name after the plan was made.
       for (const sql of [replace, drop])
         for (const late of [mine, others]) {
@@ -803,15 +793,18 @@ it.live(
         expect(yield* run).toMatchObject({ is: "risky" });
         expect(objects).toEqual([late]);
       }
-      // The user has put another view there before the change was saved.
-      for (const fresh of [[replace], [drop], [add, drop]]) {
-        const { run, objects, writes } = yield* begin(...fresh);
+      // A view of the user belongs to the definitions if it was there before the
+      // change was saved. It holds no rows.
+      for (const [fresh, after] of [
+        [[replace], 1],
+        [[drop], 0],
+        [[add, drop], 0],
+      ] as const) {
+        const { run, objects } = yield* begin(...fresh);
         objects.splice(0, 1, others);
-        expect(yield* run).toMatchObject({
-          is: "risky",
-          reasons: [expect.stringMatching(/^o: somebody replaced this view/)],
-        });
-        expect(writes).toEqual([]);
+        expect(yield* run).toMatchObject({ is: "altered" });
+        expect(objects).not.toContain(others);
+        expect(objects.length).toBe(after);
       }
       // What was dropped by hand is not dropped again, because somebody can
       // create another view with the name in the meantime.
@@ -831,59 +824,18 @@ it.live(
         expect(history.at(-1)!.phase).toBe("applied");
       }
       // A new index in a table that takes the name later hides nothing.
-      for (const [found, reason] of [
-        [mine, /^o: .*not an ordinary view/],
-        [others, /^o: somebody replaced this view/],
-      ] as const) {
-        const { run, objects, writes } = yield* begin(
-          insert,
-          drop,
-          totals.replace("totals", "o"),
-          "ALTER TABLE o ADD INDEX i id TYPE minmax",
-        );
-        objects.splice(0, 1, found);
-        expect(yield* run).toMatchObject({
-          is: "risky",
-          reasons: [expect.stringMatching(reason)],
-        });
-        expect(writes).toEqual([]);
-      }
-      // Clickbox 0.9.0 kept no UUIDs. The one found for the plan must stay.
-      before = steps(events, old);
-      for (const sql of [replace, drop]) {
-        const kept = yield* begin(sql);
-        expect(yield* kept.run).toMatchObject({ is: "altered" });
-        expect(kept.objects.length).toBe(sql === drop ? 0 : 1);
-        for (const [when, reason] of [
-          [0, "not an ordinary view"],
-          [1, "not the view that was planned"],
-        ] as const) {
-          const late = when ? others : mine;
-          const { run, objects, history, reads } = yield* begin(sql);
-          reads.on = () => {
-            if (history.length > when) objects.splice(0, 1, late);
-          };
-          expect(yield* run).toMatchObject({
-            is: "risky",
-            reasons: [expect.stringContaining(reason)],
-          });
-          expect(objects).toEqual([late]);
-        }
-      }
-      before = made;
-      // A reset keeps the UUID of the view that it creates.
-      const fresh = yield* begin();
-      yield* apply(
-        fresh.server,
-        { statements: views(events, old), notes: [], tables: [] },
-        "reset",
-        () => true,
-      ).pipe(connected(fresh.server));
-      expect(fresh.objects[0]!.uuid).not.toBe("ours");
-      expect(JSON.parse(fresh.history.at(-1)!.statements)).toMatchObject([
-        {},
-        { view: "o", uuid: fresh.objects[0]!.uuid },
-      ]);
+      const later = yield* begin(
+        insert,
+        drop,
+        totals.replace("totals", "o"),
+        "ALTER TABLE o ADD INDEX i id TYPE minmax",
+      );
+      later.objects.splice(0, 1, mine);
+      expect(yield* later.run).toMatchObject({
+        is: "risky",
+        reasons: [expect.stringMatching(/^o: .*not an ordinary view/)],
+      });
+      expect(later.writes).toEqual([]);
       // The user's own view has the name of a new one, even of a short-lived one.
       for (const create of [
         "CREATE VIEW n AS SELECT 1 AS x",
@@ -901,6 +853,16 @@ it.live(
           });
           expect(writes).toEqual([]);
         }
+      // It was renamed away only while the names were compared.
+      for (const engine of ["View", "MergeTree"]) {
+        const { run, objects } = yield* begin(
+          "CREATE OR REPLACE VIEW n AS SELECT 1 AS x",
+        );
+        const late = { name: "n", engine, uuid: "late" };
+        objects.push(late);
+        expect(yield* run).toMatchObject({ is: "risky" });
+        expect(objects).toContain(late);
+      }
       // A table takes the name right after the view was created.
       const swapped = yield* begin(replace, add);
       swapped.reads.on = () => {

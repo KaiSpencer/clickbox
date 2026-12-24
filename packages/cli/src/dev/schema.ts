@@ -138,13 +138,7 @@ CREATE TABLE ${meta}.project ENGINE = MergeTree ORDER BY id AS SELECT ${text(ser
     );
 });
 
-const Statement = Schema.Struct({
-  path: Schema.String,
-  sql: Schema.String,
-  /** The ordinary view that this creates, and in the history also its UUID. */
-  view: Schema.optional(Schema.String),
-  uuid: Schema.optional(Schema.String),
-});
+const Statement = Schema.Struct({ path: Schema.String, sql: Schema.String });
 
 export type Desired = {
   readonly statements: readonly (typeof Statement.Type)[];
@@ -198,11 +192,7 @@ export const desired = Effect.fn("Dev.desired")(function* (
       const [first] = yield* editorTokens(sql);
       sql = Buffer.from(sql).subarray(first!.begin).toString();
     }
-    statements.push({
-      path: step.path,
-      sql,
-      ...(step.kind === "ordinaryView" && { view: step.target }),
-    });
+    statements.push({ path: step.path, sql });
   }
   for (const { path, requires } of steps)
     if (requires)
@@ -255,22 +245,6 @@ export const same = (
   b: readonly (typeof Statement.Type)[],
 ) =>
   JSON.stringify(a.map((s) => s.sql)) === JSON.stringify(b.map((s) => s.sql));
-
-/** The UUID of each ordinary view that Clickbox created, if it is known. */
-const identities = (statements: Statements) =>
-  new Map(
-    statements.flatMap(({ view, uuid }) =>
-      view && uuid ? [[view, uuid]] : [],
-    ),
-  );
-const identify = (
-  statements: Statements,
-  uuids: ReadonlyMap<string, string>,
-): Statements =>
-  statements.map((statement) => {
-    const uuid = statement.view && uuids.get(statement.view);
-    return uuid ? { ...statement, uuid } : statement;
-  });
 
 /** What these statements come from. `external/` belongs to both sources. */
 const sourceOf = (statements: Statements): Source | undefined => {
@@ -559,7 +533,6 @@ const recreate = Effect.fn("Dev.recreate")(
       );
     } else yield* begin(progress, creating);
     yield* write(server, "database", db.command(`CREATE DATABASE ${database}`));
-    const uuids = new Map<string, string>();
     yield* Effect.gen(function* () {
       const target = yield* Database;
       for (const { path, sql } of statements)
@@ -569,9 +542,6 @@ const recreate = Effect.fn("Dev.recreate")(
           // The source of a dictionary can be another server.
           target.command(yield* emptyDictionary(sql)),
         );
-      const names = statements.flatMap(({ view }) => view ?? []);
-      for (const [name, { uuid }] of yield* existing(names))
-        uuids.set(name, uuid);
       for (const { path, table, inserts } of loads)
         for (const insert of inserts)
           yield* write(
@@ -597,7 +567,7 @@ const recreate = Effect.fn("Dev.recreate")(
     yield* write(
       server,
       "history",
-      entry(db, identify(statements, uuids), position + 2, "applied"),
+      entry(db, statements, position + 2, "applied"),
     );
     progress.begun = false;
     return yield* Effect.forEach(
@@ -651,10 +621,7 @@ const alter = Effect.fn("Dev.alter")(function* (
   whole: Statements,
 ) {
   const db = yield* Database;
-  const uuids = identities(whole);
-  const applied = Effect.suspend(() =>
-    entry(db, identify(wanted.statements, uuids), position + 2, "applied"),
-  );
+  const applied = entry(db, wanted.statements, position + 2, "applied");
   yield* verify(server, false);
   if (!current()) return "superseded";
   if (!statements.length) {
@@ -662,11 +629,9 @@ const alter = Effect.fn("Dev.alter")(function* (
     return "done";
   }
   const steps = yield* separately(statements);
-  for (const name of views.names) {
-    const found = views.found.get(name);
-    if (found) uuids.set(name, found.uuid);
-    else uuids.delete(name);
-  }
+  const uuids = new Map(
+    [...views.found].map(([name, { uuid }]) => [name, uuid]),
+  );
   const ordinary = (step: (typeof steps)[number]) =>
     (step.kind === "ordinaryView" || step.kind === "dropView") &&
     views.names.includes(step.target)
@@ -755,24 +720,13 @@ const existing = Effect.fn("Dev.existing")(function* (
  * Someone can drop a view by hand and create a table with its name.
  * CREATE OR REPLACE VIEW would delete that table without an error.
  */
-const taken = (
-  views: ReadonlyMap<string, Found>,
-  adds: readonly Planned[],
-  /** Not known for a database from before Clickbox kept them. */
-  own: ReadonlyMap<string, string>,
-) =>
-  [...views].flatMap(([name, { engine, uuid }]) =>
-    adds.some(({ table, column }) => table === name && !column)
+const taken = (views: ReadonlyMap<string, Found>) =>
+  [...views].flatMap(([name, { engine }]) =>
+    engine === "View"
       ? []
-      : engine !== "View"
-        ? [
-            `${name}: something in the database has this name and is not an ordinary view. The change could delete it with all its rows.`,
-          ]
-        : uuid !== (own.get(name) ?? uuid)
-          ? [
-              `${name}: somebody replaced this view here, and the change would delete the new one. To continue without a reset, drop or rename it yourself and restart clickbox dev.`,
-            ]
-          : [],
+      : [
+          `${name}: something in the database has this name and is not an ordinary view. The change could delete it with all its rows.`,
+        ],
   );
 /**
  * Leaves out each DROP VIEW of a view that is already gone. Its UUID is not
@@ -866,13 +820,21 @@ export const apply = Effect.fn("Dev.apply")(function* (
             wanted.statements,
           );
       const views = plan.safe
-        ? yield* existing(plan.views)
+        ? // A new name must be free, now and right before its statement.
+          yield* existing(
+            plan.views.filter(
+              (name) =>
+                !plan.adds.some(
+                  ({ table, column }) => table === name && !column,
+                ),
+            ),
+          )
         : new Map<string, Found>();
       const reasons = plan.safe
         ? [
             ...(yield* conflicts(plan.adds, plan.modifies)),
             ...(yield* merging(plan.engines)),
-            ...taken(views, plan.adds, identities(whole)),
+            ...taken(views),
             ...(yield* blockedBy(plan.statements, plan.adds).pipe(
               connected(server, database),
             )),
