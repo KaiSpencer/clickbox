@@ -155,6 +155,8 @@ const altersTable = (kind: string) =>
 export const replicatedState = Effect.fn("Replicated.state")(function* (
   steps: MigrationSteps,
   rewrites?: ReadonlySet<string>,
+  // The project has one in external/, so its plain tables matter too.
+  beside = false,
 ) {
   const tables = new Map<string, string>();
   const plain = new Set<string>();
@@ -162,8 +164,8 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
   // The statements that put a plain table or its rows on one server only.
   const local = new Map<string, string>();
   // Whether there ever was one.
-  const state = { tables, plain, alters, local, ever: false };
-  if (!hasReplicated(steps)) return state;
+  const state = { tables, plain, alters, local, ever: beside };
+  if (!beside && !hasReplicated(steps)) return state;
   for (const step of effective(steps)) {
     const engine = tables.get(step.target);
     if (step.kind === "create") {
@@ -286,16 +288,16 @@ export const refuseReplicatedSteps = Effect.fn("Replicated.refuseSteps")(
   },
 );
 
-/** A view could miss rows of these, which can arrive through another replica. */
+/** Neither replay nor a comparison with a server can keep a Keeper path. */
 export const refuseExternal = Effect.fn("Replicated.refuseExternal")(function* (
   external: MigrationSteps,
 ) {
   for (const step of external) {
     const table = yield* plainTable(step);
-    if (table)
+    if (table?.keeper)
       return yield* fault(
         step.path,
-        `Clickbox cannot use replicated external tables yet, and ${step.target} uses ${table.engine}.`,
+        `Clickbox does not support an external table with its own path or replica name in Keeper, as ${step.target} has. It supports only the ones that ClickHouse chooses.`,
       );
   }
 });

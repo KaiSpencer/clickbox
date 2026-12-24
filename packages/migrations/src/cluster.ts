@@ -8,8 +8,9 @@ import { fault, type InvalidMigration } from "./changes.ts";
 import { JournalName, JournalReplicas, SharedJournal } from "./journal.ts";
 import { changesParts } from "./model.ts";
 import { isCloud } from "./replicas.ts";
-import { replicatedState } from "./replicated.ts";
+import { isReplicated, replicatedState } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
+import type { ViewEdges } from "./validate.ts";
 
 // Projects with replicated tables, in a Replicated database on servers that
 // people run themselves. All replicas share the tables and the history, and any
@@ -280,11 +281,28 @@ type Outcome =
   // It ran or can still run. Nothing may send it again.
   | { readonly is: "open"; readonly reason: string };
 
-const make = ({
-  plain,
-  alters,
-  local,
-}: Effect.Success<ReturnType<typeof replicatedState>>) => {
+/** What decides how the commands treat a project. */
+export type Project = {
+  readonly steps: MigrationSteps;
+  readonly external: MigrationSteps;
+  /** What `validateDeployment` found. Needed to check or apply views. */
+  readonly views?: ReadonlyMap<string, ViewEdges>;
+};
+const stateOf = Effect.fn("Cluster.state")(function* (project: Project) {
+  const { ever } = yield* replicatedState(project.external);
+  return yield* replicatedState(project.steps, undefined, ever);
+});
+const sourceRow = Schema.Struct({
+  name: Schema.String,
+  engine: Schema.String,
+  total: Schema.Number,
+  members: Schema.Number,
+});
+
+const make = (
+  { plain, alters, local }: Effect.Success<ReturnType<typeof stateOf>>,
+  views: Project["views"],
+) => {
   let first: string | undefined;
   // Also one that a later statement drops again.
   let temporary: string | undefined;
@@ -319,11 +337,96 @@ const make = ({
           ),
       ),
   );
+  /**
+   * A view runs only on the server that gets an insert, and reads the rows of
+   * one server. So each table that it reads must have exactly the replicas of
+   * the database. Only the source of a view without REFRESH can be plain: each
+   * server then runs the view for its own rows. `now` has the present name of each
+   * table that an earlier statement renames, and nothing for one that is not
+   * there yet.
+   */
+  const checkSources = Effect.fn("Cluster.sources")(function* (
+    step: Step,
+    now: ReadonlyMap<string, string | undefined> = new Map(),
+  ) {
+    const edges = views?.get(step.path);
+    // This changes only when the view runs.
+    if (!edges || step.kind === "modifyRefresh") return;
+    const tables = edges.sources.flatMap((name) => {
+      const live = now.has(name) ? now.get(name) : name;
+      return live === undefined ? [] : [{ name, live }];
+    });
+    if (!tables.length) return;
+    const found = yield* rowsOf(sourceRow)(
+      yield* (yield* Database).rows(
+        `SELECT t.name AS name, t.engine AS engine, toUInt32(ifNull((SELECT any(total_replicas) FROM system.database_replicas WHERE database=currentDatabase()),0)) AS members, toUInt32(ifNull(r.total,0)) AS total FROM system.tables AS t LEFT JOIN (SELECT table, total_replicas AS total FROM system.replicas WHERE database=currentDatabase()) AS r ON r.table=t.name WHERE t.database=currentDatabase() AND t.name IN (${tables.map((t) => literal(t.live)).join(",")})`,
+      ),
+    );
+    for (const { name, live } of tables) {
+      const table = found.find((t) => t.name === live);
+      if (!table?.members || (isReplicated(table.engine) && !table.total))
+        return yield* fault(
+          step.path,
+          `Clickbox cannot see how many replicas ${name} has, which the view ${step.target} reads. Check that the table exists, and that no row policy hides rows of system.tables, system.replicas or system.database_replicas.`,
+        );
+      const { engine, total, members } = table;
+      if (!isReplicated(engine)) {
+        if (members > 1 && edges.stored.includes(name))
+          return yield* fault(
+            step.path,
+            `View ${step.target} reads the stored rows of ${name}, which uses ${engine}. The database has ${members} replicas, so each holds other rows of it, and the view would use those of one server. Use a table with a replicated engine. ${guide}`,
+          );
+      } else if (total !== members)
+        return yield* fault(
+          step.path,
+          `View ${step.target} reads ${name}, which has ${total} replicas, but the database has ${members}. ${total > members ? "A view runs only on the server that gets an insert, so it would miss the rows that arrive through a replica outside this database. Remove that replica, or use another table." : "So its servers do not share all rows. Use a table with the same path in Keeper on every server."} ${guide}`,
+        );
+    }
+  });
+  const checkAll = Effect.fnUntraced(function* (pending: MigrationSteps) {
+    const now = new Map<string, string | undefined>();
+    for (const step of pending) {
+      yield* checkSources(step, now);
+      const { target } = step;
+      if (step.kind === "renameTable")
+        now.set(step.to, now.has(target) ? now.get(target) : target);
+      if (/^(create|dropTable|renameTable)$/.test(step.kind))
+        now.set(target, undefined);
+    }
+  });
+  /** Warns about views, also those that exist, for `migrate plan`. */
+  const advise = Effect.fn("Cluster.advise")(function* (
+    steps: MigrationSteps,
+    pending: MigrationSteps,
+  ) {
+    const applied = steps.slice(0, steps.length - pending.length);
+    const existing = new Map<string, Step>();
+    const defines = (step: Step) =>
+      !!views?.has(step.path) && step.kind !== "modifyRefresh";
+    for (const step of applied) {
+      if (step.kind === "dropView") existing.delete(step.target);
+      else if (defines(step)) existing.set(step.target, step);
+    }
+    // These get another query, which the second check is about, or are dropped.
+    for (const step of pending)
+      if (step.kind === "dropView" || defines(step))
+        existing.delete(step.target);
+    const warn = (prefix: string) =>
+      Effect.catch((error: Unread) =>
+        Console.error(
+          `Clickbox: ${prefix}${"reason" in error && error.reason ? error.reason : "Could not check the replicas of the tables that views read."}`,
+        ),
+      );
+    for (const step of existing.values())
+      yield* checkSources(step).pipe(warn(""));
+    yield* checkAll(pending).pipe(warn("migrate apply would stop. "));
+  });
   /** What to check before the first statement. */
   const start = Effect.fn("Cluster.start")(function* (pending: MigrationSteps) {
     const step = pending.find((s) => local.has(s.path));
     temporary = step && local.get(step.path);
     yield* check(pending[0]!.path);
+    yield* checkAll(pending);
   });
   /** Why `migrate apply` would not send these statements. */
   const obstacle = Effect.fn("Cluster.obstacle")(function* (
@@ -542,7 +645,17 @@ const make = ({
       ? ({ is: "refused" } as const)
       : found;
   });
-  return { check, start, obstacle, follow, arrived, position, outcome };
+  return {
+    check,
+    checkSources,
+    advise,
+    start,
+    obstacle,
+    follow,
+    arrived,
+    position,
+    outcome,
+  };
 };
 export type Cluster = ReturnType<typeof make>;
 
@@ -562,13 +675,13 @@ export const ActiveCluster = Context.Reference<Cluster | undefined>(
 );
 /** Runs a command that writes, for a project with or without replicated tables. */
 export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
-  steps: MigrationSteps,
+  project: Project,
   id: string | undefined,
   command: Effect.Effect<A, E, R>,
 ) {
   // Part of a command that already has one. It keeps the replicas of its start.
   if (yield* ActiveCluster) return yield* command;
-  const state = yield* replicatedState(steps);
+  const state = yield* stateOf(project);
   // Also after the last one is dropped, because the history stays shared.
   if (!state.ever) return yield* command;
   if (!id)
@@ -576,7 +689,7 @@ export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
       ".clickbox.json",
       "Replicated tables need a project ID, because the history is shared. Run clickbox migrate init.",
     );
-  const cluster = make(state);
+  const cluster = make(state, project.views);
   const db = yield* Database;
   return yield* command.pipe(
     Effect.provideService(Database, db.withSettings!(settings)),
@@ -588,21 +701,21 @@ export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
 
 /** Reads the history for a command that writes nothing to the database. */
 export const readHistory = Effect.fn("Cluster.readHistory")(function* <A, E, R>(
-  steps: MigrationSteps,
+  project: Project,
   read: Effect.Effect<A, E, R>,
 ) {
-  const { ever } = yield* replicatedState(steps);
+  const { ever } = yield* stateOf(project);
   return yield* Effect.provideService(read, SharedJournal, ever);
 });
 
 /** Warns about what would stop `migrate apply`. False if this is another project. */
 export const adviseCluster = Effect.fn("Cluster.advise")(function* (
-  steps: MigrationSteps,
+  project: Project,
 ) {
-  const state = yield* replicatedState(steps);
+  const state = yield* stateOf(project);
   if (!state.ever) return false;
-  yield* make(state)
-    .check(steps[0]!.path)
+  yield* make(state, project.views)
+    .check([...project.steps, ...project.external][0]!.path)
     .pipe(
       Effect.timeout("8 seconds"),
       Effect.catch((error) =>

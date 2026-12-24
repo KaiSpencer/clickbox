@@ -545,7 +545,7 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
       "Expected a generated baseline and project ID. Run migrate adopt first.",
     );
   const steps = yield* readSteps(root, [first]);
-  yield* refuseReplicatedSteps(steps);
+  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...steps]);
   const names = steps.map((s) => s.target);
   const { objects, live } = yield* inspect(names);
   yield* checkReplaced(objects);

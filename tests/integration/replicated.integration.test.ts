@@ -79,15 +79,23 @@ it.live("generates and checks migrations for replicated tables", () =>
     expect((yield* run("rebuild create events", 1)).error).toMatch(
       /uses ReplicatedMergeTree\. Create a second table/,
     );
-    // An external table that is replicated, for each side of the rule.
+    // A view can read a table of somebody else, but not one with its own path.
     yield* save("events", table);
+    const theirs = (engine: string) =>
+      save("../external/theirs", events(engine).replace("events", "theirs"));
     yield* save(
-      "../external/theirs",
-      events("ReplicatedMergeTree").replace("events", "theirs"),
+      "from_theirs",
+      "CREATE MATERIALIZED VIEW from_theirs TO totals AS SELECT id, sum(n) AS n FROM theirs GROUP BY id;",
     );
-    expect((yield* run("migrate generate next", 1)).error).toMatch(
-      /cannot use replicated external tables yet, and theirs uses/,
+    yield* theirs("ReplicatedMergeTree('/t', 'r')");
+    expect((yield* run("migrate generate next --preview", 1)).error).toMatch(
+      /an external table with its own path or replica name in Keeper, as theirs has/,
     );
+    yield* theirs("ReplicatedMergeTree");
+    expect((yield* run("migrate generate next")).sql).toEqual([
+      expect.stringContaining("FROM theirs"),
+    ]);
+    yield* run("migrate check");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

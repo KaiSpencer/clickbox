@@ -1,11 +1,13 @@
 import { Database, DatabaseError, type DatabaseShape } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import { ActiveCluster, onCluster, refusal } from "./cluster.ts";
+import { ActiveCluster, onCluster, readHistory, refusal } from "./cluster.ts";
 import { parseChanges } from "./generate.ts";
 import { JournalReplicas, MigrationJournal, SharedJournal } from "./journal.ts";
+import { validateDeployment } from "./validate.ts";
 
 const root = "/clickhouse/tables/1";
 const log = "/db/log";
@@ -92,7 +94,7 @@ const cluster = Effect.gen(function* () {
     "CREATE TABLE events (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;",
     "ALTER TABLE events ADD COLUMN note String;",
   ]);
-  const active = yield* onCluster(steps, "id", ActiveCluster);
+  const active = yield* onCluster({ steps, external: [] }, "id", ActiveCluster);
   // As the server writes it, because nothing here formats SQL.
   return { active: active!, step: { ...steps[1]!, sql: alter } };
 }).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
@@ -389,7 +391,11 @@ it.live("sends no rows, because the DDL log proves nothing about them", () =>
       "INSERT INTO plain VALUES (1);",
       "EXCHANGE TABLES plain AND other;",
     );
-    const active = yield* onCluster(steps, "id", ActiveCluster);
+    const active = yield* onCluster(
+      { steps, external: [] },
+      "id",
+      ActiveCluster,
+    );
     for (const [at, reason] of [
       [3, /cannot run INSERT yet/],
       [4, /cannot run EXCHANGE TABLES yet/],
@@ -469,7 +475,7 @@ it.live("needs a journal that all servers of the database share", () =>
     const steps = yield* parse(table("events", "ReplicatedMergeTree"));
     const start = (journal: string[]) =>
       onCluster(
-        steps,
+        { steps, external: [] },
         "id",
         Effect.flatMap(ActiveCluster, (c) => c!.start(steps)),
       ).pipe(
@@ -493,7 +499,7 @@ it.live("writes no history once a replica was added", () =>
     const steps = yield* parse(table("events", "ReplicatedMergeTree"));
     const event = { path: "p", digest: "d", attempt: "x" };
     yield* onCluster(
-      steps,
+      { steps, external: [] },
       "id",
       Effect.gen(function* () {
         expect(yield* JournalReplicas).toBeDefined();
@@ -502,7 +508,7 @@ it.live("writes no history once a replica was added", () =>
         replicas.push("c");
         // What a run finishes for an earlier one is part of this run.
         const nested = onCluster(
-          steps,
+          { steps, external: [] },
           "id",
           journal.append({ ...event, phase: "verified" }),
         );
@@ -557,7 +563,7 @@ it.live.each<readonly [string, readonly string[], boolean]>([
       ...pending,
     );
     const start = onCluster(
-      steps,
+      { steps, external: [] },
       "id",
       Effect.flatMap(ActiveCluster, (c) => c!.start(steps.slice(2))),
     ).pipe(Effect.provideService(Database, db));
@@ -569,5 +575,215 @@ it.live.each<readonly [string, readonly string[], boolean]>([
           /has no replicated engine, and app has 2/,
         ),
       });
+  }),
+);
+
+// How a view uses the table t, next to its other table.
+const select = {
+  source: "SELECT id FROM t",
+  joined: "SELECT s.id AS id FROM s INNER JOIN t ON s.id = t.id",
+  subquery: "SELECT id FROM s WHERE id IN (SELECT id FROM t)",
+  scalar: "WITH (SELECT max(id) FROM t) AS m SELECT id + m AS id FROM s",
+  itself: "SELECT id FROM t WHERE id IN (SELECT max(id) FROM t)",
+  named: "WITH n AS (SELECT id FROM t) SELECT id FROM n",
+  member: "WITH n AS (SELECT id FROM t) SELECT id FROM n WHERE id IN n",
+  through:
+    "WITH a AS (SELECT id FROM t), b AS (SELECT id FROM a) SELECT id FROM b WHERE id NOT IN a",
+  twice:
+    "WITH n AS (SELECT id FROM t) SELECT a.id AS id FROM n AS a INNER JOIN n AS b ON a.id = b.id",
+};
+const once = {
+  // The other table is read twice, but this one only by its inserts.
+  "beside a repeated name":
+    "WITH n AS (SELECT id FROM s) SELECT t.id AS id FROM t INNER JOIN n AS a ON a.id = t.id INNER JOIN n AS b ON b.id = t.id",
+  "with its own alias": "SELECT t.id AS id FROM t AS t",
+  "in a subquery": "SELECT id FROM (SELECT id FROM t) AS x",
+};
+const plainRefused = /reads the stored rows of t, which uses MergeTree/;
+const outside = /reads t, which has 3 replicas, but the database has 2/;
+const apart = /reads t, which has 1 replicas, but the database has 2/;
+it.live.each<
+  readonly [
+    string,
+    { query: string; refresh?: boolean; engine: string; total?: number },
+    RegExp | undefined,
+  ]
+>([
+  ["a plain source", { query: select.source, engine: "MergeTree" }, undefined],
+  ...Object.entries(once).map(
+    ([use, query]) =>
+      ["plain " + use, { query, engine: "MergeTree" }, undefined] as const,
+  ),
+  ["one in WITH", { query: select.named, engine: "MergeTree" }, undefined],
+  ...(
+    [
+      "joined",
+      "subquery",
+      "scalar",
+      "itself",
+      "member",
+      "through",
+      "twice",
+    ] as const
+  ).map(
+    (use) =>
+      [
+        "plain and " + use,
+        { query: select[use], engine: "MergeTree" },
+        plainRefused,
+      ] as const,
+  ),
+  [
+    "plain with REFRESH",
+    { query: select.source, refresh: true, engine: "MergeTree" },
+    plainRefused,
+  ],
+  ...[undefined, true].flatMap((refresh) =>
+    Object.entries({ source: select.source, joined: select.joined }).flatMap(
+      ([use, query]) =>
+        (
+          [
+            [2, undefined],
+            [3, outside],
+            [1, apart],
+            [0, /cannot see how many replicas t has/],
+          ] as const
+        ).map(
+          ([total, reason]) =>
+            [
+              `${use}, ${total} replicas${refresh ? ", REFRESH" : ""}`,
+              { query, refresh, engine: "ReplicatedMergeTree", total },
+              reason,
+            ] as const,
+        ),
+    ),
+  ),
+])("lets a view read only rows that all servers have: %s", ([, t, reason]) =>
+  Effect.gen(function* () {
+    const steps = yield* parse(
+      table("s", "ReplicatedMergeTree"),
+      table("d", "ReplicatedMergeTree"),
+      `CREATE MATERIALIZED VIEW v ${t.refresh ? "REFRESH EVERY 1 HOUR APPEND " : ""}TO d AS ${t.query};`,
+    );
+    const external = yield* parse(table("t", t.engine));
+    const db = {
+      rows: () =>
+        Effect.succeed([
+          { name: "s", engine: "ReplicatedMergeTree", total: 2, members: 2 },
+          { name: "t", engine: t.engine, total: t.total ?? 0, members: 2 },
+        ]),
+      withSettings: () => db,
+    } as unknown as DatabaseShape;
+    const views = yield* validateDeployment(steps);
+    const result = yield* onCluster(
+      { steps, external, views },
+      "id",
+      Effect.flatMap(ActiveCluster, (c) => c!.checkSources(steps[2]!)),
+    ).pipe(Effect.provideService(Database, db), Effect.result);
+    if (reason)
+      expect(result).toMatchObject({
+        failure: { reason: expect.stringMatching(reason) },
+      });
+    else expect(result._tag).toBe("Success");
+  }),
+);
+
+it.live("treats a project as replicated because of an external table", () =>
+  Effect.gen(function* () {
+    const steps = yield* parse("CREATE VIEW v AS SELECT id FROM t;");
+    const active = (engine: string) =>
+      Effect.gen(function* () {
+        const external = yield* parse(table("t", engine));
+        const project = { steps, external };
+        return [
+          !!(yield* onCluster(project, "id", ActiveCluster)),
+          yield* readHistory(project, SharedJournal),
+        ];
+      }).pipe(Effect.provideService(Database, healthy(["a", "b"]).db));
+    expect(yield* active("ReplicatedMergeTree")).toEqual([true, true]);
+    expect(yield* active("MergeTree")).toEqual([false, false]);
+
+    // Its own tables need a replicated engine too then.
+    const own = yield* parse(
+      table("d", "MergeTree"),
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t;",
+    );
+    const external = yield* parse(table("t", "ReplicatedMergeTree"));
+    const start = onCluster(
+      { steps: own, external },
+      "id",
+      Effect.flatMap(ActiveCluster, (c) => c!.start(own)),
+    ).pipe(Effect.provideService(Database, healthy(["a", "b"]).db));
+    expect(yield* Effect.flip(start)).toMatchObject({
+      reason: expect.stringMatching(
+        /^d has no replicated engine, and app has 2/,
+      ),
+    });
+  }),
+);
+
+it.live("finds an outside replica although the migration changes more", () =>
+  Effect.gen(function* () {
+    const view = (rest: string) =>
+      `CREATE MATERIALIZED VIEW v ${rest}TO d AS SELECT id FROM t;`;
+    const tables = [
+      table("t", "ReplicatedMergeTree"),
+      table("d", "ReplicatedMergeTree"),
+    ];
+    const told: string[] = [];
+    const db = {
+      rows: () =>
+        Effect.succeed([
+          { name: "t", engine: "ReplicatedMergeTree", total: 3, members: 2 },
+        ]),
+      withSettings: () => db,
+    } as unknown as DatabaseShape;
+    const advise = Effect.fnUntraced(function* (
+      pending: number,
+      ...sql: string[]
+    ) {
+      const steps = yield* parse(...tables, ...sql);
+      const views = yield* validateDeployment(steps);
+      told.length = 0;
+      yield* onCluster(
+        { steps, external: [], views },
+        "id",
+        Effect.flatMap(ActiveCluster, (c) =>
+          c!.advise(steps, steps.slice(-pending)),
+        ),
+      ).pipe(
+        Effect.provideService(Database, db),
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          error: (text: string) => void told.push(text),
+        }),
+      );
+      return told.join();
+    });
+    // The first statement keeps the table, so nothing may be sent.
+    expect(
+      yield* advise(2, "ALTER TABLE t ADD COLUMN extra UInt64;", view("")),
+    ).toMatch(/would stop\. View v reads t, which has 3/);
+    // Neither do new names, but a new table with the old name is another one.
+    const renames = [
+      "RENAME TABLE t TO u;",
+      "RENAME TABLE u TO w;",
+      table("t", "ReplicatedMergeTree"),
+    ];
+    const from = (name: string) => view("").replace("FROM t", "FROM " + name);
+    expect(yield* advise(4, ...renames, from("w"))).toMatch(
+      /would stop\. View v reads w, which has 3/,
+    );
+    expect(yield* advise(4, ...renames, from("t"))).toBe("");
+    // The view keeps its query.
+    const refreshing = view("REFRESH EVERY 1 YEAR APPEND ");
+    expect(
+      yield* advise(
+        1,
+        refreshing,
+        "ALTER TABLE v MODIFY REFRESH EVERY 2 YEAR APPEND;",
+      ),
+    ).toMatch(/^Clickbox: View v reads t, which has 3/);
+    expect(yield* advise(1, refreshing, "DROP VIEW v;")).toBe("");
   }),
 );

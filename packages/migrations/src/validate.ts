@@ -40,6 +40,7 @@ import {
   mergeMode,
   projectionClause,
   computedFrom,
+  storedSources,
   storedUses,
   type Wildcard,
   columnUses,
@@ -469,6 +470,8 @@ export type ViewEdges = {
   refresh?: true;
   // Every table the query reads, including the source.
   sources: readonly string[];
+  // Those whose stored rows it reads, and not only the inserted ones.
+  stored: readonly string[];
   // Names after IN, which may be tables or columns.
   members: readonly string[];
   destination: string;
@@ -1907,6 +1910,9 @@ const validate = Effect.fn("Migration.validate")(function* (
         source,
         ...(refresh && { refresh: true as const }),
         sources: [...reads.tables],
+        stored: refresh
+          ? [...reads.tables]
+          : storedSources(ast.select, source, reads.tables),
         members: [...reads.members],
         destination,
         ...(broken && { broken }),
