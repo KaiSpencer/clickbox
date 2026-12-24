@@ -84,7 +84,8 @@ const skipping = (plan: readonly Index[]) =>
     .flatMap((i) => {
       if (i.Type === "Skip") return [i.Name];
       if (i.Type === "PrimaryKey") return i.Keys;
-      return /^(Min-?Max|Partition)$/i.test(i.Type) &&
+      // MinMax on 26.3, Partition Min-Max on 26.4 and Min-Max since 26.5.
+      return /^(Min-?Max|Partition Min-Max|Partition)$/i.test(i.Type) &&
         i["Selected Parts"] < i["Initial Parts"]
         ? ["month"]
         : [];
