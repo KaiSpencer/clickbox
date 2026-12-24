@@ -101,6 +101,21 @@ live("refuses a table that a dictionary reads, until it is dropped", () =>
     expect(old).toMatch(/^events_old_/);
   }),
 );
+live("goes by what a dictionary reads now, not by an earlier one", () =>
+  Effect.gen(function* () {
+    const p = yield* project(
+      [
+        EVENTS,
+        names,
+        dictionary("d", "events"),
+        "DROP DICTIONARY d",
+        dictionary("d", "names"),
+      ].join(";\n"),
+      { events: change(byTenant), names },
+    );
+    expect((yield* p.create()).old).toMatch(/^events_old_/);
+  }),
+);
 live("does not reuse the name of a dictionary that is gone", () =>
   Effect.gen(function* () {
     const p = yield* project(

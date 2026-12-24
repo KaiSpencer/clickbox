@@ -243,16 +243,17 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         "This is a view. Only a table can be rebuilt.",
       );
     // Validation would name a statement that nobody has seen yet.
-    const reader = history.findLast(
-      (s) =>
-        s.kind === "dictionary" &&
-        s.source === table &&
-        current.some((t) => t.name === s.target && t.engine === "Dictionary"),
+    const reader = current.find(
+      ({ name, engine }) =>
+        engine === "Dictionary" &&
+        history
+          .filter((s) => s.kind === "dictionary")
+          .findLast((s) => s.target === name)?.source === table,
     );
     if (reader)
       return yield* fault(
         table,
-        `Dictionary ${reader.target} reads this table. Drop it in a migration before the rebuild, and create it again in one after the swap. Queries that use it fail in between.`,
+        `Dictionary ${reader.name} reads this table. Drop it in a migration before the rebuild, and create it again in one after the swap. Queries that use it fail in between.`,
       );
     if (from.sql === to.sql)
       return yield* fault(
