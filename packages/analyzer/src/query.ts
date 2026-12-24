@@ -247,7 +247,7 @@ function namedParameters(
     for (const [alias, value] of aliased) if (uses(value)) names.add(alias);
     for (const [cte, value] of ctes) if (uses(value)) tables.add(cte);
   } while (names.size + tables.size > size);
-  return (value: unknown) => names.size > 0 && uses(value);
+  return (value: unknown) => names.size + tables.size > 0 && uses(value);
 }
 
 // Walk every subtree, including window definitions, CTEs and UNION branches.

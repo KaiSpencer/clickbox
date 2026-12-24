@@ -503,6 +503,12 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       ).toContain(reason);
       yield* write("migrations/20260103000000_w/migration.sql", "DROP VIEW v");
       expect(yield* checkDesired(root, yield* load(root))).toBe(true);
+      // These are only names.
+      const named =
+        "CREATE TABLE dictHas (dictGet UInt8) ENGINE=MergeTree ORDER BY dictGet";
+      yield* write("migrations/20260104000000_n/migration.sql", named);
+      yield* write("schema/named.sql", named);
+      expect(yield* checkDesired(root, yield* load(root))).toBe(true);
       yield* fails(
         "Clickbox cannot revert a migration with a dictionary yet.",
         "20260101000000_a",

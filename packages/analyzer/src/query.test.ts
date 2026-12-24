@@ -142,6 +142,23 @@ it.effect("does not promise a type that a stored row decides", () =>
         true,
       ],
       [
+        "WITH c AS (SELECT number FROM numbers(1) WHERE dictHas('d', number)) SELECT tupleElement((1, 'x'), if((SELECT count() FROM c) = 1, 2, 1))",
+        true,
+      ],
+      [
+        "WITH c AS (SELECT id FROM t WHERE dictHas('d', id)) SELECT id FROM c",
+        undefined,
+      ],
+      [
+        "WITH i -> dictGet('d', 'zone', i) AS f SELECT toDateTime(0, f(1))",
+        true,
+      ],
+      [
+        "WITH CAST(tuple(1), 'Tuple(a UInt8)') AS k SELECT toDateTime(0, dictGet('d', 'zone', k.a))",
+        true,
+      ],
+      ["SELECT upper(dictGet('d', 'name', t.id)) AS x FROM t", undefined],
+      [
         "WITH c AS (SELECT dictHas('d', number) AS h FROM numbers(1)) SELECT tupleElement((1, 'x'), (SELECT h + 1 FROM c)) AS x",
         true,
       ],

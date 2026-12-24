@@ -41,13 +41,6 @@ export const isLookup = (node: Node) =>
   node.type === "Function" &&
   typeof node.name === "string" &&
   lookup.test(node.name);
-/** Whether SQL calls such a function. */
-export const namesLookup = (
-  tokens: readonly { readonly word: boolean; readonly text: string }[],
-) =>
-  tokens.some(
-    (t, i) => t.word && lookup.test(t.text) && tokens[i + 1]?.text === "(",
-  );
 const list = (value: unknown): readonly unknown[] =>
   isNode(value) && Array.isArray(value.children) ? value.children : [];
 const string = (value: unknown) =>
@@ -101,7 +94,11 @@ export function constantLookups(tree: unknown) {
     if (Array.isArray(value)) return value.some(hasColumn);
     const node = value as Node;
     if (node.type === "Subquery" || node.type === "Literal") return false;
-    if (node.type === "Identifier") return !constants.has(String(node.name));
+    if (node.type === "Identifier")
+      // The first part of k.a can be a constant tuple.
+      return ![node.name, String(node.name).split(".")[0]].some((name) =>
+        constants.has(String(name)),
+      );
     return (
       /Asterisk|Columns/.test(String(node.type)) ||
       Object.values(node).some(hasColumn)
@@ -112,12 +109,17 @@ export function constantLookups(tree: unknown) {
     const node = value as Node;
     if (typeof node.alias === "string" && node.type !== "TableIdentifier")
       named.push([node.alias, { ...node, alias: undefined }]);
-    const [lambda, ...values] = list(node.arguments);
-    if (isNode(lambda) && lambda.name === "lambda")
-      for (const name of list(
+    const [first, ...values] = list(node.arguments);
+    const parameters = (lambda: Node) =>
+      list(
         (list(lambda.arguments)[0] as Node | undefined)?.arguments,
-      ))
-        if (isNode(name)) named.push([String(name.name), values]);
+      ) as Node[];
+    if (isNode(first) && first.name === "lambda")
+      for (const { name } of parameters(first))
+        named.push([String(name), values]);
+    // A lambda with a name can be called with anything.
+    if (node.name === "lambda" && node.alias)
+      for (const { name } of parameters(node)) constants.add(String(name));
     Object.values(node).forEach(collect);
   };
   collect(tree);

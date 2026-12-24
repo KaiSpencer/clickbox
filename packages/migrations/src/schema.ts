@@ -2,8 +2,8 @@ import { replayBatches } from "./replay.ts";
 import { byRevision, type Event } from "./plan.ts";
 import { fault } from "./changes.ts";
 import { Database } from "@clickbox/core";
-import { namesLookup } from "@clickbox/core/functions";
-import { editorTokens } from "@clickbox/core/lexer";
+import { hasLookup } from "@clickbox/core/functions";
+import { parseSql } from "@clickbox/core/parser";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import * as Context from "effect/Context";
@@ -118,7 +118,10 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
         "Desired schema files may contain only CREATE statements.",
       );
     // Without its dictionary, the replay of schema/ would fail.
-    if (namesLookup(yield* editorTokens(s.sql)))
+    // Replay reports a definition that does not parse.
+    if (
+      hasLookup(yield* Effect.orElseSucceed(parseSql(s.sql), () => undefined))
+    )
       return yield* fault(
         s.path,
         "Clickbox cannot read dictGet and dictHas from schema/ yet. For now, a project with schema/ can use dictionaries only in typed queries.",

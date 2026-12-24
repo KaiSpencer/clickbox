@@ -653,6 +653,16 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       yield* p.file("schema/src.sql", src);
       yield* p.file("schema/other.sql", wider(other));
       yield* p.run(["schema", "push"], /A dictionary reads this table/);
+      // A table can take the name of a dictionary.
+      const taken = src.replace("TABLE src", "TABLE d");
+      yield* p.add("table", `DROP DICTIONARY d;\n${taken}`);
+      yield* p.file("schema/other.sql", other);
+      yield* p.file("schema/d.sql", taken);
+      yield* p.apply();
+      yield* p.file("schema/other.sql", wider(other));
+      expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
+        "ALTER TABLE other ADD COLUMN x UInt8",
+      );
     }),
   );
 

@@ -434,7 +434,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   if (push) {
     // The statements of a push are checked without the migrations.
     const sources = new Set(
-      observed.expected.map(({ name }) => {
+      observed.expected.map(({ name, engine }) => {
+        if (engine !== "Dictionary") return undefined;
         const last = steps.findLast(
           (s) => s.kind === "dictionary" && s.target === name,
         );
