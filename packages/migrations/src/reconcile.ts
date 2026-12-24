@@ -1016,7 +1016,9 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     const ids = tableIds(
       identities.filter((row) => released.includes(row.name)),
     );
-    yield* journal.prepare;
+    // A shared project has its history already. Even IF NOT EXISTS would move the
+    // end of the DDL log, if the journal is in this database.
+    if (!shared) yield* journal.prepare;
     yield* sameDictionaries(
       `Nothing was recorded. Delete ${path} and preview again.`,
     );
