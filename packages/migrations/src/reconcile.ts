@@ -213,7 +213,9 @@ const send = Effect.fn("Schema.send")(function* (
         reason +
           (i
             ? ` Of ${statements.length} statements, the first ${i} ran${cluster ? " on every server" : ""}.`
-            : "") +
+            : cluster
+              ? ` This was the first of ${statements.length} statements.`
+              : "") +
           (i + 1 < statements.length ? " No later statement was sent." : ""),
       );
     const uuid = approved.get(target);
@@ -1005,7 +1007,9 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   yield* sameDictionaries("Preview again.");
   const token = hash([
     action,
-    identity,
+    cluster && !events.length
+      ? { ...identity, identity: yield* cluster.servers }
+      : identity,
     id,
     steps.map((s) => s.digest),
     current,

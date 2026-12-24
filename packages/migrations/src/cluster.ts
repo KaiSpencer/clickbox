@@ -771,11 +771,21 @@ const make = (
   /** The replicas of the database, once a check has seen all of them. */
   const replicas = () =>
     first && (JSON.parse(first) as { target: string[] }).target;
+  /**
+   * What an approval names as its target while no journal exists. Any server can
+   * answer, so it is the same on all of them, unlike the ID of a server.
+   */
+  const servers = Effect.gen(function* () {
+    return yield* (yield* Database).rows(
+      "SELECT zookeeper_path AS path, (SELECT toString(arraySort(groupArray((host_name, port, database_shard_name, database_replica_name)))) FROM system.clusters WHERE cluster=currentDatabase() AND database_replica_name!='') AS hosts FROM system.database_replicas WHERE database=currentDatabase()",
+    );
+  }).pipe(Effect.orElseSucceed(() => "unknown"));
   return {
     check,
     checkSources,
     extend,
     replicas,
+    servers,
     advise,
     checkPlain,
     hold,

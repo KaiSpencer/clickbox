@@ -82,17 +82,18 @@ If the response to a statement is lost, nobody knows yet whether it ran. Clickbo
 
 With [replicated tables](#replicated-tables), a statement can be done on one server and not yet on another. The message then says how many statements ran on every server, and what is known about the last one. If it names a replica that has not run the statement yet, do not send the statement yourself: that replica still has it in its queue. Find out why it is behind.
 
-1. Look up the query ID in the DDL log of the database, on any server. Put in the Keeper path, which `SELECT zookeeper_path FROM system.database_replicas` shows:
+1. Look up the query ID in the DDL log of the database, on any server. Put in its Keeper path, which `SELECT zookeeper_path FROM system.database_replicas WHERE database = currentDatabase()` shows:
 
    ```sql
    SELECT name, value FROM system.zookeeper
    WHERE path = '<zookeeper path>/log' AND value LIKE '%<query ID>%'
    ```
 
-2. If there is a row, `path = '<zookeeper path>/log/<name>/finished'` has a row for each server that has run the statement. The value `0` means that it succeeded there. Any other value is the error. Wait until every server is listed.
-3. If there is no row, the request may still arrive, or ClickHouse has already removed the old entry. Look in `system.processes` and `system.query_log` on every server that can have received the request, as described above. Do not run the command again until you know that it has ended.
-4. For a changed column, index, projection or `TTL`, a server can have run the statement and still show the old definition. Check that `system.replication_queue` on each server has no `ALTER_METADATA` or `MUTATE_PART` entry for the table.
-5. Then run `schema diff` on each server. Once they agree, preview the command again. It sends only what is still missing. If `push` has already created an object that no migration has, it stops and names it, so write a migration for the rest or drop that object first.
+2. If there is a row, look at `path = '<zookeeper path>/log/<name>'` in the same table. With `try`, the first server still works on the statement, so look again later. With neither `try` nor `committed`, but with `active` and `synced`, ClickHouse refused the statement and it never runs. With none of these four, the entry is old, and it shows nothing.
+3. With `committed`, `path = '<zookeeper path>/log/<name>/finished'` has a row for each server that has run the statement. The value `0` means that it succeeded there. Any other value is the error. Wait until every server is listed.
+4. If there is no row, the request may still arrive, or ClickHouse has already removed the old entry. Look in `system.processes` and `system.query_log` on every server that can have received the request, as described above. Do not run the command again until you know that it has ended.
+5. For a changed column, index, projection or `TTL`, a server can have run the statement and still show the old definition. Check that `system.replication_queue` on each server has no `ALTER_METADATA` or `MUTATE_PART` entry for the table.
+6. Then run `schema diff` on each server. Once they agree, preview the command again. It sends only what is still missing. If `push` has already created an object that no migration has, it stops and names it, so write a migration for the rest or drop that object first.
 
 ## What counts as drift
 

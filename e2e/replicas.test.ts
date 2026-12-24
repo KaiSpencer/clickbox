@@ -2005,6 +2005,29 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// The approval has no journal to name yet, and any server can answer.
+it.live("pushes the first replicated table through any server", () =>
+  Effect.gen(function* () {
+    const { at, dir, fs } = yield* shared("pushed", "");
+    // It keeps the project ID, without any migration.
+    yield* fs.remove(join(dir, "migrations", "20261201000000_initial"), {
+      recursive: true,
+    });
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "unused.migrations" };\n',
+    );
+    for (const server of [0, 1] as const) yield* replica(server, "unused");
+    yield* fs.makeDirectory(join(dir, "schema"), { recursive: true });
+    yield* fs.writeFileString(join(dir, "schema", "events.sql"), events);
+    const { confirmation } = yield* at(0, "schema push");
+    expect((yield* at(1, "schema push")).confirmation).toBe(confirmation);
+    yield* at(1, "schema push --confirm " + confirmation);
+    for (const server of [0, 1] as const)
+      expect(yield* columnsOf(server, "pushed.events")).toBe("id,old");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 // In this process, so it needs a real clock.
 it.live("stops a correction that is not done on every server", () =>
   Effect.gen(function* () {
@@ -2052,7 +2075,7 @@ it.live("stops a correction that is not done on every server", () =>
     yield* run("SYSTEM STOP REPLICATION QUEUES halfway.events", 1);
     expect(yield* Effect.flip(restore(1500))).toMatchObject(
       stops(
-        /accepted this statement.*replica2 still has an older definition of events.*does not send this statement again.*query ID.*check-each-server-after-a-stop.*No later statement was sent/s,
+        /accepted this statement.*replica2 still has an older definition of events.*does not send this statement again.*query ID.*check-each-server-after-a-stop.*first of 2 statements.*No later statement was sent/s,
       ),
     );
     expect(yield* sentTimes("halfway", "DROP COLUMN")).toBe(1);
