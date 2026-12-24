@@ -44,7 +44,11 @@ import { mayReplace } from "./model.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, dictionaryOf, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
-import { checkReplacedTables, replacingViews } from "./live-views.ts";
+import {
+  checkReplacedTables,
+  namesTarget,
+  replacingViews,
+} from "./live-views.ts";
 import {
   load,
   projectId,
@@ -78,18 +82,6 @@ import {
   withKept,
 } from "./generate.ts";
 import { creates, objectOf, shownEngine } from "./objects.ts";
-
-// Whether a view writes to a table of its own choice. Any other view stores its
-// rows in an inner table.
-const namesTarget = Schema.is(
-  Schema.Struct({
-    targets: Schema.Struct({
-      targets: Schema.Tuple([
-        Schema.Struct({ table_name: Schema.NonEmptyString }),
-      ]),
-    }),
-  }),
-);
 
 // Local replay cannot run some live settings, such as a storage policy or one
 // from a newer server. Take those that the recorded definition lacks out of the

@@ -123,14 +123,13 @@ const meanwhile = Effect.fnUntraced(function* (
   const arrived = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   const hold: Rule = {
-    // The first read before the attempt is recorded.
+    // The first look at the name itself, before the attempt is recorded.
     match: (r) =>
       during
         ? during.test(r.sql) && slow.sent(/"phase":"started"/).length > 0
         : started
           ? /"phase":"started"/.test(r.sql)
-          : /FROM system\.tables/.test(r.sql) &&
-            r.params.has("param_target") &&
+          : /^CHECK GRANT SHOW TABLES ON \w+\b/.test(r.sql) &&
             (!after || slow.sent(after).length > 0),
     once: true,
     fault: {

@@ -33,6 +33,7 @@ import {
   checkReplacedTables,
   destinationView,
   mentions,
+  namesTarget,
   readable,
   replacingViews,
   viewRows,
@@ -180,6 +181,39 @@ export const nothingCreated = (
         Effect.map((exists) => !exists),
         Effect.orElseSucceed(() => false),
       );
+// What has a name on the target.
+const namedNow = Effect.fn("Migration.namedNow")(function* (name: string) {
+  return yield* Schema.decodeUnknownEffect(
+    Schema.Array(
+      Schema.Struct({
+        engine: Schema.String,
+        uuid: Schema.String,
+        sql: DefinitionText,
+      }),
+    ),
+  )(
+    yield* (yield* Database).rows(
+      `SELECT engine, toString(uuid) AS uuid, ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database=currentDatabase() AND name={name:String}`,
+      { name },
+    ),
+  );
+});
+// DROP VIEW deletes the rows of a materialized view without a TO table. A view
+// with another one can only have the name because somebody replaced it.
+const writesElsewhere = Effect.fn("Migration.writesElsewhere")(function* (
+  path: string,
+  name: string,
+  sql: string,
+) {
+  const ast = yield* Effect.option(parseSql(sql));
+  if (ast._tag === "None" || !namesTarget(ast.value))
+    return yield* fault(
+      path,
+      ast._tag === "None"
+        ? `Cannot read whether ${name} writes to a TO table. Without one, dropping it would delete its rows. Grant SHOW TABLES and SHOW COLUMNS on it, then review the change again.`
+        : `${name} is not the view from your migrations, because it has no TO table and keeps rows of its own. Dropping it would delete them. Find out who created it.`,
+    );
+});
 // CREATE OR REPLACE VIEW deletes whatever has the name, even a table with its
 // rows, IF NOT EXISTS keeps it, and DROP VIEW also deletes a materialized view
 // with its rows. Call this right before the statement, with the UUID of the view
@@ -210,14 +244,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
       step.path,
       `Cannot check what already has the name ${target}. Missing grant ${grant}.`,
     );
-  const found = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
-  )(
-    yield* db.rows(
-      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={target:String}",
-      { target },
-    ),
-  );
+  const found = yield* namedNow(target);
   const drops = step.kind === "dropView" || step.kind === "dropDictionary";
   // Nothing recorded which dictionary the migration created.
   if (step.kind === "dropDictionary" && expected === undefined)
@@ -244,6 +271,8 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
           : ".") +
         " Review the change again.",
     );
+  if (step.kind === "dropView" && engine === "MaterializedView")
+    yield* writesElsewhere(step.path, target, found[0]!.sql);
 });
 // ClickHouse refuses to replace a table or a view with a dictionary.
 const lateEffect = (step: MigrationSteps[number]) =>
@@ -304,28 +333,22 @@ export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
 export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
   path: string,
   name: string,
-  engine: "View" | "Dictionary",
+  engine: "View" | "MaterializedView" | "Dictionary",
 ) {
-  const db = yield* Database;
-  const [found] = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ engine: Schema.String, uuid: Schema.String })),
-  )(
-    yield* db.rows(
-      "SELECT engine, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name={name:String}",
-      { name },
-    ),
-  );
+  const [found] = yield* namedNow(name);
   if (found?.engine !== engine)
     return yield* fault(
       path,
-      `${name} is not ${engine === "View" ? "an ordinary view" : "a dictionary"} after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
+      `${name} is not ${{ View: "an ordinary view", MaterializedView: "a materialized view", Dictionary: "a dictionary" }[engine]} after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
     );
   return found.uuid;
 });
-export const tableIdentity = Effect.fn("Migration.tableIdentity")(function* (
+export const tableIdentity = (name: string) =>
+  Effect.flatMap(tableUuid(name), (uuid) => provenIdentity(name, uuid));
+export const provenIdentity = Effect.fn("Migration.provenIdentity")(function* (
   name: string,
+  uuid: string | undefined,
 ) {
-  const uuid = yield* tableUuid(name);
   if (!uuid || /^0[-0]+$/.test(uuid))
     return yield* fault(
       name,
