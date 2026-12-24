@@ -50,6 +50,67 @@ test("rejects conflicting evidence, extra paths and premature gates", () => {
   ])
     expect(reduce(start, done, check, row).state).toBe("blocked");
 });
+test("needs one time zone for a job that follows the server", () => {
+  // The row has the attempt of an insert, and counts as long as that does.
+  const zone: Event = {
+    ...start,
+    path: "v2/zone/Asia/Tokyo",
+    phase: "accepted",
+  };
+  const other: Event = { ...zone, path: "v2/zone/UTC" };
+  const failed: Event = { ...start, phase: "failed" };
+  const unknown: Event = { ...start, phase: "unknown" };
+  const follow = (...rows: Event[]) =>
+    reduceBatches(rows, start.digest, batches, true);
+  expect(follow()).toMatchObject({ state: "pending", zone: undefined });
+  for (const rows of [
+    // Nothing was sent, or nothing was written.
+    [zone],
+    [failed, zone, start],
+    [start, zone, unknown, failed],
+  ]) {
+    expect(follow(...rows)).toMatchObject({ state: "paused", zone: undefined });
+    // So another schema, other files and another zone are fine too.
+    expect(reduceBatches(rows, "new:id:new", batches, true).state).toBe(
+      "paused",
+    );
+    const next = [other, start, done].map((e) => ({ ...e, attempt: "b" }));
+    expect(follow(...rows, ...next)).toMatchObject({
+      state: "paused",
+      zone: "UTC",
+    });
+  }
+  for (const [state, ...rows] of [
+    ["blocked", zone, start],
+    ["blocked", zone, start, unknown],
+    ["paused", zone, start, done],
+    ["paused", done, zone, zone, start],
+  ] as const)
+    expect(follow(...rows)).toMatchObject({ state, zone: "Asia/Tokyo" });
+  const second = [other, start, done].map((e) => ({
+    ...e,
+    attempt: "b",
+    path: e.path.replace("insert/1", "insert/0"),
+  }));
+  for (const rows of [
+    [zone, other, start, done],
+    [zone, start, done, ...second],
+    [start],
+    [start, done],
+    // The zone of another attempt says nothing about this insert.
+    [{ ...zone, attempt: "z" }, start, done],
+    [{ ...zone, phase: "started" } as const, start, done],
+    // Only a zone can share the attempt of an insert, and only of an insert.
+    [zone, start, done, { ...check, attempt: "a" }],
+    [zone, start, done, { ...check, attempt: "c" }, { ...zone, attempt: "c" }],
+  ])
+    expect(follow(...rows)).toMatchObject({
+      state: "blocked",
+      zone: undefined,
+    });
+  // A job with a time zone of its own never writes the row.
+  expect(reduce(zone, start, done).state).toBe("blocked");
+});
 test("requires a matching full-range check for each new schema and blocks changed identities", () => {
   const rows: Event[] = [
     { ...start, path: "v2/insert/0" },

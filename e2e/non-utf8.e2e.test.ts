@@ -383,6 +383,29 @@ serverTests("Definitions with bytes that are not UTF-8", (it) => {
       expect(
         yield* rows("SELECT toUInt32(`n\\xFE`) AS sum, m AS max FROM dst"),
       ).toEqual([{ sum: 11, max: 2000 }]);
+      // The same for the days of such a column.
+      yield* addMigration(
+        "days",
+        `CREATE TABLE times (id UInt32, \`t\\xFF\` DateTime('UTC'), \`t�\` DateTime('UTC')) ENGINE = MergeTree ORDER BY id;
+         CREATE TABLE days (id UInt32, day Date, n UInt64) ENGINE = MergeTree ORDER BY id;
+         CREATE MATERIALIZED VIEW days_mv TO days AS SELECT id, toDate(\`t\\xFF\`) AS day, count() AS n FROM times GROUP BY id, toDate(\`t\\xFF\`)`,
+      );
+      yield* exec(["migrate", "apply"]);
+      yield* command(
+        "INSERT INTO times VALUES (1, '2025-01-01 12:00:00', '2025-02-02 12:00:00')",
+      );
+      yield* command("TRUNCATE TABLE days");
+      yield* exec(
+        "backfill create days --view days_mv --range-column id --from 0 --to 10 --batch-size 10".split(
+          " ",
+        ),
+      );
+      expect(
+        yield* exec(["backfill", "run", "days", "--ingestion-paused"]),
+      ).toMatchObject({ state: "verified" });
+      expect(yield* rows("SELECT toString(day) AS day FROM days")).toEqual([
+        { day: "2025-01-01" },
+      ]);
       // A range is checked by the name of its column.
       yield* addMigration(
         "ranged",

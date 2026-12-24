@@ -35,12 +35,31 @@ export const checkFinal = Effect.fn("Backfill.checkFinal")(function* (
 });
 
 type Next = "start" | "resume" | "reverify";
-const stateOf = (destination: string, next: Next) =>
+export const stateOf = (destination: string, next: Next) =>
   ({
     start: "Nothing was copied.",
     resume: `${destination} already has rows of this job, but they are not verified.`,
     reverify: `${destination} was not changed.`,
   })[next];
+
+// The time zone that a DateTime without one uses. It is the one of the session
+// that created the table, and the server's once the table is loaded again.
+export const columnZone = Effect.fn("Backfill.columnZone")(function* (
+  name: string,
+  source: string,
+  column: string,
+) {
+  const db = yield* Database;
+  const [row] = yield* db.rows(
+    `SELECT timeZoneOf(any(${column})) AS zone FROM ${source} WHERE 0`,
+  );
+  if (!Schema.is(Schema.Struct({ zone: Schema.NonEmptyString }))(row))
+    return yield* fault(
+      name,
+      `Cannot read the time zone of ${source}.${column}.`,
+    );
+  return row.zone;
+});
 
 // Nodes that use a name and never give it to something else.
 const uses = ["Identifier", "Function", "TableIdentifier", "QueryParameter"];
@@ -137,18 +156,27 @@ export const rowsOf = ({
   bounds: params(range.type, full),
 });
 
+// The setting that the server doesn't let a user change.
+const fixedSetting = ({ reason, cause }: Parameters<typeof limitOf>[0]) =>
+  reason === "SETTING_CONSTRAINT_VIOLATION" && cause instanceof Error
+    ? /\bSetting (\w+) /.exec(cause.message)?.[1]
+    : undefined;
+
 // Why the comparison has no result. It only reads, so it can always run again,
 // and a missing result says nothing about the rows.
 const unfinished = (error: Parameters<typeof limitOf>[0], next: Next) => {
   const limit = limitOf(error);
+  const fixed = fixedSetting(error);
   const why = limit
     ? `${stoppedBy(error)} It found nothing wrong, but it did not finish. Raise the limit in the settings profile, for your ClickHouse user` +
       (limit.setting
         ? ` or in the connection URL with clickhouse_setting_${limit.setting}.`
         : ".")
-    : error.reason
-      ? ` ClickHouse answered with ${error.reason}. Fix that first.`
-      : " It found nothing wrong, but no answer came back, because the connection was lost or timed out. It was only a read, so it can run again.";
+    : fixed
+      ? ` ClickHouse doesn't let this user change the setting ${fixed}, which this read needs. It found nothing wrong. Allow that change in the settings profile or for your ClickHouse user.`
+      : error.reason
+        ? ` ClickHouse answered with ${error.reason}. Fix that first.`
+        : " It found nothing wrong, but no answer came back, because the connection was lost or timed out. It was only a read, so it can run again.";
   return (
     why +
     {

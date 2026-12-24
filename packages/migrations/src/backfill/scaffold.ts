@@ -13,7 +13,7 @@ import { load, type MigrationSteps } from "../source.ts";
 import { plainDeep, stateType } from "../state-type.ts";
 import { validateDeployment } from "../validate.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
-import { predicate, type Spec } from "./ranges.ts";
+import { bounds, dayOf, timeZone, type Spec } from "./ranges.ts";
 import { definitionsOf } from "./checked.ts";
 
 const identifier = Schema.Struct({
@@ -40,7 +40,18 @@ const selectQuery = Schema.is(
       children: Schema.Tuple([
         Schema.Struct({
           select: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
-          group_by: Schema.Struct({ children: Schema.Array(identifier) }),
+          group_by: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
+        }),
+      ]),
+    }),
+  }),
+);
+const isSelection = Schema.is(
+  Schema.Struct({
+    list_of_selects: Schema.Struct({
+      children: Schema.Tuple([
+        Schema.Struct({
+          select: Schema.Struct({ children: Schema.Tuple([Schema.Unknown]) }),
         }),
       ]),
     }),
@@ -84,7 +95,8 @@ const aggregates = ["count", "sum", "min", "max"] as const;
 const states = [...aggregates, "avg", "uniqExact"] as const;
 const supported = [...aggregates, ...states.map((fn) => fn + "State")];
 type Aggregate = (typeof states)[number];
-type Key = { name: string; column: string };
+// day is the time zone of toDate(column, 'zone'), or true for toDate(column).
+type Key = { name: string; column: string; day?: true | string };
 type Value = {
   name: string;
   fn: Aggregate;
@@ -128,6 +140,9 @@ export const quoter = Effect.fn("Backfill.quoter")(function* (
   }
   return (name: string) => (plain.has(name) ? name : ticks(name));
 });
+// A key as the queries on the source write it.
+const keyOf = ({ column, day }: Key, quote: (name: string) => string) =>
+  day === undefined ? quote(column) : dayOf(quote(column), day);
 const identifiers = (node: unknown): string[] => {
   if (isIdentifier(node)) return [node.name];
   return node && typeof node === "object"
@@ -191,6 +206,22 @@ const mergeOf = (fn: Aggregate) => (fn === "count" ? "sum" : fn);
 // Equal sets of values can have different bytes, depending on their order.
 const isSet = ({ fn }: Value) => fn === "uniqExact";
 
+const isZone = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("Literal"),
+    value: Schema.Struct({
+      field_type: Schema.Literal("String"),
+      value: timeZone,
+    }),
+  }),
+);
+const readExpression = (sql: string) =>
+  Effect.map(Effect.option(parseExact("SELECT " + sql)), (ast) =>
+    ast._tag === "Some" && isSelection(ast.value)
+      ? ast.value.list_of_selects.children[0].select.children[0]
+      : undefined,
+  );
+
 // Read the query of a view that selects plain keys and supported aggregates
 // from one table.
 export const readView = Effect.fn("Backfill.readView")(function* (
@@ -226,7 +257,57 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     }
     if (!isCall(item))
       return yield* refuse("Select only columns and aggregates.");
-    const { alias } = item;
+    const { alias, ...unnamed } = item;
+    const grouped =
+      alias !== undefined &&
+      query.group_by.children.some((g) => isIdentifier(g) && g.name === alias);
+    if (
+      item.name === "toDate" ||
+      grouped ||
+      query.group_by.children.some((g) => isDeepStrictEqual(g, unnamed))
+    ) {
+      const label = alias ?? show(item);
+      if (item.name !== "toDate")
+        return yield* refuse(
+          `The key ${label} uses ${item.name}. Supported keys are columns and toDate of a DateTime column.`,
+        );
+      if (alias === undefined)
+        return yield* refuse("Name the result of toDate with AS.");
+      const [time, zone, ...more] = item.arguments.children ?? [];
+      if (
+        !isIdentifier(time) ||
+        !types.has(time.name) ||
+        more.length ||
+        (zone !== undefined && !isZone(zone))
+      )
+        return yield* refuse(
+          `The key ${label} must use toDate of one column of ${source.name}, with or without the name of a time zone.`,
+        );
+      const type = types.get(time.name)!;
+      if (withoutNull(type) === "Date")
+        return yield* refuse(
+          `${time.name} is already a Date. Use the column itself.`,
+        );
+      if (dayType(type) === undefined)
+        return yield* refuse(
+          `The key ${label} uses toDate of ${time.name}, which has type ${type}. Supported is toDate of a DateTime.` +
+            (/^(DateTime64|Date32)\b/.test(withoutNull(type))
+              ? " Other types can hold times outside the years 1970 to 2149, which toDate turns into another day."
+              : ""),
+        );
+      if (types.has(alias))
+        return yield* refuse(
+          `${alias} is also a column of ${source.name}, so the alias is ambiguous.`,
+        );
+      const key: Key = {
+        name: alias,
+        column: time.name,
+        day: zone === undefined ? true : zone.value.value,
+      };
+      keys.push(key);
+      written.push(keyOf(key, ticks) + " AS " + ticks(alias));
+      continue;
+    }
     const state = item.name.endsWith("State");
     const base = state ? item.name.slice(0, -"State".length) : item.name;
     // ClickHouse reads SUM as sum and SUMState as sumState, but it has only one
@@ -276,19 +357,36 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     .find((n) => n.includes("("));
   if (call !== undefined)
     return yield* refuse(`The name ${call} looks like a function call.`);
-  const groups = query.group_by.children.map((g) => g.name);
+  const expression = (key: Key) => keyOf(key, ticks);
   // Without every key, two groups write rows that look the same.
-  const grouped = groups.map(
-    (g) =>
-      keys.find((k) => k.name === g)?.column ??
-      keys.find((k) => k.column === g)?.column,
-  );
+  const grouped: (Key | undefined)[] = [];
+  const groups: string[] = [];
+  for (const group of query.group_by.children) {
+    if (isIdentifier(group)) {
+      grouped.push(
+        keys.find((k) => k.name === group.name) ??
+          keys.find((k) => k.day === undefined && k.column === group.name),
+      );
+      groups.push(ticks(group.name));
+      continue;
+    }
+    if (!isCall(group)) return yield* refuse(shape);
+    let found: Key | undefined;
+    for (const key of keys)
+      if (
+        key.day !== undefined &&
+        isDeepStrictEqual(group, yield* readExpression(expression(key)))
+      )
+        found = key;
+    grouped.push(found);
+    groups.push(found ? expression(found) : "");
+  }
   if (
     !keys.length ||
     !values.length ||
     grouped.includes(undefined) ||
     new Set(grouped).size !== keys.length ||
-    new Set(keys.map((k) => k.column)).size !== keys.length
+    new Set(keys.map(expression)).size !== keys.length
   )
     return yield* refuse(
       "Select every GROUP BY column once, and at least one aggregate.",
@@ -302,7 +400,7 @@ export const readView = Effect.fn("Backfill.readView")(function* (
     );
   // Compare the whole tree, so that no other clause goes unnoticed.
   const expected = yield* parseExact(
-    `SELECT ${written.join(", ")} FROM ${ticks(source.name)} GROUP BY ${groups.map(ticks).join(", ")}`,
+    `SELECT ${written.join(", ")} FROM ${ticks(source.name)} GROUP BY ${groups.join(", ")}`,
   ).pipe(Effect.mapError(() => refuse(shape)));
   if (!isDeepStrictEqual(ast, expected)) return yield* refuse(shape);
   return { keys, values } satisfies ViewShape;
@@ -409,6 +507,13 @@ const arithmetic = /^(plus|minus|multiply|intDiv|modulo)$/;
 const hash = /^(cityHash64|sipHash64)$/;
 const hashable =
   /^(U?Int\d+|String|FixedString\(\d+\)|UUID|Date|DateTime(\('[^']*'\))?)$/;
+// The type of toDate of a time, or undefined for any other type.
+const dayType = (type: string) =>
+  /^DateTime(\('[^']*'\))?$/.test(withoutNull(type))
+    ? bare(type).startsWith("Nullable(")
+      ? "Nullable(Date)"
+      : "Date"
+    : undefined;
 const withoutNull = (type: string) =>
   /^Nullable\((.*)\)$/s.exec(bare(type))?.[1] ?? bare(type);
 // The type of such an expression, or undefined for any other one. ClickHouse
@@ -632,8 +737,9 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
       return yield* refuse(
         `The columns of ${destination.name} must be exactly the columns that the view returns.`,
       );
-    for (const { name, column } of keys) {
-      const type = from.get(column)!;
+    for (const { name, column, day } of keys) {
+      const type =
+        day === undefined ? from.get(column)! : dayType(from.get(column)!)!;
       if (inexact(type))
         return yield* refuse(
           `The key ${column} has type ${type}, which cannot be compared exactly.`,
@@ -641,7 +747,7 @@ export const checkDestination = Effect.fn("Backfill.checkDestination")(
       const stored = to.get(name)!;
       if (bare(type) !== bare(stored) && !widens(bare(type), bare(stored)))
         return yield* refuse(
-          `The key ${name} has type ${stored} in ${destination.name}, but ${type} in ${source.name}.`,
+          `The key ${name} has type ${stored} in ${destination.name}, but ${type} in ${day === undefined ? source.name : "the view"}.`,
         );
     }
     const aggregating = destination.engine === "AggregatingMergeTree";
@@ -811,8 +917,8 @@ export function render(
   { keys, values }: ViewShape,
   source: string,
   destination: Snapshot[number],
-  // The range on a column of the source, or on its copy in the destination.
-  filter: (column: string) => string,
+  // The range on a key of the source, or on its copy in the destination.
+  filter: (key: string) => string,
   range: Key,
   quote: (name: string) => string,
 ) {
@@ -820,7 +926,7 @@ export function render(
     fn + "(" + (column === undefined ? "" : quote(column)) + ")";
   const expression = ({ fn, state, column }: Value) =>
     call(state ? fn + "State" : fn, column);
-  const groups = list(keys.map((k) => quote(k.column)));
+  const groups = list(keys.map((k) => keyOf(k, quote)));
   const names = keys.map((k) => quote(k.name));
   // An average hides rows that were added twice. The bytes of its state hold
   // the sum and the count.
@@ -834,10 +940,19 @@ export function render(
   const query = (
     selected: readonly string[],
     having: readonly string[] = [],
+    named = false,
   ) => [
-    "SELECT " + list([...keys.map((k) => quote(k.column)), ...selected]),
+    "SELECT " +
+      list([
+        ...keys.map((k) =>
+          named && k.day !== undefined
+            ? keyOf(k, quote) + " AS " + quote(k.name)
+            : keyOf(k, quote),
+        ),
+        ...selected,
+      ]),
     "FROM " + source,
-    "WHERE " + filter(range.column),
+    "WHERE " + filter(keyOf(range, quote)),
     "GROUP BY " + groups,
     ...having,
   ];
@@ -886,19 +1001,26 @@ export function render(
   // Merge both sets. If the merged set is as large as each of them, all three
   // are equal: it holds the values of both.
   const sets = values.filter(isSet);
+  const merged = list(
+    keys.map((k) => quote(k.day === undefined ? k.column : k.name)),
+  );
   const same = [
     ") AND NOT EXISTS (",
     block("  ", [
       `-- Groups in which ${list(sets.map((v) => quote(v.name)))} holds other values than ${source}`,
-      "SELECT " + groups,
+      "SELECT " + merged,
       "FROM (",
       block("  ", [
-        ...query(sets.map((v) => expression(v) + " AS " + quote(v.name))),
+        ...query(
+          sets.map((v) => expression(v) + " AS " + quote(v.name)),
+          [],
+          true,
+        ),
         "UNION ALL",
         ...stored(sets.map((v) => call(v.fn + "MergeState", v.name))),
       ]),
       ")",
-      "GROUP BY " + groups,
+      "GROUP BY " + merged,
       "HAVING " +
         sets
           .map(
@@ -1002,24 +1124,28 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
     table.columns.find(([c]) => c === column)![1];
   const candidates = shape.keys.filter((k) => {
     const type = typeOf(k.column);
-    return unsigned.test(type) || temporal.includes(type);
+    return k.day === undefined
+      ? unsigned.test(type) || temporal.includes(type)
+      : dayType(type) === "Date" && bare(type) === type;
   });
+  // A name in the source can stand for two keys, ts and toDate(ts).
+  const label = (k: Key) => (k.day === undefined ? k.column : k.name);
   const range =
     rangeColumn === undefined
       ? candidates[0]
-      : candidates.find((k) => k.column === rangeColumn);
+      : candidates.find((k) => label(k) === rangeColumn);
   if (!range)
     return yield* fault(
       view,
       rangeColumn === undefined
-        ? "Automatic backfill requires an unsigned grouping key or a Date or DateTime key."
-        : `Choose a --range-column that the view groups by and that is an unsigned integer, Date or DateTime. ${rangeColumn} is not.`,
+        ? "Automatic backfill requires an unsigned grouping key, a Date or DateTime key, or toDate of a DateTime."
+        : `Choose a --range-column that the view groups by and that is an unsigned integer, Date, DateTime or toDate of a DateTime. ${rangeColumn} is not.`,
     );
   if (rangeColumn === undefined && candidates.length > 1)
     return yield* fault(
       view,
       "Choose the column to split into batches with --range-column " +
-        candidates.map((k) => k.column).join(" or ") +
+        candidates.map(label).join(" or ") +
         ".",
     );
   const quote = yield* quoter(
@@ -1132,7 +1258,11 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
           ? { column: key, type: "UInt64", from, to }
           : {
               column: key,
-              type: columnType === "Date" ? "Date" : "DateTime",
+              type:
+                columnType === "Date" || range.day !== undefined
+                  ? "Date"
+                  : "DateTime",
+              toDate: range.day,
               from: lower,
               to: upper,
             },
@@ -1146,10 +1276,8 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       name,
     );
   }
-  const filter = (column: string) =>
-    "version" in spec
-      ? predicate({ ...spec.range, column })
-      : column + " >= {from:UInt64} AND " + column + " < {to:UInt64}";
+  const filter = (key: string) =>
+    bounds("version" in spec ? spec.range.type : "UInt64", key);
   const { sql, verify } =
     single === undefined
       ? render(shape, source, target, filter, range, quote)

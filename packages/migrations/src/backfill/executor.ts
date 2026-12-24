@@ -20,12 +20,19 @@ import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
 import { params, type Checked } from "./ranges.ts";
-import { checkFinal, checkFindsAll, rowsOf } from "./visible.ts";
+import {
+  checkFinal,
+  checkFindsAll,
+  columnZone,
+  rowsOf,
+  stateOf,
+} from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import {
   checkPath,
   reduceBatches,
   writePath,
+  zonePath,
   timing,
   type Detail,
 } from "./progress.ts";
@@ -69,7 +76,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   const { name, spec, batches, full } = job;
   const journal = jobJournal(id);
   const db = yield* Database;
-  const status = reduceBatches(records, digest, batches);
+  const { zone: recorded, ...status } = reduceBatches(
+    records,
+    digest,
+    batches,
+    job.followsServer,
+  );
   const total = batches.length;
   const ceiling = spec.concurrency ?? 1,
     concurrency = options.concurrency ?? ceiling;
@@ -144,7 +156,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       attempt: batch.attempt,
       digest,
     } as const;
-    const next = reduceBatches([...records, success], digest, batches);
+    const { zone: _, ...next } = reduceBatches(
+      [...records, success],
+      digest,
+      batches,
+      job.followsServer,
+    );
     if (next.batches[batch.index]?.phase !== "acknowledged")
       return yield* fault(name, "Conflicting batch evidence.");
     yield* insertOutcome(batch.attempt, spec.destination);
@@ -261,9 +278,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   );
   if (changes.length)
     return yield* fault(name, "Schema drift. Run schema diff.");
-  const unwritten = status.batches.every(
-    (b) => b.phase === "pending" || b.phase === "rejected",
-  );
+  const nothingCopied = () =>
+    status.batches.every(
+      (b) => b.phase === "pending" || b.phase === "rejected",
+    );
+  const unwritten = nothingCopied();
   const view =
     context.checked && action !== "reverify"
       ? yield* compareDefinitions(
@@ -291,10 +310,29 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     rowsOf(job),
     action === "reverify" ? action : unwritten ? "start" : "resume",
   );
-  // A job whose filter is unclear must not copy more batches either.
   const next = action === "reverify" ? action : "resume";
-  if (unwritten || job.unclear)
+  // Days begin at another time if the time zone of the column changes. The check
+  // would then compare other rows than the ones that were copied, and can pass
+  // although a day at the edge of the job lost some.
+  let zone = recorded;
+  let zoneIsRecorded = recorded !== undefined;
+  const sameZone = Effect.gen(function* () {
+    if (!job.followsServer) return;
+    const { source, range } = spec;
+    const now = yield* columnZone(name, source, range.column);
+    zone ??= now;
+    if (now !== zone)
+      return yield* fault(
+        name,
+        `${stateOf(spec.destination, nothingCopied() ? "start" : next)} The time zone of ${source}.${range.column} was ${zone} when this job started and is now ${now}, so days would begin at another time. If the server's time zone changed, set it back and ${next}. Otherwise create a new job with a new destination table.`,
+      );
+  });
+  // A job whose filter is unclear must not copy more batches either.
+  if (unwritten || job.unclear) {
+    // Before the comparison, so that a change during it is noticed.
+    yield* sameZone;
     yield* checkFindsAll(name, rowsOf(job), unwritten ? "start" : next);
+  }
   if (action === "resume")
     for (let n = resumes; n < pauses; n++)
       yield* journal.append({
@@ -330,7 +368,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     const bindings = params(spec.range.type, b);
     const path = writePath(b.index);
     if (b.phase === "pending" || b.phase === "rejected") {
+      // Also since the comparison above, which must count the same days.
+      yield* sameZone;
       const attempt = crypto.randomUUID();
+      // The first insert that can count ties the job to its zone. If this fails,
+      // nothing was sent. A rejected insert ends the run.
+      if (zone !== undefined && !zoneIsRecorded)
+        yield* save(zonePath(zone), "accepted", attempt);
+      zoneIsRecorded = true;
       b.attempt = attempt;
       b.phase = "inserting";
       const start = performance.now();
@@ -374,6 +419,8 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
           "Rejected batch " + b.index + ". Grant " + grant + " and resume.",
         );
     }
+    // The insert is recorded, so its outcome stays known.
+    yield* sameZone;
     b.phase = "verifying";
     const check = performance.now();
     const valid = verified(
@@ -445,14 +492,16 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   // An index can be built again during a pause, with the values of another time
   // zone. Compare before the final check: as long as the time zone stays, rows
   // that ClickHouse finds now are also found by that check.
+  yield* sameZone;
   yield* checkFindsAll(name, rowsOf(job), next);
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,
-      "Full-range verification failed. Fix the data and resume without reinserting.",
+      "Full-range verification failed. ClickHouse may have skipped rows in single batches, although it finds them in the whole range. See https://clickbox.dev/docs/backfills#if-clickhouse-skips-rows. Otherwise fix the data and resume without reinserting.",
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, spec.destination, expected, applied);
+  yield* sameZone;
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     "verified",

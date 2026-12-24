@@ -273,6 +273,26 @@ it("splits only on a plain first column with a simple type", () => {
     expect(range(key, type)).toBeUndefined();
 });
 
+it("reads the time zone in the history of a job", () => {
+  const event = (path: string, phase: Event["phase"]) => ({
+    path: "daily/" + path,
+    phase,
+    attempt: path.startsWith("v2/zone/") ? "v2/insert/0" : path,
+    digest: "a:b:c",
+  });
+  const copied = [
+    event("v2/zone/Asia/Tokyo", "accepted"),
+    event("v2/insert/0", "started"),
+    event("v2/insert/0", "succeeded"),
+    event("v2/check/0", "verified"),
+  ];
+  expect(unfinished(copied)).toEqual(["daily"]);
+  expect(unfinished(copied.slice(0, 2))).toEqual(["daily"]);
+  // Like a job without any row, it has not started.
+  expect(unfinished(copied.slice(0, 1))).toEqual([]);
+  expect(unfinished([...copied, event("verified", "verified")])).toEqual([]);
+});
+
 it("counts a closed copy as finished only if no insert is open", () => {
   const job = "rebuild:20260102000000_rebuild:u";
   const event = (path: string, phase: Event["phase"], attempt = path) => ({
