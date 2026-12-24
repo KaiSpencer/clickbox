@@ -27,7 +27,9 @@ export const devServer = Effect.fn(function* (
     engine: "MergeTree",
     sql: "CREATE TABLE dev.events (`id` UInt64) ENGINE = MergeTree ORDER BY id",
   };
+  const objects: { name: string; engine: string; uuid: string }[] = [];
   let failing: string | undefined;
+  let failure = "";
   const marker = { id: "ours", project };
   const server = createServer(async (request, response) => {
     const body = await text(request);
@@ -43,6 +45,19 @@ export const devServer = Effect.fn(function* (
     if (sql.includes("clickbox_dev.project")) return row(marker);
     if (sql.includes("FROM clickbox_dev.applied")) return row(history.at(-1));
     if (sql.startsWith("CHECK GRANT")) return row({ result: 1 });
+    if (sql.startsWith("EXISTS TABLE"))
+      return row({ result: Number(objects.some((o) => sql.endsWith(o.name))) });
+    if (sql.includes("toString(uuid) AS uuid")) {
+      const named = ["name", "target"].map((p) =>
+        url.searchParams.get("param_" + p),
+      );
+      return response.end(
+        objects
+          .filter((o) => named.includes(o.name) || sql.includes(`'${o.name}'`))
+          .map((o) => JSON.stringify(o) + "\n")
+          .join(""),
+      );
+    }
     // A column can be added, because nothing is left of an earlier one.
     if (sql.startsWith("SELECT engine"))
       return row({ engine: "MergeTree", empty: 1 });
@@ -64,7 +79,29 @@ export const devServer = Effect.fn(function* (
         columns.map((c) => JSON.stringify(c) + "\n").join(""),
       );
     if (sql.startsWith("SELECT")) return row({ name: "it" });
+    // As ClickHouse does, unless the statement has IF NOT EXISTS.
+    const [, made] =
+      /^CREATE (?:TABLE|MATERIALIZED VIEW) (?!IF )(\w+)/.exec(sql) ?? [];
+    if (made && objects.some((o) => o.name === made)) {
+      response.statusCode = 500;
+      return response.end(
+        `Code: 57. DB::Exception: Table dev.${made} already exists. (TABLE_ALREADY_EXISTS)`,
+      );
+    }
+    if (made && !sql.startsWith("CREATE TABLE clickbox_dev"))
+      objects.push({ name: made, engine: "Made", uuid: "u" + writes.length });
+    if (sql.startsWith("DROP DATABASE")) objects.length = 0;
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
+    const [, change, view] =
+      /^(CREATE|DROP)(?: OR REPLACE)? VIEW (?:IF (?:NOT )?EXISTS )?(\w+)/.exec(
+        sql,
+      ) ?? [];
+    if (view) {
+      const at = objects.findIndex((o) => o.name === view);
+      if (at >= 0) objects.splice(at, 1);
+      if (change === "CREATE")
+        objects.push({ name: view, engine: "View", uuid: "u" + writes.length });
+    }
     if (sql.startsWith("INSERT INTO clickbox_dev"))
       history.push(JSON.parse(body));
     else if (sql.startsWith("INSERT")) {
@@ -74,7 +111,7 @@ export const devServer = Effect.fn(function* (
       loads.push([sql.trim(), ...batch].filter(Boolean).join(" "));
       if (failing && sql.includes("INTO " + failing)) {
         response.statusCode = 500;
-        return response.end("Code: 27. DB::Exception: No. (CANNOT_PARSE)");
+        return response.end(failure);
       }
     }
     if (sql.startsWith("ALTER"))
@@ -104,8 +141,16 @@ export const devServer = Effect.fn(function* (
     parts,
     /** The engine and the definition that the table `events` has by now. */
     live,
+    /** What has the name of an ordinary view. */
+    objects,
     /** From now on an INSERT into this table fails. */
-    fail: (table: string) => void (failing = table),
+    fail: (
+      table: string,
+      error = "Code: 27. DB::Exception: No. (CANNOT_PARSE)",
+    ) => {
+      failing = table;
+      failure = error;
+    },
     /** `on` runs before the answer to each SELECT, with its number. */
     reads,
     /** From now on this is another project's server on the same port. */
