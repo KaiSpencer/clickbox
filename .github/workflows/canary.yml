@@ -88,7 +88,8 @@ jobs:
           [[ "$TAG" == head || "$TAG" == latest || "$version" == "$TAG" || "$version" == "$TAG".* ]]
           [[ -z "$EXPECTED" || "$EXPECTED" == "$version" ]]
       - id: suite
-        run: nub run test:server --reporter=default --reporter=json --outputFile.json=vitest.json
+        # `clickbox dev` always starts the reference server, whatever CLICKBOX_E2E_IMAGE says.
+        run: nub run ${{ matrix.tag == needs.discover.outputs.reference && 'test:reference' || 'test:server' }} --reporter=default --reporter=json --outputFile.json=vitest.json
       - if: always()
         env:
           STATUS: ${{ steps.suite.outcome }}

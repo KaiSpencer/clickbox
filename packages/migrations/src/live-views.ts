@@ -7,6 +7,7 @@ import { fault } from "./changes.ts";
 import { definedViews, viewParts } from "./definition.ts";
 import { trigger } from "./facts.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates, objectOf } from "./objects.ts";
 
 export const destinationView = Schema.is(
   Schema.Struct({
@@ -132,13 +133,13 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
     pending: MigrationSteps,
     managed: readonly { name: string; engine: string; sql?: string }[],
   ) {
-    const own = managed.filter((t) => t.engine === "MaterializedView");
+    const own = managed.filter(
+      (t) => objectOf(t.engine) === "materialized view",
+    );
     const uses: { path: string; table: string; reason: string }[] = [];
     for (const step of pending) {
       if (
-        step.kind === "create" ||
-        step.kind === "view" ||
-        step.kind === "ordinaryView" ||
+        creates(step, "table", "view", "materialized view") ||
         step.kind === "dropView" ||
         step.kind === "modifyQuery" ||
         step.kind === "modifyRefresh"
@@ -160,8 +161,8 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
       existing,
     )).entries()) {
       if (step.kind === "dropView") scheduled.delete(step.target);
-      if (step.kind !== "view") continue;
-      const created = pending[i]!.kind === "view";
+      if (!creates(step, "materialized view")) continue;
+      const created = creates(pending[i]!, "materialized view");
       if (created) {
         scheduled.delete(step.target);
         if (step.refresh) scheduled.add(step.target);
@@ -221,7 +222,9 @@ export const checkReplacedTables = Effect.fn("Migration.checkReplacedTables")(
     );
     if (!created.length) return;
     const own = new Set(
-      managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
+      managed
+        .filter((t) => objectOf(t.engine) === "materialized view")
+        .map((t) => t.name),
     );
     const db = yield* Database;
     const views = yield* materializedViews;

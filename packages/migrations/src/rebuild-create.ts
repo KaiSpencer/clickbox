@@ -58,6 +58,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { validateDeployment } from "./validate.ts";
+import { creates } from "./objects.ts";
 
 type Table = Snapshot[number];
 const identifier = /^[a-z_]\w*$/i;
@@ -149,8 +150,7 @@ const usedNames = (steps: MigrationSteps) => {
   return singleSteps(steps).flatMap((step) =>
     step.kind === "renameTable"
       ? [step.to]
-      : /^(create|view|ordinaryView|dictionary)$/.test(step.kind) &&
-          !fresh.has(step.path)
+      : creates(step) && !fresh.has(step.path)
         ? [step.target]
         : [],
   );

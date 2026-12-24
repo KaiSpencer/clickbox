@@ -259,18 +259,27 @@ test("a merge must not change rows after a new column", async () => {
   expect(requests).toBe(0);
 }, 180_000);
 
-test("views and projections at the end, and a rebuild only from the start", async () => {
+const all = "1\tearly\n2\tseeded\n3\tmine\n";
+/** A project whose events hold a row of a migration, of the seed and of the user. */
+const threeRows = async (more = "") => {
   const { project, write } = await onlyMigrations();
   const migration = (day: number, text: string) =>
     write(`migrations/2026010${day}000000_m${day}/migration.sql`, text);
-  await migration(1, events + ";\nINSERT INTO events VALUES (1, 'early');\n");
+  await migration(
+    1,
+    events + ";\nINSERT INTO events VALUES (1, 'early');\n" + more,
+  );
   await write("seed/events.csv", '2,"seeded"\n');
   const run = async (stdout: string, ...args: string[]) => {
     const result = await dev(project, ...args);
     expect(result, result.stderr).toMatchObject({ code: 0, stdout });
   };
   await run("", ...sql("INSERT INTO events VALUES (3, 'mine')"));
+  return { project, migration, run };
+};
 
+test("views and projections at the end", async () => {
+  const { migration, run } = await threeRows();
   await migration(
     2,
     `CREATE VIEW names AS SELECT name FROM events;
@@ -285,15 +294,17 @@ ALTER TABLE extra ADD COLUMN note String;
   const objects = `SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name`;
   const projections =
     "SELECT name FROM system.projections WHERE database = currentDatabase()";
-  const all = "1\tearly\n2\tseeded\n3\tmine\n";
   await run(
     all + "events\nextra\nnames\n" + "by_name\n",
     ...sql("SELECT id, name FROM names ORDER BY id", objects, projections),
   );
   await migration(3, "ALTER TABLE events DROP PROJECTION by_name;\n");
   await run(all, ...sql(rows, projections));
+  expect(requests).toBe(0);
+}, 180_000);
 
-  // The user's view must survive, even if a migration drops its own one again.
+test("a view of the user survives a migration that drops its own", async () => {
+  const { project, migration, run } = await threeRows();
   // ClickHouse lists no columns for one with parameters.
   await run("", ...sql("CREATE VIEW own AS SELECT {x:UInt64} AS id"));
   await migration(
@@ -307,7 +318,13 @@ ALTER TABLE extra ADD COLUMN note String;
     recursive: true,
   });
   await run("7\n", ...sql("SELECT id FROM own(x=7)", "DROP VIEW own"));
+  expect(requests).toBe(0);
+}, 180_000);
 
+test("a migration replaces only an ordinary view", async () => {
+  const { project, migration, run } = await threeRows(
+    "CREATE VIEW names AS SELECT id, name FROM events;\n",
+  );
   // A view of the user that took the place of one from a migration holds no
   // rows, so the next change replaces it.
   await run("", ...sql("CREATE OR REPLACE VIEW names AS SELECT 7 AS id"));
@@ -354,7 +371,11 @@ ALTER TABLE extra ADD COLUMN note String;
     recursive: true,
   });
   await run("8\n", ...sql("SELECT id FROM names"));
+  expect(requests).toBe(0);
+}, 180_000);
 
+test("a rebuild runs only from the start", async () => {
+  const { project, migration, run } = await threeRows();
   await migration(
     6,
     `CREATE TABLE events_new (id UInt64, name String) ENGINE = MergeTree ORDER BY (name, id);

@@ -9,6 +9,7 @@ import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { declaredSettings } from "./facts.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates, objectOf } from "./objects.ts";
 
 // Compare definitions as an engine renders them, token by token. Only
 // spellings that mean the same in every supported version are equal.
@@ -628,7 +629,8 @@ export const replacedIn = Effect.fn("Definition.replacedIn")(function* (
 ) {
   const found = new Map<string, string>();
   for (const { name, engine, sql } of tables) {
-    const parts = engine === "MaterializedView" && (yield* viewParts(sql));
+    const parts =
+      objectOf(engine) === "materialized view" && (yield* viewParts(sql));
     if (parts && parts.replaces)
       found.set(name, parts.destination.replace(/^`(.*)`$/, "$1"));
   }
@@ -714,7 +716,7 @@ export const definedViews = Effect.fn("Definition.definedViews")(function* <
   const refreshed = new Map<string, string>();
   return yield* Effect.forEach(steps, (step) =>
     Effect.gen(function* () {
-      if (step.kind === "view") {
+      if (creates(step, "materialized view")) {
         destinations.set(step.target, step.destination);
         if (step.refresh) refreshed.set(step.target, step.sql);
         else refreshed.delete(step.target);
