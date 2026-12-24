@@ -88,6 +88,7 @@ import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 import { creates } from "./objects.ts";
 import {
   ActiveCluster,
+  lookAgain,
   onCluster,
   readHistory,
   type Project,
@@ -486,7 +487,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       path: step.path,
       attempt,
       cause: sent._tag === "Failure" ? sent.failure : undefined,
-      reason: shared.reason,
+      reason: shared.reason + lookAgain,
     });
   }
   // The DDL log can show that it ran although the answer was lost.

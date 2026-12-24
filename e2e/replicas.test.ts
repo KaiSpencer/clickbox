@@ -9,8 +9,10 @@ import { ConfigProvider, Effect, FileSystem, Layer, Schedule } from "effect";
 import { Database, DatabaseError, type DatabaseShape } from "@clickbox/core";
 import { Migrator } from "@clickbox/migrations";
 import { adopt } from "@clickbox/migrations/adopt";
-import { ReplicaWait } from "@clickbox/migrations/cluster";
+import { proofs, ReplicaWait } from "@clickbox/migrations/cluster";
 import { JournalName } from "@clickbox/migrations/journal";
+import { reconcile } from "@clickbox/migrations/reconcile";
+import { parseChanges } from "@clickbox/migrations/generate";
 import range from "../compatibility.json" with { type: "json" };
 import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
@@ -501,10 +503,19 @@ it.live("describes replicated tables, and names what does not work yet", () =>
     yield* replica(0, "alone");
     const pushed = yield* start("pushed");
     yield* fs.copy(join(mine.cwd, "schema"), join(pushed.cwd, "schema"));
-    yield* clickboxJson(
+    const plain = /clickbox\.migrations is not replicated/;
+    const early = yield* clickbox(
       ["schema", "push"],
       servers[0] + "/alone",
-      refused,
+      pushed.cwd,
+    );
+    expect(early, early.stderr).toMatchObject({ exitCode: 0 });
+    expect(early.stderr).toMatch(/schema push --confirm would stop\. /);
+    expect(early.stderr).toMatch(plain);
+    yield* clickboxJson(
+      ["schema", "push", "--confirm", "any"],
+      servers[0] + "/alone",
+      plain,
       pushed.cwd,
     );
     yield* job("copy", {});
@@ -642,6 +653,71 @@ it.live("describes replicated tables, and names what does not work yet", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+type Answer =
+  | "arrives"
+  | "lost"
+  | "never sent"
+  // The answer is lost before the other server has run the statement.
+  | "early"
+  | { other: string }
+  | { after: Effect.Effect<void, unknown> };
+const inProcess =
+  (url: string, wait: number, answer: Answer) =>
+  <A, E, R>(command: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const real = yield* Database;
+      const broken = (db: DatabaseShape): DatabaseShape => ({
+        ...db,
+        withSettings: (more) => broken(db.withSettings!(more)),
+        command: (sql, id, ...rest) => {
+          // Only a statement that changes the schema has an ID.
+          if (id === undefined || answer === "arrives")
+            return db.command(sql, id, ...rest);
+          if (typeof answer === "object" && "after" in answer)
+            return Effect.tap(db.command(sql, id, ...rest), () =>
+              Effect.orDie(answer.after),
+            );
+          const sender =
+            answer === "early"
+              ? db.withSettings!({
+                  distributed_ddl_task_timeout: "0",
+                  distributed_ddl_output_mode: "none",
+                })
+              : db;
+          return Effect.andThen(
+            answer === "never sent"
+              ? Effect.void
+              : Effect.exit(
+                  sender.command(
+                    typeof answer === "object" ? answer.other : sql,
+                    id,
+                    ...rest,
+                  ),
+                ),
+            Effect.fail(
+              new DatabaseError({
+                operation: "command",
+                cause: new Error("socket hang up"),
+              }),
+            ),
+          );
+        },
+      });
+      return yield* Effect.provideService(command, Database, broken(real));
+    }).pipe(
+      Effect.provideService(ReplicaWait, wait),
+      Effect.provideService(JournalName, "shared.migrations"),
+      Effect.provide(
+        Database.connection(undefined, "apply").pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({ CLICKBOX_URL: url }),
+            ),
+          ),
+        ),
+      ),
+    );
+
 // A project whose history is in the database shared, on both servers.
 const shared = Effect.fnUntraced(function* (name: string, schema: string) {
   const { fs, dir, migrations, migration } = yield* project;
@@ -684,65 +760,28 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
     // Applies in this process, where a test can lose an answer.
     apply: (
       wait: number,
-      answer:
-        | "arrives"
-        | "lost"
-        | "never sent"
-        | { other: string }
-        | { after: Effect.Effect<void, unknown> } = "arrives",
+      answer: Answer = "arrives",
       token?: string,
       user?: string,
     ) =>
-      Effect.gen(function* () {
-        const real = yield* Database;
-        const broken = (db: DatabaseShape): DatabaseShape => ({
-          ...db,
-          withSettings: (more) => broken(db.withSettings!(more)),
-          command: (sql, id, ...rest) =>
-            // Only a statement of a migration has an ID.
-            id === undefined || answer === "arrives"
-              ? db.command(sql, id, ...rest)
-              : typeof answer === "object" && "after" in answer
-                ? Effect.tap(db.command(sql, id, ...rest), () =>
-                    Effect.orDie(answer.after),
-                  )
-                : (answer === "never sent"
-                    ? Effect.void
-                    : Effect.exit(
-                        db.command(
-                          answer === "lost" ? sql : answer.other,
-                          id,
-                          ...rest,
-                        ),
-                      )
-                  ).pipe(
-                    Effect.andThen(
-                      Effect.fail(
-                        new DatabaseError({
-                          operation: "command",
-                          cause: new Error("socket hang up"),
-                        }),
-                      ),
-                    ),
-                  ),
-        });
-        return yield* Effect.flatMap(Migrator, (m) =>
-          m.apply(migrations, token),
-        ).pipe(Effect.provideService(Database, broken(real)));
-      }).pipe(
-        Effect.provideService(ReplicaWait, wait),
-        Effect.provideService(JournalName, "shared.migrations"),
+      Effect.flatMap(Migrator, (m) => m.apply(migrations, token)).pipe(
         Effect.provide(Migrator.layer),
-        Effect.provide(
-          Database.connection(undefined, "apply").pipe(
-            Layer.provide(
-              ConfigProvider.layer(
-                ConfigProvider.fromUnknown({ CLICKBOX_URL: url(0, user) }),
-              ),
-            ),
-          ),
-        ),
+        inProcess(url(0, user), wait, answer),
       ),
+    // The same for the commands that keep no journal of their statements.
+    correct: (
+      action: "schema-restore" | "schema-push",
+      wait: number,
+      answer: Answer = "arrives",
+      token?: string,
+      user?: string,
+    ) =>
+      reconcile(
+        migrations,
+        action,
+        { destructive: true, preserve: true },
+        token,
+      ).pipe(inProcess(url(0, user), wait, answer)),
   };
 });
 const rows = <T>(server: 0 | 1, query: string) =>
@@ -1691,6 +1730,405 @@ it.live("records a refusal only if nothing can have run", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// Each ClickHouse version has to agree with the list of proofs.
+it.live("knows what proves that every server has a change", () =>
+  Effect.gen(function* () {
+    yield* shared("facts", "");
+    const run = (sql: string) => send(0, sql, "facts");
+    const table = "(id UInt64, a String, n UInt64, d Date, e Date)";
+    for (const sql of [
+      `CREATE TABLE t ${table} ENGINE = ReplicatedMergeTree ORDER BY id`,
+      "CREATE TABLE o (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id",
+      "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 YEAR APPEND TO o AS SELECT id FROM t",
+    ])
+      yield* run(sql);
+    // In this order, so that each one has something to change.
+    const log = {
+      create:
+        "CREATE TABLE x (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id",
+      renameTable: "RENAME TABLE x TO y",
+      dropTable: "DROP TABLE y",
+      view: "CREATE MATERIALIZED VIEW v TO o AS SELECT id FROM t",
+      modifyQuery: "ALTER TABLE v MODIFY QUERY SELECT id + 1 AS id FROM t",
+      storedView:
+        "CREATE MATERIALIZED VIEW s ENGINE = MergeTree ORDER BY id AS SELECT id FROM t",
+      ordinaryView: "CREATE VIEW w AS SELECT id FROM t",
+      dropView: "DROP VIEW w",
+      dictionary:
+        "CREATE DICTIONARY d (id UInt64, n UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 't')) LAYOUT(FLAT()) LIFETIME(0)",
+      dropDictionary: "DROP DICTIONARY d",
+      modifyRefresh: "ALTER TABLE r MODIFY REFRESH EVERY 2 YEAR APPEND",
+      modifySetting: "ALTER TABLE t MODIFY SETTING max_parts_in_total = 5000",
+      resetSetting: "ALTER TABLE t RESET SETTING max_parts_in_total",
+      modifyComment: "ALTER TABLE t MODIFY COMMENT 'x'",
+      commentColumn: "ALTER TABLE t COMMENT COLUMN a 'y'",
+    };
+    const own = {
+      addColumn: "ALTER TABLE t ADD COLUMN b String",
+      renameColumn: "ALTER TABLE t RENAME COLUMN b TO c",
+      dropColumn: "ALTER TABLE t DROP COLUMN c",
+      modifyColumn: "ALTER TABLE t MODIFY COLUMN a String DEFAULT 'z'",
+      modifyCodec: "ALTER TABLE t MODIFY COLUMN a CODEC(ZSTD(1))",
+      modifyColumnTTL: "ALTER TABLE t MODIFY COLUMN n TTL d + INTERVAL 1 YEAR",
+      removeColumnTTL: "ALTER TABLE t MODIFY COLUMN n REMOVE TTL",
+      modifyTTL: "ALTER TABLE t MODIFY TTL e + INTERVAL 1 YEAR",
+      removeTTL: "ALTER TABLE t REMOVE TTL",
+      addIndex: "ALTER TABLE t ADD INDEX i a TYPE minmax GRANULARITY 1",
+      dropIndex: "ALTER TABLE t DROP INDEX i",
+      addProjection: "ALTER TABLE t ADD PROJECTION p (SELECT id ORDER BY a)",
+      dropProjection: "ALTER TABLE t DROP PROJECTION p",
+    };
+    const known = (proof: "log" | "table") =>
+      Object.entries(proofs).flatMap(([kind, by]) =>
+        by === proof ? [kind] : [],
+      );
+    expect(Object.keys(log).toSorted()).toEqual(known("log").toSorted());
+    expect(Object.keys(own).toSorted()).toEqual(known("table").toSorted());
+    const kindOf = (sql: string) =>
+      Effect.map(
+        Effect.scoped(parseChanges([sql + ";"])),
+        ([step]) => step!.kind,
+      );
+    const shown = (server: 0 | 1) =>
+      rows(
+        server,
+        "SELECT name, create_table_query FROM system.tables WHERE database = 'facts' AND name NOT LIKE '.inner%' ORDER BY name",
+      );
+    const [found] = yield* rows<{ path: string }>(
+      0,
+      "SELECT zookeeper_path AS path FROM system.replicas WHERE database = 'facts' AND table = 't'",
+    );
+    const version = Effect.map(
+      rows<{ version: number }>(
+        0,
+        `SELECT version FROM system.zookeeper WHERE path = '${found!.path}' AND name = 'metadata'`,
+      ),
+      ([row]) => row!.version,
+    );
+    // The second server gets these with the DDL log, not with this queue.
+    yield* send(1, "SYSTEM STOP REPLICATION QUEUES facts.t");
+    const start = yield* version;
+    for (const [kind, sql] of Object.entries(log)) {
+      // Only adopt reads this one.
+      if (kind !== "storedView") expect(yield* kindOf(sql)).toBe(kind);
+      const before = yield* shown(0);
+      yield* run(sql);
+      const now = yield* shown(0);
+      expect(now, kind).not.toEqual(before);
+      expect(yield* shown(1), kind).toEqual(now);
+    }
+    expect(yield* version).toBe(start);
+    yield* send(1, "SYSTEM START REPLICATION QUEUES facts.t");
+    for (const [kind, sql] of Object.entries(own)) {
+      expect(yield* kindOf(sql)).toBe(kind);
+      const before = yield* version;
+      yield* run(sql);
+      expect(yield* version, kind).toBeGreaterThan(before);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("restores and pushes definitions on every server", () =>
+  Effect.gen(function* () {
+    const { at, text, dir, fs, correct } = yield* shared(
+      "fixed",
+      events +
+        `CREATE TABLE totals (id UInt64, n UInt64) ENGINE = ReplicatedSummingMergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW to_totals TO totals AS SELECT id, count() AS n FROM events GROUP BY id;
+CREATE VIEW recent AS SELECT id FROM events;
+CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'totals')) LAYOUT(FLAT()) LIFETIME(0);
+`,
+    );
+    const run = (sql: string, server: 0 | 1 = 0) => send(server, sql, "fixed");
+    const queue = (action: "STOP" | "START") =>
+      run(`SYSTEM ${action} REPLICATION QUEUES fixed.events`, 1);
+    const same = Effect.gen(function* () {
+      const shown = (server: 0 | 1) =>
+        rows<{ name: string; sql: string }>(
+          server,
+          "SELECT name, create_table_query AS sql FROM system.tables WHERE database = 'fixed' ORDER BY name",
+        );
+      const first = yield* shown(0);
+      expect(yield* shown(1)).toEqual(first);
+      return first.map((t) => t.sql).join("\n");
+    });
+    const clean = Effect.gen(function* () {
+      yield* same;
+      for (const server of [0, 1] as const)
+        expect((yield* at(server, "schema diff")).changes).toEqual([]);
+    });
+    yield* at(0, "migrate apply");
+    yield* clean;
+
+    // Changes by hand, of each kind of object and with both kinds of proof.
+    for (const sql of [
+      "ALTER TABLE events ADD COLUMN extra UInt64",
+      "ALTER TABLE events MODIFY SETTING max_parts_in_total = 5000",
+      "ALTER TABLE events MODIFY COMMENT 'by hand'",
+      "ALTER TABLE to_totals MODIFY QUERY SELECT id, count() + 1 AS n FROM events GROUP BY id",
+      "CREATE OR REPLACE VIEW recent AS SELECT id + 1 AS id FROM events",
+      "DROP DICTIONARY names",
+    ])
+      yield* run(sql, 1);
+    yield* run("SYSTEM SYNC DATABASE REPLICA fixed");
+    yield* run("SYSTEM SYNC REPLICA events");
+    yield* run("SYSTEM SYNC REPLICA events", 1);
+
+    // Without the grant, only the preview works.
+    for (const server of [0, 1] as const)
+      for (const sql of [
+        "CREATE USER fixer IDENTIFIED BY 'clickbox'",
+        "GRANT ALL ON fixed.* TO fixer",
+        "GRANT INSERT, SELECT, SHOW, CREATE TABLE ON shared.* TO fixer",
+        "GRANT SELECT ON system.clusters TO fixer",
+        "GRANT SELECT ON system.database_replicas TO fixer",
+        "GRANT SELECT ON system.replicas TO fixer",
+      ])
+        yield* send(server, sql);
+    const missing = /GRANT SELECT ON system\.zookeeper TO/;
+    const flags = "schema restore --allow-destructive --preserve-history";
+    const preview = yield* text(0, flags, "fixer");
+    expect(preview, preview.stderr).toMatchObject({ exitCode: 0 });
+    expect(preview.stderr).toMatch(/schema restore --confirm would stop\. /);
+    expect(preview.stderr).toMatch(missing);
+    expect(preview.stderr).not.toContain("migrate apply");
+    yield* at(0, "schema restore --confirm any", missing, "fixer");
+
+    // A server that is behind stops it before the first statement.
+    const { confirmation, sql } = yield* at(0, flags);
+    expect(sql.length).toBeGreaterThan(5);
+    yield* queue("STOP");
+    yield* run("ALTER TABLE events ADD COLUMN late String");
+    const end = count(0, "system.zookeeper WHERE path = '/clickbox/fixed/log'");
+    const before = yield* end;
+    const behind = /replica2 still has an older definition of events/;
+    for (const server of [0, 1] as const)
+      yield* at(server, `${flags} --confirm ${confirmation}`, behind);
+    expect((yield* text(1, flags)).stderr).toMatch(behind);
+    expect(yield* end).toBe(before);
+    yield* queue("START");
+    yield* run("SYSTEM SYNC REPLICA events", 1);
+    yield* at(0, `${flags} --confirm ${confirmation}`, /Stale approval/);
+    expect(yield* end).toBe(before);
+
+    const next = yield* at(0, flags);
+    yield* at(1, `${flags} --confirm ${next.confirmation}`);
+    yield* clean;
+    expect((yield* at(0, flags)).changes).toEqual([]);
+
+    // From schema/, with a new table and a view that writes to it.
+    const schema = join(dir, "schema");
+    yield* fs.makeDirectory(schema, { recursive: true });
+    const files = {
+      events:
+        "CREATE TABLE events (id UInt64, old String, note String DEFAULT 'none') ENGINE = ReplicatedMergeTree ORDER BY id COMMENT 'pushed';",
+      totals:
+        "CREATE TABLE totals (id UInt64, n UInt64) ENGINE = ReplicatedSummingMergeTree ORDER BY id;",
+      to_totals:
+        "CREATE MATERIALIZED VIEW to_totals TO totals AS SELECT id, count() AS n FROM events GROUP BY id;",
+      recent: "CREATE VIEW recent AS SELECT id, note FROM events;",
+      names:
+        "CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 1) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'totals')) LAYOUT(FLAT()) LIFETIME(0);",
+      copies:
+        "CREATE TABLE copies (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;",
+      to_copies:
+        "CREATE MATERIALIZED VIEW to_copies TO copies AS SELECT id FROM events;",
+    };
+    for (const [name, file] of Object.entries(files))
+      yield* fs.writeFileString(join(schema, name + ".sql"), file + "\n");
+    const push = "schema push --allow-destructive --preserve-history";
+    const pushed = yield* at(1, push);
+    yield* at(0, `${push} --confirm ${pushed.confirmation}`);
+    expect(yield* same).toMatch(/copies[^]*pushed[^]*note/);
+    // It does not touch them again before a migration has them.
+    yield* at(1, push, /copies: Existing unmanaged object/);
+    for (const sql of ["DROP VIEW to_copies", "DROP TABLE copies"])
+      yield* run(sql);
+    for (const name of ["copies", "to_copies"])
+      yield* fs.remove(join(schema, name + ".sql"));
+    for (const server of [0, 1] as const)
+      expect((yield* at(server, push)).changes).toEqual([]);
+
+    // Plain tables would have other rows on each server.
+    yield* fs.writeFileString(
+      join(schema, "plain.sql"),
+      "CREATE TABLE plain (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
+    );
+    const several = /plain[^]*2 replicas|2 replicas[^]*plain/;
+    const warned = yield* text(0, push + " --json");
+    expect(warned.stderr).toMatch(several);
+    const last = yield* end;
+    yield* at(
+      0,
+      `${push} --confirm ${JSON.parse(warned.stdout).confirmation}`,
+      several,
+    );
+    expect(yield* end).toBe(last);
+    yield* fs.remove(join(schema, "plain.sql"));
+
+    // A replica outside the database gets rows that the new view never sees.
+    yield* send(1, "CREATE DATABASE IF NOT EXISTS beyond");
+    const [found] = yield* rows<{ path: string }>(
+      1,
+      "SELECT zookeeper_path AS path FROM system.replicas WHERE database = 'fixed' AND table = 'events'",
+    );
+    yield* send(
+      1,
+      `CREATE TABLE beyond.events (id UInt64, old String, note String DEFAULT 'none') ENGINE = ReplicatedMergeTree('${found!.path}', 'outsider') ORDER BY id`,
+    );
+    yield* fs.writeFileString(
+      join(schema, "more.sql"),
+      "CREATE MATERIALIZED VIEW more TO totals AS SELECT id, 1 AS n FROM events;\n",
+    );
+    const outside = /View more reads events, which has 3 replicas/;
+    const early = yield* text(0, push + " --json");
+    expect(early.stderr).toMatch(/schema push --confirm would stop\. /);
+    expect(early.stderr).toMatch(outside);
+    const { confirmation: token } = JSON.parse(early.stdout);
+    yield* at(0, `${push} --confirm ${token}`, outside);
+    expect(yield* end).toBe(last);
+    yield* send(1, "DROP TABLE beyond.events SYNC");
+
+    // Another set of servers needs another approval.
+    yield* send(1, "DROP DATABASE fixed SYNC");
+    const left = yield* end;
+    yield* at(0, `${push} --confirm ${token}`, /Stale approval/);
+    expect(yield* end).toBe(left);
+    yield* replica(1, "fixed");
+    yield* run("SYSTEM SYNC DATABASE REPLICA fixed", 1);
+    const again = yield* at(0, push);
+    expect(again.confirmation).toBe(token);
+    // The answer of its only statement is lost, and the DDL log proves it.
+    yield* correct("schema-push", 20_000, "lost", token);
+    expect(yield* sentTimes("fixed", "VIEW more")).toBe(1);
+    yield* same;
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// In this process, so it needs a real clock.
+it.live("stops a correction that is not done on every server", () =>
+  Effect.gen(function* () {
+    const { at, correct } = yield* shared(
+      "halfway",
+      events + "CREATE VIEW notes AS SELECT id FROM events;\n",
+    );
+    yield* at(0, "migrate apply");
+    const run = (sql: string, server: 0 | 1 = 0) =>
+      send(server, sql, "halfway");
+    const preview = Effect.map(
+      at(0, "schema restore --allow-destructive"),
+      (found) => ({
+        token: found.confirmation as string,
+        sql: found.sql as string[],
+      }),
+    );
+    const restore = Effect.fnUntraced(function* (
+      wait: number,
+      answer?: Answer,
+      user?: string,
+    ) {
+      const { token } = yield* preview;
+      return yield* correct("schema-restore", wait, answer, token, user);
+    });
+    const stops = (reason: RegExp) => ({
+      _tag: "InvalidMigration",
+      reason: expect.stringMatching(reason),
+    });
+    const settle = Effect.gen(function* () {
+      yield* restore(20_000);
+      for (const server of [0, 1] as const)
+        expect((yield* at(server, "schema diff")).changes).toEqual([]);
+    });
+    const drift = Effect.gen(function* () {
+      yield* run("ALTER TABLE events ADD COLUMN extra UInt64");
+      yield* run("DROP VIEW notes");
+      yield* run("SYSTEM SYNC DATABASE REPLICA halfway", 1);
+      yield* run("SYSTEM SYNC REPLICA events", 1);
+    });
+
+    // The answer is good, but one server does not have the change yet.
+    yield* drift;
+    expect((yield* preview).sql).toHaveLength(2);
+    yield* run("SYSTEM STOP REPLICATION QUEUES halfway.events", 1);
+    expect(yield* Effect.flip(restore(1500))).toMatchObject(
+      stops(
+        /accepted this statement.*replica2 still has an older definition of events.*does not send this statement again.*query ID.*check-each-server-after-a-stop.*No later statement was sent/s,
+      ),
+    );
+    expect(yield* sentTimes("halfway", "DROP COLUMN")).toBe(1);
+    expect(yield* sentTimes("halfway", "CREATE VIEW notes")).toBe(1);
+    yield* run("SYSTEM START REPLICATION QUEUES halfway.events", 1);
+    yield* run("SYSTEM SYNC REPLICA events", 1);
+    // Only the rest is left.
+    expect((yield* preview).sql).toHaveLength(1);
+    yield* settle;
+    expect(yield* sentTimes("halfway", "DROP COLUMN")).toBe(1);
+
+    // Nothing shows whether this one still arrives.
+    yield* drift;
+    expect(yield* Effect.flip(restore(1000, "never sent"))).toMatchObject(
+      stops(
+        /Nothing shows what became of this statement.*Do not run it.*on every server.*check-each-server-after-a-stop.*No later statement was sent/s,
+      ),
+    );
+    expect(yield* sentTimes("halfway", "DROP COLUMN")).toBe(1);
+
+    // The server refuses the second statement, after the first one ran.
+    for (const server of [0, 1] as const) {
+      yield* send(server, "CREATE USER halted IDENTIFIED BY 'clickbox'");
+      for (const grant of [
+        "SELECT, SHOW, ALTER, DROP VIEW ON halfway.*",
+        "INSERT, SELECT, SHOW, CREATE TABLE ON shared.*",
+        "SELECT ON system.*",
+      ])
+        yield* send(server, `GRANT ${grant} TO halted`);
+    }
+    expect(
+      yield* Effect.flip(restore(5000, "arrives", "halted")),
+    ).toMatchObject(
+      stops(
+        /refused this statement \(ACCESS_DENIED\), and no server ran it.*Of 2 statements, the first 1 ran on every server/s,
+      ),
+    );
+    yield* settle;
+
+    // A server that has not run the entry yet, for changes that only the DDL log
+    // can prove. It counts as active for some time after it stopped answering.
+    for (const [sql, seen] of [
+      ["ALTER TABLE events MODIFY COMMENT 'by hand'", "comment"],
+      [
+        "ALTER TABLE events MODIFY SETTING max_parts_in_total = 5000",
+        "engine_full",
+      ],
+    ] as const) {
+      const shown = (server: 0 | 1) =>
+        Effect.map(
+          rows<{ text: string }>(
+            server,
+            `SELECT ${seen} AS text FROM system.tables WHERE database = 'halfway' AND name = 'events'`,
+          ),
+          ([row]) => row!.text,
+        );
+      const wanted = yield* shown(0);
+      yield* run(sql);
+      yield* run("SYSTEM SYNC DATABASE REPLICA halfway", 1);
+      const { token } = yield* preview;
+      yield* Effect.promise(() => compose("pause", "replica2"));
+      const stopped = yield* Effect.exit(
+        correct("schema-restore", 1500, "early", token),
+      );
+      yield* Effect.promise(() => compose("unpause", "replica2"));
+      expect(JSON.stringify(stopped)).toMatch(
+        /in its DDL log, but it is not done everywhere: replica2 has not run it yet/,
+      );
+      yield* run("SYSTEM SYNC DATABASE REPLICA halfway", 1);
+      for (const server of [0, 1] as const)
+        expect(yield* shown(server)).toBe(wanted);
+      expect((yield* preview).sql).toEqual([]);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 // This waits for a server, so it needs a real clock.
 it.live("does not trust a new server that still lacks history", () =>
   Effect.gen(function* () {
@@ -1752,7 +2190,8 @@ it.live("does not trust a new server that still lacks history", () =>
     );
     const { confirmation } = yield* at(1, "migrate plan");
     yield* at(1, "migrate apply --confirm " + confirmation);
-    yield* at(1, "schema push", /does not support replicated tables yet/);
+    // So this still looks at every server.
+    expect((yield* at(1, "schema restore")).changes).toEqual([]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -1,5 +1,6 @@
 import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -64,8 +65,8 @@ import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { validateDeployment, validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan, type Event } from "./plan.ts";
-import { checkReplicas } from "./replicas.ts";
-import { refuseReplicatedLive, refuseReplicatedSteps } from "./replicated.ts";
+import { adviseReplicas, checkReplicas } from "./replicas.ts";
+import { refuseReplicatedLive } from "./replicated.ts";
 import { ActiveCluster, isShared, onCluster, warnStop } from "./cluster.ts";
 import {
   asPlanned,
@@ -170,6 +171,9 @@ const late = (step: { readonly kind?: string; readonly replace?: unknown }) =>
         ? " It would then replace whatever dictionary has this name."
         : "";
 
+const several =
+  "https://clickbox.dev/docs/drift#check-each-server-after-a-stop";
+
 // Send statements that no journal records. Look at the target right before each
 // one, and never send one twice.
 const send = Effect.fn("Schema.send")(function* (
@@ -193,25 +197,38 @@ const send = Effect.fn("Schema.send")(function* (
   others: Effect.Success<ReturnType<typeof reviewDictionaries>>,
 ) {
   const db = yield* Database;
+  const cluster = yield* ActiveCluster;
   const parsed = (all: typeof statements) =>
     all.filter((s): s is MigrationSteps[number] => s.kind !== undefined);
   const added = yield* additions(parsed(statements));
   for (const [i, step] of statements.entries()) {
     const { target, kind } = step;
     const sql = step.sql.trim();
+    // A reset has no path.
+    const statement = { path: action, ...step };
     const command = action.replace("-", " ");
     const stopped = (reason: string) =>
       fault(
         target,
         reason +
           (i
-            ? ` Of ${statements.length} statements, the first ${i} ran.`
+            ? ` Of ${statements.length} statements, the first ${i} ran${cluster ? " on every server" : ""}.`
             : "") +
           (i + 1 < statements.length ? " No later statement was sent." : ""),
       );
     const uuid = approved.get(target);
     const engine = actual.find((t) => t.name === target)?.engine;
     const sender = yield* Effect.gen(function* () {
+      if (cluster) {
+        yield* cluster.check(action);
+        if (step.kind !== undefined) yield* cluster.checkSources(step);
+        const earlier = yield* cluster.arrived(statement, Date.now());
+        if (earlier.is === "open")
+          return yield* fault(
+            target,
+            "Not every replica has the earlier changes of this table yet.",
+          );
+      }
       if (step.kind === "ordinaryView") {
         yield* asPlanned(step, undefined);
         if (!listed.has(target)) return db;
@@ -280,16 +297,29 @@ const send = Effect.fn("Schema.send")(function* (
       ),
     );
     const id = crypto.randomUUID();
-    yield* sender
-      .command(sql, id)
-      .pipe(
-        Effect.mapError((error) =>
-          stopped(
-            serverException(error)
-              ? `ClickHouse answered with an error (${error.reason}): ${sql} Part of the statement can have run. See what the target has with schema diff before you preview ${command} again.`
-              : `The response was lost, so this statement may have run, or may still run later: ${sql} Clickbox does not send it again. Do not run it or ${command} until you know that it has ended. Its query ID is ${id}. Look for it in system.processes, and then in system.query_log on the server that ran it. If neither has it, the request may still arrive.${late(step)} Then see what the target has with schema diff.`,
-          ),
-        ),
+    const position = cluster && (yield* cluster.position);
+    const sent = yield* Effect.result(sender.command(sql, id));
+    const error = sent._tag === "Failure" ? sent.failure : undefined;
+    if (cluster) {
+      const found = yield* cluster.outcome(statement, id, error, position);
+      const ask = `Its query ID is ${id}. See ${several} for how to check each server. Then see what the target has with schema diff before you preview ${command} again.`;
+      if (found.is === "refused")
+        return yield* stopped(
+          `ClickHouse refused this statement${error?.reason ? ` (${error.reason})` : ""}, and no server ran it: ${sql} Correct the cause, then preview ${command} again.`,
+        );
+      if (found.is === "open")
+        return yield* stopped(
+          `${found.reason} Clickbox does not send this statement again, and you do not need to: ${sql} ${ask}`,
+        );
+      if (found.is !== "done")
+        return yield* stopped(
+          `Nothing shows what became of this statement. It may have run, or may still run later: ${sql} Clickbox does not send it again. Do not run it or ${command} until you know that it has ended on every server.${late(step)} ${ask}`,
+        );
+    } else if (error)
+      return yield* stopped(
+        serverException(error)
+          ? `ClickHouse answered with an error (${error.reason}): ${sql} Part of the statement can have run. See what the target has with schema diff before you preview ${command} again.`
+          : `The response was lost, so this statement may have run, or may still run later: ${sql} Clickbox does not send it again. Do not run it or ${command} until you know that it has ended. Its query ID is ${id}. Look for it in system.processes, and then in system.query_log on the server that ran it. If neither has it, the request may still arrive.${late(step)} Then see what the target has with schema diff.`,
       );
     if (/^drop(View|Table|Dictionary)$/.test(kind ?? ""))
       approved.delete(target);
@@ -348,12 +378,23 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const reconciled = Effect.scoped(
     reconcileLive(root, id, steps, action, options, confirm),
   );
-  // Also once the last one is dropped, because the history stays shared.
-  if (action !== "schema-accept")
-    yield* refuseReplicatedSteps([...project.external, ...steps]);
-  else if (yield* isShared(project)) {
+  const together = Effect.fnUntraced(function* (all: typeof project) {
     const views = yield* validateDeployment(steps);
-    return yield* onCluster({ ...project, views }, id, reconciled);
+    return yield* onCluster({ ...all, views }, id, reconciled);
+  });
+  // Also once the last one is dropped, because the history stays shared.
+  if (yield* isShared(project)) return yield* together(project);
+  if (action === "schema-push") {
+    // The first replicated table can come from schema/. An error in there is
+    // reported once these definitions are needed.
+    const wanted = yield* Effect.option(
+      Effect.flatMap(desiredDirectory(root), definitions),
+    );
+    const all = {
+      ...project,
+      steps: [...steps, ...(wanted._tag === "Some" ? wanted.value : [])],
+    };
+    if (yield* isShared(all)) return yield* together(all);
   }
   return yield* reconciled;
 });
@@ -365,13 +406,14 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   options: Options,
   confirm?: string,
 ) {
-  // Only accept has one.
+  const command = action.replace("-", " ");
   const cluster = yield* ActiveCluster;
   const shared = !!cluster;
   const hold = cluster?.hold(action);
   const unchanged = hold && confirm ? yield* hold : Effect.void;
-  if (hold && !confirm) yield* hold.pipe(warnStop("schema accept --confirm"));
-  if (!cluster && confirm) yield* checkReplicas({ project: true });
+  if (hold && !confirm) yield* hold.pipe(warnStop(command + " --confirm"));
+  if (!cluster)
+    yield* (confirm ? checkReplicas : adviseReplicas)({ project: true });
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
@@ -893,10 +935,25 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     yield* Effect.gen(function* () {
       yield* atomicOnly(parsed);
       yield* checkReplacedTables(parsed, actual);
-      // Or the next command would refuse the migration that this writes.
       if (cluster) {
-        const all = [...steps, ...parsed];
-        yield* cluster.advise(all, [], yield* validateDeployment(all));
+        // For accept, or the next command would refuse the migration.
+        const all = [...base, ...parsed];
+        yield* cluster.extend(all, yield* validateDeployment(all));
+        const stop = accept ? undefined : yield* cluster.obstacle(parsed);
+        if (stop && confirm) return yield* fault(stop.path, stop.reason);
+        if (stop)
+          yield* Console.error(
+            `Clickbox: ${command} --confirm would stop. ${stop.reason}`,
+          );
+        if (accept) yield* cluster.advise(all, []);
+        else if (confirm) yield* cluster.start(parsed);
+        else {
+          const later = command + " --confirm";
+          // Otherwise the first check has already said what is wrong.
+          if (cluster.replicas())
+            yield* cluster.checkPlain(parsed).pipe(warnStop(later));
+          yield* cluster.advise(all, parsed, later);
+        }
       }
       if (accept) return;
       yield* checkReplacing(parsed.find(mayReplace));
@@ -955,6 +1012,8 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     desired,
     result,
     ...(others ? [others] : []),
+    // Each of them runs the statements. Accept sends none.
+    ...(cluster && !accept ? [cluster.replicas() ?? "unknown"] : []),
   ]).slice(0, 20);
   if (confirm && confirm !== token)
     return yield* fault(action, "Stale approval. Preview again.");
@@ -1053,6 +1112,11 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       confirmation: null,
     };
   }
+  yield* Effect.mapError(unchanged, (error) =>
+    error._tag === "InvalidMigration"
+      ? fault(action, error.reason + " Nothing was sent.")
+      : error,
+  );
   yield* send(
     action,
     [

@@ -526,10 +526,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     action === "apply" ||
     (action === "adopt" && !!values.apply) ||
     /^backfill-(run|resume|reverify)$/.test(action) ||
-    /^rebuild-(run|resume|restart)$/.test(action) ||
-    (/^schema-(accept|restore|push)$/.test(action) && !!values.confirm);
-  // A command that writes makes the same check itself, and can refuse. So does
-  // adopt, because the tables that it finds decide which check is right.
+    /^rebuild-(run|resume|restart)$/.test(action);
+  // A command that writes makes the same check itself, and can refuse. So do those
+  // whose own statements decide which check is right, also for a preview.
   const advise = Effect.gen(function* () {
     const steps = yield* load(root);
     const external = yield* externalSteps(root);
@@ -548,7 +547,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     Effect.ignore,
   );
   const check = yield* Effect.forkScoped(
-    writes || action === "adopt"
+    writes || /^(adopt|schema-(accept|restore|push))$/.test(action)
       ? checkServer
       : Effect.andThen(checkServer, advise),
   );
