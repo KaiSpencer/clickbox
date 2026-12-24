@@ -971,6 +971,7 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       yield* p.file("queries/d.sql", "SELECT id FROM d");
       yield* p.add("next", "ALTER TABLE src ADD COLUMN x UInt8");
       const at = [p.migrations];
+      const refused = /has inline credentials, or something else/;
       const commands: (readonly [string[], RegExp])[] = [
         [["schema", "diff", ...at], /not shown: it has inline credentials/],
         [["migrate", "plan", ...at], /Managed schema drift/],
@@ -980,15 +981,12 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
         [["explain", "queries/read.sql"], /src/],
         [["insights"], /Read from one server/],
         [["insights", "--untagged"], /Read from one server/],
-        [["migrate", "adopt", p.dir + "/new/migrations"], /d \(Dictionary\)/],
+        [["migrate", "adopt", p.dir + "/new/migrations"], refused],
         [
           ["migrate", "adopt", p.dir + "/new/migrations", "--table", "d"],
-          /Dictionary/,
+          refused,
         ],
-        [
-          ["schema", "pull", "--external", "--table", "d", ...at],
-          /d \(Dictionary\)/,
-        ],
+        [["schema", "pull", "--external", "--table", "d", ...at], refused],
       ];
       const show = Effect.fnUntraced(function* (
         args: string[],
@@ -1017,7 +1015,6 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
         join(p.migrations, readdirSync(p.migrations).sort().at(-1)!),
         { recursive: true },
       );
-      const refused = /has inline credentials, or something else/;
       for (const action of ["accept", "restore", "push"])
         for (const json of [[], ["--json"]])
           yield* show(["schema", action, ...at, ...json], refused);
@@ -1026,6 +1023,17 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
           const path = join(dir, name);
           return statSync(path).isDirectory() ? files(path) : [path];
         });
+      // A recorded baseline is compared with what the target has now.
+      const saved = p.dir + "/saved/migrations";
+      yield* p.command(replace(d));
+      yield* show(["migrate", "adopt", saved], /Check the definitions/);
+      yield* p.command(
+        replace(
+          dictionary(`CLICKHOUSE(QUERY 'SELECT id, ''${value}'' FROM src')`),
+        ),
+      );
+      for (const json of [[], ["--json"]])
+        yield* show(["migrate", "adopt", "--apply", saved, ...json], refused);
       for (const file of files(p.dir))
         expect(readFileSync(file).includes(marker), file).toBe(false);
       expect(
