@@ -976,6 +976,12 @@ serverTests("Materialized views that keep their own rows", (it) => {
         project.apply(confirmation, refused, url),
       );
       yield* project.command(`DROP TABLE ${hidden} SYNC`);
+      // Another view can take the name, too.
+      const again = yield* project.plan;
+      yield* between(project.url, project.command(view), (url) =>
+        project.apply(again.confirmation, /something else has its name/, url),
+      );
+      yield* project.command("DROP VIEW counts SYNC");
       yield* project.apply((yield* project.plan).confirmation);
 
       const accepting = yield* adopted();
@@ -1140,6 +1146,41 @@ serverTests("Materialized views that keep their own rows", (it) => {
           () => Effect.orDie(project.command(`DROP ROW POLICY ${policy}`)),
         );
       }
+      // The plan of a query that says nothing about what it reads proves nothing.
+      const vague = yield* proxy(project.url, {
+        rules: [
+          {
+            match: /^EXPLAIN PLAN SELECT uuid FROM system/,
+            fault: {
+              rewrite: (sql) =>
+                sql.replace(
+                  /^EXPLAIN PLAN SELECT uuid FROM system\.\w+/,
+                  "SELECT 'Expression' AS explain",
+                ),
+            },
+          },
+        ],
+      });
+      yield* clickboxJson(
+        ["migrate", "plan", project.migrations],
+        vague.url,
+        /every row of system\.tables\./,
+        project.cwd,
+      );
+      // Without a grant for the whole database, another name stays hidden.
+      const narrow = yield* role(project.url, [
+        ...["counts", "events", hidden].map(
+          (table) => `SHOW ON ${project.database}.${table}`,
+        ),
+        `SHOW, SELECT, INSERT, CREATE, ALTER ON ${project.journal.split(".")[0]}.*`,
+        "SELECT ON system.*",
+      ]);
+      yield* clickboxJson(
+        ["migrate", "plan", project.migrations],
+        narrow.url,
+        /whether counts is gone\. Grant SHOW TABLES on this database/,
+        project.cwd,
+      );
     }),
   );
 });

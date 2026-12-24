@@ -2,7 +2,7 @@ import { Database } from "@clickbox/core";
 import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { granted, tableExists } from "./attempt.ts";
+import { granted } from "./attempt.ts";
 import { innerUuid } from "./catalog.ts";
 import { fault } from "./changes.ts";
 
@@ -149,40 +149,17 @@ export const storedGone = Effect.fn("StoredDrop.gone")(function* (
   // Read them all: ClickHouse 26.3 fails with a filter on the UUID.
   const detached = yield* db
     .rows(
-      "SELECT table AS name, toString(uuid) AS id, (database=currentDatabase()) AS here FROM system.detached_tables",
+      "SELECT table AS name, toString(uuid) AS id FROM system.detached_tables",
     )
-    .pipe(
-      Effect.flatMap(
-        Schema.decodeUnknownEffect(
-          Schema.Array(
-            Schema.Struct({
-              name: Schema.String,
-              id: Schema.String,
-              here: Schema.Number,
-            }),
-          ),
-        ),
-      ),
-    );
+    .pipe(Effect.flatMap(objects));
   const left = [
     ...live,
-    ...detached.filter(
-      (row) =>
-        row.id === view ||
-        row.name === table ||
-        (row.here && row.name === target),
-    ),
+    ...detached.filter((row) => row.id === view || row.name === table),
   ];
-  const internal = left.some((row) => row.name === table);
-  if (
-    left.length ||
-    // This does not depend on what system.tables shows.
-    (yield* tableExists(target)) ||
-    (yield* tableExists("`" + table + "`"))
-  )
+  if (left.length)
     return yield* fault(
       path,
-      internal && left.every((row) => row.name === table)
+      left.every((row) => row.name === table)
         ? `${target} is gone, but its internal table still exists and can hold its rows. Clickbox does not delete it or record the drop. See ${docs}.`
         : `Cannot prove that ${target} is gone. It is detached or has another name, or something else has its name. See ${docs}.`,
     );
