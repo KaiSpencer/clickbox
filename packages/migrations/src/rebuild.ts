@@ -357,7 +357,12 @@ const allRows =
 
 // These keep values and rows that ClickHouse would otherwise compute again,
 // refuse or leave out as duplicates.
-const copySettings = `insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0, ${allRows}`;
+const valueSettings =
+  "insert_allow_materialized_columns = 1, max_partitions_per_insert_block = 0, insert_deduplicate = 0";
+const copySettings = `${valueSettings}, ${allRows}`;
+// Part of the digest of every copy. Do not change it, also not when the copy gets
+// other settings. A copy that an older version has started could not continue.
+const digestSettings = `${valueSettings}, use_skip_indexes = 0`;
 
 // The partition of every row by what is stored, in the time zone of the server.
 const storedSettings =
@@ -386,15 +391,22 @@ const describeCopy = Effect.fn("Rebuild.describe")(function* (
   });
   const same = (range: { source: string; target: string }) =>
     `SELECT ${checksum(r.table, values, range.source)} = ${checksum(r.fresh, names, range.target)} AS ok SETTINGS ${allRows}`;
+  const insert = (range: { source: string }, settings: string) =>
+    `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS ${settings}`;
   const batches = ranges.map((range) => ({
-    sql: `INSERT INTO ${r.fresh} (${names.join(", ")}) SELECT ${values.join(", ")} FROM ${r.table} WHERE ${range.source} SETTINGS ${copySettings}`,
+    sql: insert(range, copySettings),
     verify: same(range),
   }));
   return {
     job: rebuildJob(r.migration, target.uuid),
     // A write to the source changes only the last part.
     digest: [
-      hash(["rebuild", names, values, batches.map((b) => b.sql)]),
+      hash([
+        "rebuild",
+        names,
+        values,
+        ranges.map((range) => insert(range, digestSettings)),
+      ]),
       hash([source.uuid, target.uuid]),
       content.digest,
     ].join(":"),
