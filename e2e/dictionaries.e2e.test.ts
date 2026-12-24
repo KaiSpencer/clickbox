@@ -108,23 +108,29 @@ const loadable = Effect.fnUntraced(function* (
 
 // Applies while somebody changes the target after the last check of the plan, and
 // after the statement `after` was sent. With `started`, apply has also recorded
-// the attempt.
+// the attempt, and with `during` it sends such a request after that.
 const meanwhile = Effect.fnUntraced(function* (
   p: Effect.Success<typeof project>,
   reason: RegExp,
   changes: readonly string[],
-  { after, started }: { after?: RegExp; started?: boolean } = {},
+  {
+    after,
+    started,
+    during,
+  }: { after?: RegExp; started?: boolean; during?: RegExp } = {},
 ) {
   const arrived = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
   const hold: Rule = {
     // The first read before the attempt is recorded.
     match: (r) =>
-      started
-        ? /"phase":"started"/.test(r.sql)
-        : /FROM system\.tables/.test(r.sql) &&
-          r.params.has("param_target") &&
-          (!after || slow.sent(after).length > 0),
+      during
+        ? during.test(r.sql) && slow.sent(/"phase":"started"/).length > 0
+        : started
+          ? /"phase":"started"/.test(r.sql)
+          : /FROM system\.tables/.test(r.sql) &&
+            r.params.has("param_target") &&
+            (!after || slow.sent(after).length > 0),
     once: true,
     fault: {
       holdRequest: () => {
@@ -259,6 +265,12 @@ serverTests("Dictionaries", (it) => {
     ["another dictionary", ["DROP DICTIONARY d", d], kept],
     ["a table", ["DROP DICTIONARY d", T], kept],
     [
+      "one that changes during the checks",
+      ["DROP DICTIONARY d", d],
+      kept,
+      /FROM system\.dictionaries/,
+    ],
+    [
       "one that a default started to use",
       [
         "CREATE TABLE other (id UInt64, x String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id",
@@ -270,7 +282,7 @@ serverTests("Dictionaries", (it) => {
       [other],
       /Dictionary \S+\.other is new since the approval/,
     ],
-  ] as const)("does not replace %s", ([, changes, reason]) =>
+  ] as const)("does not replace %s", ([, changes, reason, during]) =>
     Effect.gen(function* () {
       const p = yield* project;
       yield* p.add("d", d);
@@ -278,6 +290,7 @@ serverTests("Dictionaries", (it) => {
       const path = yield* p.add("less", less);
       const slow = yield* meanwhile(p, reason, changes, {
         started: true,
+        ...(during && { during }),
       });
       expect(slow.sent(REPLACE)).toHaveLength(0);
       expect(yield* p.phases(path)).toEqual(["failed", "started"]);

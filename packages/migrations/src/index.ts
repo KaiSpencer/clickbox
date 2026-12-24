@@ -351,41 +351,44 @@ const execute = Effect.fn("Migrator.execute")(function* (
       (step.kind === "dropView" && !nothing))
   )
     yield* (
-      step.kind === "dropView"
-        ? asPlanned(
-            step,
-            approved,
-            live.ordinary.has(step.path) ? "View" : "MaterializedView",
-          )
-        : asPlanned(
-            step,
-            old,
-            step.kind === "dictionary" ? "Dictionary" : "View",
-          )
-    ).pipe(
-      // Something can use what it takes away since the plan.
-      Effect.andThen(
+      // Something can use what it takes away since the plan. This needs several
+      // queries, so look at the target itself after them.
+      (
         step.kind === "dictionary" && replacesDictionary?.takes
           ? checkDictionaryDrop(step, live.managed(step), live.others)
-          : Effect.void,
-      ),
-      Effect.catch((error) =>
-        Effect.gen(function* () {
-          const recorded = yield* Effect.isSuccess(record("failed"));
-          return yield* new InvalidMigration({
-            path: step.path,
-            reason:
-              ("reason" in error && error._tag === "InvalidMigration"
-                ? error.reason
-                : "Cannot check this change against the target. " +
-                  error.message) +
-              " This statement was not sent." +
-              (recorded
-                ? ""
-                : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
-          });
-        }),
-      ),
+          : Effect.void
+      ).pipe(
+        Effect.andThen(
+          step.kind === "dropView"
+            ? asPlanned(
+                step,
+                approved,
+                live.ordinary.has(step.path) ? "View" : "MaterializedView",
+              )
+            : asPlanned(
+                step,
+                old,
+                step.kind === "dictionary" ? "Dictionary" : "View",
+              ),
+        ),
+        Effect.catch((error) =>
+          Effect.gen(function* () {
+            const recorded = yield* Effect.isSuccess(record("failed"));
+            return yield* new InvalidMigration({
+              path: step.path,
+              reason:
+                ("reason" in error && error._tag === "InvalidMigration"
+                  ? error.reason
+                  : "Cannot check this change against the target. " +
+                    error.message) +
+                " This statement was not sent." +
+                (recorded
+                  ? ""
+                  : ` Clickbox could not record that, so attempt ${attempt} stays blocked. See the recovery guide.`),
+            });
+          }),
+        ),
+      )
     );
   // A durable started event blocks replay after interruption on the server.
   const result = yield* Effect.result(
