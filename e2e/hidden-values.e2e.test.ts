@@ -57,7 +57,8 @@ const project = Effect.gen(function* () {
     // A migration has the key as the user wrote it.
     applied: Effect.fnUntraced(function* (...statements: string[]) {
       const name = yield* p.addMigration("initial", statements.join(";\n"));
-      yield* p.exec(["migrate", "apply"]);
+      const { confirmation, token } = yield* p.exec(["migrate", "plan"]);
+      yield* p.exec(["migrate", "apply", "--confirm", confirmation ?? token]);
       return name;
     }),
     // The key that each object computes with.
@@ -241,6 +242,41 @@ serverTests("values that ClickHouse hides", (it) => {
       );
     }),
   );
+
+  // Only the keys differ, and nobody can see that. Then something else makes
+  // Clickbox write each of these views again.
+  const keyedOf = (key: number) =>
+    `SELECT id, toString(sipHash64Keyed((toUInt64(${key}), toUInt64(${key})), s)) AS h`;
+  const reader = (key: number) => `VIEW v AS ${keyedOf(key)} FROM b`;
+  const refreshes = (key: number) =>
+    `CREATE MATERIALIZED VIEW r REFRESH EVERY 1 YEAR TO d EMPTY AS ${keyedOf(key)} FROM t`;
+  for (const [name, statements, changes] of [
+    [
+      "v",
+      ["CREATE VIEW b AS SELECT id, s FROM t", "CREATE " + reader(987)],
+      [
+        "CREATE OR REPLACE " + reader(988),
+        "CREATE OR REPLACE VIEW b AS SELECT id, s, 1 AS n FROM t",
+      ],
+    ],
+    [
+      "r",
+      [refreshes(987)],
+      ["DROP VIEW r", refreshes(988), "ALTER TABLE d ADD COLUMN extra String"],
+    ],
+  ] as const)
+    it.effect(`accept does not write the declared key of ${name}`, () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        if (yield* showsMore(p.rows)) return;
+        yield* p.applied(table(), target, ...statements);
+        yield* p.run(...changes);
+        const before = yield* p.state;
+        const error = yield* p.refused([name], ["schema", "accept", ...loose]);
+        expect(error).not.toContain("987");
+        expect(yield* p.state).toEqual(before);
+      }),
+    );
 
   it.effect("push shows a definition as the server does", () =>
     Effect.gen(function* () {

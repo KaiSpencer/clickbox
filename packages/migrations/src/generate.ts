@@ -90,7 +90,15 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
         : [];
       // Replay could fail without saying why. No other order helps either.
       const hiding = yield* hidingValues(
-        parsed.map((s) => ({ target: s.target, sql: instead(s) ?? s.sql })),
+        parsed.map((s) => ({
+          target: s.target,
+          // An unchanged object that is written again only because of another
+          // one. The definition here has the declared key, not the server's.
+          sql:
+            after.find((t) => t.name === s.target)?.shown ??
+            instead(s) ??
+            s.sql,
+        })),
       );
       if (hiding.length)
         return { hiding: [...new Set(hiding.map((s) => s.target))] };
