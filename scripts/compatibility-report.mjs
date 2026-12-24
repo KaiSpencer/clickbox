@@ -156,7 +156,9 @@ function issues() {
       report.image +
       " CLICKBOX_PROPERTY_RUNS=256 CLICKBOX_PROPERTY_SEED=" +
       report.seed +
-      " nub run test:server\n```";
+      " nub run test:" +
+      (report.tag === range.reference ? "reference" : "server") +
+      "\n```";
     update(key, report.status === "success", details);
   }
 }
