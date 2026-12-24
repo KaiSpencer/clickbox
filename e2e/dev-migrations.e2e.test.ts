@@ -462,11 +462,16 @@ test("ClickHouse refuses a name that somebody took while a change ran", async ()
   await query("CREATE TABLE theirs (id UInt64) ENGINE = MergeTree ORDER BY id");
   await query("INSERT INTO theirs VALUES (7)");
 
-  // The user's table takes the name of the view while the INSERT sleeps.
+  // This view of the user makes every INSERT into events take seconds.
+  await query(
+    "CREATE MATERIALIZED VIEW slow ENGINE = Memory AS SELECT sleepEachRow(3) AS s FROM events",
+  );
+
+  // The user's table takes the name of the view while the INSERT runs.
   await write(
     second,
     `DROP VIEW o;
-INSERT INTO events (id, name) SELECT 1 AS id, toString(sleep(3)) AS name;
+INSERT INTO events VALUES (1, 'a');
 CREATE TABLE IF NOT EXISTS o (id UInt64) ENGINE = MergeTree ORDER BY id;
 CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events;
 `,
@@ -477,7 +482,9 @@ CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events;
       (await query(
         "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO events%'",
       )) === "1",
-  );
+  ).catch((error) => {
+    throw Error(error.message + " in\n" + session.output.stderr);
+  });
   await query("RENAME TABLE theirs TO o");
   await said("The database is incomplete.");
   expect(session.output.stderr).toContain("already exists");
@@ -499,6 +506,6 @@ CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events;
     "--reset",
     ...sql("SELECT id FROM kept.o", rows),
   );
-  expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "7\n1\t0\n" });
+  expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "7\n1\ta\n" });
   expect(requests).toBe(0);
 }, 180_000);
