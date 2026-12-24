@@ -5,6 +5,7 @@ import { fault, type InvalidMigration } from "./changes.ts";
 import { splice } from "./definition.ts";
 import { exchange } from "./model.ts";
 import type { Snapshot } from "./schema.ts";
+import { storedView } from "./objects.ts";
 import type { MigrationSteps } from "./source.ts";
 
 type Step = MigrationSteps[number];
@@ -15,7 +16,10 @@ const engine =
   /^Replicated((?:Replacing|Summing|Aggregating|Collapsing|VersionedCollapsing)?MergeTree)$/;
 export const isReplicated = (name: string) => engine.test(name);
 
-/** Where CREATE TABLE names its engine: the first ENGINE after the columns. */
+/**
+ * Where CREATE TABLE names its engine: the first ENGINE after the columns. The
+ * same goes for a view that keeps its own rows, whose definition has both.
+ */
 const engineAt = Effect.fn("Replicated.engineAt")(function* (sql: string) {
   const tokens = yield* editorTokens(sql);
   let depth = 0;
@@ -92,6 +96,25 @@ export const plainTable = Effect.fn("Replicated.plainTable")(function* (
 });
 
 /**
+ * A view without a TO table keeps its rows in a hidden table. Clickbox cannot
+ * create or change either, so it does not take over a replicated one.
+ */
+const refuseHidden = Effect.fn("Replicated.refuseHidden")(function* (
+  path: string,
+  view: string,
+  sql: string,
+) {
+  const name = (yield* engineAt(sql).pipe(
+    Effect.mapError(() => fault(path, "Invalid materialized view.")),
+  ))?.name;
+  if (name && isReplicated(name))
+    return yield* fault(
+      path,
+      `${view} is a materialized view that keeps its own rows in a table with the engine ${name}, which Clickbox does not support. Create a table with that engine and a materialized view with TO that writes to it.`,
+    );
+});
+
+/**
  * These steps as one server can run them. Refuses what Clickbox could not deploy
  * to replicated tables even later: offline checks of other tools' projects use
  * adaptLocal, which accepts more.
@@ -101,6 +124,8 @@ export const plainSteps = Effect.fn("Replicated.plainSteps")(function* (
 ) {
   const plain: Step[] = [];
   for (const step of steps) {
+    if (step.kind === "storedView")
+      yield* refuseHidden(step.path, step.target, step.sql);
     const table = yield* plainTable(step);
     if (table?.keeper)
       return yield* fault(
@@ -186,6 +211,14 @@ export const refuseReplicated = Effect.fn("Replicated.refuse")(function* (
       `Clickbox cannot change a database with replicated tables yet, and ${table.name} uses ${table.engine}. It can only check such definitions, generate migrations for them and export them from a server. See https://clickbox.dev/docs/migration-reference#replicated-tables`,
     );
 });
+/** The same for the live tables, and for views with a hidden one. */
+export const refuseReplicatedLive = Effect.fn("Replicated.refuseLive")(
+  function* (tables: Snapshot) {
+    yield* refuseReplicated(tables.map((t) => ({ ...t, path: t.name })));
+    for (const { name, engine, sql } of tables)
+      if (engine === storedView) yield* refuseHidden(name, name, sql);
+  },
+);
 export const refuseReplicatedSteps = Effect.fn("Replicated.refuseSteps")(
   function* (steps: MigrationSteps) {
     // What will never work goes first, because its message says what to change.

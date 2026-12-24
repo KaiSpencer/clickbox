@@ -22,9 +22,9 @@ The central contract is that a developer can type check native SQL without a ser
 | `nub run check:packages` | Install the two tarballs and run CLI and loader smoke tests | npm or a warm cache |
 | `nub run check:format` | Formatting without writing files | None |
 
-Use `nub run test` to invoke the workspace script. [Vitest](../../vitest.config.ts) runs all three projects under Node. The E2E suite runs SQL imports through Nub and plain Node, then runs a standalone Rolldown bundle under Node. To focus on a single integration test, run `nubx vitest run --project integration language-server`. Use `nub run check:sql` to check the example directly with the current environment.
+Use `nub run test` to invoke the workspace script. [Vitest](../../vitest.config.ts) runs all three projects under Node. The E2E suite runs SQL imports through Nub and plain Node, then runs a standalone Rolldown bundle under Node. To run a single integration file, use `nub run test:integration language-server`, which rebuilds the CLI first. Use `nub run check:sql` to check the example directly with the current environment.
 
-Install the browser once with `site/node_modules/.bin/playwright install --only-shell chromium`. For a full verification run, use `nub run check` and `nub run test`. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis. Query parameters on `CLICKBOX_E2E_URL` are kept for each test database.
+Install the browser once with `site/node_modules/.bin/playwright install --only-shell chromium`. Which tests to run for a change is in [AGENTS.md](../../AGENTS.md#choosing-what-to-run). The full E2E suite is left to PR CI. Compose starts or reuses the local server and waits for readiness. An explicit `CLICKBOX_E2E_URL` skips Compose. Use only a disposable server where the test account can create and drop databases. Test projects clear `CLICKBOX_URL` and supply a unique database explicitly when testing live analysis. Query parameters on `CLICKBOX_E2E_URL` are kept for each test database.
 
 An external server runs only the tests it can support. Set `CLICKBOX_E2E_FIXTURE_USERS=1` when it defines the `cb_reader` and `cb_deployer` accounts from the [Compose file](../../e2e/compose.yaml). Set `CLICKBOX_E2E_CREATE_USERS=1` when the test account may create users and grant privileges, as the default account on ClickHouse Cloud can. Without these variables, tests that need the accounts are skipped. The Compose server provides both.
 
@@ -42,7 +42,7 @@ node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfi
 
 E2E files share one ClickHouse server and run in up to four forks by default. Each live test creates its own database. Keep dependent CLI steps in the same test. To diagnose concurrency issues, run `CLICKBOX_TEST_WORKERS=1 nub run test:e2e`. The same variable controls integration workers.
 
-Setup prints the server version it found and fails if it is not the release this run names, so a reused container cannot stand in for another version. The reference job covers the whole suite. The nightly and release jobs for other versions run the same files against `CLICKBOX_E2E_IMAGE`, except `bench.e2e.test.ts` and `compatibility.e2e.test.ts`, which always use the pinned reference image. `clickbox/testing` also provisions the reference image by default, whatever that variable says, so its pipeline tests take the suite's server from `testServer` and one separate test covers provisioning.
+Setup prints the server version it found and fails if it is not the release this run names, so a reused container cannot stand in for another version. The reference job covers the whole suite. The nightly and release jobs for other versions run the same files against `CLICKBOX_E2E_IMAGE`, except `bench.e2e.test.ts`, `compatibility.e2e.test.ts` and the tests of `clickbox dev` in `e2e/dev*.e2e.test.ts`, which always use the pinned reference image. The nightly job for the reference version runs the tests of `clickbox dev` too. `clickbox/testing` also provisions the reference image by default, whatever that variable says, so its pipeline tests take the suite's server from `testServer` and one separate test covers provisioning.
 
 ### In-process and subprocess commands
 
@@ -52,9 +52,9 @@ Use a real process, through `run` and `cli` in [fixtures.ts](../../e2e/fixtures.
 
 Four workers are the default because the CI runners have four cores. On one runner, five and six workers finished within the noise of four and made every test slower, two took about 40% longer, and eight was no faster. That is why CI adds runners rather than workers.
 
-A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift is split into accepting, restoring and identity, with its cases in [drift](../../e2e/drift). Backfills are split into process faults and job state, with their project in [backfill-jobs.ts](../../e2e/backfill-jobs.ts). Rebuilds are split into the normal course, faults, identity and restarts after an unknown insert, with their project in [rebuild-project.ts](../../e2e/rebuild-project.ts).
+A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift, backfills and rebuilds have several files each, named after what they cover. Files about the same feature share their project, such as [backfill-jobs.ts](../../e2e/backfill-jobs.ts), [rebuild-project.ts](../../e2e/rebuild-project.ts) and the cases in [drift](../../e2e/drift).
 
-In CI, the slowest file in the slower of the two E2E jobs usually decides how long the run takes. Vitest assigns a file to a job by a hash of its path, so a rename can move it to the other job. The log of each E2E job lists every file with its time.
+In CI, the time of all tests in a job, divided by its four workers, largely determines how long that job takes. In a run measured in December 2026, no single file was long enough to matter. Vitest assigns a file to a job by a hash of its path, so a rename can move it to the other job. The log of each E2E job lists every file with its time.
 
 ### The gauntlet
 
@@ -137,14 +137,6 @@ Run `getStats` again. With the sample data, the count for `"sent"` goes from `2n
 
 Using [Effect](../../e2e/consumer.ts)? Make the same call with `yield* db.execute(insertEvent, event)`. Clickbox checks the table metadata during analysis and only writes when you call `execute`. If the connection drops before you get a response, the row may already be there. Clickbox won’t retry the write automatically.
 
-### Supported cases
-
-- **Queries** use [native ClickHouse analysis](../native-sql.md) for functions, expressions, joins, windows, CTEs and unions. Use aliases for stable member names. Computed projections with value-dependent names or types can produce a dynamic row.
-- [**Values**](../types.md) include exact decimals, UTC timestamps, nullable values, arrays, tuples and ordered map entries. Both 64-bit integer types map to `bigint`.
-- **Commands** accept one local table, explicit unique columns and a single `SELECT` containing only typed parameters. Use a simple table name. Omitted columns use ClickHouse defaults. Explicit columns must be ordinary or DEFAULT columns with exactly matching supported types. The [command fixture](../../e2e/commands/insert-event.sql) exercises both APIs, including a denied write with the Compose reader. The Promise example round-trips the maximum UInt64 and a string with quotes, control characters, backslashes and Unicode. Runtime execution does no schema lookup, so recheck imports after schema changes. Inline `VALUES`, expressions, `FROM` and bulk formats are outside this subset.
-- **Migrations** support simple, unqualified `MergeTree` and `Memory` tables and literal `INSERT VALUES` seeds. Use one writer and a disposable database. An unresolved migration attempt blocks replay.
-- **Schema changes** in saved migrations refresh the mapper. In [desired mode](../editor.md#preview-saved-schema-changes), adding, editing or removing a schema definition triggers a refresh. Restart TypeScript after adding migration files or changing a remote schema. Check against the target server in CI because runtime decoding cannot catch every schema difference.
-
 ## Reproducing CI
 
 Full PR runs check types, SQL, lint and formatting alongside tests, ClickHouse E2E on the reference release, the server upgrade and package smoke tests. The minimum release runs [nightly](../../SERVER-COMPATIBILITY.md) and [before a release is staged](releasing.md#staging-and-approval). To run it on a branch, use `gh workflow run canary.yml --ref <branch> -f version=<minimum>`. E2E runs as two shards, and `--shard=1/2` reproduces one of them. The upgrade has its own job because it needs its own containers and nothing from the E2E run. See [which checks run](releasing.md#which-checks-run) for release notes and generated version PRs.
@@ -214,92 +206,6 @@ Run `nub run test:integration` for embedded replay, metadata, actual bound rows 
 
 A missing required run, unexpected acceptance or rejection, profile mismatch, type disagreement or value mismatch blocks release. Investigate infrastructure failures and rerun them. Review the pair and rerun both suites when updating the parser, client, RowBinary reader or either engine. Keep failures attributable to a fixture, phase and example index without logging credentials or returned values. Embedded-only tests label the configured pair. Paired tests capture both running versions.
 
-
-## Profiling integration tests
-
-Run `nub run test:perf` for the integration project or `nub run test:perf language-server` for one file. This enables [Vitest OpenTelemetry](https://vitest.dev/guide/open-telemetry) for that invocation. The command prints the ten slowest tests and a unique local directory under `.profiles/`. The SDK writes locally without a collector or network exporter.
-
-- `summary.json` records the runtime, platform, integration worker count, test arguments, exit code, run duration and individual test durations in milliseconds.
-- `trace.json` is a Chrome trace. Open it in Perfetto to inspect Vitest imports, hooks, worker startup and test execution. The mapper records native Effect spans from named `Effect.fn` operations and explicit `Effect.withSpan` calls for WASM and chDB. Filter by the `effect` category to inspect these in their own process lanes. TypeScript internals and module imports before mapper startup are outside these spans.
-
-The summary includes mapper session and replay counts per correlated test. Each operation reports calls, median, p95, maximum and total milliseconds. `firstMs` is the median first invocation per mapper process and `repeatMs` is the median of later calls. These indicate first-use cost within a process, not a cold operating system cache. `selfMs` excludes time covered by direct child spans, counting overlapping intervals once. Other durations are inclusive. For example, migration execution includes its database commands, so adding the rows would count work twice. Mapper requests are correlated locally by worker and start time. The profile leaves ambiguous requests and suite cleanup unassigned. It excludes mapper arguments, SQL and exception details from span data.
-
-For timing comparisons, use the same machine and project filter. Run once to warm filesystem caches, then compare the median of at least three ordinary runs per configuration. For example, alternate `CLICKBOX_TEST_WORKERS=2 nub run test:integration` and `CLICKBOX_TEST_WORKERS=4 nub run test:integration`. Compare wall time rather than adding overlapping test durations. Profile separately to explain differences because tracing has its own cost.
-
-The [editor scenarios](../editor.md) share one TypeScript process. Each opens a fresh temporary project and closes its documents before cleanup. The first scenario includes cold mapper startup. Run a single case with `nub run test:perf language-server -t "malformed seed"` to measure it in isolation. Keep profiles private because test names can include SQL fixture text.
-
-## Profiling E2E tests
-
-Run `nub run test:perf:e2e` for the E2E project without the packaging suite, or name files after it. [process-probe.ts](../../tests/perf/process-probe.ts) is preloaded into every Node process the run starts. Product code is unchanged. The command prints the slowest tests and suites, then one row per CLI command: processes, wall and CPU time, time before the first request, HTTP requests, chDB sessions, history replays, replayed statements and peak RSS. The `forks.js` row holds the commands that ran inside test workers.
-
-Compare counts first. They do not depend on the machine, unlike the timings. Pass `--baseline .profiles/e2e-EXAMPLE/summary.json` to print the difference from an earlier run. For timings, alternate both versions on one idle machine. Two GitHub runners of the same type have differed by more than twice on identical files, so compare CI timings only within one job. The profile is opt-in and has no timing gate.
-
-## Measuring real mapper startup and reuse
-
-Run `nub run bench:mapper` separately from the test suite. It creates temporary projects with 1, 10, 50 and 100 MergeTree migrations. Each size gets one warm-up and five measured sessions. Rebuild time covers discovery through the first analyzed query, excluding process startup and teardown. Warm timings cover ten further query edits per measured session. The benchmark clears the remote URL and uses the same project code as the editor.
-
-Save the output paths and compare like-for-like runs with `nub run bench:mapper --baseline .profiles/mapper-EXAMPLE/benchmark.json` or `nub run test:perf --baseline .profiles/vitest-EXAMPLE/summary.json`. Positive deltas indicate slower runs. Compare the same machine, filters, worker count and engine versions. These are diagnostic commands with no timing gates.
-
-The editor uses an in-memory journal scoped to a disposable database. The direct chDB migration suite and server E2E suite still exercise the durable journal. Regression tests count real session opens and replays, including failure recovery, independently of machine speed.
-
-## Measuring migration commands on large schemas
-
-Run `nub run bench:migrations small`, `medium` or `large`. [schema-gen.ts](../../tests/perf/schema-gen.ts) writes a seeded, byte-identical project for the tier. It contains MergeTree and Memory tables with a mix of column types, a materialized view on about a tenth of the tables, a migration history and a matching `schema/` directory. The history creates and seeds every table, then adds, widens, renames and drops columns. Rows stay tiny: three per table. Two further shapes isolate width and history length. `wide` is one table with 2,000 columns, and `add-columns` is one table followed by 5,000 `ADD COLUMN` statements.
-
-| Tier   | Tables (views) | Columns | Statements | DDL replayed | Backfill batches |
-| ------ | -------------- | ------- | ---------- | ------------ | ---------------- |
-| small  | 100 (10)       | 5,000   | 300        | 210          | 100              |
-| medium | 500 (50)       | 25,000  | 2,000      | 1,550        | 1,000            |
-| large  | 2,000 (200)    | 100,000 | 10,000     | 8,200        | 10,000           |
-
-Each command runs in a fresh CLI process with [chdb-probe.ts](../../tests/perf/chdb-probe.ts) preloaded. The probe counts embedded chDB sessions and history replays, which are sessions that execute DDL, and records peak RSS. Live commands send their HTTP traffic through a counting proxy in the benchmark process, which records the number of requests and the longest request line. Neither touches product code. Offline commands run first. Live commands then apply the history to an empty database, plan, read status, diff, run a backfill with one-row batches, and plan and apply one destructive follow-up migration. Finally, the benchmark adopts the same schema from a second database. Every command's JSON output is checked, so a wrong result fails the run.
-
-The live part starts the E2E Compose server like the E2E suite and creates two disposable `cb_` databases. Set `CLICKBOX_E2E_URL` to use another disposable server, or pass `--offline` to skip it. To keep the run off a server that other suites share, give it its own Compose project and port:
-
-```sh
-COMPOSE_PROJECT_NAME=clickbox-e2e-bench CLICKBOX_E2E_PORT=18243 nub run bench:migrations medium
-COMPOSE_PROJECT_NAME=clickbox-e2e-bench docker compose -f e2e/compose.yaml down -v
-```
-
-Small and medium take the median of three samples per read-only command, and large takes one. Change this with `--samples N`. `--limit-minutes N` stops one command after N minutes, 20 by default, and records it as failed. `--only "migrate check,plan (applied target)"` measures a subset. It still runs the empty-target plan and apply that live commands need. The JSON goes to `.profiles/migrations-<tier>-*/benchmark.json`. Compare runs with `--baseline <file>` on the same machine and engine versions. There are no timing gates.
-
-### Results
-
-Measured on 2026-12-21 on an Apple M3 Pro (12 cores, 18 GiB, macOS 26.4.1) with Node 26.15.1. The server was ClickHouse 26.8.68.13 in Docker, and the embedded engine was chDB 3.6.0 (engine 26.11.1.1). Times are wall clock per CLI process. Replays count chDB sessions that executed DDL, each a pass over the history or the desired schema. They were the same in every tier.
-
-| Command                                  | Replays | Small | Medium | Large   | Requests (S / M / L)   |
-| ---------------------------------------- | ------- | ----- | ------ | ------- | ---------------------- |
-| `migrate check`                          | 3       | 2.2 s | 13.4 s | 71.7 s  | offline                |
-| `migrate generate --preview`, cold cache | 3       | 1.9 s | 11.5 s | 61.9 s  | offline                |
-| `migrate generate --preview`, warm cache | 1       | 1.1 s | 6.1 s  | 32.0 s  | offline                |
-| `migrate generate --preview`, one change | 2       | 1.4 s | 7.3 s  | 36.6 s  | offline                |
-| `check --offline`                        | 1       | 1.2 s | 7.3 s  | 38.9 s  | offline                |
-| `backfill create`                        | 1       | 0.9 s | 5.3 s  | 28.8 s  | offline                |
-| `migrate plan`, empty target             | 1       | 1.1 s | 6.0 s  | 31.8 s  | 26 / 181 / 877         |
-| `migrate apply`, empty target            | 2       | 6.5 s | 41.3 s | 221.1 s | 1,249 / 8,384 / 42,080 |
-| `migrate plan`, applied target           | 1       | 1.0 s | 5.6 s  | 30.5 s  | 5 / 5 / 5              |
-| `migrate status`                         | 0       | 0.2 s | 0.6 s  | 2.0 s   | 3 / 3 / 3              |
-| `schema diff`                            | 1       | 0.9 s | 5.2 s  | 28.3 s  | 4 / 4 / 4              |
-| `backfill run`                           | 1       | 2.8 s | 19.5 s | 176.3 s | 414 / 4,014 / 40,014   |
-| `migrate plan`, one risky change         | 2       | 1.7 s | 10.5 s | 60.4 s  | 9 / 9 / 9              |
-| `migrate apply`, one risky change        | 3       | 2.3 s | 15.3 s | 87.1 s  | 16 / 16 / 16           |
-| `migrate adopt`                          | 1       | 0.6 s | 2.1 s  | 8.1 s   | 1 / 1 / 1              |
-| `migrate adopt --apply`                  | 0       | 0.3 s | 0.6 s  | 2.0 s   | 7 / 7 / 7              |
-
-Peak RSS was 166 to 274 MiB for small, 178 to 420 MiB for medium and 230 to 664 MiB for large, highest for `migrate check`. The longest request line was 287 bytes, except for the risky change. There, the deployment identity query binds every managed name: 2,095 bytes for small, 9,535 for medium and 37,435 for large.
-
-The table predates two changes. A command now continues one replay instead of starting again for each check, and an unchanged history is read from `.clickbox/cache/`. These are small-tier times on the same machine with other work running. The first two columns are means of two alternating runs, and the middle one has replay reuse alone. The last is one later run with the cache too, which earlier commands in that run had filled.
-
-| Command                           | Before             | One replay per command | With a warm cache  |
-| --------------------------------- | ------------------ | ---------------------- | ------------------ |
-| `migrate apply`, empty target     | 8.8 s, 2 replays   | 7.6 s, 1 replay        | 6.9 s, 0 replays   |
-| `migrate plan`, one risky change  | 2.4 s, 2 replays   | 1.6 s, 1 replay        | 0.8 s, 0 replays   |
-| `migrate apply`, one risky change | 3.4 s, 3 replays   | 1.7 s, 1 replay        | 1.2 s, 0 replays   |
-
-A command whose history is not cached costs one full replay, even when nothing is pending. Each pass takes about 3 ms per DDL statement on this machine. Applying costs four requests per statement, and a backfill costs four per batch. A plan with pending column changes on an empty target sends one dependency query per affected table.
-
-The `wide` shape finished every command in under one second. The `add-columns` shape was measured with `--samples 1 --only "migrate check,plan (applied target)"`. There, `migrate check` took 13.7 minutes and the empty-target plan took 6.9 minutes. Apply reached the 20-minute limit. It had run its preflight replay (6.9 minutes) and executed all 5,002 statements on the server (6.8 minutes). It stopped at 4,903 of 5,001 DDL statements of its verification replay. Each `ADD COLUMN` costs time in proportion to the table's current width, both in chDB and on the server. One replay of this history is therefore quadratic in its length.
-
 ## Optional SQL editor tooling
 
 The [SQL protocol test](../../tests/integration/sql-lsp.integration.test.ts) launches the CLI over stdio, exercises completion edits and diagnostics, then changes a local migration and verifies the refreshed catalog. A second case holds a local HTTP response open to ensure a warm completion finishes without waiting for remote diagnostics. Both run with the integration suite.
@@ -313,8 +219,6 @@ That script runs the extension and CLI from the checkout. To test a packaged `.v
 The workspace prepare script runs [build-tools.mjs](../../scripts/build-tools.mjs). The SQL compiler check, integration tests and E2E tests rebuild the same executables shipped in the CLI package. Run `nub run build:tools` when developing the tooling outside those commands. The VS Code client launches the CLI bundle. Applications do not build these tools when importing SQL.
 
 The mapper and CLI use direct Effect imports, with only the Node filesystem and path layers. The build checks esbuild's dependency graph for broad imports and eager HTTP client loading. The driver, SQL server and optional mapper profiler are separate dynamic imports. Keep the CLI dist directory together. Native chDB and the WASM packages resolve their own assets at runtime.
-
-Run `nub run bench:memory` for the local fixture. For the same schema on a disposable server, set `CLICKBOX_URL` and run `nub run bench:memory --remote`. The remote database must already contain the example events table. The benchmark runs three fresh process pairs under plain Node, removing the workspace preload and compile cache settings. It verifies types, diagnostics, hover and completion before sampling. Ready time covers process startup, protocol initialization and mapper project opening, excluding the first query. Memory excludes VS Code, TypeScript itself and the external database. macOS uses Python 3 to read physical footprint via libproc. On Linux the script reports RSS via ps, which includes shared mappings. Compare results on the same platform.
 
 ## Playground tests
 
@@ -348,7 +252,7 @@ The [native corpus](../../e2e/native/corpus.ts) checks individual reads against 
 
 The workload complements the hand-authored consumer examples. Each read gets a named offline and live test. The compiler integration test creates a temporary project and checks both exported types for every import against a small [independent type mapping](../../tests/integration/native-contracts.ts). The live test uses the query factory with compiled bindings and a checked header. It compares Promise and Effect collection and streaming against the official client's JSON response. These tests use UTC and join_use_nulls=1.
 
-Run the normal suite with `nub run test`. For focused work after `nub run build:tools` use the following commands.
+For focused work after `nub run build:tools` use the following commands.
 
 ```sh
 node_modules/.bin/vitest run packages/analyzer/test/snapshot.integration.test.ts tests/integration/compiler.integration.test.ts

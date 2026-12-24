@@ -3,11 +3,12 @@ import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { dictionaryUses, type DictionaryUses, queryReads } from "./facts.ts";
+import { objectOf, storedView, type ObjectKind } from "./objects.ts";
 
 type Definition = {
   readonly name: string;
   readonly sql: string;
-  readonly kind: "table" | "dictionary" | "view" | "materialized view";
+  readonly kind: ObjectKind | "stored view";
 };
 
 /** How creationOrder reads an object that has its engine. */
@@ -18,14 +19,7 @@ export const ordered = (object: {
 }): Definition => ({
   name: object.name,
   sql: object.sql,
-  kind:
-    object.engine === "MaterializedView"
-      ? "materialized view"
-      : object.engine === "View"
-        ? "view"
-        : object.engine === "Dictionary"
-          ? "dictionary"
-          : "table",
+  kind: object.engine === storedView ? "stored view" : objectOf(object.engine),
 });
 
 /** The attributes that a definition looks up, by dictionary. */
@@ -53,10 +47,10 @@ export const dictionarySource = (sql: string) =>
 
 /**
  * The order in which to create objects of one database: tables and
- * dictionaries, then ordinary views, each after the views that it reads, then
- * materialized views.
+ * dictionaries, then ordinary views and materialized views without a TO table,
+ * each after the views that it reads, then the other materialized views.
  *
- * Tables and materialized views never move among themselves, not even for
+ * Tables and those other views never move among themselves, not even for
  * DEPENDS ON. ClickHouse accepts any order there, and saved baselines and
  * approved plans contain the given one. The exception is a table whose defaults
  * use a dictionary, which has to come after it and the table that it reads.
@@ -68,7 +62,9 @@ export const creationOrder = Effect.fn("Schema.creationOrder")(function* <T>(
   const all = objects.map((object) => ({ object, ...define(object) }));
   type Item = (typeof all)[number];
   const of = (kind: Definition["kind"]) => all.filter((o) => o.kind === kind);
-  const views = new Map(of("view").map((o) => [o.name, o]));
+  const views = new Map(
+    [...of("stored view"), ...of("view")].map((o) => [o.name, o]),
+  );
   const sorted: Item[] = [];
   const seen = new Set<Item>();
   const visit = (view: Item): Effect.Effect<void> =>

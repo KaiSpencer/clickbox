@@ -466,6 +466,43 @@ it.effect("describes replicated tables, and does not change them yet", () =>
       /plain: Clickbox cannot use replicated external tables yet, and plain uses ReplicatedMergeTree/,
     );
 
+    // A view without a TO table keeps its rows in a hidden table.
+    yield* replica(0, "hidden");
+    yield* replica(1, "hidden");
+    const url = servers[0] + "/hidden";
+    const columns = "(id UInt64, n UInt64)";
+    const counts = (engine: string) =>
+      `CREATE MATERIALIZED VIEW counts ENGINE = ${engine} ORDER BY id AS SELECT id, sum(n) AS n FROM source GROUP BY id`;
+    yield* send(
+      0,
+      `CREATE TABLE source ${columns} ENGINE = MergeTree ORDER BY id`,
+      "hidden",
+    );
+    yield* send(0, counts("ReplicatedSummingMergeTree"), "hidden");
+    const kept = yield* start("kept");
+    yield* clickboxJson(
+      ["migrate", "adopt"],
+      url,
+      /counts: counts is a materialized view that keeps its own rows in a table with the engine ReplicatedSummingMergeTree/,
+      kept.cwd,
+    );
+    // With a plain engine, each replica would have other rows.
+    yield* send(0, "DROP VIEW counts SYNC", "hidden");
+    yield* send(0, counts("SummingMergeTree"), "hidden");
+    const preview = yield* clickboxJson(
+      ["migrate", "adopt"],
+      url,
+      undefined,
+      kept.cwd,
+    );
+    expect(preview.objects).toEqual(["source", "counts"]);
+    yield* clickboxJson(
+      ["migrate", "adopt", "--apply"],
+      url,
+      /It has 2 replicas/,
+      kept.cwd,
+    );
+
     // Someone replaces a managed table with a replicated one.
     yield* send(0, "CREATE DATABASE swapped");
     const swapped = yield* start("swapped");

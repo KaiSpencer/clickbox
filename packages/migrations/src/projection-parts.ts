@@ -11,6 +11,7 @@ import * as Schema from "effect/Schema";
 import { terminal } from "./attempt.ts";
 import { singleSteps } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates } from "./objects.ts";
 
 // MATERIALIZE and CLEAR PROJECTION change no definition, so nothing but the
 // mutation shows whether one has finished. Clickbox always waits for one server only, so
@@ -248,7 +249,11 @@ export const readsStored = Effect.fn("ProjectionParts.reads")(function* (
   // Rows reach other tables through views, and a migration can wait for a backfill.
   if (
     pending.some((step) => step.requires) ||
-    steps.some((s) => /^(insert|view|modifyQuery|modifyRefresh)$/.test(s.kind))
+    steps.some(
+      (s) =>
+        creates(s, "materialized view") ||
+        /^(insert|modifyQuery|modifyRefresh)$/.test(s.kind),
+    )
   )
     return notes;
   const moved = new Set(

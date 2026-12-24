@@ -132,7 +132,8 @@ export function review(
       ...(views.undeletable.has(step.path) ? [noDelete(step.target)] : []),
     ].filter((text) => text !== undefined),
     backfill:
-      view && !view.refresh
+      // No backfill can write to a view.
+      view && !view.refresh && step.kind !== "storedView"
         ? {
             source: view.source,
             destination: view.destination,

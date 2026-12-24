@@ -68,6 +68,13 @@ import {
   type Event,
 } from "./plan.ts";
 import * as Result from "effect/Result";
+import {
+  createdBy,
+  creates,
+  objectOf,
+  storedView,
+  type ObjectKind,
+} from "./objects.ts";
 
 // The stored UUID, all zeros in a database without table UUIDs.
 export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
@@ -158,7 +165,7 @@ export const nothingCreated = (
   step: MigrationSteps[number],
   replaced: string | undefined,
 ) =>
-  !/^(ordinaryView|dictionary)$/.test(step.kind) || replaced
+  !creates(step, "view", "dictionary") || replaced
     ? Effect.succeed(true)
     : tableExists(step.target).pipe(
         Effect.map((exists) => !exists),
@@ -178,6 +185,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
         | "dropView"
         | "create"
         | "view"
+        | "storedView"
         | "dictionary"
         | "dropDictionary";
     }
@@ -715,7 +723,11 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
   pending: MigrationSteps,
   managed: readonly { name: string; engine: string }[],
 ) {
-  if (!pending.some((s) => s.kind === "view" || s.kind === "modifyQuery"))
+  if (
+    !pending.some(
+      (s) => creates(s, "materialized view") || s.kind === "modifyQuery",
+    )
+  )
     return;
   const db = yield* Database;
   // The server records the table that runs each incremental view. It does not
@@ -733,7 +745,9 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
     ),
   );
   const names = new Set(
-    managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
+    managed
+      .filter((t) => objectOf(t.engine) === "materialized view")
+      .map((t) => t.name),
   );
   const home = live[0]?.local;
   if (home === undefined) return;
@@ -775,9 +789,10 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
           destination: renamed(view.destination),
         });
     }
-    if (step.kind !== "view") continue;
-    // An insert does not run a view with REFRESH.
-    if (step.refresh) {
+    if (!creates(step, "materialized view")) continue;
+    // An insert does not run a view with REFRESH. A view without a TO table leads
+    // nowhere, because ClickHouse runs no view that reads from it.
+    if (step.kind === "storedView" || step.refresh) {
       own.delete(step.target);
       continue;
     }
@@ -1067,16 +1082,25 @@ function callsDictionary(
   return either(uses);
 }
 /** What these steps leave behind. The engine of a table is not known here. */
+// A migration can give a table any engine, and none of these is one.
+const engineOf: { readonly [K in ObjectKind]: string } = {
+  table: "",
+  view: "View",
+  "materialized view": "MaterializedView",
+  dictionary: "Dictionary",
+};
 export const managedAfter = (
   steps: MigrationSteps,
   before: readonly { name: string; engine: string }[] = [],
 ) => {
   const engines = new Map(before.map((t) => [t.name, t.engine]));
   for (const step of singleSteps(steps)) {
-    if (step.kind === "create") engines.set(step.target, "");
-    if (step.kind === "view") engines.set(step.target, "MaterializedView");
-    if (step.kind === "ordinaryView") engines.set(step.target, "View");
-    if (step.kind === "dictionary") engines.set(step.target, "Dictionary");
+    const object = createdBy(step.kind);
+    if (object)
+      engines.set(
+        step.target,
+        step.kind === "storedView" ? storedView : engineOf[object],
+      );
     if (step.kind === "renameTable")
       engines.set(step.to, engines.get(step.target) ?? "");
     if (/^(drop(Table|View|Dictionary)|renameTable)$/.test(step.kind))
@@ -1345,7 +1369,9 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   // Validation checks what these read.
   const checked = new Set(
     managed
-      .filter((t) => /^(MaterializedView|Dictionary)$/.test(t.engine))
+      .filter((t) =>
+        ["materialized view", "dictionary"].includes(objectOf(t.engine)),
+      )
       .map((t) => t.name),
   );
   const dropped = new Map(
@@ -1611,11 +1637,10 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   applied: MigrationSteps,
   pending: MigrationSteps,
 ) {
-  if (!pending.some((s) => s.kind === "view")) return;
+  if (!pending.some((s) => creates(s, "materialized view"))) return;
   const managed = new Set<string>();
   for (const step of applied) {
-    if (/^(create|view|ordinaryView|dictionary)$/.test(step.kind))
-      managed.add(step.target);
+    if (creates(step)) managed.add(step.target);
     if (/^drop(View|Table|Dictionary)$/.test(step.kind))
       managed.delete(step.target);
     if (step.kind === "renameTable") {
@@ -1625,7 +1650,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   }
   const live = new Set(yield* liveNames);
   for (const step of pending) {
-    if (step.kind === "view" && live.has(step.target))
+    if (creates(step, "materialized view") && live.has(step.target))
       if (!managed.has(step.target))
         return yield* occupied(step.path, step.target);
     // A pending statement can remove the old object first.
@@ -1652,6 +1677,26 @@ export const checkReplacing = Effect.fn("Migration.checkReplacing")(function* (
       replacing.kind === "dictionary"
         ? `CREATE OR REPLACE DICTIONARY needs a database that gives dictionaries a UUID, and this one uses the ${database.engine} engine. Use DROP DICTIONARY and CREATE DICTIONARY.`
         : `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
+    );
+});
+// The name of the hidden table has the UUID of its view, and nothing else proves
+// that a view is still the one that Clickbox recorded.
+export const needsUuids = Effect.fn("Migration.needsUuids")(function* (
+  pending: MigrationSteps,
+) {
+  const step = pending.find((s) => s.kind === "storedView");
+  if (!step) return;
+  const [database] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+    ),
+  );
+  if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
+    return yield* fault(
+      step.path,
+      `${step.target} is a materialized view that keeps its own rows. Clickbox supports that only in a database that gives views a UUID, and this one uses the ${database.engine} engine.`,
     );
 });
 // Elsewhere another replica can still finish a refresh after DROP VIEW.
@@ -1709,7 +1754,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   now: MigrationSteps = pending,
 ) {
   for (const step of pending) {
-    if (step.kind !== "view") continue;
+    if (!creates(step, "materialized view")) continue;
     const user = viewDefiner(yield* parseSql(step.sql));
     if (!user) continue;
     const db = yield* Database;
@@ -1728,6 +1773,12 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
+  const stored = pending.find((s) => s.kind === "storedView");
+  if (stored)
+    return yield* fault(
+      stored.path,
+      `${stored.target} is a materialized view that keeps its own rows. Clickbox can only adopt one, not create it in another database yet.`,
+    );
   const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
@@ -1771,7 +1822,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !pending.some((s) => s.kind === "view" && s.replaces) &&
     // A new column can break a view, and only a replay finds that. A CREATE
     // DICTIONARY needs proof that nothing had its name.
-    !steps.some((s) => /^(ordinaryView|dictionary)$/.test(s.kind)) &&
+    !steps.some((s) => creates(s, "view", "dictionary")) &&
     // Everything else needs a replay to find what ClickHouse refuses, and a
     // live table can have another engine, where a setting deletes rows.
     pending.every((s) =>
@@ -1782,8 +1833,10 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     yield* checkReplacingViews(pending, []);
     // An insert can fail in any view.
     if (
-      pending.some((s) => s.kind === "view" || s.kind === "insert") &&
-      steps.some((s) => s.kind === "view")
+      pending.some(
+        (s) => creates(s, "materialized view") || s.kind === "insert",
+      ) &&
+      steps.some((s) => creates(s, "materialized view"))
     )
       yield* (yield* openReplay(root)).checked(steps, pending);
     if (!pin || !pending.length)
@@ -1882,12 +1935,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   );
   for (const step of pending) {
     if (reviewed.absent.has(step.path)) yield* canSeeDrop(step);
-    if (
-      step.kind === "create" ||
-      step.kind === "view" ||
-      step.kind === "ordinaryView" ||
-      step.kind === "dictionary"
-    ) {
+    if (creates(step)) {
       if (unmanaged.has(step.target))
         return yield* occupied(step.path, step.target);
       names.add(step.target);
@@ -2199,11 +2247,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     yield* journal.append(resolved);
     return { path, attempt };
   }
-  const created =
-    step.kind === "create" ||
-    step.kind === "view" ||
-    step.kind === "ordinaryView" ||
-    step.kind === "dictionary";
+  const created = creates(step);
   // The UUID of what CREATE OR REPLACE was sent to replace.
   const old = mayReplace(step) ? attempt.split(":")[1] : undefined;
   if (
@@ -2226,7 +2270,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   // which restart may drop later. Where absence cannot be proved, nothing else
   // could clear the attempt, so an equal one counts there.
   if (
-    ((/^(ordinaryView|dictionary)$/.test(step.kind) && !old) || fresh) &&
+    ((creates(step, "view", "dictionary") && !old) || fresh) &&
     (yield* provesAbsence) &&
     (yield* createLogged(attempt, step.sql))
   )

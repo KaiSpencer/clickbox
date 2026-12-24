@@ -1276,6 +1276,11 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   const definition = (yield* definedViews(history)).findLast(
     (s) => s.target === view,
   );
+  if (definition?.kind === "storedView")
+    return yield* fault(
+      view,
+      "This view keeps its own rows, and a backfill can write only to a table. Create a new view with TO and backfill its table.",
+    );
   if (definition?.kind !== "view")
     return yield* fault(view, "Expected a managed incremental view.");
   if (definition.refresh)

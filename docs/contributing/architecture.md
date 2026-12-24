@@ -1,8 +1,8 @@
 # Clickbox architecture
 
-[Project spec](project-spec.md) · [Migration design](migration-design.md) · [POC 1](poc-1.md)
+[Project spec](project-spec.md) · [Migration design](migration-design.md)
 
-**Design direction, pending POC evidence.** Import ordinary ClickHouse SQL, supply an existing client and get typed results. Clickbox adds tooling without owning the application's database connection. No separate generation command, mandatory analysis artifacts or Clickbox-specific SQL syntax.
+Import ordinary ClickHouse SQL, supply an existing client and get typed results. Clickbox adds tooling without owning the application's database connection. No separate generation command, mandatory analysis artifacts or Clickbox-specific SQL syntax.
 
 ## The application boundary
 
@@ -24,7 +24,9 @@ const rows = await getStats.run(client, { workspaceId: 42n })
 
 The application owns credentials, connection settings and shutdown. Clickbox never closes a borrowed client. The CLI closes connections it creates. Start with the official Node client running under Node. Keep transport details behind a narrow adapter for binding, execution, response metadata and cancellation. Add a second adapter before committing to a public driver interface.
 
-## Seven workspace packages
+## Packages
+
+These are the packages under `packages/`. The workspace also contains `e2e`, the site and the VS Code extension in `editors/vscode`.
 
 Prefer official ClickHouse packages for SQL parsing, tokenization, type parsing, transport and binary encoding or decoding. Keep Clickbox-specific rules here, including which statements are safe to analyze, how types map to TypeScript and which parameter values are valid. Document any gaps before implementing a replacement.
 
@@ -32,13 +34,17 @@ Prefer official ClickHouse packages for SQL parsing, tokenization, type parsing,
 | --- | --- | --- |
 | `core` | Effect database service, scoped clients, lexer, parser and embedded analysis | None |
 | `clickbox` | Public query runtime, native parameters, shared SQL primitives and value codecs | None |
-| `clickbox/effect` | Optional service, Layer, typed failures and Effect Schema integration | clickbox |
-| `analyzer` | Statement analysis, metadata, diagnostics and source locations | core, clickbox |
-| `mapper` | TypeScript protocol, virtual modules and separate Node loader entry points | core, analyzer, migrations, clickbox |
+| `clickbox/effect` | Entry point of `clickbox`, not a package: optional service, Layer, typed failures and Effect Schema integration | None |
+| `analyzer` | Statement analysis, metadata, diagnostics and source locations | core, migrations, clickbox |
+| `mapper` | TypeScript protocol, virtual modules and separate Node loader entry points | core, analyzer, clickbox |
+| `lsp` | The SQL language server: diagnostics, completion, hover and formatting | core, analyzer, clickbox |
 | `migrations` | Migration sources, planner, journal and execution | core |
-| `cli` | Configuration, commands, mapper and language server | core, analyzer, migrations, mapper, lsp |
+| `cli` | Configuration, commands and `clickbox dev`. | core, analyzer, migrations, mapper, lsp |
+| `dev` | `nub run stages`, which publishes staged releases. Not part of a published package and not related to `clickbox dev`. | None |
 
 Publish `clickbox` and `clickbox-cli`. The CLI bundles the mapper and uses Effect 4 internally. The runtime declares Effect as an optional peer for `clickbox/effect`. Keep the root and SQL entry points and their declarations free of Effect. Tooling imports shared primitives through `clickbox/sql`. The reverse dependency is forbidden. Keep the Node preload and loader free of Effect too, since they can run inside unbundled applications. Migration execution must work independently of the analyzer and mapper.
+
+There is one exception. `core` imports [docker.ts](../../packages/clickbox/src/testing/docker.ts) from the source of `clickbox`, because `clickbox/testing` and `clickbox bench` start the same temporary server. The file has to be in `clickbox`, which can't import from the tooling. It uses only Node and has no Effect.
 
 Start with TypeScript. Plain data at package boundaries leaves room to move a measured bottleneck into native code later. No native toolchain is required for the initial design.
 
@@ -65,7 +71,7 @@ Sorting key notes in the language server and `check --performance` need tables w
 
 **Loading.** TypeScript's virtual module disappears at runtime. The Node preload and build plugin initialize `@clickhouse/wasm-parser` and share the analyzer’s AST checks. The generated module passes SQL and parameter types to `query(sql, fields)`. Bundled applications need neither WASM nor the analyzer. Unbundled imports initialize WASM once per process. They must work before the mapper has ever run, with an empty cache and no credentials. A combined build can type check against embedded chDB or an explicit remote target. Nub discovers the mapper through tsconfig and loads its `./register` export. Plain Node uses `node --import clickbox-cli/register consumer.ts`.
 
-**Execution.** Use `@clickhouse/client` and its raw `exec` stream with `RowBinaryWithNamesAndTypes`. Pass parameter values separately. The runtime reads the header across chunk boundaries. `@clickhouse/rowbinary` compiles and caches column readers and streams batches, carrying incomplete rows across chunks. `query.stream()` yields rows as an async iterable and `db.stream()` exposes the same data as an Effect Stream. `run()` and `db.query()` collect the decoded rows. Check column names and supported types even when there are no rows. Reject incomplete headers and partial rows. RowBinary invokes `@clickhouse/datatype-parser` internally. The mapper and runtime share a recursive [ClickHouse type definition](../types.md) and the analyzer validates DESCRIBE results with Effect Schema. Do not retry uncertain writes.
+**Execution.** Use `@clickhouse/client` and its raw `exec` stream with `RowBinaryWithNamesAndTypes`. Pass parameter values separately. The runtime reads the header across chunk boundaries. `@clickhouse/rowbinary` compiles and caches column readers and streams batches, carrying incomplete rows across chunks. The header is why Clickbox does not use plain RowBinary: it names the columns and types of a result, and lets ClickHouse refuse an insert before it writes a row if the table has changed. JSON was rejected because it loses the order and the duplicate keys of a Map, and needs conversions for `bigint`. `DESCRIBE` has to print types on one line, since the server compares them with the header as text. `query.stream()` yields rows as an async iterable and `db.stream()` exposes the same data as an Effect Stream. `run()` and `db.query()` collect the decoded rows. Check column names and supported types even when there are no rows. Reject incomplete headers and partial rows. RowBinary invokes `@clickhouse/datatype-parser` internally. The mapper and runtime share a recursive [ClickHouse type definition](../types.md) and the analyzer validates DESCRIBE results with Effect Schema. Do not retry uncertain writes.
 
 **Limit of the guarantee.** Without embedded expected metadata, runtime decoding cannot establish that the deployed database still matches the compiler's assumptions. For example, changing a column from UInt32 to UInt64 can change the returned value from number to bigint even when decoding succeeds. Check queries against the intended schema and settings in CI. Test this drift explicitly. Do not promise automatic detection of every mismatch.
 
@@ -88,4 +94,4 @@ Native parameter types are available from SQL alone. Arbitrary result schemas re
 
 ## What would change the design?
 
-If the chosen response format loses precision, hides metadata or cannot handle zero rows, test another self-describing format before considering generated artifacts. If safe runtime description requires the full development analyzer, narrow the initial description API. Verify these trade-offs with the [packed consumer tests](poc-1.md).
+If the chosen response format loses precision, hides metadata or cannot handle zero rows, test another self-describing format before considering generated artifacts. If safe runtime description requires the full development analyzer, narrow the initial description API. Verify these trade-offs with the [packed consumer tests](testing.md#packed-consumers).

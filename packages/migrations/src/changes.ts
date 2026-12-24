@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { parseExact, unmarked } from "@clickbox/core/exact";
+import { needsTarget } from "@clickbox/core/lexer";
 import {
   clausesOf,
   written as quoteNames,
@@ -48,6 +49,7 @@ import type { DictionaryUses } from "./facts.ts";
 import { takenAway } from "@clickbox/core/dictionary";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
+import { objectOf, type ObjectKind } from "./objects.ts";
 
 export class InvalidMigration extends Schema.TaggedError<InvalidMigration>()(
   "InvalidMigration",
@@ -132,14 +134,13 @@ const replaceWith = (
     ? `Run clickbox rebuild create ${name}, which writes the migration.`
     : byHand;
 
-export const kindOf = (engine: string) =>
-  engine === "View"
-    ? "an ordinary view"
-    : engine === "MaterializedView"
-      ? "a materialized view"
-      : engine === "Dictionary"
-        ? "a dictionary"
-        : "a table";
+const described: { readonly [K in ObjectKind]: string } = {
+  table: "a table",
+  view: "an ordinary view",
+  "materialized view": "a materialized view",
+  dictionary: "a dictionary",
+};
+export const kindOf = (engine: string) => described[objectOf(engine)];
 
 type Touched = {
   readonly table: string;
@@ -493,6 +494,13 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const name = previous.name;
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
+    if (previous.engine === "StoredView" || next?.engine === "StoredView")
+      return yield* fault(
+        name,
+        previous.engine === "StoredView"
+          ? `This materialized view keeps its own rows. Clickbox can read it and check it for drift, but not change or drop it. ${next ? "Undo the change to its definition." : "Restore its definition."}`
+          : `Clickbox cannot turn this into a materialized view that keeps its own rows. ${needsTarget}.`,
+      );
     if (previous.engine !== "Dictionary")
       starts.push({ name, at: edits.length });
     if (
@@ -533,7 +541,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
         );
       continue;
     }
-    if (previous.engine === "MaterializedView") {
+    if (objectOf(previous.engine) === "materialized view") {
       const from = yield* viewParts(previous.sql);
       const to = next && (yield* viewParts(next.sql));
       const sameHead =
@@ -1233,8 +1241,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
   for (const t of yield* creationOrder(after, ordered)) {
     const previous = before.find((o) => o.name === t.name);
     if (t.engine === "View") continue;
+    if (t.engine === "StoredView" && !previous)
+      return yield* fault(t.name, needsTarget);
     if (
-      t.engine === "MaterializedView" &&
+      objectOf(t.engine) === "materialized view" &&
       (previous?.sql !== t.sql || recreated.has(t.name))
     ) {
       if (requeried.has(t.name)) continue;

@@ -9,6 +9,7 @@ import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { declaredSettings } from "./facts.ts";
 import type { MigrationSteps } from "./source.ts";
+import { creates, objectOf } from "./objects.ts";
 
 // Compare definitions as an engine renders them, token by token. Only
 // spellings that mean the same in every supported version are equal.
@@ -21,10 +22,42 @@ const settingName = (token: EditorToken | undefined) =>
     ? token.text
     : (/^(["`])(\w+)\1$/.exec(token?.text ?? "")?.[2] ?? "");
 
-// The settings of a CREATE TABLE, with each value's span including the comma
-// that separates it from its neighbour.
-export function storageSettings(tokens: readonly EditorToken[]) {
-  if (upper(tokens[0]) !== "CREATE" || upper(tokens[1]) !== "TABLE") return;
+// Where the engine clauses end in a materialized view without a TO table, if
+// this is one. Its columns and engine are those of a table with a hidden name.
+function storageEnd(tokens: readonly EditorToken[]) {
+  if (
+    ["CREATE", "MATERIALIZED", "VIEW"].some((w, i) => upper(tokens[i]) !== w) ||
+    tokens[4]?.text !== "("
+  )
+    return undefined;
+  let depth = 0;
+  // A key column can have the name of a clause, so look at what follows too.
+  const end = tokens.findIndex((t, i) => {
+    if (t.text === "(") depth++;
+    if (t.text === ")") depth--;
+    if (depth || i < 5) return false;
+    const next = tokens[i + 1];
+    const word = upper(t);
+    return (
+      (word === "AS" && /^(SELECT|WITH|\()$/i.test(next?.text ?? "")) ||
+      (word === "COMMENT" && !!next?.text.startsWith("'")) ||
+      (word === "DEFINER" && next?.text === "=") ||
+      (word === "SQL" && upper(next) === "SECURITY")
+    );
+  });
+  return end < 0 ? undefined : end;
+}
+
+// The settings of a table, also of the hidden one of a view, with each value's
+// span including the comma that separates it from its neighbour.
+export function storageSettings(all: readonly EditorToken[]) {
+  const stop = storageEnd(all);
+  const tokens = stop === undefined ? all : all.slice(0, stop);
+  if (
+    stop === undefined &&
+    (upper(tokens[0]) !== "CREATE" || upper(tokens[1]) !== "TABLE")
+  )
+    return;
   let depth = 0;
   // A setting may have no value, which means true.
   const ends = (t: EditorToken | undefined) =>
@@ -454,6 +487,100 @@ export const withoutColumns = Effect.fn("Definition.withoutColumns")(function* (
   return splice(sql, [tokens[open]!.begin, tokens[list.end]!.begin], "");
 });
 
+// The clauses between the columns or the engine of a view and its query.
+function clausesBefore(tokens: readonly EditorToken[], end: number) {
+  // Read one clause after the other, because a user can have the name of one.
+  let as = end;
+  let user: string | undefined;
+  let type = "";
+  let empty = false;
+  const spans: (readonly [number, number])[] = [];
+  while (as < tokens.length && upper(tokens[as]) !== "AS") {
+    const start = as;
+    const word = upper(tokens[as]);
+    if (word === "DEFINER") {
+      as += tokens[as + 1]?.text === "=" ? 2 : 1;
+      user = tokens[as]?.text;
+      as += tokens[as + 1]?.text === "@" ? 3 : 1;
+    } else if (word === "SQL" && upper(tokens[as + 1]) === "SECURITY") {
+      type = upper(tokens[as + 2]);
+      as += 3;
+    } else {
+      if (word === "EMPTY") empty = true;
+      as++;
+      continue;
+    }
+    spans.push([start, as]);
+  }
+  const definer =
+    user === undefined || /^CURRENT_USER$/i.test(user)
+      ? undefined
+      : userName(user);
+  return {
+    as,
+    empty,
+    definer,
+    // As ClickHouse writes it, if the statement decides who runs the query.
+    // CURRENT_USER leaves that to the session.
+    security:
+      type === "NONE"
+        ? "SQL SECURITY NONE"
+        : definer !== undefined
+          ? "DEFINER = " + writtenUser(definer) + " SQL SECURITY DEFINER"
+          : undefined,
+    // In bytes, like clausesAt.
+    securityAt: spans.map(
+      ([from, to]) => [tokens[from]!.begin, tokens[to]!.begin] as const,
+    ),
+    clausesAt: tokens[end]!.begin,
+  };
+}
+
+// CREATE MATERIALIZED VIEW name (columns) ENGINE = … AS SELECT …, which keeps its
+// rows in a table with a hidden name. Not for a view with REFRESH.
+export const storedParts = Effect.fn("Definition.storedParts")(function* (
+  sql: string,
+) {
+  const tokens = yield* editorTokens(sql);
+  const end = storageEnd(tokens);
+  if (end === undefined) return undefined;
+  const { as, ...clauses } = clausesBefore(tokens, end);
+  const select = tokens[as + 1];
+  if (!select) return undefined;
+  const last = tokens.at(-1)!;
+  return {
+    ...clauses,
+    refresh: undefined,
+    replaces: false,
+    // The columns and the engine, in bytes.
+    storageAt: [tokens[4]!.begin, tokens[end - 1]!.end] as const,
+    select: Buffer.from(sql).toString(
+      "utf8",
+      select.begin,
+      last.text === ";" ? last.begin : last.end,
+    ),
+  };
+});
+// ClickHouse does not change the definition of such a view when someone alters
+// its hidden table. So take the columns and the engine from that table.
+export const withStorage = Effect.fn("Definition.withStorage")(function* (
+  view: string,
+  table: string,
+) {
+  const parts = yield* storedParts(view);
+  const tokens = [...(yield* editorTokens(table))];
+  if (tokens.at(-1)?.text === ";") tokens.pop();
+  if (upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'"))
+    tokens.splice(-2);
+  const open = tokens.find((t) => t.text === "(");
+  if (!parts || !open) return view;
+  return splice(
+    view,
+    parts.storageAt,
+    Buffer.from(table).toString("utf8", open.begin, tokens.at(-1)!.end),
+  );
+});
+
 // CREATE MATERIALIZED VIEW [IF NOT EXISTS] name [REFRESH …] TO target (columns) …
 // AS SELECT …
 export const viewParts = Effect.fn("Definition.viewParts")(function* (
@@ -472,29 +599,8 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   const list = columnList(tokens, bytes, open);
   if (!list) return undefined;
   const { columns, end } = list;
-  // Read one clause after the other, because a user can have the name of one.
-  let as = end;
-  let user: string | undefined;
-  let type = "";
-  let empty = false;
-  const security: (readonly [number, number])[] = [];
-  while (as < tokens.length && upper(tokens[as]) !== "AS") {
-    const start = as;
-    const word = upper(tokens[as]);
-    if (word === "DEFINER") {
-      as += tokens[as + 1]?.text === "=" ? 2 : 1;
-      user = tokens[as]?.text;
-      as += tokens[as + 1]?.text === "@" ? 3 : 1;
-    } else if (word === "SQL" && upper(tokens[as + 1]) === "SECURITY") {
-      type = upper(tokens[as + 2]);
-      as += 3;
-    } else {
-      if (word === "EMPTY") empty = true;
-      as++;
-      continue;
-    }
-    security.push([start, as]);
-  }
+  if (!tokens[end]) return undefined;
+  const { as, ...found } = clausesBefore(tokens, end);
   const select = tokens[as + 1];
   if (!select) return undefined;
   if (tokens.at(-1)!.text === ";") tokens.pop();
@@ -502,11 +608,8 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   const comment =
     upper(tokens.at(-2)) === "COMMENT" && tokens.at(-1)!.text.startsWith("'");
   const clauses = tokens.slice(end, as);
-  const definer =
-    user === undefined || /^CURRENT_USER$/i.test(user)
-      ? undefined
-      : userName(user);
   return {
+    ...found,
     destination: tokens[to + 1]!.text,
     columns,
     // REFRESH … before TO, as it is written.
@@ -519,20 +622,6 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     // Where these are in the text, in bytes.
     refreshAt: [tokens[4]!.begin, tokens[to - 1]!.end] as const,
     asAt: tokens[as]!.begin,
-    empty,
-    // As ClickHouse writes it, if the statement decides who runs the query.
-    // CURRENT_USER leaves that to the session.
-    security:
-      type === "NONE"
-        ? "SQL SECURITY NONE"
-        : definer !== undefined
-          ? "DEFINER = " + writtenUser(definer) + " SQL SECURITY DEFINER"
-          : undefined,
-    definer,
-    securityAt: security.map(
-      ([from, to]) => [tokens[from]!.begin, tokens[to]!.begin] as const,
-    ),
-    clausesAt: tokens[end]!.begin,
     commentAfterQuery: comment,
     // Everything except the schedule, the column list and the query.
     head: words([
@@ -550,13 +639,19 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     ),
   };
 });
+// The clauses that decide who runs the query of a view of either form.
+export const securityOf = Effect.fn("Definition.securityOf")(function* (
+  sql: string,
+) {
+  return (yield* viewParts(sql)) ?? (yield* storedParts(sql));
+});
 // viewParts finds the clauses by their words. If the parser finds others, a
 // change based on them could run the query at once or as another user.
 export const misreadView = Effect.fn("Definition.misreadView")(function* (
   sql: string,
   ast: unknown,
 ) {
-  const parts = yield* viewParts(sql);
+  const parts = yield* securityOf(sql);
   const parsed = ast as {
     readonly refresh_strategy?: { readonly append?: unknown };
     readonly is_create_empty?: unknown;
@@ -628,7 +723,8 @@ export const replacedIn = Effect.fn("Definition.replacedIn")(function* (
 ) {
   const found = new Map<string, string>();
   for (const { name, engine, sql } of tables) {
-    const parts = engine === "MaterializedView" && (yield* viewParts(sql));
+    const parts =
+      objectOf(engine) === "materialized view" && (yield* viewParts(sql));
     if (parts && parts.replaces)
       found.set(name, parts.destination.replace(/^`(.*)`$/, "$1"));
   }
@@ -639,7 +735,7 @@ export const withSecurity = Effect.fn("Definition.withSecurity")(function* (
   sql: string,
   security: string,
 ) {
-  const parts = yield* viewParts(sql);
+  const parts = yield* securityOf(sql);
   if (!parts) return sql;
   const at = parts.securityAt[0]?.[0] ?? parts.clausesAt;
   const rest = parts.securityAt.reduceRight(
@@ -653,7 +749,7 @@ export const withSecurity = Effect.fn("Definition.withSecurity")(function* (
 export const localView = Effect.fn("Definition.localView")(function* (
   sql: string,
 ) {
-  const fixed = (yield* viewParts(sql))?.security;
+  const fixed = (yield* securityOf(sql))?.security;
   return yield* emptyView(fixed ? yield* withSecurity(sql, "") : sql);
 });
 // A dictionary for a local analysis, which must never contact its source.
@@ -714,9 +810,14 @@ export const definedViews = Effect.fn("Definition.definedViews")(function* <
   const refreshed = new Map<string, string>();
   return yield* Effect.forEach(steps, (step) =>
     Effect.gen(function* () {
-      if (step.kind === "view") {
-        destinations.set(step.target, step.destination);
-        if (step.refresh) refreshed.set(step.target, step.sql);
+      const view: MigrationSteps[number] = step;
+      if (creates(view, "materialized view")) {
+        // The query of a view without a TO table cannot be changed.
+        if (view.kind === "view")
+          destinations.set(view.target, view.destination);
+        else destinations.delete(step.target);
+        if (view.kind === "view" && view.refresh)
+          refreshed.set(step.target, step.sql);
         else refreshed.delete(step.target);
       }
       if (step.kind === "dropView") {

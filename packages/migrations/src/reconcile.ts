@@ -56,7 +56,7 @@ import { validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
-import { refuseReplicated } from "./replicated.ts";
+import { refuseReplicatedLive } from "./replicated.ts";
 import {
   asPlanned,
   atomicOnly,
@@ -76,6 +76,7 @@ import {
   type Options,
   withKept,
 } from "./generate.ts";
+import { creates, objectOf, shownEngine } from "./objects.ts";
 
 // Whether a view writes to a table of its own choice. Any other view stores its
 // rows in an inner table.
@@ -235,7 +236,7 @@ const send = Effect.fn("Schema.send")(function* (
         );
         return db;
       }
-      if (step.kind === "create" || step.kind === "view") {
+      if (creates(step, "table", "materialized view")) {
         yield* asPlanned(step, undefined);
         return db;
       }
@@ -307,7 +308,7 @@ const neededColumns = Effect.fn("Schema.neededColumns")(function* (
   replayAt: Effect.Success<ReturnType<typeof openReplay>>["at"],
 ) {
   const objects = yield* creationOrder(
-    desired.filter((t) => t.engine !== "MaterializedView"),
+    desired.filter((t) => objectOf(t.engine) !== "materialized view"),
     ordered,
   );
   const steps = yield* Effect.scoped(parseChanges(objects.map((t) => t.sql)));
@@ -400,10 +401,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   }
   const { expected } = observed;
   let actual: Snapshot = observed.actual;
-  const unreplicated = (tables: Snapshot) =>
-    refuseReplicated(tables.map((t) => ({ ...t, path: t.name })));
   // Before a replacement is accepted, which records only its identity.
-  yield* unreplicated(actual);
+  yield* refuseReplicatedLive(actual);
   const accept = action === "schema-accept";
   const refreshed = new Set((yield* replacedIn(actual)).values());
   // Accepting a view that replaces its table also accepts its refreshes.
@@ -497,7 +496,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       )
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
-  yield* unreplicated(desired);
+  yield* refuseReplicatedLive(desired);
   if (push) {
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)
@@ -529,7 +528,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       continue;
     // Nothing deletes it: restore and push create the view again.
     if (wanted === "View" && !live) continue;
-    const problem = `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live?.engine ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`;
+    const problem = `Your migrations define a ${wanted === "View" ? "view" : shownEngine(wanted ?? "missing object")} with this name, but the target has a ${shownEngine(live?.engine ?? "missing object")}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`;
     // An earlier push may have made it. The plan must leave it alone, see below.
     if (push && live && desired.find((t) => t.name === name)?.sql === live.sql)
       taken.set(name, problem);
@@ -541,7 +540,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       source,
       source.filter(
         (s) =>
-          /^(view|modifyQuery|modifyRefresh)$/.test(s.kind) &&
+          (creates(s, "materialized view") ||
+            /^modify(Query|Refresh)$/.test(s.kind)) &&
           desired.find((t) => t.name === s.target)?.sql !==
             actual.find((t) => t.name === s.target)?.sql,
       ),
@@ -568,10 +568,12 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         (t) =>
           !accept &&
           !push &&
-          t.engine === "MaterializedView" &&
+          objectOf(t.engine) === "materialized view" &&
           desired.some(
             (d) =>
-              d.name === t.name && d.engine === t.engine && d.sql !== t.sql,
+              d.name === t.name &&
+              objectOf(d.engine) === "materialized view" &&
+              d.sql !== t.sql,
           ),
       )
       .map((t) => t.name),
@@ -587,7 +589,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     )
       return yield* fault(
         view.name,
-        "Refusing to replace a materialized view without an explicit TO table.",
+        "Refusing to replace a materialized view without an explicit TO table, because its rows would be lost. Undo the change on the target.",
       );
   }
   // CREATE OR REPLACE VIEW could delete a table that takes the name, now or when

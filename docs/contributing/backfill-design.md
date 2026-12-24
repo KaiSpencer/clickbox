@@ -121,22 +121,11 @@ For a changed transformation, offer supported options to preserve existing resul
 
 Start with paused ingestion or a demonstrably isolated range. Later support continuous ingestion with a verified cutoff, isolated destinations and custom strategies. For an isolated destination, account for writes during the rebuild before switching readers. Never infer a safe cutoff from event time alone.
 
-## Delivery milestones
-
-| Milestone | Included | Deferred |
-| --- | --- | --- |
-| 1. Detect and explain | During migration planning, identify new or changed incremental views, show source, view and destination where known, and explain the historical impact. Include the finding in JSON output. | SQL generation, scanning historical data and executing jobs |
-| 2. Plan and review | Propose native ClickHouse SQL for supported transformations. Show the intended range, destination, ingestion assumptions and verification queries. Explain unsupported cases. | Automatic execution and arbitrary transformation rewrites |
-| 3. Run bounded jobs | Explicitly run reviewed work over a fixed range in batches. Start with one worker, durable progress, status, pause between batches and guarded resume. Verify completed work. | Unattended recovery from ambiguous writes and parallel execution |
-| 4. Operate at scale | Calendar partitions, estimates and bounded concurrency for independent writes. | Ongoing ingestion, cutovers and a universal guarantee of gap-free, exactly-once processing |
-
-**First milestone acceptance test.** Adding a view to an existing source produces a finding that names the affected objects and explains which history may be missing. Changing its aggregation warns about existing results. An unresolved dependency is reported as unknown. Planning issues no writes or historical scans. Applying the generated schema migration starts no backfill.
-
 ## Execution boundaries
 
 - `npx clickbox migrate apply` executes hand-written migration SQL as authored. It never scans the backfill directory for statements to execute.
 - Keep schema deployment and backfill completion independently visible. A successful migration does not establish that historical data is complete. Editor analysis and local schema replay never launch operational jobs.
-- Require an explicit run. Proposed commands are `npx clickbox backfill plan`, `run`, `status`, `pause` and `resume` under the same command group. Command names and storage formats remain open.
+- Require an explicit run. Only `clickbox backfill run` and `resume` write rows. `reverify` repeats the checks.
 - Record progress per project, job and batch. Bind it to the target, reviewed SQL, source and destination definitions, and selected range. Refuse to resume against changed inputs without review.
 - Skip confirmed completed batches. If a write may have landed before an interruption, stop for reconciliation. A checkpoint alone cannot make an additive insert safe to repeat.
 - Require a credible boundary between historical and live writes before running. A timestamp cutoff alone may miss or duplicate late arrivals. Start with controlled ingestion or a demonstrably isolated range. Block execution when the boundary cannot be established.

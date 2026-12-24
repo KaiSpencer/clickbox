@@ -3,10 +3,15 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { createHash } from "node:crypto";
-import { classifyMigration, migrationStatements } from "@clickbox/core/lexer";
+import {
+  classifyMigration,
+  migrationStatements,
+  needsTarget,
+} from "@clickbox/core/lexer";
 
 import { InvalidMigration } from "./changes.ts";
 import { rebuildsIn, singleSteps } from "./model.ts";
+import { creates } from "./objects.ts";
 export { InvalidMigration };
 
 const list = Effect.fn("MigrationSource.list")(function* (
@@ -126,6 +131,14 @@ const parseSteps = Effect.fn("MigrationSource.parseSteps")(function* (
               new InvalidMigration({ path: id, reason: String(reason) }),
           ),
         );
+        // A migration cannot create such a view, except to repeat what adoption
+        // found in the database.
+        if (
+          classification.kind === "storedView" &&
+          /^\d{14}_/.test(dir ?? "") &&
+          !(files === groups[0] && /^\d{14}_adopt$/.test(dir ?? ""))
+        )
+          return yield* new InvalidMigration({ path: id, reason: needsTarget });
         entries.push({
           path: id,
           sql: statement,
@@ -294,6 +307,21 @@ export const externalSteps = Effect.fn("MigrationSource.external")(function* (
   return result;
 });
 
+/** Refuse a view without a TO table in schema/ that adoption did not write. */
+export const adoptedOnly = Effect.fn("Migrations.adoptedOnly")(function* (
+  root: string,
+  desired: MigrationSteps,
+) {
+  const views = desired.filter((step) => step.kind === "storedView");
+  if (!views.length) return;
+  const fs = yield* FileSystem.FileSystem;
+  const [first] = (yield* fs.exists(root)) ? yield* discover(root) : [];
+  const adopted = first ? yield* readSteps(root, [first]) : [];
+  for (const { path, target } of views)
+    if (!adopted.some((s) => s.kind === "storedView" && s.target === target))
+      return yield* new InvalidMigration({ path, reason: needsTarget });
+});
+
 /** The steps of an adoption baseline, which can only define objects. */
 export const adoptionSteps = Effect.fn("Migrations.adoption")(function* (
   steps: MigrationSteps,
@@ -302,7 +330,7 @@ export const adoptionSteps = Effect.fn("Migrations.adoption")(function* (
     /^\d{14}_adopt\/migration\.sql(?:#\d+)?$/.test(step.path),
   );
   for (const step of baseline)
-    if (!/^(create|view|ordinaryView|dictionary)$/.test(step.kind))
+    if (!creates(step))
       return yield* new InvalidMigration({
         path: step.path,
         reason: "An adoption baseline must contain only object definitions.",

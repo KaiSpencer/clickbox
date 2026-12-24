@@ -1,17 +1,9 @@
 import { isLookup, lookups, namedFunction } from "@clickbox/core/functions";
 import { unmarked } from "@clickbox/core/exact";
+import { children, isNode, node, text, type Node } from "@clickbox/core/tree";
 
 // What a statement depends on, read from the parser's tree. Admission decides
 // which SQL is accepted. These facts must hold for anything it accepts.
-type Node = Readonly<Record<string, unknown>>;
-const isNode = (value: unknown): value is Node =>
-  !!value && typeof value === "object" && !Array.isArray(value);
-const node = (value: unknown): Node => (isNode(value) ? value : {});
-const text = (value: unknown) => (typeof value === "string" ? value : "");
-const children = (value: unknown): readonly Node[] => {
-  const list = node(value).children;
-  return Array.isArray(list) ? list.filter(isNode) : [];
-};
 const parts = (value: Node) =>
   Array.isArray(value.name_parts) ? value.name_parts.map(String) : [];
 export const membership = /^(global)?(not)?(null)?in(ignoreset)?$/i;

@@ -2,9 +2,7 @@
 
 The missing toolbox for ClickHouse development in TypeScript.
 
-**Status** — Design review draft, 18 December 2026. The examples describe the intended experience. The first experiment is a proposal. No API, package name or compatibility range is final.
-
-Read the [architecture](architecture.md), [migration design](migration-design.md) and [POC 1 plan](poc-1.md) before implementation. The plan lists the open review decisions.
+**Status:** This is the original product brief from 18 December 2026, kept for its reasons. Most of it has been built, and the [public guides](../README.md) describe what Clickbox does today. For the current design, read the [architecture](architecture.md) and the [migration design](migration-design.md).
 
 ## What a developer should be able to do
 
@@ -91,9 +89,9 @@ Treat type compatibility and data correctness separately. Changing an incrementa
 
 Can a developer start with an empty ClickHouse database, apply ordinary SQL migrations, import typed queries and inserts, and run the same operations through Promise and Effect? The decisive check is whether compiler types, decoded values and the optional Effect schemas agree, even outside the workspace.
 
-[POC 1](poc-1.md) proposes a Nub workspace, an isolated Docker database and two consumer projects. It covers a forward migration runner and query analysis against the resulting database. Declarative schema planning and automatic provisioning come later.
+It can. The [packed consumer tests](testing.md#packed-consumers) check this in CI.
 
-## What follows if the experiment succeeds
+## What followed
 
 1. **Saved schema changes.** Import a table definition, infer its insert shape and refresh dependent queries in an isolated database. Test a `UInt32` to `UInt64` change from SQL through runtime decoding.
 2. **Real project adoption.** Expand codecs, editor diagnostics, version coverage, streaming and deployment integrations against representative repositories.

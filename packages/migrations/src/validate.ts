@@ -60,9 +60,11 @@ import {
   alterClauses,
   createClauses,
   ordinaryClauses,
+  storedClauses,
   syntaxError,
   viewClauses,
 } from "./rejection.ts";
+import { creates } from "./objects.ts";
 const declaration = Schema.Struct({
   type: Schema.Literal("ColumnDeclaration"),
   name: Schema.String,
@@ -297,6 +299,20 @@ const outputs = Schema.Struct({
     ),
   }),
 });
+const security = Schema.Struct({
+  type: Schema.Literal("SQLSecurity"),
+  security_type: Schema.Literals(["DEFINER", "NONE"]),
+  definer: Schema.optional(
+    Schema.Struct({
+      type: Schema.Literal("UserNameWithHost"),
+      username: Schema.Struct({
+        type: Schema.Literal("Identifier"),
+        name: Schema.String,
+      }),
+      host_pattern: Schema.optional(Schema.Never),
+    }),
+  ),
+});
 // The shape of a view that writes to a table. viewClauses then refuses, by name,
 // anything inside it that has not been reviewed.
 const writingView = Schema.is(
@@ -318,22 +334,7 @@ const writingView = Schema.is(
         ),
       }),
     ),
-    sql_security: Schema.optional(
-      Schema.Struct({
-        type: Schema.Literal("SQLSecurity"),
-        security_type: Schema.Literals(["DEFINER", "NONE"]),
-        definer: Schema.optional(
-          Schema.Struct({
-            type: Schema.Literal("UserNameWithHost"),
-            username: Schema.Struct({
-              type: Schema.Literal("Identifier"),
-              name: Schema.String,
-            }),
-            host_pattern: Schema.optional(Schema.Never),
-          }),
-        ),
-      }),
-    ),
+    sql_security: Schema.optional(security),
     targets: Schema.Struct({
       targets: Schema.Tuple([
         Schema.Struct({
@@ -351,6 +352,43 @@ const writingView = Schema.is(
   }),
 );
 
+// The same for a view that keeps its rows in a hidden table, and storedClauses.
+const storedView = Schema.is(
+  Schema.Struct({
+    type: Schema.Literal("CreateQuery"),
+    database: Schema.Literal(""),
+    table: Schema.String,
+    is_materialized_view: Schema.Literal(true),
+    is_populate: Schema.Literal(false),
+    is_create_empty: Schema.Literal(false),
+    refresh_strategy: Schema.optional(Schema.Never),
+    sql_security: Schema.optional(security),
+    columns_list: Schema.Struct({
+      columns: Schema.Struct({ children: Schema.Array(declaration) }),
+    }),
+    targets: Schema.Struct({
+      targets: Schema.Tuple([
+        Schema.Struct({
+          kind: Schema.Literal("To"),
+          table_name: Schema.optional(Schema.Literal("")),
+          inner_engine: Schema.Struct({
+            engine: Schema.Struct({ name: Schema.Literals(engines) }),
+          }),
+        }),
+      ]),
+    }),
+    select: Schema.Struct({
+      list_of_selects: Schema.Struct({
+        children: Schema.Tuple([outputs]),
+      }),
+    }),
+  }),
+);
+const outsideDatabase = (external: string) =>
+  "Migrations cannot reach outside their database: " + external + ".";
+const keepsRows = (view: string) =>
+  `${view} is a materialized view that keeps its own rows. Clickbox can read it and check it for drift, but not change or drop it.`;
+
 // The same for a view that stores nothing, and ordinaryClauses.
 const ordinaryView = Schema.is(
   Schema.Struct({
@@ -363,24 +401,33 @@ const ordinaryView = Schema.is(
 );
 
 export const viewDefiner = (ast: unknown) =>
-  writingView(ast) ? ast.sql_security?.definer?.username.name : undefined;
+  writingView(ast) || storedView(ast)
+    ? ast.sql_security?.definer?.username.name
+    : undefined;
 
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
 const refusedAlter = (ast: unknown) => unsupported(alterClauses(ast));
 const refusedView = (ast: unknown) => unsupported(viewClauses(ast, localName));
+const refusedStored = (ast: unknown) =>
+  unsupported(storedClauses(ast, engines, localName));
 const refusedOrdinary = (ast: unknown) =>
   unsupported(ordinaryClauses(ast, localName));
 // An empty list falls back to the general description of supported SQL.
 const unsupported = (clauses: string) =>
   clauses ? "Not supported: " + clauses + "." : false;
 
-const dependentView = (path: string, view: string) =>
+const dependentView = (
+  path: string,
+  view: string,
+  stored: ReadonlySet<string>,
+) =>
   new InvalidMigration({
     path,
-    reason:
-      "Dependent materialized view " +
-      view +
-      " must be removed or replaced first. If its new query does not need this, change it before the edit with MODIFY QUERY. Otherwise pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
+    reason: stored.has(view)
+      ? `${view} reads this and would fail or store something else afterwards. ${keepsRows(view)} Leave what it reads as it is.`
+      : "Dependent materialized view " +
+        view +
+        " must be removed or replaced first. If its new query does not need this, change it before the edit with MODIFY QUERY. Otherwise pause ingestion, remove the view in a separate migration or update its definition with --preserve-history --allow-destructive, then recreate it after the edit.",
   });
 
 const readingView = (path: string, view: string) =>
@@ -737,6 +784,8 @@ const validate = Effect.fn("Migration.validate")(function* (
   >();
   const removed = new Map<string, string>();
   const activeViews = new Map<string, ViewFacts & Wildcard>();
+  // The active views that keep their own rows. They are also in activeViews.
+  const storedViews = new Set<string>();
   // The ordinary views that exist, with what their queries read.
   const ordinaryViews = new Map<string, Reads>();
   // The dictionaries that exist, with the table and the columns that they read.
@@ -921,6 +970,11 @@ const validate = Effect.fn("Migration.validate")(function* (
           return "No table " + step.target + " exists at this point.";
       }
       const named = "to" in step ? [step.target, step.to] : [step.target];
+      const kept = named.find((name) => !!name && storedViews.has(name));
+      if (kept && (step.kind !== "renameColumn" || kept === step.target))
+        return creates(step)
+          ? kept + " already exists at this point."
+          : keepsRows(kept);
       const view = named.find((name) => !!name && ordinaryViews.has(name));
       if (
         view &&
@@ -929,9 +983,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         // The name of a column.
         (step.kind !== "renameColumn" || view === step.target)
       )
-        return step.kind === "view" ||
-          step.kind === "create" ||
-          step.kind === "dictionary"
+        return creates(step)
           ? view + " already exists at this point."
           : step.kind === "insert"
             ? view + " is a view. Insert into the table that it reads."
@@ -946,7 +998,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         !(step.kind === "dictionary" && step.replace) &&
         (step.kind !== "renameColumn" || dictionary === step.target)
       )
-        return /^(create|view|ordinaryView|dictionary)$/.test(step.kind)
+        return creates(step)
           ? dictionary + " already exists at this point, as a dictionary."
           : dictionary +
               " is a dictionary. Clickbox supports only CREATE, CREATE OR REPLACE and DROP DICTIONARY for it.";
@@ -1003,8 +1055,7 @@ const validate = Effect.fn("Migration.validate")(function* (
       // A refresh copies the definition when it starts, and swaps in a table with
       // only its own rows when it ends.
       if (
-        step.kind !== "create" &&
-        step.kind !== "view" &&
+        !creates(step, "table", "materialized view") &&
         step.kind !== "dropView"
       ) {
         for (const name of step.kind === "exchangeTables"
@@ -1046,12 +1097,12 @@ const validate = Effect.fn("Migration.validate")(function* (
       external = outside(ast);
       if (
         !external &&
-        /^(create|addColumn|view|ordinaryView)$/.test(step.kind)
+        (step.kind === "addColumn" ||
+          creates(step, "table", "view", "materialized view"))
       ) {
         const looked = lookUp(step.path, step.target, step.kind, ast);
         if (typeof looked === "string") return looked;
-        if (step.kind === "view" || step.kind === "ordinaryView")
-          created = looked;
+        if (creates(step, "view", "materialized view")) created = looked;
       }
       const table = tables.get(step.target);
       if (table && !table.groups) engineOf.set(step.path, table.engine);
@@ -1170,7 +1221,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               breaksView(view, step.target, column, true) ||
               startsWriting(view, step.target, column, has, returned)
             )
-              return yield* dependentView(step.path, name);
+              return yield* dependentView(step.path, name, storedViews);
         for (const [name, reads] of ordinaryViews)
           for (const column of types.keys())
             if (breaksView(readsOnly(reads), step.target, column, true))
@@ -1484,7 +1535,9 @@ const validate = Effect.fn("Migration.validate")(function* (
             member +
             "), or has() for an array."
           );
-        const nested = [...reads.tables].find((t) => activeViews.has(t));
+        const nested = [...reads.tables].find(
+          (t) => activeViews.has(t) && !storedViews.has(t),
+        );
         if (nested)
           return (
             "Name a table instead of the materialized view " + nested + "."
@@ -1505,7 +1558,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         });
         return true;
       }
-      if (step.kind !== "view") {
+      if (!creates(step, "materialized view")) {
         for (const [name, v] of activeViews)
           if (
             breaksView(v, step.target, step.column) ||
@@ -1518,7 +1571,7 @@ const validate = Effect.fn("Migration.validate")(function* (
             (step.kind === "renameColumn" &&
               renameBreaksView(v, step.target, step.to))
           )
-            return yield* dependentView(step.path, name);
+            return yield* dependentView(step.path, name, storedViews);
         // A new default reads the same through a view. The replay finds a type
         // that a view does not have yet, because another statement can replace it.
         if (step.kind !== "modifyColumn")
@@ -1674,16 +1727,33 @@ const validate = Effect.fn("Migration.validate")(function* (
         for (const name of gone) table.columns.delete(name);
         return true;
       }
-      const refused = refusedView(ast);
-      if (refused || !writingView(ast) || ast.table !== step.target)
+      const stores = step.kind === "storedView";
+      const refused = stores ? refusedStored(ast) : refusedView(ast);
+      if (
+        refused ||
+        !(storedView(ast) || writingView(ast)) ||
+        storedView(ast) !== stores ||
+        ast.table !== step.target
+      )
         return refused;
+      if (storedView(ast)) {
+        // The name of a column can contain an expression of the query.
+        if (external) return outsideDatabase(external);
+        const columns = declaredState(
+          ast.columns_list.columns.children,
+          yield* editorTokens(step.sql),
+        );
+        if (typeof columns === "string") return columns;
+      }
       const misread = yield* misreadView(step.sql, ast);
       if (misread) return misread;
       const reads = queryReads(ast.select);
       const source = trigger(ast.select);
-      const destination = ast.targets.targets[0].table_name;
+      const destination = stores
+        ? step.target
+        : (ast.targets.targets[0].table_name ?? "");
       if (!source) return "A view needs a table as its first source.";
-      if (destination !== step.destination)
+      if (!stores && destination !== step.destination)
         return "Write the TO table name without quotes.";
       // IF NOT EXISTS would keep the old query without saying so.
       for (const known of [activeViews, tables])
@@ -1692,6 +1762,11 @@ const validate = Effect.fn("Migration.validate")(function* (
       const nested = [...reads.tables, ...reads.members, destination].find(
         (t) => activeViews.has(t),
       );
+      if (nested && storedViews.has(nested))
+        // One with REFRESH runs on its schedule.
+        return nested === source && !("refresh" in step && step.refresh)
+          ? `${step.target} reads ${nested}, a materialized view that keeps its own rows. ClickHouse accepts this without an error, but never runs a view for the rows of ${nested}.`
+          : `${step.target} uses ${nested}, a materialized view that keeps its own rows. Clickbox does not support that in another materialized view.`;
       if (nested)
         return "Name a table instead of the materialized view " + nested + ".";
       const used = readsDictionary([
@@ -1722,7 +1797,7 @@ const validate = Effect.fn("Migration.validate")(function* (
           member +
           ")."
         );
-      const refresh = ast.refresh_strategy;
+      const refresh = writingView(ast) ? ast.refresh_strategy : undefined;
       const replaces = !!refresh && !refresh.append;
       const target = tables.get(destination);
       if (
@@ -1818,6 +1893,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         (t) => t.alias ?? (t.type === "Identifier" ? t.name : undefined),
       );
       viewLookups.set(step.target, created);
+      if (stores) storedViews.add(step.target);
       activeViews.set(step.target, {
         destination,
         reads,
@@ -1832,7 +1908,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         ...(refresh && { refresh: true as const }),
         sources: [...reads.tables],
         members: [...reads.members],
-        destination: step.destination,
+        destination,
         ...(broken && { broken }),
       });
       return true;
@@ -1849,9 +1925,7 @@ const validate = Effect.fn("Migration.validate")(function* (
     // Admission names unsupported clauses first. Whatever it accepts must also
     // stay inside the database, because replay runs it in this process.
     const allowed =
-      verdict === true && external
-        ? "Migrations cannot reach outside their database: " + external + "."
-        : verdict;
+      verdict === true && external ? outsideDatabase(external) : verdict;
     if (allowed !== true)
       return yield* new InvalidMigration({
         path: step.path,

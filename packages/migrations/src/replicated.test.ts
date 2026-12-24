@@ -4,7 +4,12 @@ import { adaptLocal } from "./adapt.ts";
 import { parseChanges } from "./generate.ts";
 import { portable } from "./portable.ts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { plainSteps, withReplicated } from "./replicated.ts";
+import { storedView } from "./objects.ts";
+import {
+  plainSteps,
+  refuseReplicatedLive,
+  withReplicated,
+} from "./replicated.ts";
 import { validateDeployment, validateReplay } from "./validate.ts";
 
 const table = (engine: string, name = "events") =>
@@ -210,6 +215,41 @@ it.effect.each([
     expect(yield* Effect.flip(validateDeployment(steps))).toMatchObject({
       reason: expect.stringMatching(expected),
     });
+  }),
+);
+
+// Only adoption finds these. The name of a column must not count as the engine.
+const stored = (engine: string) =>
+  `CREATE MATERIALIZED VIEW counts (id UInt64, engine UInt64) ENGINE = ${engine} ORDER BY id AS SELECT id, sum(ver) AS engine FROM events GROUP BY id;`;
+it.effect("names a view whose hidden table is replicated", () =>
+  Effect.gen(function* () {
+    const expected = {
+      reason: expect.stringMatching(
+        /^counts is a materialized view that keeps its own rows in a table with the engine ReplicatedSummingMergeTree, .* with TO /,
+      ),
+    };
+    for (const engine of [
+      "ReplicatedSummingMergeTree",
+      "ReplicatedSummingMergeTree('/custom', 'r')",
+    ]) {
+      const steps = yield* parse(table("MergeTree"), stored(engine));
+      for (const validate of [validateReplay, validateDeployment])
+        expect(yield* Effect.flip(validate(steps))).toMatchObject(expected);
+      const live = [
+        {
+          name: "counts",
+          engine: storedView,
+          sql: stored(engine),
+          columns: [],
+        },
+      ];
+      expect(yield* Effect.flip(refuseReplicatedLive(live))).toMatchObject(
+        expected,
+      );
+    }
+    const plain = yield* parse(table("MergeTree"), stored("SummingMergeTree"));
+    yield* validateReplay(plain);
+    yield* validateDeployment(plain);
   }),
 );
 
