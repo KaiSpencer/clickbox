@@ -40,6 +40,58 @@ export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
     }));
   });
 
+// Whether a statement gives an object the name of its target. Every kind is
+// here, so that a new one does not compile until somebody decides.
+const givesName: { readonly [K in Written["kind"]]: boolean } = {
+  create: true,
+  view: true,
+  storedView: true,
+  ordinaryView: true,
+  dictionary: true,
+  // Gives its new name, which is not the target.
+  renameTable: false,
+  // Both names exist already.
+  exchangeTables: false,
+  alter: false,
+  insert: false,
+  addColumn: false,
+  dropColumn: false,
+  modifyColumn: false,
+  renameColumn: false,
+  commentColumn: false,
+  modifyCodec: false,
+  modifyColumnTTL: false,
+  removeColumnTTL: false,
+  modifyTTL: false,
+  removeTTL: false,
+  modifyComment: false,
+  modifySetting: false,
+  resetSetting: false,
+  addIndex: false,
+  dropIndex: false,
+  addProjection: false,
+  dropProjection: false,
+  materializeProjection: false,
+  clearProjection: false,
+  modifyQuery: false,
+  modifyRefresh: false,
+  dropTable: false,
+  dropView: false,
+  dropDictionary: false,
+};
+/**
+ * Every name that an object has had in this history. Without the journal, nobody
+ * knows if a target has run a later drop or rename, so a name stays in the list.
+ */
+export const namesGiven = (steps: MigrationSteps) =>
+  steps.flatMap((step) =>
+    step.kind === "renameTable"
+      ? [step.to]
+      : givesName[step.kind]
+        ? [step.target]
+        : [],
+  );
+
 // Statements with the same key are applied together. A generated migration has
 // no directory yet, only a number for each statement.
 export const batchKey = (path: string) =>

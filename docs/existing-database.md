@@ -54,7 +54,7 @@ Such a view keeps its rows itself, in an internal table named `.inner_id.<uuid>`
 
 What you can do with an adopted one:
 
-- Read it in queries and in ordinary views. It then works like a table.
+- Read it in queries and in ordinary views. It then works like a table, but `clickbox explain` does not support it.
 - Check it for drift with `schema diff`. This includes changes that someone made to the internal table, such as another TTL.
 - Create it in an empty database with `migrate apply`, as part of the baseline. It gets only the rows that are inserted after that. If its source table already has rows, `migrate plan` warns that the view starts empty.
 - Change its source table, as long as the view does not use the changed column.
