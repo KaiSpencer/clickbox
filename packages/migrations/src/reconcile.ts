@@ -57,7 +57,7 @@ import { validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
 import { checkReplicas } from "./replicas.ts";
-import { refuseReplicatedLive } from "./replicated.ts";
+import { refuseReplicatedLive, refuseReplicatedSteps } from "./replicated.ts";
 import {
   asPlanned,
   atomicOnly,
@@ -345,12 +345,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const id = yield* projectId(root);
   if (!id)
     return yield* fault(root, "Initialize a project before reconciling.");
+  const steps = yield* load(root);
+  // Also once the last one is dropped, because the history stays shared.
+  yield* refuseReplicatedSteps(steps);
   if (confirm) yield* checkReplicas({ project: true });
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const steps = yield* load(root);
   const events = yield* journal.read;
   const pending = yield* Effect.fromResult(plan(steps, events));
   if (pending.length)

@@ -6,6 +6,7 @@ import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
 import { fault, type InvalidMigration } from "./changes.ts";
 import { JournalName, JournalReplicas, SharedJournal } from "./journal.ts";
+import { changesParts } from "./model.ts";
 import { isCloud } from "./replicas.ts";
 import { replicatedState } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -318,10 +319,22 @@ const make = ({
     temporary = step && local.get(step.path);
     yield* check(pending[0]!.path);
   });
-  /** The grant that the proof of these statements needs, if it is missing. */
-  const missingGrant = Effect.fn("Cluster.missingGrant")(function* (
+  /** Why `migrate apply` would not send these statements. */
+  const obstacle = Effect.fn("Cluster.obstacle")(function* (
     pending: MigrationSteps,
   ) {
+    // The DDL log proves nothing about these, also not for a plain table.
+    const other = pending.find(
+      (s) =>
+        s.kind === "insert" ||
+        s.kind === "exchangeTables" ||
+        changesParts(s.kind),
+    );
+    if (other)
+      return {
+        path: other.path,
+        reason: `Clickbox cannot run ${other.kind === "insert" ? "INSERT" : other.kind === "exchangeTables" ? "EXCHANGE TABLES" : "MATERIALIZE or CLEAR PROJECTION"} yet in a project that has replicated tables, also not for other tables such as ${other.target}. Leave it out of the migration. ${guide}`,
+      };
     const step = pending.find((s) => alters.has(s.path));
     if (!step || (yield* (yield* Database).granted!(keeperGrant)))
       return undefined;
@@ -484,17 +497,21 @@ const make = ({
   ) {
     const found = yield* follow(step, attempt, !error, yield* ReplicaWait).pipe(
       Effect.catch((cause) =>
-        Effect.succeed(
-          !error
-            ? open(
-                `ClickHouse accepted this statement, but Clickbox could not check that every replica has the change. ${cause instanceof Error ? cause.message : ""}`,
-              )
-            : // Only an ALTER needs access to the log. Without it, the position
-              // below still shows whether anything was committed.
-              cause._tag === "DatabaseError" && cause.reason === "ACCESS_DENIED"
-              ? ({ is: "missing" } as const)
-              : ({ is: "unclear" } as const),
-        ),
+        Effect.gen(function* () {
+          if (!error)
+            return open(
+              `ClickHouse accepted this statement, but Clickbox could not check that every replica has the change. ${cause instanceof Error ? cause.message : ""}`,
+            );
+          // Only an ALTER needs the grant for the log. An account without it can
+          // still rely on the position below, which every commit moves.
+          const denied =
+            cause._tag === "DatabaseError" &&
+            cause.reason === "ACCESS_DENIED" &&
+            !(yield* (yield* Database).granted!(keeperGrant).pipe(
+              Effect.orElseSucceed(() => true),
+            ));
+          return { is: denied ? "missing" : "unclear" } as const;
+        }),
       ),
     );
     return found.is === "missing" &&
@@ -505,7 +522,7 @@ const make = ({
       ? ({ is: "refused" } as const)
       : found;
   });
-  return { check, start, missingGrant, follow, arrived, position, outcome };
+  return { check, start, obstacle, follow, arrived, position, outcome };
 };
 export type Cluster = ReturnType<typeof make>;
 

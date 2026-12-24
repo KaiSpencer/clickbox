@@ -882,8 +882,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);
-  if (["run", "resume", "reverify"].includes(action))
-    yield* refuseReplicatedSteps(steps);
+  // The others write to the history too.
+  if (action !== "status") yield* refuseReplicatedSteps(steps);
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );

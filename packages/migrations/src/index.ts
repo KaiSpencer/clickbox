@@ -804,9 +804,16 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         reason:
           "This migration waits for a backfill, and Clickbox cannot run backfills with replicated tables yet.",
       });
+    const obstacle = yield* cluster.obstacle(pending);
+    if (obstacle) return yield* new InvalidMigration(obstacle);
     yield* cluster.start(pending);
-    const missing = yield* cluster.missingGrant(pending);
-    if (missing) return yield* new InvalidMigration(missing);
+    // This server can have got the journal since the history was read.
+    if (!history.length && (yield* (yield* MigrationJournal).read).length)
+      return yield* new InvalidMigration({
+        path: "apply",
+        reason:
+          "This server got the migration history only now. Nothing was sent. Run migrate apply again.",
+      });
   }
   yield* checkBaseline(pending);
   const copyStop = yield* waitingRebuild(
@@ -1050,15 +1057,15 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 now,
               )
             : undefined;
-          const missing = preview
+          const obstacle = preview
             ? yield* (
-                (yield* ActiveCluster)?.missingGrant(pending) ??
+                (yield* ActiveCluster)?.obstacle(pending) ??
                 Effect.succeed(undefined)
               )
             : undefined;
-          if (missing)
+          if (obstacle)
             yield* Console.error(
-              `Clickbox: ${missing.path}: This account cannot apply this plan. ${missing.reason}`,
+              `Clickbox: ${obstacle.path}: migrate apply would stop. ${obstacle.reason}`,
             );
           const viewWarnings =
             approved?.views?.warnings ?? new Map<string, string>();

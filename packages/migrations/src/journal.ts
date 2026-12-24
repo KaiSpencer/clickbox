@@ -156,6 +156,23 @@ function persistent(project?: string, jobs = false) {
   const history = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
     const journal = yield* name;
+    const shared = yield* SharedJournal;
+    const late = fault(
+      journal,
+      "This server does not have the whole migration history yet. Wait until system.replication_queue has no entries for this table, then try again.",
+    );
+    // A server that joined just now can lack the table itself. So look at this
+    // before it: without anything left to run, a missing table does not exist.
+    if (shared) {
+      const behind = db.rows(
+        "SELECT name FROM system.databases WHERE name={db:String} AND engine='Replicated' AND name NOT IN (SELECT database FROM system.database_replicas WHERE log_ptr>=max_log_ptr AND NOT is_readonly AND NOT is_session_expired)",
+        { db: journal.split(".")[0]! },
+      );
+      for (let tries = 1; (yield* behind).length; tries++) {
+        if (tries === 20) return yield* late;
+        yield* Effect.sleep("250 millis");
+      }
+    }
     if (project) {
       const [database] = yield* decodeExists(
         yield* db.rows("EXISTS DATABASE " + journal.split(".")[0]),
@@ -169,12 +186,11 @@ function persistent(project?: string, jobs = false) {
     const scope = project
       ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
       : "";
-    const shared = yield* SharedJournal;
     // In the same query, because behind a load balancer another server could
     // answer the next one. ClickHouse runs this part first. A journal that is
     // not replicated passes, and cluster.ts refuses it.
     const whole = shared
-      ? `(SELECT toUInt8(countIf(is_readonly OR inserts_in_queue>0 OR (log_max_index>0 AND log_pointer<=log_max_index))=0) FROM system.replicas WHERE database={db:String} AND table={table:String}) AS whole, `
+      ? `(SELECT toUInt8(ifNull((SELECT engine FROM system.tables WHERE database={db:String} AND name={table:String}) NOT LIKE 'Replicated%', 0) OR (count()=1 AND countIf(is_readonly OR inserts_in_queue>0 OR (log_max_index>0 AND log_pointer<=log_max_index))=0)) FROM system.replicas WHERE database={db:String} AND table={table:String}) AS whole, `
       : "";
     let timing = false;
     let visible: Effect.Effect<
@@ -224,11 +240,7 @@ function persistent(project?: string, jobs = false) {
       found = yield* Effect.flatMap(look, decodeHistory);
     }
     yield* visible;
-    if (shared && !found.whole)
-      return yield* fault(
-        journal,
-        "This server does not have the whole migration history yet. Wait until system.replication_queue has no entries for this table, then try again.",
-      );
+    if (shared && !found.whole) return yield* late;
     if (found.events.length !== Number(found.n))
       return yield* fault(
         journal,

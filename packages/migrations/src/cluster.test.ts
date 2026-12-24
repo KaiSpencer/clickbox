@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ActiveCluster, onCluster, refusal } from "./cluster.ts";
 import { parseChanges } from "./generate.ts";
-import { JournalReplicas, MigrationJournal } from "./journal.ts";
+import { JournalReplicas, MigrationJournal, SharedJournal } from "./journal.ts";
 
 const root = "/clickhouse/tables/1";
 const log = "/db/log";
@@ -204,24 +204,38 @@ it.live.each<readonly [string, DatabaseError, State, State, string]>([
     }).pipe(Effect.provide(keeper([before, after]))),
 );
 
-it.live("needs no access to the log if nothing at all was committed", () =>
-  Effect.gen(function* () {
-    const { active, step } = yield* cluster;
-    const db = yield* Database;
-    const position = yield* active.position;
-    const outcome = (reason: string) =>
-      active.outcome(step, "mine", server("UNKNOWN_IDENTIFIER"), position).pipe(
-        Effect.provideService(Database, {
-          ...db,
-          rows: (sql, ...rest) =>
-            sql.includes("FROM system.zookeeper")
-              ? Effect.fail(server(reason))
-              : db.rows(sql, ...rest),
-        }),
-      );
-    expect(yield* outcome("ACCESS_DENIED")).toEqual({ is: "refused" });
-    expect(yield* outcome("KEEPER_EXCEPTION")).toEqual({ is: "unclear" });
-  }).pipe(Effect.provide(keeper([none]))),
+it.live.each<readonly [string, string, boolean, State, string]>([
+  ["nothing was committed", "ACCESS_DENIED", false, none, "refused"],
+  [
+    "somebody else committed something",
+    "ACCESS_DENIED",
+    false,
+    { ...none, position: 2 },
+    "missing",
+  ],
+  ["Keeper does not answer", "KEEPER_EXCEPTION", false, none, "unclear"],
+  ["the account has the grant", "ACCESS_DENIED", true, none, "unclear"],
+])(
+  "without the log, only an unchanged position proves a refusal: %s",
+  ([, reason, granted, after, is]) =>
+    Effect.gen(function* () {
+      const { active, step } = yield* cluster;
+      const db = yield* Database;
+      const position = yield* active.position;
+      const found = yield* active
+        .outcome(step, "mine", server("UNKNOWN_IDENTIFIER"), position)
+        .pipe(
+          Effect.provideService(Database, {
+            ...db,
+            granted: () => Effect.succeed(granted),
+            rows: (sql, ...rest) =>
+              sql.includes("FROM system.zookeeper")
+                ? Effect.fail(server(reason))
+                : db.rows(sql, ...rest),
+          }),
+        );
+      expect(found.is).toBe(is);
+    }).pipe(Effect.provide(keeper([none, after]))),
 );
 
 it.live("looks again if it saw neither state of an entry", () =>
@@ -331,6 +345,27 @@ it.live.each<readonly [string, string, boolean]>([
   }).pipe(Effect.provide(keeper([none]))),
 );
 
+it.live("sends no rows, because the DDL log proves nothing about them", () =>
+  Effect.gen(function* () {
+    const steps = yield* parse(
+      table("events", "ReplicatedMergeTree"),
+      table("plain", "MergeTree"),
+      table("other", "MergeTree"),
+      "INSERT INTO plain VALUES (1);",
+      "EXCHANGE TABLES plain AND other;",
+    );
+    const active = yield* onCluster(steps, "id", ActiveCluster);
+    for (const [at, reason] of [
+      [3, /cannot run INSERT yet/],
+      [4, /cannot run EXCHANGE TABLES yet/],
+    ] as const)
+      expect(yield* active!.obstacle(steps.slice(at))).toMatchObject({
+        reason: expect.stringMatching(reason),
+      });
+    expect(yield* active!.obstacle(steps.slice(0, 3))).toBeUndefined();
+  }).pipe(Effect.provide(keeper([none]))),
+);
+
 const table = (name: string, engine: string) =>
   `CREATE TABLE ${name} (id UInt64) ENGINE = ${engine} ORDER BY id;`;
 // A healthy database and journal, with replicas that a test can change.
@@ -368,6 +403,29 @@ const healthy = (replicas: string[], journal = replicas) => {
     }) as unknown as DatabaseShape;
   return { sent, db: using({}) };
 };
+it.live("does not read a journal that this server has not created yet", () =>
+  Effect.gen(function* () {
+    let looks = 0;
+    const asked: string[] = [];
+    const db = {
+      rows: (sql: string) =>
+        Effect.sync((): unknown[] => {
+          if (sql.includes("engine='Replicated' AND name NOT IN"))
+            return ++looks < 3 ? [{ name: "clickbox" }] : [];
+          asked.push(`${looks} ${sql.split(" ", 2).join(" ")}`);
+          if (sql.startsWith("EXISTS")) return [{ result: 0 }];
+          return [];
+        }),
+    } as unknown as DatabaseShape;
+    const journal = yield* MigrationJournal;
+    yield* Effect.result(journal.read).pipe(
+      Effect.provideService(Database, db),
+      Effect.provideService(SharedJournal, true),
+    );
+    // It has nothing left to run before anything asks whether the table exists.
+    expect(asked[0]).toBe("3 EXISTS DATABASE");
+  }).pipe(Effect.provide(MigrationJournal.clickhouse("id"))),
+);
 const parse = (...sql: string[]) =>
   parseChanges(sql).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
 

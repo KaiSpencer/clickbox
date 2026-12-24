@@ -1,3 +1,4 @@
+import { refuseReplicatedSteps } from "./replicated.ts";
 import { join } from "node:path";
 import { Database } from "@clickbox/core";
 import { editorTokens } from "@clickbox/core/lexer";
@@ -443,6 +444,8 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
   steps: MigrationSteps,
   r: Rebuild,
 ) {
+  // Also for another table, because the history is shared.
+  yield* refuseReplicatedSteps(steps);
   return yield* Effect.gen(function* () {
     yield* checkReplicas({ project: true, jobs: true });
     const journal = yield* MigrationJournal.pipe(

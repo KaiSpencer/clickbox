@@ -654,7 +654,7 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 - A server that joined just now can lack part of the history. Commands that read the history, such as `migrate status` and `migrate apply`, then wait up to five seconds and stop with an error, until that server has all of it.
 - Clickbox never converts a journal. If `clickbox` already is another kind of database, create one with another name and set [`journal`](configuration.md#project-configuration) to a table in it. The error of `migrate apply` prints the statement.
 - The account needs `SELECT` on `system.clusters`, `system.database_replicas` and `system.replicas`.
-- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement.
+- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement. We recommend it even if you do not use `ALTER`, because fewer attempts then stay blocked after an error or a lost answer.
 
 **Why Clickbox reads Keeper.** ClickHouse can report an `ALTER` as done on every replica while one of them still has the old columns. Only Keeper shows when each one has the change. An application that you deploy right after `migrate apply` could otherwise fail on that server.
 
@@ -676,10 +676,12 @@ Each replica loads a dictionary by itself, so its rows can differ between them u
 - **A new column type that rewrites stored rows.** Add a column and copy the values yourself.
 - **`MATERIALIZE PROJECTION` and `CLEAR PROJECTION`.** Run the statement yourself.
 
-These commands refuse a project or database with replicated tables, and change nothing:
+In such a project, `migrate apply` does not send `INSERT`, `EXCHANGE TABLES` and these projection statements for other tables either, because it could not find out what became of them after an error.
+
+These commands refuse a project or database with replicated tables, and change nothing. They still do after the last one is dropped, because the migration history stays shared:
 
 - `migrate adopt --apply`, and `schema push`, `accept` and `restore`. `migrate adopt` can write the definitions and a baseline, but not record it.
-- `backfill create`, `run`, `resume` and `reverify`, and migrations that wait for a backfill
+- all `backfill` commands except `status`, and migrations that wait for a backfill
 - all `rebuild` commands that create or copy a table
 - `schema pull --external` for a replicated table, and commands such as `migrate generate` and `migrate plan` in a project that has one in `external/`. `check`, `ci` and `dev` accept such a table.
 

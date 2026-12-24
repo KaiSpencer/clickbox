@@ -125,7 +125,7 @@ const project = Effect.gen(function* () {
   );
   const migration = (name: string, sql: string) =>
     Effect.gen(function* () {
-      yield* fs.makeDirectory(join(migrations, name));
+      yield* fs.makeDirectory(join(migrations, name), { recursive: true });
       yield* fs.writeFileString(join(migrations, name, "migration.sql"), sql);
     });
   yield* migration(
@@ -365,7 +365,7 @@ it.effect("names the grant that it needs to count replicas", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("describes replicated tables, and names what does not work yet", () =>
+it.live("describes replicated tables, and names what does not work yet", () =>
   Effect.gen(function* () {
     const { fs, dir, job } = yield* project;
     yield* replica(0, "defined");
@@ -681,7 +681,7 @@ const sentTimes = (database: string, text: string) =>
 const events =
   "CREATE TABLE events (id UInt64, old String) ENGINE = ReplicatedMergeTree ORDER BY id;\n";
 
-it.effect("applies replicated tables, with one history on all servers", () =>
+it.live("applies replicated tables, with one history on all servers", () =>
   Effect.gen(function* () {
     const { at, text, migration } = yield* shared(
       "applied",
@@ -1071,7 +1071,14 @@ it.live("records a refusal only if nothing can have run", () =>
     );
     yield* at(0, "migrate apply", /ACCESS_DENIED.*Missing grant/, "limited");
     expect((yield* at(1, "migrate status")).blocked).toBeUndefined();
-    expect((yield* at(0, "migrate apply")).applied).toHaveLength(1);
+    for (const server of [0, 1] as const)
+      yield* send(server, "GRANT CREATE VIEW ON refused.* TO limited");
+    yield* migration(
+      "20261203000000_one",
+      "CREATE VIEW one AS SELECT 2 AS x;\n",
+    );
+    const corrected = yield* at(0, "migrate apply", undefined, "limited");
+    expect(corrected.applied).toHaveLength(1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1087,10 +1094,15 @@ it.live("does not trust a new server that still lacks history", () =>
       join(dir, "clickbox.config.ts"),
       'export default { journal: "history.migrations" };\n',
     );
-    const at = (server: 0 | 1, args: string, failure?: RegExp) =>
+    const at = (
+      server: 0 | 1,
+      args: string,
+      failure?: RegExp,
+      user = "default",
+    ) =>
       clickboxJson(
         [...args.split(" "), migrations],
-        servers[server]! + "/grown",
+        servers[server]!.replace("default", user) + "/grown",
         failure,
         dir,
       );
@@ -1110,14 +1122,33 @@ it.live("does not trust a new server that still lacks history", () =>
     for (const args of ["migrate status", "migrate plan", "schema diff"])
       yield* at(1, args, incomplete);
     yield* at(1, "migrate apply", incomplete);
+    // This account cannot see that something is left to fetch.
+    for (const statement of [
+      "CREATE USER blind IDENTIFIED BY 'clickbox'",
+      "GRANT SELECT, SHOW ON *.* TO blind",
+      "CREATE ROW POLICY hide ON system.replicas USING 0 TO blind",
+    ])
+      yield* send(1, statement);
+    yield* at(1, "migrate status", incomplete, "blind");
+    yield* send(1, "DROP ROW POLICY hide ON system.replicas");
     yield* send(0, "SYSTEM START REPLICATED SENDS history.migrations");
     yield* send(1, "SYSTEM SYNC REPLICA history.migrations");
     expect((yield* at(1, "migrate status")).applied).toBe(1);
+
+    // The history stays shared once the last replicated table is gone.
+    yield* fs.makeDirectory(join(migrations, "20261202000000_drop"));
+    yield* fs.writeFileString(
+      join(migrations, "20261202000000_drop", "migration.sql"),
+      "DROP TABLE events;\n",
+    );
+    const { confirmation } = yield* at(1, "migrate plan");
+    yield* at(1, "migrate apply --confirm " + confirmation);
+    yield* at(1, "schema accept", /does not support replicated tables yet/);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 // The second server loses its data here, because it is in memory.
-it.effect("names a server that is offline, and writes nothing", () =>
+it.live("names a server that is offline, and writes nothing", () =>
   Effect.gen(function* () {
     const { at, migration } = yield* shared("offline", events);
     yield* at(0, "migrate apply");
