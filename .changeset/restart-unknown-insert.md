@@ -6,4 +6,4 @@
 
 Each insert of a copy now carries a condition that lets it write only to the table that the copy began with. If it still arrives after the restart, it fails and writes nothing to the new copy. `restart` says that the outcome is unknown before it asks for approval, and never sends the insert again.
 
-Inserts that Clickbox 0.9.0 sent do not have this condition, so `restart` still refuses them until `rebuild resolve` has found them in the query log. A copy that 0.9.0 has started can continue.
+Inserts that an earlier version of Clickbox sent do not have this condition. If the outcome of one is unknown, `restart` still refuses until `rebuild resolve` has found it in the query log. A copy that an earlier version has started can continue.

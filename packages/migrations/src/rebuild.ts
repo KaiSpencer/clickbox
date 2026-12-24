@@ -1768,7 +1768,7 @@ const restart = Effect.fn("Rebuild.restart")(function* (
         r.fresh,
         "Another migrate apply has run statements since this restart began. Nothing was dropped. Check migrate status.",
       );
-    // An insert of version 0.9.0 or older could write to the new table.
+    // An insert of version 0.10.0 or older could write to the new table.
     const [open] = openWrites(eventsFor(log, job)).filter((e) => !isBound(e));
     if (open)
       return yield* fault(

@@ -1,0 +1,170 @@
+import type { ClickHouseSettings } from "@clickhouse/client";
+import { expect } from "@effect/vitest";
+import { Effect, Schedule } from "effect";
+import {
+  COPY,
+  asOldVersion,
+  created,
+  faulty,
+  paused,
+} from "./rebuild-project.ts";
+import { connect, createUsers, role, serverTests } from "./server.ts";
+
+serverTests("Rebuild", (it) => {
+  it.effect.each([
+    ["never arrived", "close"],
+    ["has written its rows", "loseResponse"],
+  ] as const)(
+    "restarts without proof from the query log after an insert that %s",
+    ([, fault]) =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const net = yield* faulty(p.url, { match: COPY, fault });
+        yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+        const [{ attempt }] = (yield* p.rows(
+          `SELECT attempt FROM ${p.backfills} WHERE path LIKE '%/v2/insert/0'`,
+        )) as [{ attempt: string }];
+        if (fault === "close")
+          yield* p.rebuild(
+            "resolve",
+            [],
+            /Cannot prove INSERT outcome.*no record of it, run clickbox rebuild restart events/,
+          );
+        expect(yield* p.rebuild("status")).toMatchObject({
+          reason: expect.stringMatching(/rebuild resolve.*rebuild restart/),
+        });
+        const old = yield* p.uuid("events_new");
+        const asked = yield* p.rebuild("restart");
+        expect(asked).toMatchObject({
+          state: "confirm",
+          next: expect.stringMatching(
+            /outcome of an earlier insert is unknown \(batch 0\).*not sent again.*only go into the table that is dropped/,
+          ),
+        });
+        expect(yield* p.uuid("events_new")).toBe(old);
+        yield* p.rebuild("restart", ["--confirm", asked.confirmation]);
+        expect(yield* p.count("events_new")).toBe(0);
+        // Nobody claims to know how it ended.
+        expect(
+          yield* p.rows(
+            `SELECT phase FROM ${p.backfills} WHERE attempt = '${attempt}'`,
+          ),
+        ).toEqual([{ phase: "started" }]);
+        yield* p.finish();
+        expect(net.requests.filter((r) => COPY.test(r.sql))).toHaveLength(1);
+      }),
+  );
+
+  it.effect("restarts a copy that an older version has started", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", [...paused, "--batches", "1"]);
+      yield* asOldVersion(p);
+      // The insert of the old version has an end. Only that of this one is open.
+      const net = yield* faulty(p.url, { match: COPY, fault: "close" });
+      yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+      const old = yield* p.uuid("events_new");
+      yield* p.restart();
+      expect(yield* p.uuid("events_new")).not.toBe(old);
+      expect(yield* p.count("events_new")).toBe(0);
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("does not restart while such an insert still runs", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, { match: COPY, fault: "close" });
+      yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+      const id = net.requests.find((r) => r.fault)!.queryId!;
+      yield* p.command(
+        "CREATE TABLE other (n UInt8) ENGINE=MergeTree ORDER BY n",
+      );
+      const other = yield* connect(p.url);
+      const running = other
+        .command({
+          query:
+            "INSERT INTO other SELECT sleepEachRow(1) FROM numbers(60) SETTINGS max_block_size = 1, function_sleep_max_microseconds_per_block = 0",
+          query_id: id,
+        })
+        .catch(() => {});
+      yield* p
+        .rows(`SELECT 1 FROM system.processes WHERE query_id = '${id}'`)
+        .pipe(
+          Effect.repeat({
+            until: (rows) => rows.length > 0,
+            schedule: Schedule.spaced("50 millis"),
+          }),
+          Effect.timeout("10 seconds"),
+        );
+      yield* p.rebuild("restart", [], /still running/);
+      yield* p.command(`KILL QUERY WHERE query_id = '${id}' SYNC`);
+      yield* Effect.promise(() => running);
+      yield* p.command("DROP TABLE other");
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+
+  // The statement itself must fail, whatever the journal says.
+  it.effect.skipIf(!createUsers)(
+    "sends an insert that writes only to the table it was made for",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* created();
+        const net = yield* faulty(p.url, { match: COPY, fault: "close" });
+        yield* p.rebuild("run", paused, /Unknown outcome/, net.url);
+        const { sql } = net.requests.find((r) => r.fault)!;
+        const uuid = (yield* p.uuid("events_new"))!;
+        expect(sql).toContain(uuid);
+        const user = yield* role(p.url, [
+          `ALL ON ${p.database}.*`,
+          "SELECT ON system.*",
+        ]);
+        const refused = Effect.fn(function* (
+          query: string,
+          settings: ClickHouseSettings = {},
+          url = p.url,
+        ) {
+          const client = yield* connect(url);
+          const error = yield* Effect.promise(() =>
+            client.command({ query, clickhouse_settings: settings }).then(
+              () => "nothing",
+              (error) => String(error),
+            ),
+          );
+          expect(error, query).toContain("is not the table that this copy");
+          expect(yield* p.count("events_new")).toBe(0);
+        });
+        const other = sql.replace(uuid, crypto.randomUUID());
+        for (const settings of [
+          {},
+          { empty_result_for_aggregation_by_empty_set: 1 },
+          { enable_analyzer: 0 },
+          { enable_scalar_subquery_optimization: 0 },
+        ] as ClickHouseSettings[])
+          yield* refused(other, settings);
+        yield* refused(sql.replace(uuid, ""));
+        // An account that cannot see the table.
+        const policy = "p_" + user.name;
+        const admin = yield* connect(p.url);
+        yield* Effect.acquireRelease(
+          p.command(
+            `CREATE ROW POLICY ${policy} ON system.tables FOR SELECT USING NOT (database = '${p.database}' AND name = 'events_new') TO ${user.name}`,
+          ),
+          () =>
+            Effect.promise(() =>
+              admin
+                .command({
+                  query: `DROP ROW POLICY IF EXISTS ${policy} ON system.tables`,
+                })
+                .catch(() => {}),
+            ),
+        );
+        yield* refused(sql, {}, user.url);
+        // Nor one that reads no rows.
+        yield* p.command("TRUNCATE TABLE events");
+        yield* refused(other);
+      }),
+  );
+});
