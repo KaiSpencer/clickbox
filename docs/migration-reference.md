@@ -507,7 +507,7 @@ Clickbox replaces only the dictionary that `plan` found. If another dictionary, 
 
 #### Revert a dictionary
 
-[`migrate revert`](recovery.md#undo-or-reorder-a-migration) takes the earlier definition from your migrations, never from the server. It undoes a replacement with `CREATE OR REPLACE DICTIONARY` and a drop with `CREATE DICTIONARY`. To undo a migration that creates a dictionary, pass `--drop-dictionary` with its name, as for a view. If a later migration uses something that the revert would take away, such as a new attribute, Clickbox refuses and names that statement.
+[`migrate revert`](recovery.md#undo-or-reorder-a-migration) takes the earlier definition from your migrations, never from the server. It undoes a replacement with `CREATE OR REPLACE DICTIONARY` and a drop with `CREATE DICTIONARY`. To undo a migration that creates a dictionary, pass `--drop-dictionary` with its name, as for a view. If a later migration uses something that the revert would take away, such as a new attribute, Clickbox refuses and names what uses it.
 
 A revert does not change stored rows. They keep the values that were looked up while the other definition was in place.
 
