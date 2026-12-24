@@ -101,8 +101,19 @@ test("adoption acknowledges a whole baseline and rejects conflicting evidence", 
   expect(Result.getOrThrow(plan([...baseline, later], [recorded]))).toEqual([
     later,
   ]);
+  // The row of a first run can arrive after a second one has recorded the same.
+  const ids = { ...recorded, table_ids: '[["t","a"]]' };
+  expect(
+    Result.getOrThrow(
+      plan([...baseline, later], [ids, { ...ids, attempt: "again" }]),
+    ),
+  ).toEqual([later]);
   for (const events of [
-    [recorded, recorded],
+    [recorded, ids],
+    [ids, { ...ids, table_ids: '[["t","b"]]' }],
+    [recorded, { ...recorded, digest: "changed" }],
+    [recorded, { ...recorded, path: "20261218090001_adopt" }],
+    [recorded, recorded, { ...recorded, phase: "started" as const }],
     [recorded, { ...start, path: baseline[0]!.path }],
     [{ ...recorded, digest: "changed" }],
   ])

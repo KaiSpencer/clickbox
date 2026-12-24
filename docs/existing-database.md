@@ -20,7 +20,7 @@ The export includes a baseline, which is a migration that describes the schema y
 
 Use the same committed baseline and project ID in every environment, and pause schema changes while you verify a target.
 
-**Not with replicated tables yet.** If the baseline has a `Replicated…MergeTree` table, `migrate adopt --apply` refuses it and changes nothing. `migrate apply` can create the objects in an empty database. You can still [keep the definitions and review changes to them](migration-reference.md#replicated-tables). To manage only the other objects, select them with `--table` when you first export.
+**With replicated tables**, run `migrate adopt --apply` once, on any server, because all of them share the history. First set up [what `migrate apply` needs](migration-reference.md#before-the-first-apply), including `SELECT` on `system.zookeeper`. Clickbox records the baseline only if every replica has the current definition of each table. `migrate adopt` works without all that, and warns about what is missing.
 
 | Target | Command | Result |
 | --- | --- | --- |

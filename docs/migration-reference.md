@@ -677,7 +677,7 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 - A server that joined just now can lack part of the history. Commands that read the history, such as `migrate status` and `migrate apply`, then wait up to five seconds and stop with an error, until that server has all of it.
 - Clickbox never converts a journal. If `clickbox` already is another kind of database, create one with another name and set [`journal`](configuration.md#project-configuration) to a table in it. The error of `migrate apply` prints the statement.
 - The account needs `SELECT` on `system.clusters`, `system.database_replicas` and `system.replicas`.
-- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement. We recommend it even if you do not use `ALTER`, because fewer attempts then stay blocked after an error or a lost answer.
+- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate adopt --apply` and `schema accept --confirm` need it too, if the project manages a replicated table. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement. We recommend it even if you do not use `ALTER`, because fewer attempts then stay blocked after an error or a lost answer.
 
 **Why Clickbox reads Keeper.** ClickHouse can report an `ALTER` as done on every replica while one of them still has the old columns. Only Keeper shows when each one has the change. An application that you deploy right after `migrate apply` could otherwise fail on that server.
 
@@ -698,7 +698,7 @@ A materialized view runs only on the server that gets an insert, never for rows 
 - **A replicated table** must have exactly the replicas of the database. Clickbox compares `total_replicas` in `system.replicas` with the number of replicas of the database. A replica that is detached still counts.
 - **A table without a replicated engine** can only be the first table of a view without `REFRESH`, if the database has several replicas. Each server then runs the view for its own rows, and a replicated `TO` table collects them. In a join, in a subquery or with `REFRESH`, Clickbox refuses it. It also does if the query uses the name of the table a second time, even for something else, so choose other names in `WITH` and for aliases.
 
-If a view does not pass, `apply` sends nothing. It checks again right before the view, because another replica can join during the run. `migrate plan` warns about both new and existing views.
+If a view does not pass, `apply` sends nothing. It checks again right before the view, because another replica can join during the run. `migrate plan` warns about both new and existing views, also about one that a pending migration drops or changes, because its table can already lack rows. `migrate adopt --apply` and `schema accept` give the same warning and continue, because the view already exists.
 
 **Clickbox does not watch your tables.** If somebody adds a replica outside the database after the view was created, the view misses the rows that arrive there, until you run `migrate plan` and see its warning.
 
@@ -716,9 +716,11 @@ In such a project, `migrate apply` does not send `INSERT`, `EXCHANGE TABLES` and
 
 These commands refuse a project or database with replicated tables, also if the only one is in `external/`, and change nothing. They still do after the last one is dropped, because the migration history stays shared:
 
-- `migrate adopt --apply`, and `schema push`, `accept` and `restore`. `migrate adopt` can write the definitions and a baseline, but not record it.
+- `schema push` and `schema restore`
 - all `backfill` commands except `status`, and migrations that wait for a backfill
 - all `rebuild` commands that create or copy a table
+
+`schema accept` works, except for a column with a new type. See [drift with replicated tables](drift.md#replicated-tables).
 
 Replicated tables in an `Atomic` database, `ON CLUSTER` and `Distributed` tables are not supported.
 

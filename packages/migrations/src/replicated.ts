@@ -266,10 +266,14 @@ export const refuseReplicated = Effect.fn("Replicated.refuse")(function* (
       `This command does not support replicated tables yet, and ${table.name} uses ${table.engine}. Change such tables with migrate generate and migrate apply. See https://clickbox.dev/docs/migration-reference#replicated-tables`,
     );
 });
-/** The same for the live tables, and for views with a hidden one. */
+/**
+ * The same for the live tables, and for views with a hidden one. No command
+ * supports those views, so a `shared` project refuses only them.
+ */
 export const refuseReplicatedLive = Effect.fn("Replicated.refuseLive")(
-  function* (tables: Snapshot) {
-    yield* refuseReplicated(tables.map((t) => ({ ...t, path: t.name })));
+  function* (tables: Snapshot, shared = false) {
+    if (!shared)
+      yield* refuseReplicated(tables.map((t) => ({ ...t, path: t.name })));
     for (const { name, engine, sql } of tables)
       if (engine === storedView) yield* refuseHidden(name, name, sql);
   },
