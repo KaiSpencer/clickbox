@@ -11,6 +11,8 @@ function warning(step: SingleStep, reviewed: Reviewed) {
     return `${reviewed.replacedDictionaries.has(path) ? "ClickHouse has to load the dictionary again. While its source is down, inserts and queries that use it fail. Stored rows keep the values that were looked up when they were inserted. " : ""}Clickbox has not contacted the source. To test it after applying, run SYSTEM RELOAD DICTIONARY ${step.target}.`;
   if (kind === "dropDictionary" && !reviewed.absent.has(path))
     return "Queries that use the dictionary fail until it exists again.";
+  if (reviewed.storedDrops.has(path))
+    return "The view keeps its own rows, and ClickHouse deletes them with it.";
   return reviewed.absent.has(path)
     ? /(Index|Projection)$/.test(kind)
       ? "Nothing to change, so Clickbox records the statement without running it."

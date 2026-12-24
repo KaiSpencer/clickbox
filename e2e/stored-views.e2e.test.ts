@@ -3,6 +3,7 @@ import { expect } from "@effect/vitest";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { clickbox, clickboxJson } from "./fixtures.ts";
+import { proxy } from "./proxy.ts";
 import {
   connect,
   createUsers,
@@ -13,7 +14,8 @@ import {
 
 // Materialized views without a TO table. ClickHouse keeps their rows in a table
 // with a hidden name, and drops that table with the view. Clickbox adopts such a
-// view and must never do anything that loses its rows.
+// view and must never do anything that loses its rows, except for a DROP VIEW that
+// somebody approved.
 
 const table =
   "CREATE TABLE t (id UInt32, c String, n UInt8) ENGINE = MergeTree ORDER BY id";
@@ -62,6 +64,72 @@ const adopted = Effect.fn("StoredViews.adopted")(function* (
   expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
   return project;
 });
+
+const dropping = Effect.fn("StoredViews.dropping")(function* (
+  ddl?: readonly string[],
+) {
+  const project = yield* adopted(ddl);
+  yield* project.fs.remove(join(project.dir, "schema/counts.sql"));
+  yield* project.exec(
+    "migrate generate drop --drop-view counts --allow-destructive".split(" "),
+  );
+  const views = Effect.map(
+    project.rows(
+      "SELECT count() AS n FROM system.tables WHERE database = currentDatabase() AND (name = 'counts' OR startsWith(name, '.inner_id.'))",
+    ),
+    ([row]) => Number((row as { n: unknown }).n),
+  );
+  const plan = Effect.map(
+    project.exec(["migrate", "plan"]),
+    ({ confirmation, statements }) => ({
+      confirmation: confirmation as string,
+      warning: (statements as { warning: string }[])[0]!.warning,
+    }),
+  );
+  const apply = (token: string, failure?: RegExp, url = project.url) =>
+    clickboxJson(
+      ["migrate", "apply", project.migrations, "--confirm", token],
+      url,
+      failure,
+      project.cwd,
+    );
+  return { ...project, views, plan, apply };
+});
+// Runs something after the plan was checked and before the statement is sent.
+const between = Effect.fn("StoredViews.between")(function* <A, E, R, B, F, Q>(
+  url: string,
+  change: Effect.Effect<A, E, R>,
+  apply: (url: string) => Effect.Effect<B, F, Q>,
+) {
+  const arrived = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const server = yield* proxy(url, {
+    rules: [
+      {
+        match: /^INSERT INTO [^]*"started"/,
+        fault: {
+          holdRequest: () => {
+            arrived.resolve();
+            return release.promise;
+          },
+        },
+        once: true,
+      },
+    ],
+  });
+  yield* Effect.all(
+    [
+      apply(server.url),
+      Effect.promise(() => arrived.promise).pipe(
+        Effect.andThen(change),
+        Effect.ensuring(Effect.sync(() => release.resolve())),
+      ),
+    ],
+    { concurrency: 2 },
+  );
+  return server;
+});
+const gone = "counts and its internal table are already gone on this server";
 
 serverTests("Materialized views that keep their own rows", (it) => {
   it.effect("no command that repairs drift loses the rows", () =>
@@ -151,7 +219,6 @@ serverTests("Materialized views that keep their own rows", (it) => {
         /counts: This view keeps its own rows/,
       );
       for (const sql of [
-        "DROP VIEW counts",
         "DROP TABLE counts",
         "RENAME TABLE counts TO other",
         "ALTER TABLE counts MODIFY QUERY SELECT c, sum(n) AS total FROM t GROUP BY c",
@@ -523,6 +590,21 @@ serverTests("Materialized views that keep their own rows", (it) => {
       yield* project.command(view);
       yield* project.command(`INSERT INTO counts SELECT * FROM ${kept}`);
       expect(hidden).toContain(name);
+      // The journal still tells which view the table belongs to.
+      const docs = yield* project.fs.readFileString(
+        "docs/existing-database.md",
+      );
+      const query = /SELECT recorded_at[^]*?ORDER BY recorded_at/.exec(
+        docs,
+      )![0];
+      const recorded = yield* project.rows(
+        query
+          .replace("clickbox.migrations", project.journal)
+          .replace("<database>", project.database),
+      );
+      expect(recorded).toMatchObject([
+        { view_uuid: name.replace(".inner_id.", "") },
+      ]);
       const accept = ["schema", "accept"];
       const { confirmation } = yield* project.exec(accept);
       yield* project.exec([...accept, "--confirm", confirmation]);
@@ -634,6 +716,331 @@ serverTests("Materialized views that keep their own rows", (it) => {
         ["migrate", "adopt", join(project.dir, "again/migrations")],
         target.href,
         /counts: .*only in a database that gives views a UUID/,
+        project.cwd,
+      );
+    }),
+  );
+
+  it.effect("is dropped with its rows after an approval that says so", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted([
+        table,
+        view,
+        "CREATE VIEW big AS SELECT c FROM counts WHERE total > 1",
+      ]);
+      const generate = (args: string, failure?: RegExp) =>
+        project.exec(
+          ["migrate", "generate", "drop", ...args.split(" ")],
+          failure,
+        );
+      yield* project.fs.remove(join(project.dir, "schema/counts.sql"));
+      yield* project.fs.remove(join(project.dir, "schema/big.sql"));
+      yield* generate(
+        "--drop-view big",
+        /counts: .*specify --drop-view counts/,
+      );
+      yield* generate(
+        "--drop-view big --drop-view counts",
+        /counts: the view keeps its own rows, and all of them will be lost\. .*--allow-destructive/,
+      );
+      const { sql } = yield* generate(
+        "--drop-view big --drop-view counts --allow-destructive",
+      );
+      expect(sql).toEqual(["DROP VIEW big;", "DROP VIEW counts;"]);
+      const plan = Effect.map(project.output(["migrate", "plan"]), (result) => {
+        expect(result.stdout).not.toMatch(hiddenName);
+        return JSON.parse(result.stdout) as {
+          confirmation: string;
+          statements: { warning: string }[];
+        };
+      });
+      const first = yield* plan;
+      expect(first.statements[1]!.warning).toMatch(
+        /^The view keeps its own rows, and ClickHouse deletes them with it\. Dropping counts also deletes its internal table with 1 row \(\d+ bytes\)\.$/,
+      );
+      // More rows need no other approval, and a refusal names them too.
+      yield* project.command("INSERT INTO t VALUES (3, 'b', 5)");
+      yield* project.exec(
+        ["migrate", "apply"],
+        /Dropping counts also deletes its internal table with 2 rows .*--confirm/,
+      );
+      expect((yield* plan).confirmation).toBe(first.confirmation);
+      yield* project.exec([
+        "migrate",
+        "apply",
+        "--confirm",
+        first.confirmation,
+      ]);
+      expect(yield* project.rows("SHOW TABLES")).toEqual([{ name: "t" }]);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      // Its name can be used again.
+      yield* project.addMigration(
+        "again",
+        "CREATE TABLE counts (id UInt32) ENGINE = MergeTree ORDER BY id",
+      );
+      yield* project.exec(["migrate", "apply"]);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
+
+  it.effect("push and restore never drop it", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      yield* project.fs.remove(join(project.dir, "schema/counts.sql"));
+      yield* project.exec(
+        "schema push --drop-view counts --allow-destructive".split(" "),
+        /counts: .*schema push does not drop it/,
+      );
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+    }),
+  );
+
+  for (const what of ["view", "internal table"] as const)
+    it.effect(`is not dropped if its ${what} was replaced`, () =>
+      Effect.gen(function* () {
+        const project = yield* dropping();
+        const hidden = yield* project.hidden;
+        const { confirmation } = yield* project.plan;
+        const replace = Effect.gen(function* () {
+          if (what === "view") {
+            yield* project.command("RENAME TABLE counts TO original");
+            yield* project.command(view);
+          } else {
+            yield* project.command(`CREATE TABLE other AS ${hidden}`);
+            yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
+          }
+        });
+        const server = yield* between(project.url, replace, (url) =>
+          project.apply(
+            confirmation,
+            what === "view"
+              ? /counts is not the view that was planned.*This statement was not sent/
+              : /counts or its internal table is not the one that your migrations recorded.*This statement was not sent/,
+            url,
+          ),
+        );
+        expect(server.requests.some((r) => r.sql.startsWith("DROP"))).toBe(
+          false,
+        );
+        expect(
+          yield* project.rows(
+            `SELECT c, total FROM ${what === "view" ? "original" : "other"}`,
+          ),
+        ).toEqual([{ c: "a", total: 3 }]);
+        // Not in a new plan either.
+        yield* project.exec(["migrate", "plan"], /counts/);
+      }),
+    );
+
+  it.effect("is not dropped while something reads its internal table", () =>
+    Effect.gen(function* () {
+      const project = yield* dropping();
+      const { confirmation } = yield* project.plan;
+      const hidden = yield* project.hidden;
+      const name = hidden.replaceAll("`", "");
+      yield* project.command(
+        "CREATE TABLE u (c String, total UInt64) ENGINE = MergeTree ORDER BY c",
+      );
+      for (const [kind, sql] of [
+        ["VIEW", `CREATE VIEW reader AS SELECT c FROM ${hidden}`],
+        ["VIEW", "CREATE VIEW reader AS SELECT c FROM counts"],
+        [
+          "VIEW",
+          `CREATE MATERIALIZED VIEW reader TO u AS SELECT c, total FROM ${hidden}`,
+        ],
+        [
+          "VIEW",
+          `CREATE MATERIALIZED VIEW reader TO ${hidden} AS SELECT c, total FROM u`,
+        ],
+        [
+          "TABLE",
+          `CREATE TABLE reader AS u ENGINE = Merge(currentDatabase(), '^\\\\.inner_id')`,
+        ],
+        [
+          "TABLE",
+          `CREATE TABLE reader AS u ENGINE = Distributed('default', currentDatabase(), '${name}')`,
+        ],
+        [
+          "DICTIONARY",
+          `CREATE DICTIONARY reader (c String, total UInt64) PRIMARY KEY c SOURCE(CLICKHOUSE(DB '${project.database}' TABLE '${name}')) LAYOUT(COMPLEX_KEY_HASHED()) LIFETIME(0)`,
+        ],
+      ] as const) {
+        yield* project.command(sql);
+        const { exitCode, stdout } = yield* project.output([
+          "migrate",
+          "apply",
+          "--confirm",
+          confirmation,
+        ]);
+        expect({ sql, exitCode, stdout }).toMatchObject({
+          exitCode: 1,
+          stdout: expect.stringMatching(/Live dependency .*counts/),
+        });
+        expect(stdout).not.toMatch(hiddenName);
+        yield* project.command(`DROP ${kind} reader SYNC`);
+      }
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+    }),
+  );
+
+  it.effect("a drop with a lost reply is sent once and can be resolved", () =>
+    Effect.gen(function* () {
+      const project = yield* dropping();
+      const name = (yield* project.hidden).replaceAll("`", "");
+      const { confirmation } = yield* project.plan;
+      const server = yield* proxy(project.url, {
+        rules: [{ match: /^DROP VIEW/, fault: "loseResponse" }],
+      });
+      yield* project.apply(confirmation, /Unknown outcome/, server.url);
+      yield* project.apply(confirmation, /Unknown outcome/, server.url);
+      expect(
+        server.requests.filter((r) => r.sql.startsWith("DROP")),
+      ).toHaveLength(1);
+      const [row] = yield* project.rows(
+        `SELECT attempt FROM ${project.journal} WHERE database_name = currentDatabase() AND phase = 'started'`,
+      );
+      const { attempt } = row as { attempt: string };
+      const [dropped] = yield* project.rows(
+        `SELECT uuid FROM system.dropped_tables WHERE database = currentDatabase() AND table = '${name}'`,
+      );
+      // As long as the table is there, its rows are too.
+      yield* project.command(
+        `UNDROP TABLE \`${name}\` UUID '${(dropped as { uuid: string }).uuid}'`,
+      );
+      yield* project.exec(
+        ["migrate", "resolve", attempt],
+        /counts is gone, but its internal table still exists/,
+      );
+      yield* project.command(`DROP TABLE \`${name}\` SYNC`);
+      yield* project.exec(["migrate", "resolve", attempt]);
+      expect((yield* project.exec(["migrate", "apply"])).applied).toEqual([]);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
+
+  it.effect("a drop that ClickHouse refuses for its size can run later", () =>
+    Effect.gen(function* () {
+      const project = yield* dropping();
+      const { confirmation } = yield* project.plan;
+      const guarded = new URL(project.url);
+      guarded.searchParams.set(
+        "clickhouse_setting_max_table_size_to_drop",
+        "1",
+      );
+      yield* project.apply(
+        confirmation,
+        /refused DROP VIEW \(TABLE_SIZE_EXCEEDS/,
+        guarded.href,
+      );
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+      yield* project.apply((yield* project.plan).confirmation);
+      expect(yield* project.views).toBe(0);
+    }),
+  );
+
+  it.effect("records the drop of one that is gone, without running it", () =>
+    Effect.gen(function* () {
+      const project = yield* dropping();
+      const present = yield* project.plan;
+      yield* project.command("DROP VIEW counts");
+      const { confirmation, warning } = yield* project.plan;
+      expect(warning).toMatch(new RegExp("^" + gone));
+      // The approval of a real drop does not cover this.
+      yield* project.apply(present.confirmation, /not for|current approval/);
+      const server = yield* proxy(project.url);
+      yield* project.apply(confirmation, undefined, server.url);
+      expect(server.requests.some((r) => r.sql.startsWith("DROP"))).toBe(false);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
+
+  // Each of these leaves something that can hold the rows.
+  const left: Record<
+    string,
+    readonly [change: (hidden: string) => readonly string[], refused: RegExp]
+  > = {
+    "its internal table is back": [
+      (hidden) => [
+        "RENAME TABLE counts TO other",
+        `CREATE TABLE saved AS ${hidden}`,
+        "DROP VIEW other SYNC",
+        `RENAME TABLE saved TO ${hidden}`,
+      ],
+      /counts is gone, but its internal table still exists/,
+    ],
+    "it has another name": [
+      () => ["RENAME TABLE counts TO other"],
+      /Cannot prove that counts is gone/,
+    ],
+    "it is detached": [() => ["DETACH TABLE counts PERMANENTLY"], /counts/],
+    "both are detached": [
+      (hidden) => [
+        "DETACH TABLE counts PERMANENTLY",
+        `DETACH TABLE ${hidden} PERMANENTLY`,
+      ],
+      /Cannot prove that counts is gone/,
+    ],
+    "another view has its name": [
+      () => ["DROP VIEW counts SYNC", view],
+      /Managed schema drift/,
+    ],
+  };
+  for (const [name, [change, refused]] of Object.entries(left))
+    it.effect(`does not count one as gone if ${name}`, () =>
+      Effect.gen(function* () {
+        const project = yield* dropping();
+        for (const sql of change(yield* project.hidden))
+          yield* project.command(sql);
+        const { exitCode, stdout } = yield* project.output(["migrate", "plan"]);
+        expect(exitCode).toBe(1);
+        expect(stdout).toMatch(refused);
+        expect(stdout).not.toMatch(hiddenName);
+      }),
+    );
+
+  it.effect("accepts that one is gone, but only if its table is too", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const hidden = yield* project.hidden;
+      const accept =
+        "schema accept --drop-view counts --allow-destructive".split(" ");
+      yield* project.command("RENAME TABLE counts TO other");
+      yield* project.exec(accept, /Cannot prove that counts is gone/);
+      yield* project.command(`CREATE TABLE saved AS ${hidden}`);
+      yield* project.command("DROP VIEW other SYNC");
+      yield* project.command(`RENAME TABLE saved TO ${hidden}`);
+      yield* project.exec(accept, /its internal table still exists/);
+      yield* project.command(`DROP TABLE ${hidden} SYNC`);
+      yield* project.exec(["schema", "accept"], /counts: .*--drop-view counts/);
+      for (const action of ["push", "restore"])
+        yield* project.exec(
+          ["schema", action, "--allow-destructive"],
+          /Missing managed table/,
+        );
+      const { confirmation, risks } = yield* project.exec(accept);
+      expect(risks).toEqual([
+        "counts: the view keeps its own rows, and all of them will be lost.",
+      ]);
+      yield* project.exec([...accept, "--confirm", confirmation]);
+      yield* project.fs.remove(join(project.dir, "schema/counts.sql"));
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      expect((yield* project.exec(["migrate", "plan"])).pending).toBe(0);
+      yield* project.exec(["migrate", "generate", "same", "--preview"]);
+    }),
+  );
+
+  it.effect.skipIf(!createUsers)("needs to see detached tables", () =>
+    Effect.gen(function* () {
+      const project = yield* dropping();
+      yield* project.command("DROP VIEW counts");
+      const { url } = yield* role(project.url, [
+        `SHOW, SELECT, INSERT, CREATE, ALTER ON ${project.database}.*`,
+        `SHOW, SELECT, INSERT, CREATE, ALTER ON ${project.journal.split(".")[0]}.*`,
+      ]);
+      yield* clickboxJson(
+        ["migrate", "plan", project.migrations],
+        url,
+        /Grant SELECT on system\.detached_tables/,
         project.cwd,
       );
     }),

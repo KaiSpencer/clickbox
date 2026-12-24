@@ -177,6 +177,20 @@ it.live("refuses what loses or rewrites rows, and says why", () =>
     expect(
       yield* reasons([events(), totals], [events(), totals, counts()]),
     ).toBe("counts: the view is no longer defined.");
+    const stored =
+      "CREATE MATERIALIZED VIEW counts (n UInt64) ENGINE = SummingMergeTree ORDER BY tuple() AS SELECT count() AS n FROM events;";
+    expect(yield* reasons([events()], [events(), stored])).toContain(
+      "counts: the view keeps its own rows, and all of them will be lost.",
+    );
+    // A default can hold a key.
+    const summing = (columns: string) =>
+      events(columns, "ENGINE = SummingMergeTree ORDER BY id");
+    const added = yield* reasons(
+      [summing("id UInt64, n UInt8, k String DEFAULT 'sentinel'")],
+      [summing("id UInt64, n UInt8")],
+    );
+    expect(added).toContain("ADD COLUMN k String DEFAULT '…'");
+    expect(added).not.toContain("sentinel");
     // Nothing here may promise that results stay, because a reset deletes them.
     expect(
       yield* reasons(

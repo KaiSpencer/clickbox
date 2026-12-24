@@ -494,11 +494,21 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const name = previous.name;
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
+    if (previous.engine === "StoredView" && !next && retired.delete(name)) {
+      risks.push(
+        name + ": the view keeps its own rows, and all of them will be lost.",
+      );
+      // After the ordinary views that read it, like a table.
+      starts.push({ name, at: edits.length });
+      edits.push("DROP VIEW " + name + ";");
+      touched.push({ table: name });
+      continue;
+    }
     if (previous.engine === "StoredView" || next?.engine === "StoredView")
       return yield* fault(
         name,
         previous.engine === "StoredView"
-          ? `This materialized view keeps its own rows. Clickbox can read it and check it for drift, but not change or drop it. ${next ? "Undo the change to its definition." : "Restore its definition."}`
+          ? `This materialized view keeps its own rows. ${next ? "Clickbox cannot change it. Undo the change to its definition." : `Restore its definition. To drop the view with all its rows, specify --drop-view ${name} explicitly.`}`
           : `Clickbox cannot turn this into a materialized view that keeps its own rows. ${needsTarget}.`,
       );
     if (previous.engine !== "Dictionary")

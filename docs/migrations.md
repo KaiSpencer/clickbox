@@ -135,6 +135,7 @@ Generation never guesses when a change could lose data or has more than one mean
 | Change a dictionary | No flag. Clickbox [replaces it](migration-reference.md#replace-a-dictionary). Confirm the deployment. |
 | Remove a dictionary | Pass `--drop-dictionary countries`. Confirm the deployment. See [dictionaries](migration-reference.md#dictionaries-in-schema). |
 | Remove an incremental view | Pass `--drop-view country_counts --allow-destructive`. New source rows stop reaching its destination. Rows already there stay. |
+| Remove a materialized view that [keeps its own rows](existing-database.md#drop-a-view-that-keeps-its-own-rows) | Pass `--drop-view counts --allow-destructive`. **This deletes its rows.** The plan says how many. |
 
 Repeat the table, view and dictionary flags for independent changes. Removing or renaming a file never drops anything by itself: name the table with `--drop-table`, the view with `--drop-view` or the dictionary with `--drop-dictionary`. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.
 

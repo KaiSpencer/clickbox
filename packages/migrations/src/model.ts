@@ -559,6 +559,8 @@ export type Reviewed = {
   // The engine of the table that a statement changes, if its rows change only by
   // the rules of that engine. A TTL with GROUP BY combines rows in any engine.
   engines: ReadonlyMap<string, string>;
+  // DROP VIEW on materialized views that keep their own rows, which deletes them.
+  storedDrops: ReadonlySet<string>;
   // What else to say about a statement, as it depends on the table.
   notes: ReadonlyMap<string, readonly string[]>;
   // IF [NOT] EXISTS for a projection that makes the action do nothing, by path
@@ -611,6 +613,7 @@ function classifySingle(
     replacedDictionaries,
     undeletable,
     absent,
+    storedDrops,
   }: Partial<Reviewed>,
 ) {
   const rewrite = !!rewrites?.has(step.path);
@@ -623,7 +626,10 @@ function classifySingle(
     (step.kind === "dictionary" &&
       (replacedDictionaries?.has(step.path) ?? !!step.replace));
   const destructive =
-    (drops && (kind === "dropTable" || kind === "dropColumn")) ||
+    (drops &&
+      (kind === "dropTable" ||
+        kind === "dropColumn" ||
+        !!storedDrops?.has(step.path))) ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
     ((kind === "modifyTTL" || kind === "modifyColumnTTL") &&
       expiring?.get(step.path) !== false) ||

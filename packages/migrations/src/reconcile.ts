@@ -18,6 +18,7 @@ import {
   inspectSchema,
   openReplay,
   expectedFrom,
+  recordedIdentities,
   type Snapshot,
 } from "./schema.ts";
 import {
@@ -76,7 +77,8 @@ import {
   type Options,
   withKept,
 } from "./generate.ts";
-import { creates, objectOf, shownEngine } from "./objects.ts";
+import { creates, objectOf, shownEngine, storedView } from "./objects.ts";
+import { storedGone } from "./stored-drops.ts";
 
 // Whether a view writes to a table of its own choice. Any other view stores its
 // rows in an inner table.
@@ -560,6 +562,25 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
             }),
           ),
         );
+  // Only a migration may delete the rows of such a view.
+  for (const { name, engine } of accept ? [] : actual)
+    if (engine === storedView && !desired.some((t) => t.name === name))
+      return yield* fault(
+        name,
+        `This materialized view keeps its own rows, so ${action.replace("-", " ")} does not drop it. Use migrate generate --drop-view ${name}.`,
+      );
+  // Accepting that one is gone records that its rows are, too.
+  if (accept) {
+    const recorded = yield* recordedIdentities(steps, events);
+    for (const { name, engine } of expected) {
+      if (engine !== storedView || actual.some((t) => t.name === name))
+        continue;
+      const view = recorded.get(name);
+      if (!view)
+        return yield* fault(name, "Your migrations did not record this view.");
+      yield* storedGone(name, name, view);
+    }
+  }
   // A replaced view is dropped before any edits. Verify from the state
   // immediately after that drop, without executing the old query locally.
   const rebuilt = new Set(
