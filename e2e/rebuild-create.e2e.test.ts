@@ -881,6 +881,7 @@ serverTests("Rebuild create", (it) => {
               ] as const,
           ),
           ["max_partitions_to_read", 1, /The new table gets 3 partitions/],
+          ["max_rows_to_group_by", 2, /3 partitions, .*max_rows_to_group_by/],
         ] as const) {
           const url = new URL(p.url);
           url.searchParams.set("clickhouse_setting_" + setting, String(value));
@@ -900,6 +901,30 @@ serverTests("Rebuild create", (it) => {
         }
         yield* p.cmd(["rebuild", "create", "events", "--preview"]);
       }),
+  );
+  it.effect("computes and rebuilds a descending sorting key", () =>
+    Effect.gen(function* () {
+      const layout = (key: string) =>
+        `CREATE TABLE events (id UInt64, code String) ENGINE=MergeTree ORDER BY ${key} SETTINGS allow_experimental_reverse_key=1`;
+      const p = yield* project(
+        layout("id"),
+        { events: layout("(toUInt64(code) DESC, id)") },
+        "INSERT INTO events VALUES (1, '7'), (2, 'guest'), (3, '9')",
+      );
+      yield* p.cmd(
+        ["rebuild", "create", "events"],
+        /cannot compute ORDER BY for every row of events/,
+      );
+      yield* p.command("DELETE FROM events WHERE code = 'guest'");
+      yield* p.cmd(["rebuild", "create", "events"]);
+      yield* p.cmd(["migrate", "apply"], /1 statements applied/);
+      yield* p.cmd(["rebuild", "run", "events", "--ingestion-paused"]);
+      yield* p.apply;
+      expect(yield* p.rows("SELECT code FROM events")).toEqual([
+        { code: "9" },
+        { code: "7" },
+      ]);
+    }),
   );
   it.effect("refuses a byte limit of the account until the copy starts", () =>
     Effect.gen(function* () {

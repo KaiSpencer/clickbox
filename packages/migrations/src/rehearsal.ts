@@ -66,6 +66,25 @@ const clauses = (tokens: readonly EditorToken[], starts: RegExp) => {
 };
 const storage =
   /^((PARTITION|ORDER|SAMPLE) BY|PRIMARY KEY|ENGINE =|SETTINGS |COMMENT |TTL )/i;
+// A sorting key without the direction of each column, because only a key can have
+// one. It follows an expression, unlike a column named `desc`. Gives the tokens
+// between the directions.
+const undirected = (key: readonly EditorToken[]) => {
+  const found: EditorToken[][] = [[]];
+  for (const [i, token] of key.entries()) {
+    const { text } = token;
+    const before = key[i - 1]?.text ?? "";
+    if (
+      /^(ASC|DESC)(ENDING)?$/i.test(text) &&
+      /^([,)]|)$/.test(key[i + 1]?.text ?? "") &&
+      /[\w)\]"'`]$/.test(before) &&
+      !/^(AND|OR|NOT|I?LIKE|IN|DIV|MOD|BETWEEN|REGEXP)$/i.test(before)
+    )
+      found.push([]);
+    else found.at(-1)!.push(token);
+  }
+  return found;
+};
 // These only store the values of their expression, or a summary of them.
 const simpleIndex =
   /^(minmax|set|bloom_filter|ngrambf_v1|tokenbf_v1|sparse_grams|text)$/i;
@@ -130,7 +149,10 @@ export const computedOnInsert = Effect.fn("Rebuild.computedOnInsert")(
       const [first, second] = clause;
       const what = `${first?.text} ${second?.text}`.toUpperCase();
       if (!/^((PARTITION|ORDER|SAMPLE) BY|PRIMARY KEY)$/.test(what)) continue;
-      const key = text(clause.slice(2));
+      const parts = clause.slice(2);
+      const key = (what === "ORDER BY" ? undirected(parts) : [parts])
+        .map(text)
+        .join("");
       expressions.push({ what, sql: key });
       if (what === "PARTITION BY") partition = key;
     }
@@ -152,6 +174,12 @@ const closing = (tokens: readonly EditorToken[]) => {
 // be computed outside of a table, and nothing about the rows.
 const unfit =
   /^(UNKNOWN_IDENTIFIER|SYNTAX_ERROR|UNKNOWN_FUNCTION|NOT_AN_AGGREGATE|ILLEGAL_AGGREGATION|ILLEGAL_TYPE_OF_ARGUMENT|UNKNOWN_SETTING|SETTING_CONSTRAINT_VIOLATION|READONLY|NOT_IMPLEMENTED|UNSUPPORTED_METHOD)$/;
+// The copy and its checks read all partitions of the new table together, and
+// group its parts by partition.
+const partitionLimits = [
+  { name: "max_partitions_to_read", can: "read" },
+  { name: "max_rows_to_group_by", can: "group" },
+];
 const row = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ found: Schema.Array(Schema.String) })]),
 );
@@ -186,7 +214,12 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     // Two reads in one statement, because that check reads both tables at once.
     // A limit that stops it then stops this one too.
     // Strings, because settings change how ClickHouse writes other values.
-    `SELECT ${hashed} AS ${own}_hash, arrayConcat([${own}_partitions, toString(getSetting('max_partitions_to_read'))], arrayMap(x -> toString(x), ${own}_broken)) AS found FROM (SELECT [${[
+    `SELECT ${hashed} AS ${own}_hash, arrayConcat([${[
+      own + "_partitions",
+      ...partitionLimits.map(({ name }) => `toString(getSetting('${name}'))`),
+    ].join(
+      ", ",
+    )}], arrayMap(x -> toString(x), ${own}_broken)) AS found FROM (SELECT [${[
       "toUInt8(0)",
       ...checks.map((c) => `toUInt8(max(ifNull((${c.sql}), 0) = 0))`),
     ].join(", ")}] AS ${own}_broken, toString(${
@@ -250,22 +283,23 @@ export const rehearse = Effect.fn("Rebuild.rehearse")(function* (
     if (found._tag === "Failure") return yield* found.failure;
   }
   const [{ found: answer }] = yield* row(found.success);
-  const [partitions, most, ...broken] = answer.map(BigInt) as [
-    bigint,
-    bigint,
-    ...bigint[],
-  ];
+  const numbers = answer.map(BigInt);
+  const partitions = numbers[0]!;
+  const broken = numbers.slice(1 + partitionLimits.length);
   const check = checks[broken.indexOf(1n) - 1];
   if (check)
     return {
       refused: `Rows of ${table} break ${check.what}, so the new table would refuse them. Correct or delete them first. This finds them: SELECT * FROM ${table} WHERE ifNull((${check.sql}), 0) = 0`,
       skipped,
     };
-  if (most > 0n && partitions > most)
-    return {
-      refused: `The new table gets ${partitions} partitions, and this account can read only ${most} at once, because of the setting max_partitions_to_read. Raise it first.`,
-      skipped,
-    };
+  for (const [i, { name, can }] of partitionLimits.entries()) {
+    const most = numbers[1 + i]!;
+    if (most > 0n && partitions > most)
+      return {
+        refused: `The new table gets ${partitions} partitions, and this account can ${can} only ${most} at once, because of the setting ${name}. Raise it first.`,
+        skipped,
+      };
+  }
   for (const p of projections) {
     const error = yield* answered(
       db.rows(
