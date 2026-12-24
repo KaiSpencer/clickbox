@@ -42,7 +42,6 @@ Notes for contributors live in [contributing](contributing).
 | [Releasing](contributing/releasing.md) | Versioning, staging and publishing to npm |
 | [Architecture](contributing/architecture.md) | Package boundaries and how an import flows through them |
 | [Project spec](contributing/project-spec.md) | The original product brief |
-| [Migration design](contributing/migration-design.md) | Target design for the migration runner |
+| [Migration design](contributing/migration-design.md) | How the migration runner works, and why |
 | [Backfill design](contributing/backfill-design.md) | Roadmap and execution boundaries for backfills |
 | [Development server](contributing/dev-server.md) | How `clickbox dev` works, and why |
-| [POC 1](contributing/poc-1.md) | The first milestone plan |
