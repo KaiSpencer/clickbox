@@ -25,7 +25,7 @@ import { withoutDictionaries } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { declaredViews } from "./definition.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
-import { changesParts, classify, singleSteps } from "./model.ts";
+import { changesParts, classify, keptTables, singleSteps } from "./model.ts";
 import { noDelete, validateReplay, wrongProjections } from "./validate.ts";
 import {
   changes,
@@ -143,6 +143,30 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
   );
 });
 
+/**
+ * The desired definitions with the old tables that rebuilds have kept. Nobody
+ * writes these in schema/, and they stay until somebody drops one by name.
+ */
+export const withKept = Effect.fn("Schema.withKept")(function* (
+  desired: MigrationSteps,
+  history: MigrationSteps,
+  before: Snapshot,
+  { dropTable = [], renameTable = [] }: Options = {},
+) {
+  const leaving = new Set([
+    ...dropTable,
+    ...renameTable.map((hint) => hint.split("=")[0]),
+    ...desired.map((s) => s.target),
+  ]);
+  const kept = keptTables(history);
+  const tables = before.filter((t) => kept.has(t.name) && !leaving.has(t.name));
+  if (!tables.length) return desired;
+  const steps = yield* Effect.scoped(
+    parseChanges(tables.map((t) => t.sql.replace(/;?\s*$/, ";"))),
+  );
+  return [...steps, ...desired];
+});
+
 // The file of a view can have any name, so give the view in the reason.
 const namesView = (desired: MigrationSteps) =>
   Effect.mapError(<E>(error: E) => {
@@ -246,7 +270,12 @@ export const generate = Effect.fn("Schema.generate")(function* (
   const desired = revert
     ? // They change no definition, and can name a projection that goes away.
       previous.filter((s) => !changesParts(s.kind))
-    : yield* definitions(yield* desiredDirectory(root));
+    : yield* withKept(
+        yield* definitions(yield* desiredDirectory(root)),
+        history,
+        before,
+        options,
+      );
   if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
   const after = withoutDictionaries(
     yield* reconstructChecked(desired, root).pipe(namesView(desired)),
@@ -273,6 +302,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
     after,
     {
       ...options,
+      rebuilds: !revert,
       // A view can be older than a column of its table, and its query alone
       // would not give the columns that it had.
       declaredViews: revert
@@ -312,9 +342,13 @@ export const checkDesired = Effect.fn("Schema.checkDesired")(function* (
   const dir = resolve(root, "..", "schema");
   // A migrations directory named schema has no saved schema beside it.
   if (dir === resolve(root) || !(yield* fs.exists(dir))) return false;
-  const desired = yield* definitions(dir);
+  const saved = yield* definitions(dir);
+  const current = withoutDictionaries(
+    yield* reconstructChecked(history, root, useCache),
+  );
+  const desired = yield* withKept(saved, history, current);
   const delta = differences(
-    withoutDictionaries(yield* reconstructChecked(history, root, useCache)),
+    current,
     yield* reconstruct(desired, useCache ? root : undefined, root),
   );
   if (delta.length)

@@ -97,6 +97,9 @@ export type Options = {
   // Ordinary views to replace even if their definition stays the same.
   restatedViews?: ReadonlySet<string>;
   preview?: boolean;
+  // Whether `rebuild create` can make a change that this plan cannot. It starts
+  // from schema/, so it is no help against drift.
+  rebuilds?: boolean;
   chooseRename?: (
     column: string,
     candidates: string[],
@@ -110,6 +113,15 @@ const quoted = (name: string) =>
   identifier.test(name) && !clauseName.test(name)
     ? name
     : "`" + unmarked(name) + "`";
+
+const byHand = "Create a replacement and verify a backfill.";
+const replaceWith = (
+  { name, engine }: Snapshot[number],
+  { rebuilds }: Options,
+) =>
+  rebuilds && engine === "MergeTree"
+    ? `Run clickbox rebuild create ${name}, which writes the migration.`
+    : byHand;
 
 const kindOf = (engine: string) =>
   engine === "View"
@@ -460,7 +472,8 @@ export const changes = Effect.fn("Schema.changes")(function* (
           previous.engine +
           " to " +
           next.engine +
-          ". Create a replacement and verify a backfill.",
+          ". " +
+          byHand,
       );
     const old = describe(yield* editorTokens(previous.sql)),
       desired = describe(yield* editorTokens(next.sql));
@@ -476,14 +489,16 @@ export const changes = Effect.fn("Schema.changes")(function* (
             old.storage +
             " → " +
             desired.storage +
-            ". Create a replacement and verify a backfill.",
+            ". " +
+            replaceWith(previous, options),
       );
     if (unsupported.fixed && old.storage === desired.storage)
       return yield* fault(
         name,
         "rebuild_required: " +
           unsupported.fixed +
-          " can only be set when a table is created. Create a replacement and verify a backfill.",
+          " can only be set when a table is created. " +
+          replaceWith(previous, options),
       );
     const ast = yield* parseExact(previous.sql).pipe(
       Effect.mapError(() => fault(name, "Cannot verify key dependencies.")),
@@ -516,7 +531,13 @@ export const changes = Effect.fn("Schema.changes")(function* (
       )
         return yield* fault(
           name + "." + c,
-          "rebuild_required: key column changed. Create a replacement and verify a backfill.",
+          "rebuild_required: key column changed. " +
+            (dest !== undefined &&
+            dest !== type &&
+            was === value &&
+            widening(type, dest)
+              ? replaceWith(previous, options)
+              : byHand),
         );
       if (dest === type && was === value) continue;
       if (!identifier.test(c))

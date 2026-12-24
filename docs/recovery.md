@@ -30,6 +30,8 @@ Proving that a rejected `CREATE` left nothing behind needs `SHOW TABLES` on the 
 
 ## Recover from a lost table swap
 
+For a copy that stopped before the swap, see [rebuild a table](rebuilds.md#if-it-stops).
+
 `EXCHANGE TABLES` that runs twice puts the original tables back, so Clickbox never sends it again after an unknown outcome. Each attempt records the UUIDs of both tables. Keep writes paused and run `npx clickbox migrate resolve <attempt-id>`. This needs `SELECT` on `system.processes`.
 
 - **The statement is still running.** Clickbox records nothing. Try again later, and do not run the statement yourself.

@@ -87,6 +87,13 @@ export const guides = [
       "Fill ClickHouse materialized views with historical rows in batches you can pause, resume and verify.",
   },
   {
+    id: "rebuilds",
+    title: "Table rebuilds",
+    icon: "table-2",
+    description:
+      "Change the sorting, primary or partition key of a ClickHouse table that holds rows.",
+  },
+  {
     id: "drift",
     title: "Schema drift",
     icon: "git-compare-arrows",

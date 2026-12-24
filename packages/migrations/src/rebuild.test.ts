@@ -1,13 +1,15 @@
+import { readFileSync } from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { unfinished } from "./backfill.ts";
+import { safeSettings, unfinished } from "./backfill.ts";
 import { checkVisible, ExactJournals, jobJournal } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
 import { partitionParts, rangeColumn } from "./rebuild.ts";
+import { computedOnInsert } from "./rehearsal.ts";
 import { load } from "./source.ts";
 import { validateDeployment } from "./validate.ts";
 
@@ -248,11 +250,26 @@ it.live("finds a policy that comes while it reads a journal", () =>
   }),
 );
 
-it("takes the parts of a partition key", () => {
-  expect(partitionParts("(toYYYYMM(ts), id % 2)")).toBe("toYYYYMM(ts), id % 2");
-  expect(partitionParts("toYYYYMM(ts)")).toBe("toYYYYMM(ts)");
-  expect(partitionParts("(a + b) % (c)")).toBe("(a + b) % (c)");
-});
+it.effect("takes the parts of a partition key", () =>
+  Effect.gen(function* () {
+    const count = (key: string) =>
+      Effect.map(partitionParts(key), (parts) => parts.length);
+    expect(yield* partitionParts("(a, id % 2)")).toEqual([
+      "tupleElement((a, id % 2), 1)",
+      "tupleElement((a, id % 2), 2)",
+    ]);
+    for (const key of ["toYYYYMM(ts)", "(a + b) % (c)"])
+      expect(yield* partitionParts(key)).toEqual([key]);
+    expect(yield* count("")).toBe(0);
+    expect(yield* count("tuple()")).toBe(0);
+    expect(yield* count("tuple(a)")).toBe(1);
+    expect(yield* count("(a, concat(')', b))")).toBe(2);
+    expect(yield* count("(a, concat('😀', b))")).toBe(2);
+    expect(yield* Effect.flip(partitionParts("a b c"))).toMatchObject({
+      reason: "Cannot read this key.",
+    });
+  }),
+);
 it("splits only on a plain first column with a simple type", () => {
   const range = (sortingKey: string, type: string) =>
     rangeColumn({
@@ -338,3 +355,70 @@ it("counts a closed copy as finished only if no insert is open", () => {
     ]),
   ).toEqual(["copy"]);
 });
+
+// Whoever adds late rows by hand needs the same settings as the copy.
+it("the guide sets everything that the copy sets", () => {
+  const guide = readFileSync(
+    new URL("../../../docs/rebuilds.md", import.meta.url),
+    "utf8",
+  );
+  const [, set] = /^SET\n([^;]*);/m.exec(guide)!;
+  expect(
+    Object.fromEntries(
+      set!.split(",\n").map((line) => {
+        const [name, value] = line.trim().split(" = ");
+        return [name, value!.replace(/^'(.*)'$/, "$1")];
+      }),
+    ),
+  ).toEqual({
+    ...safeSettings,
+    force_primary_key: "0",
+    force_index_by_date: "0",
+    session_timezone: "",
+  });
+});
+
+it.effect("finds what an insert computes in a definition", () =>
+  Effect.gen(function* () {
+    const found = yield* computedOnInsert(
+      `CREATE TABLE t (
+        \`id\` UInt64, type String, v Array(Float32),
+        INDEX a (lower(type), id) TYPE minmax GRANULARITY 1,
+        INDEX b v TYPE vector_similarity('hnsw', 'L2Distance', 2) GRANULARITY 1,
+        CONSTRAINT c CHECK (id > 0) OR (id = 0),
+        CONSTRAINT d ASSUME id > 0,
+        PROJECTION e (WITH id + 1 AS n SELECT n, type ORDER BY (type, n)),
+        PROJECTION f (SELECT (id, 1).1, count() GROUP BY id),
+        PROJECTION g INDEX lower(type) TYPE basic
+      ) ENGINE = MergeTree PARTITION BY id % 7 PRIMARY KEY id ORDER BY (id, type) SAMPLE BY id SETTINGS index_granularity = 1 COMMENT 'ORDER BY x';`,
+    );
+    const sql = (parts: readonly { what: string; sql: string }[]) =>
+      parts.map((p) => [p.what, p.sql]);
+    expect(sql(found.expressions)).toEqual([
+      ["INDEX a", "(lower(type), id)"],
+      ["INDEX b", "v"],
+      ["PROJECTION g", "lower(type)"],
+      ["PARTITION BY", "id % 7"],
+      ["PRIMARY KEY", "id"],
+      ["ORDER BY", "(id, type)"],
+      ["SAMPLE BY", "id"],
+    ]);
+    expect(sql(found.checks)).toEqual([
+      ["CONSTRAINT c", "(id > 0) OR (id = 0)"],
+    ]);
+    expect(sql(found.projections)).toEqual([
+      [
+        "PROJECTION e",
+        "WITH id + 1 AS n SELECT n, type, tuple((type, n)) FROM {rows}",
+      ],
+      ["PROJECTION f", "SELECT (id, 1).1, count() FROM {rows} GROUP BY id"],
+    ]);
+    expect(found.unknown).toEqual(["INDEX b"]);
+    expect(found.partition).toBe("id % 7");
+    expect([...found.types]).toEqual([
+      ["id", "UInt64"],
+      ["type", "String"],
+      ["v", "Array"],
+    ]);
+  }),
+);
