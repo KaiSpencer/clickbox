@@ -16,6 +16,7 @@ import { fileNotes } from "@clickbox/analyzer/notes";
 import { createProber } from "@clickbox/analyzer/prober";
 import { Projects, openProject, engineFor } from "@clickbox/analyzer/project";
 import { InvalidMigration, load } from "@clickbox/migrations/source";
+import { namesGiven } from "@clickbox/migrations/model";
 import { platform, processResult } from "@clickbox/core/platform";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -188,9 +189,7 @@ const run = Effect.fn("Check.run")(function* (
       });
       return;
     }
-    for (const step of history.success)
-      if (/^(create|view|ordinaryView)$/.test(step.kind))
-        names.add(step.target);
+    for (const name of namesGiven(history.success)) names.add(name);
   }
   const before = yield* validate(
     target,
