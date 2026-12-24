@@ -75,7 +75,7 @@ import {
   type Options,
   withKept,
 } from "./generate.ts";
-import { creates, objectOf } from "./objects.ts";
+import { creates, objectOf, shownEngine } from "./objects.ts";
 
 // Whether a view writes to a table of its own choice. Any other view stores its
 // rows in an inner table.
@@ -524,7 +524,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       continue;
     // Nothing deletes it: restore and push create the view again.
     if (wanted === "View" && !live) continue;
-    const problem = `Your migrations define a ${wanted === "View" ? "view" : (wanted ?? "missing object")} with this name, but the target has a ${live?.engine ?? "missing object"}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`;
+    const problem = `Your migrations define a ${wanted === "View" ? "view" : shownEngine(wanted ?? "missing object")} with this name, but the target has a ${shownEngine(live?.engine ?? "missing object")}. Find out who created it before you change anything. Do not run CREATE OR REPLACE VIEW, because it deletes a table with its rows.`;
     // An earlier push may have made it. The plan must leave it alone, see below.
     if (push && live && desired.find((t) => t.name === name)?.sql === live.sql)
       taken.set(name, problem);
@@ -567,7 +567,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           objectOf(t.engine) === "materialized view" &&
           desired.some(
             (d) =>
-              d.name === t.name && d.engine === t.engine && d.sql !== t.sql,
+              d.name === t.name &&
+              objectOf(d.engine) === "materialized view" &&
+              d.sql !== t.sql,
           ),
       )
       .map((t) => t.name),
@@ -583,7 +585,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     )
       return yield* fault(
         view.name,
-        "Refusing to replace a materialized view without an explicit TO table.",
+        "Refusing to replace a materialized view without an explicit TO table, because its rows would be lost. Undo the change on the target.",
       );
   }
   // CREATE OR REPLACE VIEW could delete a table that takes the name, now or when

@@ -11,7 +11,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Swapping two tables.** `EXCHANGE TABLES a AND b`, in a hand-written migration. See [swapping two tables](#swapping-two-tables).
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
-- **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. Adoption can also take over [one without](existing-database.md#materialized-views-without-a-to-table). See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Dictionaries.** `CREATE DICTIONARY` in a migration or in `schema/`, and `CREATE OR REPLACE DICTIONARY` and `DROP DICTIONARY` in a migration. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
@@ -266,7 +266,7 @@ The query of a materialized view can use expressions, aggregate and window funct
 
 Clickbox refuses:
 
-- `POPULATE`, and views without a `TO` table
+- `POPULATE`, and views without a `TO` table, except [those from adoption](existing-database.md#materialized-views-without-a-to-table)
 - `UNION` as the outermost query
 - `INTERSECT`, `EXCEPT`, `FINAL`, `SAMPLE` and `PREWHERE` in the outermost query, or in a subquery or `WITH` that the view reads first. ClickHouse refuses these, and accepts them elsewhere, such as after `IN`
 - `FINAL`, `SAMPLE`, `PREWHERE` and virtual columns such as `_part` anywhere the view reads its source table again. There the view sees the inserted rows, not the stored table, so ClickHouse can create the view and then refuse every insert. To read a virtual column of another table, write the table name before it, as in `lookup._part`
@@ -405,7 +405,7 @@ If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery
 - table functions, such as `merge()`, `remote()` or `numbers()`, and functions that read a table by name, such as `joinGet`. A view can [use a dictionary](#dictionaries) that a migration creates
 - names in another database, `WITH RECURSIVE`, and column names without types, as in `CREATE VIEW v (id) AS …`
 - `IN` followed by a table name. Write `IN (SELECT id FROM users)`
-- reading a materialized view by its name. Read its `TO` table
+- reading a materialized view by its name. Read its `TO` table. A [view without one](existing-database.md#materialized-views-without-a-to-table) can be read by its name
 - a materialized view that uses an ordinary view. ClickHouse does not run it when rows arrive in the tables behind the view
 
 `migrate adopt` can [take over existing views](existing-database.md#ordinary-views). If someone changed a view outside your migrations, see [views and drift](drift.md#ordinary-views).

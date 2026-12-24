@@ -93,7 +93,8 @@ export const inOrder = (steps: MigrationSteps) =>
   creationOrder(steps, (s) => ({
     name: s.target,
     sql: s.sql,
-    kind: createdBy(s.kind) ?? "table",
+    kind:
+      s.kind === "storedView" ? "stored view" : (createdBy(s.kind) ?? "table"),
   }));
 export const definitions = Effect.fn("Schema.definitions")(function* (
   directory: string,
@@ -252,7 +253,7 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
   const statements = creates(step, "materialized view")
     ? [
         yield* localView(step.sql),
-        ...(step.refresh ? ["SYSTEM STOP VIEWS"] : []),
+        ...("refresh" in step && step.refresh ? ["SYSTEM STOP VIEWS"] : []),
       ]
     : [step.sql];
   for (const sql of statements)
@@ -454,7 +455,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
         ? yield* snapshotCache(
             root,
             hash([
-              "schema-v7",
+              "schema-v8",
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),

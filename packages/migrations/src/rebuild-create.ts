@@ -59,7 +59,7 @@ import {
   type MigrationSteps,
 } from "./source.ts";
 import { validateDeployment } from "./validate.ts";
-import { creates } from "./objects.ts";
+import { creates, storedView } from "./objects.ts";
 
 type Table = Snapshot[number];
 const identifier = /^[a-z_]\w*$/i;
@@ -238,7 +238,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         "No migration creates this table. Rebuild only a table that Clickbox manages.",
       );
     if (!to) return yield* fault(table, "schema/ does not define this table.");
-    if (isView(from.engine) || isView(to.engine))
+    if ([from, to].some((t) => isView(t.engine) || t.engine === storedView))
       return yield* fault(
         table,
         "This is a view. Only a table can be rebuilt.",

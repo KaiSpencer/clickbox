@@ -843,9 +843,9 @@ const execute = Effect.fn("CLI.execute")(function* (
         "\n" +
         data.objects.join(", ") +
         ("skipped" in data && Array.isArray(data.skipped)
-          ? "\nSkipped temporary tables of refreshable views: " +
+          ? "\nSkipped internal tables that belong to no view here: " +
             data.skipped.join(", ") +
-            ". A running refresh uses its table. A crash can leave one behind."
+            ". A running refresh uses one with .tmp in its name. Others can be left over from a crash or a view that is gone, and can still hold rows. Clickbox never drops them."
           : "") +
         (data.recorded
           ? "\nNo application DDL executed."

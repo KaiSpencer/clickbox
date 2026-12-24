@@ -278,6 +278,10 @@ const kinds: Record<SingleStep["kind"], [sql: string, keepsRows: Keeps]> = {
   dropTable: ["DROP TABLE spare", false],
   dropColumn: ["ALTER TABLE events DROP COLUMN z", false],
   dropView: ["DROP VIEW v", false],
+  storedView: [
+    "CREATE MATERIALIZED VIEW n (id UInt64) ENGINE = MergeTree ORDER BY id AS SELECT id FROM events",
+    false,
+  ],
   dictionary: [
     "CREATE DICTIONARY n (id UInt64) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'spare')) LAYOUT(HASHED()) LIFETIME(300)",
     false,

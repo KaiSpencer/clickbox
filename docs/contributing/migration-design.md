@@ -45,6 +45,14 @@ Use SHA-256 over UTF-8 SQL with CRLF normalized to LF. Record the checksum schem
 3. Include and exclude patterns limit scope. Widening a pattern cannot silently claim existing objects. Removing an object from scope never implies a drop. Block changes outside ownership, including a database drop that would remove unmanaged children.
 4. Capture referenced external definitions as native SQL under `external/` for offline analysis. Refresh explicitly with `npx clickbox schema pull --external`. Report incompatible dependency changes and block affected operations. Never generate deployment DDL for external objects.
 
+### Views that keep their own rows
+
+A materialized view without a `TO` table keeps its rows in `.inner_id.<uuid of the view>`, and `DROP VIEW` deletes both. It has its own step kind, `storedView`, and its own engine in a snapshot, `StoredView`, so code that does not know it refuses it instead of treating it like a view that can be dropped and created again.
+
+The definition of the view does not follow an `ALTER` of the internal table, so a snapshot takes the columns and the engine clauses from that table and the query from the view. `readSchema` is the only place that joins them, and it never returns the internal table. `MODIFY QUERY` with the same query makes ClickHouse read the columns of the internal table again without touching a part. It fails if the query returns a column that is gone.
+
+Only the first migration may have the statement, and only if `migrate adopt` wrote it. `preflight` refuses to create it, so the baseline cannot be applied to another database yet.
+
 ## Schema comparison and replay
 
 Keep four inputs separate. Generate compares the desired schema with all committed migrations replayed in order. Drift detection compares live managed objects with the successfully applied prefix on that target. The journal alone cannot establish either comparison. Resolve interrupted attempts before treating a partial migration as drift.

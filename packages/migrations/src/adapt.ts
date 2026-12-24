@@ -30,6 +30,11 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
   const adaptations: string[] = [];
   const local: MigrationSteps = [];
   for (const step of steps) {
+    // Reading the migrations already refused any clause that is not supported.
+    if (step.kind === "storedView") {
+      local.push({ ...step, sql: yield* localView(step.sql) });
+      continue;
+    }
     if (creates(step, "materialized view")) {
       // This removes clauses. Keep the ones that validation has to refuse.
       const accepted = yield* parseSql(step.sql).pipe(

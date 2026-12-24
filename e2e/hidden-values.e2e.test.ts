@@ -103,13 +103,14 @@ serverTests("values that ClickHouse hides", (it) => {
         view(),
         writes(),
         "CREATE VIEW w AS SELECT hex(encrypt('aes-128-ecb', s, 'a-secret-key-123')) AS h FROM t",
+        `CREATE MATERIALIZED VIEW stored ENGINE = MergeTree ORDER BY id AS SELECT id, ${hmac()} AS h FROM t`,
         "CREATE TABLE expires (id UInt32, s String) ENGINE = MergeTree ORDER BY id TTL toDate(id) + toIntervalDay(length(" +
           hmac() +
           "))",
       );
       const before = yield* p.state;
       const error = yield* p.refused(
-        ["t", "v", "m", "w", "expires"],
+        ["t", "v", "m", "w", "stored", "expires"],
         ["migrate", "adopt"],
       );
       expect(error).toContain("--table");

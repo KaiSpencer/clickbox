@@ -8,7 +8,7 @@ import { fault, InvalidMigration } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
 import {
   emptyDictionary,
-  viewParts,
+  securityOf,
   withSecurity,
 } from "@clickbox/migrations/definition";
 import { asPlanned, createdUuid } from "@clickbox/migrations/deploy";
@@ -180,7 +180,7 @@ export const desired = Effect.fn("Dev.desired")(function* (
     // Replay also removes the schedule of a view, which a real server can run.
     if (creates(step, "materialized view")) {
       sql = step.sql;
-      if ((yield* viewParts(sql))?.securityAt.length) {
+      if ((yield* securityOf(sql))?.securityAt.length) {
         sql = yield* withSecurity(sql, "");
         notes.push(
           step.target + ": runs without its DEFINER or SQL SECURITY clause",
