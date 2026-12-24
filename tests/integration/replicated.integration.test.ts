@@ -19,6 +19,7 @@ const project = Effect.gen(function* () {
   });
   yield* run("migrate init");
   yield* fs.makeDirectory(join(cwd, "schema"));
+  yield* fs.makeDirectory(join(cwd, "external"));
   return {
     run,
     save: (name: string, text: string) =>
@@ -77,6 +78,15 @@ it.live("generates and checks migrations for replicated tables", () =>
     yield* save("events", table.replace("BY id", "BY (id, n)"));
     expect((yield* run("rebuild create events", 1)).error).toMatch(
       /uses ReplicatedMergeTree\. Create a second table/,
+    );
+    // An external table that is replicated, for each side of the rule.
+    yield* save("events", table);
+    yield* save(
+      "../external/theirs",
+      events("ReplicatedMergeTree").replace("events", "theirs"),
+    );
+    expect((yield* run("migrate generate next", 1)).error).toMatch(
+      /cannot use replicated external tables yet, and theirs uses/,
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

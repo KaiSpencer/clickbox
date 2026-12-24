@@ -14,11 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
-import {
-  plainSteps,
-  refuseReplicatedSteps,
-  withReplicated,
-} from "./replicated.ts";
+import { plainSteps, refuseExternal, withReplicated } from "./replicated.ts";
 import { validateReplay } from "./validate.ts";
 import { batchKey, exchange, type ReplacedDictionary } from "./model.ts";
 import { readDictionary, takenAway } from "@clickbox/core/dictionary";
@@ -347,7 +343,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   useCache = true,
 ) {
   const external = root ? yield* externalSteps(root) : [];
-  yield* refuseReplicatedSteps(external);
+  yield* refuseExternal(external);
   const names = new Set(external.map((s) => s.target));
   const parent = yield* Effect.scope;
   type Engine = {

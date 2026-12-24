@@ -643,7 +643,7 @@ Clickbox cannot apply migrations with replicated tables yet. It can describe suc
 CREATE TABLE events (id UInt64, ts DateTime) ENGINE = ReplicatedMergeTree ORDER BY id;
 ```
 
-Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggregating`, `Collapsing` and `VersionedCollapsing` variants. Keep arguments such as the version in `ReplicatedReplacingMergeTree(ver)`, and leave out the Keeper path and the replica name. ClickHouse then chooses them, and Clickbox compares only tables that have ClickHouse's default ones, `'/clickhouse/tables/{uuid}/{shard}'` and `'{replica}'`.
+Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggregating`, `Collapsing` and `VersionedCollapsing` variants. Keep arguments such as the version in `ReplicatedReplacingMergeTree(ver)`, and leave out the Keeper path and the replica name. ClickHouse then chooses them, and Clickbox reads only tables that have ClickHouse's default ones, `'/clickhouse/tables/{uuid}/{shard}'` and `'{replica}'`.
 
 | Works | What it does with replicated tables |
 | --- | --- |
@@ -656,11 +656,11 @@ These commands are refused, and change nothing:
 - `migrate plan`, `migrate status` and `migrate apply`, if any migration has a replicated table
 - `migrate adopt --apply`, and `schema push`, `accept` and `restore`
 - `backfill create`, `run`, `resume` and `reverify`, and all `rebuild` commands that create or copy a table
-- `schema pull --external`, and commands that read a replicated table from `external/`. A view runs only on the replica that receives an insert, so it could miss rows. `check`, `ci` and `dev` accept such a table.
+- `schema pull --external` for a replicated table, and `migrate` and `schema` commands in a project that has one in `external/`. A view runs only on the replica that receives an insert, so it could miss rows. `check`, `ci` and `dev` accept such a table.
 
 Some definitions and changes are refused earlier, by `migrate generate`:
 
-- **A Keeper path or replica name of your own.** `migrate check` without a `schema/` directory, `check --offline`, `ci` and `dev` still accept them, for projects that another tool deploys.
+- **A Keeper path or replica name of your own.** `migrate generate`, `migrate plan` and `migrate adopt` refuse them, but `check`, `ci`, `dev`, and `migrate check` without a `schema/` directory accept them, for projects that another tool deploys.
 - **`EXCHANGE TABLES`.** Stop reads and writes and rename both tables instead.
 - **A view that [replaces its table](#views-that-replace-their-table).** Use `REFRESH` with `APPEND`.
 - **Another sorting key, partition key or column type.** Create a second table, or add a column, and copy the rows into it.

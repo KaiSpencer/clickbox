@@ -411,7 +411,11 @@ it.effect("describes replicated tables, and does not change them yet", () =>
 
     // Tables of somebody else come later, because a view could miss their rows.
     const reader = yield* start("reader");
-    yield* reader.at(0, "schema pull --external --table plain", refused);
+    yield* reader.at(
+      0,
+      "schema pull --external --table plain",
+      /plain: Clickbox cannot use replicated external tables yet, and plain uses ReplicatedMergeTree/,
+    );
 
     // Someone replaces a managed table with a replicated one.
     yield* send(0, "CREATE DATABASE swapped");

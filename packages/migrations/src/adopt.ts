@@ -3,7 +3,7 @@ import { hasIdentity, isView, shownDictionary } from "./catalog.ts";
 import { kindOf } from "./changes.ts";
 import { withoutColumns } from "./definition.ts";
 import { drift, hash, openReplay, tableIds } from "./schema.ts";
-import { parseChanges } from "./generate.ts";
+import { nameFaults, parseChanges } from "./generate.ts";
 import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { portable } from "./portable.ts";
 import * as Effect from "effect/Effect";
@@ -32,7 +32,11 @@ import {
   readSteps,
 } from "./source.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
-import { plainSteps, refuseReplicatedSteps } from "./replicated.ts";
+import {
+  plainSteps,
+  refuseExternal,
+  refuseReplicatedSteps,
+} from "./replicated.ts";
 import { engines, validateDeployment } from "./validate.ts";
 
 const metadata = Schema.decodeUnknownEffect(
@@ -555,6 +559,12 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
     snapshots.push({ file, old, sql: obj.sql + "\n" });
   }
   const steps = yield* Effect.scoped(parseChanges(objects.map((o) => o.sql)));
+  yield* refuseExternal(steps).pipe(
+    nameFaults(
+      "migration.sql",
+      objects.map((o) => o.name),
+    ),
+  );
   yield* validateDeployment(steps);
   const changed = snapshots.filter((s) => s.old !== s.sql);
   const token = hash(snapshots).slice(0, 20);

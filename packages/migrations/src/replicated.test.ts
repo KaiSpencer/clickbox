@@ -148,6 +148,25 @@ it.effect("reads the engine clause, and not a column named engine", () =>
   }),
 );
 
+it.effect.each<readonly [string, string, string]>([
+  ["a comment", "/* ENGINE = X */ (id UInt64) /* ENGINE = X */", ""],
+  ["a line comment", "(id UInt64) -- ENGINE = X\n", ""],
+  ["a string", "(id UInt64 COMMENT 'ENGINE = X')", " COMMENT ') ENGINE = X'"],
+  ["a quoted name", "(id UInt64, `) ENGINE = X` UInt64)", ""],
+  ["a default", "(id UInt64, s String DEFAULT concat(') ENGINE = X', ''))", ""],
+])("skips an ENGINE in %s", ([, columns, rest]) =>
+  Effect.gen(function* () {
+    const create = (engine: string, other: string) =>
+      `CREATE TABLE t ${columns.replaceAll("X", other)} ENGINE = ${engine} ORDER BY id${rest.replaceAll("X", other)};`;
+    const plain = yield* parse(create("MergeTree", "ReplicatedMergeTree"));
+    expect(yield* plainSteps(plain)).toEqual(plain);
+    const steps = yield* parse(create("ReplicatedMergeTree", "Memory"));
+    expect((yield* plainSteps(steps))[0]!.sql.trim()).toBe(
+      create("MergeTree", "Memory"),
+    );
+  }),
+);
+
 it.effect("refuses to swap or replace a replicated table, and says why", () =>
   Effect.gen(function* () {
     const next = table("MergeTree", "next");
