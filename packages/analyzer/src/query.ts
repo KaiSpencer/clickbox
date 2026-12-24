@@ -364,7 +364,10 @@ export function inspectRead(
           (column as { alias?: string }).alias
         )
           continue;
-        if (outer.has(item) && plainLookup(column as Record<string, unknown>))
+        if (
+          outer.has(item) &&
+          plainLookup(column as Record<string, unknown>, usesNamed)
+        )
           continue;
         if (depends(column) || usesNamed(column)) dynamic = true;
       }

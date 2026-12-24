@@ -111,6 +111,20 @@ it.effect("does not promise a type that a stored row decides", () =>
       ["SELECT dictGet('d', 'name', 1)", undefined],
       ["SELECT id FROM t WHERE dictHas('d', {id:UInt64})", undefined],
       ["SELECT arrayMap(i -> dictGet('d', 'a', i), ids) AS x FROM t", true],
+      ["WITH 1 AS k SELECT dictGet('d', 'name', k) AS x", undefined],
+      // As for SELECT k, a name for a parameter is enough.
+      ["WITH {i:UInt64} AS k SELECT k AS x", true],
+      ["WITH {i:UInt64} AS k SELECT dictGet('d', 'name', k) AS x", true],
+      // A Nullable key gives a Nullable value, and a value can decide that.
+      ...["1 + {i:UInt8} % 2", "1 + dictHas('d', 1)"].flatMap((element) =>
+        ["dictGet('d', 'name', k)", "dictGetOrDefault('d', 'name', id, k)"].map(
+          (call) =>
+            [
+              `WITH tupleElement((1, NULL), ${element}) AS k SELECT ${call} AS x FROM t`,
+              true,
+            ] as const,
+        ),
+      ),
       // The name of the column contains the value.
       ["SELECT dictGet('d', 'name', {id:UInt64})", true],
       [`SELECT toDateTime(0, ${zone}) AS x`, true],

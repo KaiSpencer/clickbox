@@ -138,13 +138,15 @@ export const hasLookup = (value: unknown): boolean =>
 
 /**
  * Whether a column of a query is only a lookup of plain values, so that its type
- * is always the type of the attribute.
+ * is always the type of the attribute. A Nullable key makes that Nullable too, so
+ * no value can be a name for which `varies` holds.
  */
-export const plainLookup = (node: Node) =>
+export const plainLookup = (node: Node, varies: (value: unknown) => boolean) =>
   isLookup(node) &&
   lookupValues(node).every(
     (value) =>
       isNode(value) &&
+      !varies(value) &&
       /^(Literal|Identifier|QueryParameter)$/.test(String(value.type)),
   ) &&
   // Without an alias, the name of the column contains the values.
