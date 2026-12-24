@@ -94,8 +94,6 @@ These can stop a copy without a warning from the check:
 - a full disk, also because of `min_free_disk_ratio_to_perform_insert` or `max_temporary_data_on_disk_size_for_query`
 - a [quota](https://clickhouse.com/docs/concepts/features/configuration/server-config/quotas), or a limit on queries at the same time, such as `max_concurrent_queries_for_user`
 - too many parts, or a lost connection
-- `max_rows_to_group_by`, if the new table gets more partitions than that
-- a sorting key with `DESC`. The check cannot compute it, and says so.
 
 Clickbox cannot know in advance how many bytes or columns the copy needs. So `create`, `plan`, `apply` and the start of the copy refuse if one of these settings is above 0, however high it is: `max_bytes_to_read`, `max_bytes_to_read_leaf`, `max_columns_to_read`, `max_temporary_columns` and `max_temporary_non_const_columns`. Remove the limit for this account during the rebuild, or use another account.
 

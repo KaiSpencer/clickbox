@@ -81,6 +81,50 @@ it.layer(Database.chdb)("rehearsal", (it) => {
       }
     }),
   );
+  it.effect("refuses more partitions than an account can group", () =>
+    Effect.gen(function* () {
+      for (const most of [0, 1, 2, 3]) {
+        const { refused } = yield* check(
+          "day UInt32",
+          "VALUES (1), (2), (2)",
+          "(day UInt32) ENGINE = MergeTree PARTITION BY day ORDER BY ()",
+          { settings: `max_rows_to_group_by = ${most}` },
+        );
+        if (most === 1)
+          expect(refused).toMatch(
+            /gets 2 partitions, .* only 1 at once, .* max_rows_to_group_by/,
+          );
+        else expect(refused).toBeUndefined();
+      }
+    }),
+  );
+  it.effect("computes sorting keys with a direction", () =>
+    Effect.gen(function* () {
+      const table = (key: string) =>
+        `(a String, desc Int64) ENGINE = MergeTree ORDER BY ${key} SETTINGS allow_experimental_reverse_key = 1`;
+      const run = (value: string, key: string) =>
+        check("a String, desc Int64", `VALUES ('${value}', 1)`, table(key));
+      for (const key of [
+        "toUInt64(a) DESC",
+        "(toUInt64(a) DESC)",
+        "tuple(desc, toUInt64(a) DESC)",
+        "(toUInt64(a) desc, desc DESC)",
+        "(desc ASC, toUInt64(a) DESCENDING)",
+        "((desc, toUInt64(a)) DESC)",
+        // Here `desc` is a column.
+        "(toUInt64(a) + desc)",
+        "(desc, toUInt64(a) + desc DESC)",
+        "toUInt64(a) AND desc",
+        "greatest(toUInt64(a), desc) DESC",
+      ]) {
+        expect(yield* reason(run("guest", key)), key).toMatch(bad);
+        expect(yield* run("7", key), key).toEqual({
+          refused: undefined,
+          skipped: [],
+        });
+      }
+    }),
+  );
   it.effect("does not depend on how ClickHouse writes values", () =>
     Effect.gen(function* () {
       const db = yield* Database;
