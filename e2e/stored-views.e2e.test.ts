@@ -457,6 +457,79 @@ serverTests("Materialized views that keep their own rows", (it) => {
       );
     }),
   );
+  it.effect("stops when another table took the place of its own", () =>
+    Effect.gen(function* () {
+      const replaced =
+        /counts: Something replaced the internal table of this materialized view/;
+      const project = yield* adopted();
+      const hidden = yield* project.hidden;
+      yield* project.command(`CREATE TABLE other AS ${hidden}`);
+      yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
+      for (const action of ["diff", "accept", "restore"])
+        yield* project.exec(["schema", action], replaced);
+      // The way back in the docs, also after someone dropped the original.
+      const [row] = yield* project.rows(
+        "SHOW CREATE TABLE counts SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1",
+      );
+      const uuid = /TO INNER UUID '([^']+)'/.exec(
+        String(Object.values(row as object)[0]),
+      )![1];
+      yield* project.command("DROP TABLE other");
+      expect(
+        yield* project.rows(
+          `SELECT table FROM system.dropped_tables WHERE uuid = '${uuid}'`,
+        ),
+      ).toEqual([{ table: "other" }]);
+      yield* project.command(
+        `UNDROP TABLE ${project.database}.other UUID '${uuid}'`,
+      );
+      yield* project.command("DETACH TABLE other PERMANENTLY");
+      expect(
+        yield* project.rows(
+          "SELECT database, table, uuid FROM system.detached_tables",
+        ),
+      ).toContainEqual({ database: project.database, table: "other", uuid });
+      yield* project.command("ATTACH TABLE other");
+      yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+    }),
+  );
+  it.effect("does not adopt a view whose own table was replaced", () =>
+    Effect.gen(function* () {
+      const project = yield* existing();
+      const hidden = yield* project.hidden;
+      yield* project.command(`CREATE TABLE other AS ${hidden}`);
+      yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
+      yield* project.command("DROP TABLE other SYNC");
+      yield* project.exec(
+        ["migrate", "adopt"],
+        /counts: Something replaced the internal table/,
+      );
+    }),
+  );
+  it.effect("accepts the identity of the same view created again", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const hidden = yield* project.hidden;
+      yield* project.command("DROP VIEW counts");
+      // The way in the docs to keep the rows.
+      const [old] = yield* project.rows(
+        "SELECT table, uuid FROM system.dropped_tables WHERE database = currentDatabase() AND table LIKE '.inner_id.%'",
+      );
+      const { table: name, uuid } = old as { table: string; uuid: string };
+      const kept = `\`${project.database}\`.\`${name}\``;
+      yield* project.command(`UNDROP TABLE ${kept} UUID '${uuid}'`);
+      yield* project.command(view);
+      yield* project.command(`INSERT INTO counts SELECT * FROM ${kept}`);
+      expect(hidden).toContain(name);
+      const accept = ["schema", "accept"];
+      const { confirmation } = yield* project.exec(accept);
+      yield* project.exec([...accept, "--confirm", confirmation]);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+    }),
+  );
   it.effect.skipIf(!createUsers)(
     "stops for an account that sees only the view",
     () =>

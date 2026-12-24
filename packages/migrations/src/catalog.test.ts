@@ -1,7 +1,8 @@
+import { test } from "vitest";
 import { expect, it } from "@effect/vitest";
 import { DatabaseError } from "@clickbox/core";
 import { Effect } from "effect";
-import { returnedColumns } from "./catalog.ts";
+import { innerUuid, returnedColumns } from "./catalog.ts";
 import { fault } from "./changes.ts";
 
 // DESCRIBE shows both names as "v\uFFFD". The key is what a query for the exact
@@ -73,3 +74,24 @@ it.effect("uses the type of DESCRIBE if it is exact", () =>
     ).toContain("Cannot read the type");
   }),
 );
+
+test("reads the internal table of a view, and not a name with the same text", () => {
+  const [real, fake] = ["2", "1"].map((digit) =>
+    "00000000-0000-0000-0000-000000000000".replaceAll("0", digit),
+  );
+  const text = `TO INNER UUID '${fake}'`;
+  for (const name of [
+    "d.v",
+    `\`${text}\`.v`,
+    `\`a\\\`${text}\`.v`,
+    `\`b\\\\\`.\`${text}\``,
+  ])
+    expect(
+      innerUuid(
+        `CREATE MATERIALIZED VIEW ${name} UUID '${fake}' TO INNER UUID '${real}' (\`a\` Int8) ENGINE = MergeTree AS SELECT "${text}" FROM t`,
+      ),
+    ).toBe(real);
+  expect(
+    innerUuid(`CREATE MATERIALIZED VIEW \`${text}\` TO d AS SELECT 1`),
+  ).toBe(undefined);
+});
