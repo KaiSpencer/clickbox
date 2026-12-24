@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { keyFunctions } from "@clickbox/core/functions";
 import { expect } from "@effect/vitest";
 import { Effect } from "effect";
 import { cli, clickbox, clickboxJson } from "./fixtures.ts";
+import * as lookups from "../packages/migrations/test/lookup-cases.ts";
 import { proxy, type Rule } from "./proxy.ts";
 import {
   baseUrl,
@@ -396,6 +398,196 @@ serverTests("Dictionaries", (it) => {
         }),
     );
 
+  it.effect.runIf(createUsers)("looks values up in defaults and views", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", yield* loadable(p));
+      yield* p.add(
+        "uses",
+        `CREATE TABLE o (id UInt64, name String, again String DEFAULT dictGet('d', 'name', id)) ENGINE=MergeTree ORDER BY id;
+CREATE VIEW v AS SELECT id, dictGetOrDefault('d', 'name', id, '?') AS name FROM o;
+CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name FROM src`,
+      );
+      yield* p.apply();
+      yield* p.clean;
+      // Creating them does not need the source.
+      expect(
+        yield* p.rows(
+          "SELECT status FROM system.dictionaries WHERE database = currentDatabase()",
+        ),
+      ).toEqual([{ status: "NOT_LOADED" }]);
+      yield* p.command("INSERT INTO src VALUES (1, 'one', 1)");
+      yield* p.command("SYSTEM RELOAD DICTIONARY d");
+      yield* p.command("INSERT INTO src VALUES (1, 'one', 1)");
+      expect(
+        yield* p.rows(
+          "SELECT o.name AS name, again, v.name AS view FROM o JOIN v USING id WHERE o.name != '' LIMIT 1",
+        ),
+      ).toEqual([{ name: "one", again: "one", view: "one" }]);
+
+      const early = yield* p.add("early", "DROP DICTIONARY d");
+      yield* p.run(
+        ["migrate", "plan"],
+        /is used by the DEFAULT expression of o\.again/,
+      );
+      yield* p.fs.remove(join(p.migrations, dirname(early)), {
+        recursive: true,
+      });
+      // The same run removes every use first.
+      yield* p.add(
+        "drop",
+        "DROP VIEW mv;\nDROP VIEW v;\nALTER TABLE o DROP COLUMN again;\nDROP DICTIONARY d",
+      );
+      yield* p.apply();
+      yield* p.clean;
+      expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+    }),
+  );
+
+  it.effect("decides no type with a key that typed queries accept", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(
+        "CREATE TABLE t (id UInt64, code String, stored UInt64 MATERIALIZED 1, written UInt64 DEFAULT 1) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("CREATE VIEW one AS SELECT 1 AS k");
+      // ClickHouse accepts only a constant as the second value of tupleElement.
+      const folded = (key: string, from: string, analyzer: number) =>
+        p
+          .rows(
+            `DESCRIBE (SELECT tupleElement((1, 'x'), if(toString(${key}) = '1', 2, 1)) AS x FROM ${from}) SETTINGS enable_analyzer = ${analyzer}`,
+          )
+          .pipe(
+            Effect.as(true),
+            Effect.catch((error) =>
+              /must be a constant/.test(String(error.cause))
+                ? Effect.succeed(false)
+                : Effect.fail(error),
+            ),
+          );
+      const calls = keyFunctions.flatMap((name) =>
+        name === "CAST"
+          ? ["String", "Nullable(UInt8)", "Enum8('a' = 1)"].map(
+              (type) => `CAST(code AS ${type})`,
+            )
+          : name === "concat"
+            ? ["concat(code)", "concat(code, '')", "concat('', code)"]
+            : [`${name}(code)`],
+      );
+      for (const [key, from] of [
+        ...[...calls, "id", "(1, id)", "stored", "written"].map(
+          (key) => [key, "t"] as const,
+        ),
+        ["k", "one"],
+        ["s.k", "(SELECT 1 AS k) AS s"],
+        ["c.k", "(WITH c AS (SELECT 1 AS k) SELECT k FROM c) AS c"],
+        ["src.n", "t LEFT JOIN src ON src.id = t.id"],
+        ["k", "t CROSS JOIN one"],
+        ["a", "t ARRAY JOIN [1] AS a"],
+      ] as const) {
+        for (const analyzer of [0, 1])
+          expect(yield* folded(key, from, analyzer), key + from).toBe(false);
+      }
+      // ClickHouse does run these early, so such a key makes the row type dynamic.
+      for (const key of ["if(1, 1, id)", "toTypeName(id)"])
+        expect(yield* folded(key, "t", 1), key).toBe(true);
+    }),
+  );
+
+  // The replay decides this with the embedded version, for every server.
+  it.effect("runs the same lookups early as the replay", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command("DROP TABLE src");
+      for (const sql of lookups.setup) yield* p.command(sql);
+      for (const [cases, early] of [
+        [lookups.accepted, false],
+        [lookups.refused, true],
+      ] as const)
+        for (const sql of cases) {
+          yield* p.command(d);
+          yield* p.command("CREATE TABLE copy AS t");
+          // The source can refuse the user, so this can fail.
+          yield* Effect.exit(p.command(sql.replace("TABLE t ", "TABLE copy ")));
+          const [{ status }] = (yield* p.rows(
+            "SELECT status FROM system.dictionaries WHERE database = currentDatabase()",
+          )) as [{ status: string }];
+          expect(status !== "NOT_LOADED", sql).toBe(early);
+          yield* p.command("DROP VIEW IF EXISTS v");
+          yield* p.command("DROP TABLE copy SYNC");
+          yield* p.command("DROP DICTIONARY d");
+        }
+    }),
+  );
+
+  it.effect(
+    "refuses a lookup that would need the source, before it sends",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        yield* p.fs.remove(p.dir + "/schema", { recursive: true });
+        yield* p.add("d", d);
+        yield* p.apply();
+        yield* p.add(
+          "seed",
+          "INSERT INTO src (id, name, n) VALUES (1, 'a', 1)",
+        );
+        const path = yield* p.add(
+          "early",
+          "CREATE TABLE t (id UInt64, k UInt64 DEFAULT 1, x String DEFAULT dictGet('d', 'name', k)) ENGINE=MergeTree ORDER BY id",
+        );
+        for (const command of ["check", "plan", "apply"])
+          yield* p.run(
+            ["migrate", command],
+            /early\/migration\.sql.*already needs the rows of the dictionary d /s,
+          );
+        expect(yield* p.phases(path)).toEqual([]);
+        expect(yield* p.rows("SELECT id FROM src")).toEqual([]);
+      }),
+  );
+
+  const lookedUp =
+    "CREATE TABLE t (id UInt64, x UInt8 DEFAULT dictHas('d', id)) ENGINE=MergeTree ORDER BY id";
+  // As if this server had looked a value up that decides the type.
+  const otherType: Rule = {
+    match: /^CREATE TABLE t /,
+    fault: { rewrite: (sql) => sql.replace("x UInt8", "x UInt16") },
+  };
+  it.effect("stops if a new column has another type than in the replay", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.add("d", d);
+      yield* p.apply();
+      yield* p.add("x", lookedUp);
+      const server = yield* proxy(p.url, { rules: [otherType] });
+      yield* p.apply(/Target verification failed after apply/, server.url);
+      yield* p.run(["migrate", "plan"], /Managed schema drift/);
+    }),
+  );
+
+  it.effect("also compares the result in a project without an ID", () =>
+    Effect.gen(function* () {
+      const p = yield* emptyProject;
+      yield* p.fs.remove(p.dir + "/schema/events.sql");
+      // Later migrations follow the format of this one.
+      const first = p.migrations + "/20260101000000_src";
+      yield* p.fs.makeDirectory(first, { recursive: true });
+      yield* p.fs.writeFileString(first + "/001_src.sql", src + ";\n");
+      yield* p.addMigration("d", d);
+      yield* p.exec(["migrate", "apply"]);
+      expect(yield* p.fs.exists(p.migrations + "/.clickbox.json")).toBe(false);
+      yield* p.addMigration("t", lookedUp);
+      const server = yield* proxy(p.url, { rules: [otherType] });
+      yield* clickboxJson(
+        ["migrate", "apply", p.migrations],
+        server.url,
+        /Target verification failed after apply/,
+        p.cwd,
+      );
+      yield* p.exec(["migrate", "plan"], /Managed schema drift/);
+    }),
+  );
+
   it.effect("lists other dictionaries, and approves only those", () =>
     Effect.gen(function* () {
       const p = yield* project;
@@ -585,6 +777,38 @@ serverTests("Dictionaries", (it) => {
       expect(
         JSON.stringify(yield* p.rows(`SELECT * FROM ${p.journal}`)),
       ).not.toContain(marker);
+    }),
+  );
+
+  it.effect("lets schema push change a table that none reads any more", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const other = src.replace("TABLE src", "TABLE other");
+      yield* p.add("d", d);
+      yield* p.add(
+        "moved",
+        `DROP DICTIONARY d;\n${other};\n${dictionary("CLICKHOUSE(TABLE 'other')")}`,
+      );
+      yield* p.apply();
+      const wider = (sql: string) => sql.replace("n UInt8", "n UInt8, x UInt8");
+      yield* p.file("schema/src.sql", wider(src));
+      yield* p.file("schema/other.sql", other);
+      expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
+        "ALTER TABLE src ADD COLUMN x UInt8",
+      );
+      yield* p.file("schema/src.sql", src);
+      yield* p.file("schema/other.sql", wider(other));
+      yield* p.run(["schema", "push"], /A dictionary reads this table/);
+      // A table can take the name of a dictionary.
+      const taken = src.replace("TABLE src", "TABLE d");
+      yield* p.add("table", `DROP DICTIONARY d;\n${taken}`);
+      yield* p.file("schema/other.sql", other);
+      yield* p.file("schema/d.sql", taken);
+      yield* p.apply();
+      yield* p.file("schema/other.sql", wider(other));
+      expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
+        "ALTER TABLE other ADD COLUMN x UInt8",
+      );
     }),
   );
 

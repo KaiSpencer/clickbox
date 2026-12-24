@@ -177,6 +177,9 @@ export function insert(
         clickhouse_settings: {
           ...settings,
           wait_end_of_query: 1,
+          // A profile can turn this off, and a table can queue the rows although
+          // the request asks not to. Success must mean that they are written.
+          wait_for_async_insert: 1,
           input_format_with_names_use_header: 1,
           input_format_with_types_use_header: 1,
           input_format_skip_unknown_fields: 0,
@@ -220,13 +223,11 @@ export function insert(
       signal?.throwIfAborted();
       const chunks = await encoder.encode(rows, signal);
       signal?.throwIfAborted();
-      // Both are explicit because the server enables async inserts by default
-      // and a profile can turn off waiting. The token stops ClickHouse
-      // dropping equal rows from another call as a repeat.
+      // Explicit because the server enables async inserts by default. The token
+      // stops ClickHouse dropping equal rows from another call as a repeat.
       const settings = asyncInsert
         ? {
             async_insert: 1 as const,
-            wait_for_async_insert: 1 as const,
             insert_deduplication_token: randomUUID(),
           }
         : { async_insert: 0 as const };

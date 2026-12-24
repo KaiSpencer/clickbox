@@ -69,6 +69,16 @@ export const restrictAnalysis = Effect.fn("Analysis.restrict")(function* (
   yield* db.command("SET readonly = 1");
   return { rows: db.rows };
 });
+// A table or the server can queue the rows of an INSERT although it asks not to.
+// ClickHouse then computes defaults such as currentDatabase() in another session,
+// so a journal row would belong to the wrong database. Without waiting, it also
+// reports success before it has checked or written the rows. More data than the
+// limit is never queued.
+const direct = {
+  async_insert: 0,
+  async_insert_max_data_size: "0",
+  wait_for_async_insert: 1,
+} as const;
 function adapter(
   client: ClickHouseClient,
   joinUseNulls?: boolean,
@@ -140,7 +150,7 @@ function adapter(
           clickhouse_settings: {
             ...settings,
             wait_end_of_query: 1,
-            async_insert: 0,
+            ...direct,
             ...(synchronousMutation ? { mutations_sync: "1" as const } : {}),
           },
         }),
@@ -152,7 +162,7 @@ function adapter(
           values: [event],
           abort_signal,
           format: "JSONEachRow",
-          clickhouse_settings: { ...settings, async_insert: 0 },
+          clickhouse_settings: { ...settings, ...direct },
         }),
       ).pipe(Effect.asVoid),
     insert: (table, values, format) =>
@@ -160,7 +170,7 @@ function adapter(
         sendRows(client, table, values, format, abort_signal, {
           ...settings,
           wait_end_of_query: 1,
-          async_insert: 0,
+          ...direct,
         }),
       ).pipe(Effect.asVoid),
   };

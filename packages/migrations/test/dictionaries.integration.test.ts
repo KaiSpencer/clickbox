@@ -1,9 +1,9 @@
 import { dirname, join } from "node:path";
 import { platform } from "@clickbox/core/platform";
 import { classifyMigration } from "@clickbox/core/lexer";
-import { AnalysisEngine } from "@clickbox/core";
+import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
-import { Effect, FileSystem } from "effect";
+import { Effect, FileSystem, Layer } from "effect";
 import { checkDesired, generate } from "../src/generate.ts";
 import { localAnalysis } from "../src/local.ts";
 import { classify } from "../src/model.ts";
@@ -11,6 +11,7 @@ import { review } from "../src/review.ts";
 import { openReplay } from "../src/schema.ts";
 import { load } from "../src/source.ts";
 import { validateDeployment } from "../src/validate.ts";
+import { accepted, refused, seed, setup } from "./lookup-cases.ts";
 
 const history = (statements: readonly string[]) =>
   Effect.forEach(statements, (sql, i) =>
@@ -27,6 +28,16 @@ const dictionary = (name: string, source: string, columns = "name String") =>
   `CREATE DICTIONARY ${name} (id UInt64, ${columns}) PRIMARY KEY id SOURCE(${source}) LAYOUT(HASHED()) LIFETIME(300)`;
 const d = dictionary("d", "CLICKHOUSE(TABLE 'src')");
 const pg = dictionary("pg", "POSTGRESQL(NAME pg_users TABLE 'users')");
+// The defaults of src itself cannot use d, which reads it.
+const t = "CREATE TABLE t (id UInt64) ENGINE=MergeTree ORDER BY id";
+const byName =
+  "ALTER TABLE t ADD COLUMN x String DEFAULT dictGet('d', 'name', id)";
+const plainView =
+  "CREATE VIEW v AS SELECT dictGet('d', 'name', id) AS x FROM src";
+const mv =
+  "CREATE MATERIALIZED VIEW mv TO o AS SELECT dictGet('d', 'name', id) AS x FROM src";
+const drop = "DROP DICTIONARY d";
+const used = (by: string) => `Dictionary d is used by ${by}.`;
 const reads = (what: string) =>
   `Dictionary d reads ${what}. Drop the dictionary before this statement and create it again after it.`;
 
@@ -163,7 +174,7 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
   [
     "a view that reads it",
     [src, d, "CREATE VIEW v AS SELECT id FROM d"],
-    "A view cannot use the dictionary d yet.",
+    "A view cannot read the dictionary d as a table. Use dictGet or dictHas.",
   ],
   [
     "a materialized view that reads it",
@@ -173,16 +184,135 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
       "CREATE TABLE o (id UInt64) ENGINE=MergeTree ORDER BY id",
       "CREATE MATERIALIZED VIEW mv TO o AS SELECT src.id AS id FROM src INNER JOIN d ON d.id = src.id",
     ],
-    "A view cannot use the dictionary d yet.",
+    "A view cannot read the dictionary d as a table. Use dictGet or dictHas.",
   ],
   [
-    "dictGet in a default",
+    "lookups in defaults and views",
     [
       src,
       d,
-      "ALTER TABLE src ADD COLUMN x String DEFAULT dictGet('d', 'name', id)",
+      t,
+      byName,
+      plainView,
+      "CREATE TABLE o (x String) ENGINE=Memory",
+      mv,
     ],
-    "function dictGet",
+    true,
+  ],
+  [
+    "every form of a lookup",
+    [
+      src,
+      dictionary("d", "CLICKHOUSE(TABLE 'src')", "name String, n UInt8"),
+      `CREATE TABLE t (id UInt64,
+        a String DEFAULT dictGetOrDefault('d', 'name', id, 'x'),
+        b String MATERIALIZED dictGetString('d', 'name', id),
+        c Nullable(String) DEFAULT dictGetOrNull('d', 'name', id),
+        e UInt8 ALIAS dictHas('d', id),
+        f Tuple(String, UInt8) DEFAULT dictGet('d', ('name', 'n'), id)) ENGINE=MergeTree ORDER BY id`,
+    ],
+    true,
+  ],
+  ...(
+    [
+      ["no dictionary", "dictGet('x', 'name', id)", "No dictionary x exists"],
+      ["no attribute", "dictGet('d', 'nope', id)", "no attribute nope."],
+      ["the key", "dictGet('d', 'id', id)", "no attribute id."],
+      ["an identifier", "dictGet(d, 'name', id)", "in single quotes"],
+      ["a database", "dictGet('app.d', 'name', id)", "without the name of"],
+    ] as const
+  ).flatMap(([what, call, reason]) =>
+    [
+      `ALTER TABLE t ADD COLUMN x String DEFAULT ${call}`,
+      `CREATE VIEW v AS SELECT ${call} AS x FROM src`,
+    ].map(
+      (sql) =>
+        [`${what} in ${sql.slice(0, 11)}`, [src, d, t, sql], reason] as const,
+    ),
+  ),
+  [
+    "a default that uses a dictionary of its own table",
+    [src, d, byName.replace("TABLE t", "TABLE src")],
+    "Dictionary d needs the rows of src, so no default of src can use it.",
+  ],
+  [
+    "the same with a key without a column",
+    [
+      src,
+      d,
+      t,
+      byName.replace("id)", "rand64())"),
+      dictionary("e", "CLICKHOUSE(TABLE 't')", "x String"),
+      "ALTER TABLE src ADD COLUMN x String DEFAULT dictGet('e', 'x', id)",
+    ],
+    "Dictionary e needs the rows of src, so no default of src can use it.",
+  ],
+  [
+    "a dictionary that a default uses with such a key",
+    [src, d, t, byName.replace("id)", "rand64())"), drop],
+    used("the DEFAULT expression of t.x"),
+  ],
+  [
+    "the same through another table",
+    [
+      src,
+      d,
+      t,
+      byName,
+      dictionary("e", "CLICKHOUSE(TABLE 't')", "x String"),
+      "ALTER TABLE src ADD COLUMN x String DEFAULT dictGet('e', 'x', id)",
+    ],
+    "Dictionary e needs the rows of src, so no default of src can use it.",
+  ],
+  [
+    "a lookup in another clause",
+    [src, d, "ALTER TABLE src ADD INDEX i dictHas('d', id) TYPE minmax"],
+    "function dictHas",
+  ],
+  [
+    "DROP under a default",
+    [src, d, t, byName, drop],
+    used("the DEFAULT expression of t.x"),
+  ],
+  [
+    "DROP under a renamed default",
+    [src, d, t, byName, "ALTER TABLE t RENAME COLUMN x TO y", drop],
+    used("the DEFAULT expression of t.y"),
+  ],
+  ["DROP under a view", [src, d, plainView, drop], used("the view v")],
+  [
+    "DROP under a materialized view",
+    [src, d, "CREATE TABLE o (x String) ENGINE=Memory", mv, drop],
+    used("the view mv"),
+  ],
+  [
+    "DROP after every use is gone",
+    [
+      src,
+      d,
+      t,
+      byName,
+      plainView,
+      "CREATE TABLE o (x String) ENGINE=Memory",
+      mv,
+      "ALTER TABLE t DROP COLUMN x",
+      "CREATE OR REPLACE VIEW v AS SELECT id FROM src",
+      "DROP VIEW mv",
+      drop,
+    ],
+    true,
+  ],
+  [
+    "DROP after MODIFY QUERY added a use",
+    [
+      src,
+      d,
+      "CREATE TABLE o (x String) ENGINE=Memory",
+      "CREATE MATERIALIZED VIEW mv TO o AS SELECT name AS x FROM src",
+      "ALTER TABLE mv MODIFY QUERY SELECT dictGet('d', 'name', id) AS x FROM src",
+      drop,
+    ],
+    used("the view mv"),
   ],
 ])("validates %s", ([, statements, expected]) =>
   Effect.gen(function* () {
@@ -227,7 +357,122 @@ it.effect("needs approval to drop one, and none to create it", () =>
   }),
 );
 
+it.effect("warns that inserts and queries need the source", () =>
+  Effect.gen(function* () {
+    const steps = yield* history([src, d, t, byName, plainView]);
+    const reviewed = yield* validateDeployment(steps);
+    const [added, view] = steps.slice(3).map((s) => review(s, reviewed));
+    expect(added!.warnings.join()).toContain(
+      "t uses the dictionary d. While ClickHouse cannot load it",
+    );
+    expect(added!.warnings.join()).toContain("until a merge stores it");
+    expect(view!.warnings.join()).toContain("v uses the dictionary d.");
+    expect(view!.warnings.join()).not.toContain("until a merge stores it");
+  }),
+);
+
 it.layer(platform, { excludeTestServices: true })("replay", (it) => {
+  it.effect("runs seeds without contacting the source", () =>
+    Effect.gen(function* () {
+      const replay = yield* openReplay();
+      const steps = yield* history([
+        src,
+        pg,
+        t,
+        byName.replace("'d'", "'pg'"),
+        "INSERT INTO t (id) VALUES (1)",
+      ]);
+      const state = yield* replay.checked(steps);
+      expect(state.find((o) => o.name === "pg")?.sql).toContain(
+        "SOURCE(POSTGRESQL(NAME pg_users TABLE 'users'))",
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps lookups without the name of the database", () =>
+    Effect.gen(function* () {
+      const replay = yield* openReplay();
+      const state = yield* replay.at(
+        yield* history([src, d, t, byName, plainView]),
+      );
+      const shown = state.map((t) => t.sql).join();
+      expect(shown.match(/dictGet\('d', 'name', id\)/g)).toHaveLength(2);
+    }).pipe(Effect.scoped),
+  );
+
+  const cases = (...after: string[]) => history([...setup, d, ...after]);
+  const refusal =
+    /^ClickHouse already needs the rows of the dictionary d to run this/;
+  it.effect.each(accepted)("accepts %s, also with rows", (sql) =>
+    Effect.gen(function* () {
+      const replay = yield* openReplay();
+      const after = [
+        "ALTER TABLE t ADD COLUMN z UInt8",
+        "ALTER TABLE t ADD COLUMN w UInt8",
+      ];
+      // Without a seed, the checks of views run between the statements.
+      yield* replay.checked(yield* cases(sql, ...after));
+      yield* replay.checked(yield* cases(seed, seed, sql, seed, ...after));
+    }).pipe(Effect.scoped),
+  );
+  it.effect.each(refused)("refuses %s, also after a seed", (sql) =>
+    Effect.gen(function* () {
+      const replay = yield* openReplay();
+      const refuses = (
+        steps: Effect.Success<ReturnType<typeof cases>>,
+        run: Effect.Effect<unknown, any, any>,
+      ) =>
+        Effect.map(Effect.flip(run), (error) => {
+          expect(error.reason).toMatch(refusal);
+          expect(steps.find((s) => s.path === error.path)?.sql).toBe(sql);
+        });
+      const plain = yield* cases(sql);
+      yield* refuses(plain, replay.at(plain));
+      const seeded = yield* cases(seed, sql, seed);
+      yield* refuses(seeded, replay.checked(seeded));
+      // Only the last statement is new.
+      yield* refuses(seeded, replay.checked(seeded, seeded.slice(-1)));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("stops if it cannot tell which dictionaries are loaded", () =>
+    Effect.gen(function* () {
+      const { chdb } = Database;
+      const failure = new DatabaseError({ operation: "query", cause: "" });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          Database.chdb = chdb;
+        }),
+      );
+      const steps = yield* cases(byName);
+      // Before and after the last of the four statements.
+      for (const failing of [7, 8]) {
+        let reads = 0;
+        Database.chdb = Layer.effect(Database)(
+          Effect.map(Database, (db) => ({
+            ...db,
+            rows: (sql, bindings) =>
+              Effect.suspend(() =>
+                sql.includes("system.dictionaries") && ++reads === failing
+                  ? Effect.fail(failure)
+                  : db.rows(sql, bindings),
+              ),
+          })),
+        ).pipe(Layer.provide(chdb));
+        const error = yield* Effect.flip(
+          Effect.scoped(
+            Effect.flatMap(openReplay(), (replay) => replay.at(steps)),
+          ),
+        );
+        expect(reads).toBe(failing);
+        expect(error).toMatchObject({
+          path: steps.at(-1)!.path,
+          reason: "Schema replay cannot read the state of dictionaries.",
+        });
+      }
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps the exact definition", () =>
     Effect.gen(function* () {
       const replay = yield* openReplay();
@@ -331,6 +576,29 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       yield* fails(reads("src"), undefined, ["src"]);
       yield* write("schema/src.sql", `${src};\n${d}`);
       yield* fails("Clickbox cannot read dictionaries from schema/ yet.");
+      yield* write("schema/src.sql", `${src};\n${plainView}`);
+      yield* fails(
+        "Clickbox cannot read dictGet and dictHas from schema/ yet.",
+      );
+      // Without this, generate would propose to drop the view.
+      yield* write(
+        "schema/src.sql",
+        src.replace("n UInt8", "n UInt8, m UInt8"),
+      );
+      yield* write("migrations/20260102000000_v/migration.sql", plainView);
+      const reason = "cannot compare your migrations with schema/ yet";
+      yield* fails(reason);
+      expect(
+        String(yield* Effect.flip(checkDesired(root, yield* load(root)))),
+      ).toContain(reason);
+      yield* write("migrations/20260103000000_w/migration.sql", "DROP VIEW v");
+      expect(yield* checkDesired(root, yield* load(root))).toBe(true);
+      // These are only names.
+      const named =
+        "CREATE TABLE dictHas (dictGet UInt8) ENGINE=MergeTree ORDER BY dictGet";
+      yield* write("migrations/20260104000000_n/migration.sql", named);
+      yield* write("schema/named.sql", named);
+      expect(yield* checkDesired(root, yield* load(root))).toBe(true);
       yield* fails(
         "Clickbox cannot revert a migration with a dictionary yet.",
         "20260101000000_a",

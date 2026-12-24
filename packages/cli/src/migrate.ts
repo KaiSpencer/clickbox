@@ -32,6 +32,7 @@ import {
   adaptLocal,
   checkOwnership,
   localAnalysis,
+  reconstruct,
 } from "@clickbox/migrations/local";
 import {
   initialize,
@@ -450,6 +451,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     yield* checkOwnership(external, history);
     const steps = [...external, ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
+    // Finds a lookup that would need the source of its dictionary.
+    if (!checked && history.some((s) => s.kind === "dictionary"))
+      yield* reconstruct(local.slice(external.length), undefined, root);
     if (!checked || adaptations.length)
       yield* AnalysisEngine.pipe(
         Effect.provide(
@@ -871,12 +875,21 @@ function diagnostic(error: unknown) {
       "Cannot use CLICKBOX_URL. " +
       (connectionHint(error.cause) ?? "Check its format and parameters.")
     );
-  if (error instanceof DatabaseError)
+  if (error instanceof DatabaseError) {
+    // The message can hold more than the name, such as values.
+    const setting =
+      /^(?:SETTING_CONSTRAINT_VIOLATION|READONLY)$/.test(error.reason ?? "") &&
+      error.cause instanceof Error
+        ? /\b[Ss]etting '?(\w+)|'(\w+)' setting/.exec(error.cause.message)
+        : undefined;
     return (
       "ClickHouse request failed" +
       (error.reason ? " (" + error.reason + ")" : "") +
-      ". Check the target and credentials."
+      (setting
+        ? `. The server does not let this account change the setting ${setting[1] ?? setting[2]}, which Clickbox needs. Allow it, or use another account.`
+        : ". Check the target and credentials.")
     );
+  }
   if (error instanceof Error && !("_tag" in error)) return error.message;
   return "Cannot read or write migrations. Check the directory, journal and permissions.";
 }

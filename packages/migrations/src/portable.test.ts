@@ -182,3 +182,25 @@ it.effect.each([
     );
   }),
 );
+
+it.effect.each([
+  ["app", "dictGet('app.d', 'name', id)", "dictGet('d', 'name', id)"],
+  ["my-db", "dictHas('my-db.d', id)", "dictHas('d', id)"],
+  ["it's", "dictGetString('it\\'s.d', 'n', id)", "dictGetString('d', 'n', id)"],
+  ["é", "dictGet('é.d', 'ü', id)", "dictGet('d', 'ü', id)"],
+  // Another database, and text that only looks like a name.
+  ["app", "dictGet('other.d', 'name', id)", undefined],
+  ["app", "dictGet('d', 'app.d', id)", undefined],
+  ["app", "concat('app.d', name)", undefined],
+] as const)("in %s, makes %s portable", ([database, written, expected]) =>
+  Effect.gen(function* () {
+    const stored = (value: string) =>
+      `(\`id\` UInt64, \`x\` String DEFAULT ${value}) ENGINE = MergeTree ORDER BY id`;
+    expect(
+      (yield* portable(
+        `CREATE TABLE \`${database.replace("'", "\\'")}\`.t ` + stored(written),
+        database,
+      )).sql,
+    ).toContain(stored(expected ?? written));
+  }),
+);

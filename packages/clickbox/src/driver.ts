@@ -8,8 +8,20 @@ import {
 import { DatabaseRejected, TransportError } from "./errors.ts";
 export function driverError(cause: unknown, signal?: AbortSignal): never {
   signal?.throwIfAborted();
-  if (cause instanceof ClickHouseError)
-    throw new DatabaseRejected("ClickHouse rejected the query", { cause });
+  if (cause instanceof ClickHouseError) {
+    // Clickbox sends settings that the caller does not see.
+    const setting =
+      /^(?:SETTING_CONSTRAINT_VIOLATION|READONLY)$/.test(cause.type ?? "") &&
+      /\b[Ss]etting '?(\w+)|'(\w+)' setting/.exec(cause.message);
+    throw new DatabaseRejected(
+      "ClickHouse rejected the query" +
+        (setting
+          ? ". This account may not change the setting " +
+            (setting[1] ?? setting[2])
+          : ""),
+      { cause },
+    );
+  }
   throw new TransportError("ClickHouse request failed", { cause });
 }
 

@@ -77,7 +77,7 @@ serverTests("Rebuild create", (it) => {
         { events: definition!.replace(/;$/, "") },
         ROWS,
       );
-      const [timing, , missing] = blocks("sql");
+      const [timing, , flush, missing] = blocks("sql");
       for (const sql of timing!.split(/;\s*/).filter(Boolean))
         yield* sql.startsWith("SELECT") ? p.rows(sql) : p.command(sql);
       let old = "";
@@ -119,6 +119,8 @@ serverTests("Rebuild create", (it) => {
       yield* next(
         /1 statements applied\. events holds 30 rows \(.* free\)\. Pause writes, then run clickbox rebuild run events --ingestion-paused\. Keep writes to events paused until clickbox migrate apply has swapped the tables\./,
       );
+      // Not run, because it writes out the queue of all tests.
+      expect(flush).toBe("SYSTEM FLUSH ASYNC INSERT QUEUE");
       yield* next();
       expect(last).toContain("events · verified · 2/2 batches");
       yield* next();

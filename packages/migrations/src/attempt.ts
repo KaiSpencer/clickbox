@@ -12,7 +12,13 @@ import {
   MigrationJournal,
 } from "./journal.ts";
 import { jobKind, rebuildOf } from "./model.ts";
-import { Event, isZone, newAttempts, withoutRejections } from "./plan.ts";
+import {
+  Event,
+  isZone,
+  newAttempts,
+  newEvents,
+  withoutRejections,
+} from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
 // If either reconciliation request fails, leave the attempt unresolved.
@@ -149,6 +155,43 @@ export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
     );
 });
 
+// Looks again just before a job is recorded as verified. A migration can drop a
+// column and add it back, or let another view write to the destination, and the
+// tables look the same afterwards. So any migration stops the job, whatever it
+// is about. The next command knows it, and repeats only the checks.
+export const checkMigrationsAfterRun = Effect.fn(
+  "Attempt.checkMigrationsAfterRun",
+)(function* (id: string, job: string, action: string, known: readonly Event[]) {
+  const migrations = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const history = yield* Effect.result(migrations.read);
+  const attempts = new Set(known.map((e) => e.attempt));
+  const unverified =
+    "Every batch is written, but this run did not record the job as verified.";
+  const again =
+    action === "reverify"
+      ? `check backfill status, and reverify if it says "needs verification"`
+      : "resume";
+  if (
+    history._tag === "Failure" ||
+    // A journal that is gone reads as an empty one.
+    !attempts.isSubsetOf(new Set(history.success.map((e) => e.attempt)))
+  )
+    return yield* fault(
+      job,
+      `Cannot read the migration journal again. ${unverified} Check migrate status, then ${again}. That repeats only the checks and inserts nothing again.`,
+    );
+  const paths = new Set(
+    newEvents(history.success, attempts).map((e) => e.path),
+  );
+  if (paths.size)
+    return yield* fault(
+      job,
+      `A migration ran in the meantime: ${[...paths].join(", ")}. ${unverified} If it did not change the tables or the view of this job, ${again}. That repeats only the checks and inserts nothing again. If it did, Clickbox can't tell whether earlier batches still fit. Compare it with the columns and the view that the job uses. If it changed their values, start over with a new destination table and a new job.`,
+    );
+});
+
 type Failed = { readonly reason?: string; readonly cause?: unknown };
 
 // ClickHouse names the setting in only some of its messages.
@@ -200,9 +243,15 @@ const sqlHash = (sql: string) =>
 export const insertAttempt = (sql: string) =>
   crypto.randomUUID() + ":" + sqlHash(sql);
 
+// The query log can leave out the settings (log_query_settings) or the counters
+// (log_profile_events), so a missing value proves nothing. An insert was written
+// if it was not queued, or if it waited. Clickbox always sends async_insert.
+const loggedWrite =
+  "(notEmpty(ProfileEvents) AND ProfileEvents['AsyncInsertQuery']=0 OR Settings['async_insert']!='' AND Settings['wait_for_async_insert']!='0')";
 const loggedSql = "startsWith(lower(hex(SHA256(query))),{hash:String})";
 // A local log can prove a positive result. Absence, access errors, partial
-// execution, duplicate terminal records and replica lag prove nothing.
+// execution, duplicate terminal records and replica lag prove nothing. Neither
+// does an insert that was queued without waiting, as older versions could send.
 export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
   attempt: string,
   target: string,
@@ -216,7 +265,7 @@ export const insertOutcome = Effect.fn("Attempt.insertOutcome")(function* (
     return yield* fault(attempt, "INSERT is still running.");
   const rows = yield* db
     .rows(
-      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String})) AND ${loggedSql}) AS matches
+      `SELECT type, toUInt8(current_database=currentDatabase() AND query_kind='Insert' AND has(tables,concat(currentDatabase(),'.',{target:String})) AND ${loggedWrite} AND ${loggedSql}) AS matches
     FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type != 'QueryStart' LIMIT 2`,
       // The attempts of ordinary backfills and seeds have no hash.
       { attempt, target, hash: attempt.split(":")[1] ?? "" },

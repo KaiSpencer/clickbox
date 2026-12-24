@@ -1,4 +1,11 @@
-import { namedFunction } from "@clickbox/core/functions";
+import {
+  unclearLookups,
+  dictionaryUse,
+  hasLookup,
+  isLookup,
+  namedFunction,
+  plainLookup,
+} from "@clickbox/core/functions";
 import { replaceParameters, withoutTerminator } from "@clickbox/core/wasm";
 import {
   definition,
@@ -175,10 +182,13 @@ export function bindEnums(sql: string, tree: unknown) {
   return enums.length ? compileBindings(sql, Object.fromEntries(enums)) : sql;
 }
 
-// Whether a node uses a name that WITH gives to a parameter, or to anything
+// Whether a node uses a name that the query gives to a parameter, or to anything
 // calculated from one. Scopes can hide some of these names, and those only make
 // the row type less exact.
-function namedParameters(tree: unknown) {
+function namedParameters(
+  tree: unknown,
+  reads: ReturnType<typeof unclearLookups>,
+) {
   const names = new Set<string>();
   // CTEs that a name changes. Their columns are ordinary values, but a scalar
   // subquery can read them.
@@ -189,6 +199,7 @@ function namedParameters(tree: unknown) {
     if (!value || typeof value !== "object" || kind(value) === "Literal")
       return false;
     if (kind(value) === "QueryParameter") return direct;
+    if (reads(value as Record<string, unknown>)) return true;
     // inspectRead checks the select list of a subquery itself. A name can also
     // decide its value from WHERE.
     if (kind(value) === "SelectQuery" && direct) return false;
@@ -206,11 +217,11 @@ function namedParameters(tree: unknown) {
           : uses(child, direct),
     );
   }
-  function collect(value: unknown, inWith: boolean) {
+  function collect(value: unknown) {
     if (!value || typeof value !== "object") return;
     const { alias } = value as { alias?: unknown };
     if (typeof alias === "string") {
-      if (inWith && uses(value, true)) names.add(alias);
+      if (uses(value, true)) names.add(alias);
       aliased.push([alias, value]);
     }
     if (kind(value) === "WithElement")
@@ -223,20 +234,19 @@ function namedParameters(tree: unknown) {
       const { subquery, table_function } = value as Record<string, unknown>;
       for (const source of [subquery, table_function])
         if (source && typeof source === "object")
-          Object.values(source).forEach((child) => collect(child, false));
+          Object.values(source).forEach(collect);
       return;
     }
-    for (const [key, child] of Object.entries(value))
-      collect(child, kind(value) === "SelectQuery" ? key === "with" : inWith);
+    Object.values(value).forEach(collect);
   }
-  collect(tree, false);
+  collect(tree);
   let size;
   do {
     size = names.size + tables.size;
     for (const [alias, value] of aliased) if (uses(value)) names.add(alias);
     for (const [cte, value] of ctes) if (uses(value)) tables.add(cte);
   } while (names.size + tables.size > size);
-  return (value: unknown) => names.size > 0 && uses(value);
+  return (value: unknown) => names.size + tables.size > 0 && uses(value);
 }
 
 // Walk every subtree, including window definitions, CTEs and UNION branches.
@@ -248,13 +258,24 @@ export function inspectRead(
   disabled?: ReadonlySet<string>,
 ) {
   let dynamic = false;
-  const usesNamed = namedParameters(tree);
+  // The rows of a dictionary are values too, and no analysis has them.
+  const isUnclear = unclearLookups(tree);
+  // A subquery inside an expression gives one value, whatever its key is.
+  const reads = (node: Record<string, unknown>) =>
+    kind(node) === "Subquery" ? hasLookup(node) : isUnclear(node);
+  const usesNamed = namedParameters(tree, reads);
+  // A subquery is one value in the query around it, so its type is not enough.
+  const outer = new Set(
+    (tree as { list_of_selects?: { children?: unknown[] } }).list_of_selects
+      ?.children,
+  );
   // Values in a computed projection can change its name or type (e.g.
   // tupleElement). A sample is no proof of a static contract. Filters,
   // LIMIT and aliased parameter leaves can retain precise row inference.
   function depends(value: unknown): boolean {
     if (!value || typeof value !== "object") return false;
     if (kind(value) === "QueryParameter") return true;
+    if (reads(value as Record<string, unknown>)) return true;
     if (kind(value) === "SelectQuery") return false;
     return Object.values(value).some(depends);
   }
@@ -314,7 +335,10 @@ export function inspectRead(
         if (kind(rhs) === "Identifier" && depends(rhs))
           throw Error("Dynamic table sources are disabled");
       }
-      checkFunction(fn);
+      if (isLookup(item) && !disabled?.has(fn.toLowerCase())) {
+        const use = dictionaryUse(item);
+        if (typeof use === "string") throw Error(use);
+      } else checkFunction(fn);
     }
     // APPLY(name) and arrayMap(name, xs) call a function by its bare name.
     const named = namedFunction(item);
@@ -330,13 +354,20 @@ export function inspectRead(
         ) &&
         (
           item.tables as { children?: { array_join?: unknown }[] }
-        )?.children?.some((source) => usesNamed(source.array_join))
+        )?.children?.some(
+          ({ array_join }) => depends(array_join) || usesNamed(array_join),
+        )
       )
         dynamic = true;
       for (const column of list?.children ?? []) {
         if (
           kind(column) === "QueryParameter" &&
           (column as { alias?: string }).alias
+        )
+          continue;
+        if (
+          outer.has(item) &&
+          plainLookup(column as Record<string, unknown>, usesNamed)
         )
           continue;
         if (depends(column) || usesNamed(column)) dynamic = true;

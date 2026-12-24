@@ -1,5 +1,6 @@
 import {
   checkMigrations,
+  checkMigrationsAfterRun,
   checkOtherRuns,
   insertOutcome,
   running,
@@ -1196,6 +1197,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, destination, expected, applied);
+  yield* checkMigrationsAfterRun(id, name, action, migrationEvents);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     crypto.randomUUID(),
