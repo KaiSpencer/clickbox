@@ -287,6 +287,20 @@ serverTests("Materialized views that keep their own rows", (it) => {
       expect(stdout).not.toContain("MODIFY QUERY");
     }),
   );
+  it.effect("shows no part of a query that it does not support", () =>
+    Effect.gen(function* () {
+      const project = yield* existing([
+        table,
+        "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY c AS SELECT c FROM t WHERE c NOT IN (SELECT * FROM values('x String', 'sentinel'))",
+      ]);
+      const hidden = yield* project.hidden;
+      yield* project.command(`ALTER TABLE ${hidden} ADD COLUMN extra UInt8`);
+      const { exitCode, stdout } = yield* project.output(["migrate", "adopt"]);
+      expect(exitCode).toBe(1);
+      expect(stdout).toMatch(/counts: The view has .*Not supported: .*values/);
+      expect(stdout).not.toContain("sentinel");
+    }),
+  );
   it.effect("prints no fix for a column that is gone", () =>
     Effect.gen(function* () {
       const project = yield* existing();
