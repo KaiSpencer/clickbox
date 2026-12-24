@@ -75,7 +75,7 @@ npx clickbox check --source desired --compare live --json
 npx clickbox check --source desired --compare history --fail-on-change
 ```
 
-`--source desired` checks your SQL against the saved definitions. `--compare` evaluates the same files against a baseline as well and reports the difference. `history` replays all local migrations. `live` reads metadata for the objects your project names and needs `CLICKBOX_URL`, with an account that can see every managed object. Objects hidden by database permissions look absent.
+`--source desired` checks your SQL against the saved definitions. `--compare` evaluates the same files against a baseline as well and reports the difference. `history` replays all local migrations. `live` reads metadata for the objects your project names and needs `CLICKBOX_URL`, with an account that can see every managed object. Objects hidden by database permissions look absent. The check does not know which migrations the database has run, so it also counts names that a migration has dropped or renamed since. If something else uses such a name now, the report lists it as removed.
 
 For example, change `workspace_id` in `schema/events.sql` from `UInt32` to `UInt64`.
 
