@@ -363,6 +363,11 @@ serverTests("Backfills of a view with WHERE", (it) => {
         create: january,
       });
       expect(yield* f.job("run")).toMatchObject({ state: "verified" });
+      // The type of a column that a view reads can only change without the view.
+      yield* f.addMigration(
+        "views",
+        "DROP VIEW daily_mv;\nDROP VIEW viewed_mv",
+      );
       yield* f.addMigration(
         "amount",
         "ALTER TABLE sales MODIFY COLUMN amount Float64",
