@@ -227,6 +227,20 @@ test("names the setting, its value and where to change it", () => {
   // A statement of the user can set a limit too.
   expect(refused("command", limit)).not.toContain("'0'");
   expect(refused("query", limit, "BAD_ARGUMENTS")).toBeUndefined();
+  expect(
+    refused(
+      "query",
+      "Setting log_comment shouldn't be 'Setting 'enable_analyzer' cannot be disabled'",
+    ),
+  ).toMatch(/does not let this account change the setting log_comment/);
+  // From 26.9. No account can change this.
+  for (const name of ["enable_analyzer", "allow_experimental_analyzer"])
+    expect(
+      refused(
+        "query",
+        `Setting '${name}' cannot be disabled: the analyzer is mandatory since v26.9 and the old query analysis is no longer supported.`,
+      ),
+    ).toMatch(new RegExp(`does not accept ${name} = 0. Remove it`));
 });
 
 // Runs a query on a connection of its own. The server treats the first request

@@ -55,9 +55,15 @@ export function refusedSetting({ operation, reason, cause }: DatabaseError) {
   )
     return undefined;
   // The message can hold more than the name, such as values.
-  const found = /\b[Ss]etting '?(\w+)|'(\w+)' setting/.exec(cause.message);
-  const name = found?.[1] ?? found?.[2];
+  const found =
+    /\b[Ss]etting '?(\w+)(' cannot be disabled\b)?|'(\w+)' setting/.exec(
+      cause.message,
+    );
+  const name = found?.[1] ?? found?.[3];
   if (!name) return undefined;
+  // Newer servers have only one analyzer, whatever the account may change.
+  if (found?.[2] && /^(enable|allow_experimental)_analyzer$/.test(name))
+    return `This server does not accept ${name} = 0. Remove it wherever it is set: in CLICKBOX_URL, in the statement, or for the account and in its settings profile.`;
   const value =
     operation === "query"
       ? { ...readSettings, ...newerReadSettings }[name]

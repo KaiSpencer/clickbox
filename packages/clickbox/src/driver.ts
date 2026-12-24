@@ -12,12 +12,17 @@ export function driverError(cause: unknown, signal?: AbortSignal): never {
     // Clickbox sends settings that the caller does not see.
     const setting =
       /^(?:SETTING_CONSTRAINT_VIOLATION|READONLY)$/.test(cause.type ?? "") &&
-      /\b[Ss]etting '?(\w+)|'(\w+)' setting/.exec(cause.message);
+      /\b[Ss]etting '?(\w+)(' cannot be disabled\b)?|'(\w+)' setting/.exec(
+        cause.message,
+      );
     throw new DatabaseRejected(
       "ClickHouse rejected the query" +
         (setting
-          ? ". This account may not change the setting " +
-            (setting[1] ?? setting[2])
+          ? (setting[2] &&
+            /^(enable|allow_experimental)_analyzer$/.test(setting[1] ?? "")
+              ? ". The server does not allow turning off the setting "
+              : ". This account may not change the setting ") +
+            (setting[1] ?? setting[3])
           : ""),
       { cause },
     );
