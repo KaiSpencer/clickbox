@@ -33,7 +33,9 @@ import {
 import {
   align,
   alignLive,
+  asShown,
   differences,
+  liveDifferences,
   hasIdentity,
   readSchema,
   replayed,
@@ -50,7 +52,9 @@ export {
   align,
   alignLive,
   fault,
+  asShown,
   differences,
+  liveDifferences,
   readSchema,
   replayed,
   replayReason,
@@ -741,7 +745,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
   const { expected, contracts, external } =
     known ?? (yield* expectedSchema(applied, root));
   if (contracts.length) {
-    const mismatches = differences(
+    const mismatches = yield* liveDifferences(
       contracts,
       yield* inspectAgainst(
         contracts,
@@ -780,7 +784,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     expected,
     actual,
     replacements,
-    changes: [...differences(expected, actual), ...replacements],
+    changes: [...(yield* liveDifferences(expected, actual)), ...replacements],
     // The UUIDs of the tables and dictionaries, from the read of their definitions.
     identities: live,
   };

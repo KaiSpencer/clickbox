@@ -18,6 +18,54 @@ export const hidesValue = (sql: string) =>
       )
     : Effect.succeed(false);
 
+// The first argument of each call of a function that takes a key there, as byte
+// offsets. ClickHouse hides all of it, whatever it is.
+const keysIn = (sql: string) =>
+  Effect.map(editorTokens(sql), (tokens) => {
+    const found: { begin: number; end: number }[] = [];
+    for (let i = 0; i + 2 < tokens.length; i++) {
+      if (!/^sipHash(64|128|128Reference)Keyed$/.test(tokens[i]!.text))
+        continue;
+      if (tokens[i + 1]!.text !== "(") continue;
+      const first = i + 2;
+      let last = first;
+      for (let depth = 0; last < tokens.length; last++) {
+        const { text } = tokens[last]!;
+        if (depth === 0 && /^[,)]$/.test(text)) break;
+        if (/^[([]$/.test(text)) depth++;
+        if (/^[)\]]$/.test(text)) depth--;
+      }
+      if (last === first || last === tokens.length) continue;
+      found.push({ begin: tokens[first]!.begin, end: tokens[last - 1]!.end });
+      i = last - 1;
+    }
+    return found;
+  });
+
+/**
+ * A definition from the migrations, as this server would show it: without the
+ * keys of these functions that the server hides. The embedded ClickHouse shows
+ * them. Other functions have the same text on both sides.
+ */
+export const withoutKeys = Effect.fn("Hidden.withoutKeys")(function* (
+  declared: string,
+  live: string,
+) {
+  if (!live.includes(`Keyed('${mark}'`)) return declared;
+  const [here, there] = yield* Effect.all([keysIn(declared), keysIn(live)]);
+  if (here.length !== there.length) return declared;
+  const [bytes, shown] = [Buffer.from(declared), Buffer.from(live)];
+  let result = "";
+  let end = 0;
+  for (const [i, key] of here.entries()) {
+    const { begin, end: until } = there[i]!;
+    if (shown.toString("utf8", begin, until) !== `'${mark}'`) continue;
+    result += bytes.toString("utf8", end, key.begin) + `'${mark}'`;
+    end = key.end;
+  }
+  return result + bytes.toString("utf8", end);
+});
+
 /**
  * The first line of a statement, to print it. It leaves out what can hold a key
  * in SQL that the user wrote: every literal, and comments. Some functions, such

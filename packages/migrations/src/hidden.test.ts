@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import { expect, it } from "@effect/vitest";
-import { hidesValue, shownStatement } from "./hidden.ts";
+import { hidesValue, shownStatement, withoutKeys } from "./hidden.ts";
 
 it.effect("finds a hidden value in any literal, whole or in part", () =>
   Effect.gen(function* () {
@@ -47,5 +47,46 @@ it.effect("prints a statement without what can hold a key", () =>
       ["SELECT 'a key", "SELECT '…'"],
     ] as const)
       expect(yield* shownStatement(sql)).toBe(shown);
+  }),
+);
+
+it.effect("hides a numeric key where the server hides it", () =>
+  Effect.gen(function* () {
+    const key = "(toUInt64(1), tuple([2, 3], (4))[1])";
+    for (const name of [
+      "sipHash64Keyed",
+      "sipHash128Keyed",
+      "sipHash128ReferenceKeyed",
+    ]) {
+      const sql = (k: string) =>
+        `SELECT 'é', ${name}(${k}, s, ${name}(${k})), HMAC('md5', s, '[HIDDEN]') FROM t`;
+      const live = sql("'[HIDDEN]'");
+      expect(yield* withoutKeys(sql(key), live)).toBe(live);
+    }
+    // Only the first argument of such a function. Everything else still differs.
+    const declared = "SELECT sipHash64Keyed((1, 2), s), HMAC('md5', s, 'key')";
+    for (const live of [
+      "SELECT sipHash64Keyed('[HIDDEN]', id), HMAC('md5', s, 'key')",
+      "SELECT sipHash64Keyed('[HIDDEN]', '[HIDDEN]'), HMAC('md5', s, 'key')",
+      "SELECT sipHash64Keyed('[HIDDEN]', s), HMAC('md5', s, '[HIDDEN]')",
+      "SELECT sipHash128Keyed('[HIDDEN]', s), HMAC('md5', s, 'key')",
+    ])
+      expect(yield* withoutKeys(declared, live)).toBe(
+        "SELECT sipHash64Keyed('[HIDDEN]', s), HMAC('md5', s, 'key')",
+      );
+    // One that the server shows, another number of calls, another function.
+    for (const [declared, live] of [
+      [
+        "SELECT sipHash64Keyed((1, 2), sipHash64Keyed((1, 2), s))",
+        "SELECT sipHash64Keyed((5, 6), sipHash64Keyed((1, 2), s))",
+      ],
+      ["SELECT sipHash64Keyed((1, 2), s), 1", "SELECT 1"],
+      [
+        "SELECT sipHash64Keyed((1, 2), s)",
+        "SELECT sipHash64Keyed('[HIDDEN]', s), sipHash64Keyed('[HIDDEN]', s)",
+      ],
+      ["SELECT HMAC('md5', s, 'key')", "SELECT HMAC('md5', s, '[HIDDEN]')"],
+    ] as const)
+      expect(yield* withoutKeys(declared, live)).toBe(declared);
   }),
 );

@@ -25,7 +25,9 @@ import {
   inspectAgainst,
   openReplay,
   expectedFrom,
+  asShown,
   differences,
+  liveDifferences,
 } from "./schema.ts";
 import { definedViews, replacedBy } from "./definition.ts";
 import {
@@ -293,7 +295,7 @@ export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
   const uuid = yield* emptyIdentity(name);
   const only = (tables: readonly (typeof actual)[number][]) =>
     tables.filter((t) => t.name === name);
-  return !differences(only(expected), only(actual)).length &&
+  return !(yield* liveDifferences(only(expected), only(actual))).length &&
     identities.get(name) === uuid
     ? uuid
     : undefined;
@@ -2357,16 +2359,21 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   const before = yield* replay.at(steps.slice(0, index));
   const after = yield* replay.at(steps.slice(0, index + 1));
   const names = new Set([...before, ...after].map((t) => t.name));
+  const live = yield* inspectAgainst(
+    after,
+    steps.slice(0, index + 1),
+    names,
+    compared,
+  );
+  const shown = yield* asShown(after, live);
   if (
     // Two tables with the same definition can swap, and a view can be replaced
-    // by an equal one. The UUIDs prove it.
+    // by an equal one. The UUIDs prove it. A key that the server hides proves
+    // nothing, so if only that changes, the definitions are the same too.
     (step.kind !== "exchangeTables" &&
       !old &&
-      !differences(before, after).length) ||
-    differences(
-      after,
-      yield* inspectAgainst(after, steps.slice(0, index + 1), names, compared),
-    ).length ||
+      !differences(yield* asShown(before, live), shown).length) ||
+    differences(shown, live).length ||
     // The definition must belong to a view with another UUID.
     (old &&
       (!present ||

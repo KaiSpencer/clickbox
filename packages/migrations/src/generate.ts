@@ -11,6 +11,7 @@ import {
 } from "./source.ts";
 import {
   align,
+  asShown,
   definitions,
   desiredDirectory,
   differences,
@@ -106,7 +107,7 @@ export const verifiedChanges = Effect.fn("Schema.verifyChanges")(function* (
       // An accepted live schema can use another server's rendering.
       const rebuilt = yield* align(
         after,
-        yield* named(rebuild(replay, parsed)),
+        yield* asShown(yield* named(rebuild(replay, parsed)), after),
         replay,
         "second",
       );
