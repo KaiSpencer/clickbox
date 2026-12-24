@@ -54,7 +54,7 @@ Four workers are the default because the CI runners have four cores. On one runn
 
 A file runs its tests in order, so one long file sets the shortest possible run. Split by behaviour when a file outgrows the rest. Drift, backfills and rebuilds have several files each, named after what they cover. Files about the same feature share their project, such as [backfill-jobs.ts](../../e2e/backfill-jobs.ts), [rebuild-project.ts](../../e2e/rebuild-project.ts) and the cases in [drift](../../e2e/drift).
 
-In CI, the time of all tests in a job, divided by its four workers, decides how long that job takes. No single file is long enough to matter. Vitest assigns a file to a job by a hash of its path, so a rename can move it to the other job. The log of each E2E job lists every file with its time.
+In CI, the time of all tests in a job, divided by its four workers, largely determines how long that job takes. In a run measured in December 2026, no single file was long enough to matter. Vitest assigns a file to a job by a hash of its path, so a rename can move it to the other job. The log of each E2E job lists every file with its time.
 
 ### The gauntlet
 

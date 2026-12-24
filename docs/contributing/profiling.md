@@ -17,13 +17,13 @@ The [editor scenarios](../editor.md) share one TypeScript process. Each opens a 
 
 ## Profiling E2E tests
 
-Run `nub run test:perf:e2e` for the E2E project without the packaging suite, or name files after it. [process-probe.ts](../../tests/perf/process-probe.ts) is preloaded into every Node process the run starts. Product code is unchanged. The command prints the 12 slowest test files and the 16 commands that took the most time, with their processes, wall and CPU time, time before the first request, HTTP requests, chDB sessions, history replays, replayed statements and peak RSS. `summary.json` has all of them, and the time of each test. The `forks.js` row holds the commands that ran inside test workers.
+Run `nub run test:perf:e2e` for the E2E project without the packaging suite, or name files after it. [process-probe.ts](../../tests/perf/process-probe.ts) is preloaded through `NODE_OPTIONS` into the Node processes that the run starts, except where a test replaces that variable. Product code is unchanged. The command prints the 12 slowest test files and the 16 commands that took the most time, with their processes, wall and CPU time, time before the first request, HTTP requests, chDB sessions, history replays, replayed statements and peak RSS. `summary.json` has all of them, and the time of each test. The `forks.js` row holds the commands that ran inside test workers.
 
-Compare counts first. They do not depend on the machine, unlike the timings. Pass `--baseline .profiles/e2e-EXAMPLE/summary.json` to print the difference from an earlier run. For timings, alternate both versions on one idle machine. Two GitHub runners of the same type have differed by more than twice on identical files, so compare CI timings only within one job. The profile is opt-in and has no timing gate.
+Compare counts first. They depend much less on the machine than the timings do. Tests that poll the server still send a varying number of requests. Pass `--baseline .profiles/e2e-EXAMPLE/summary.json` to print the difference from an earlier run. For timings, alternate both versions on one idle machine. Two GitHub runners of the same type have differed by more than twice on identical files, so compare CI timings only within one job. The profile is opt-in and has no timing gate.
 
 ## Measuring real mapper startup and reuse
 
-Run `nub run bench:mapper` separately from the test suite. It creates temporary projects with 1, 10, 50 and 100 MergeTree migrations. Each size gets one warm-up and five measured sessions. Rebuild time covers discovery through the first analyzed query, excluding process startup and teardown. Warm timings cover ten further query edits per measured session. The benchmark clears the remote URL and uses the same project code as the editor.
+Run `nub run bench:mapper` separately from the test suite. It creates temporary projects with one migration that creates 1, 10, 50 or 100 MergeTree tables. Each size gets one warm-up and five measured sessions. Rebuild time covers discovery through the first analyzed query, excluding process startup and teardown. Warm timings cover ten further query edits per measured session. The benchmark clears the remote URL and uses the same project code as the editor.
 
 Save the output paths and compare like-for-like runs with `nub run bench:mapper --baseline .profiles/mapper-EXAMPLE/benchmark.json` or `nub run test:perf --baseline .profiles/vitest-EXAMPLE/summary.json`. Positive deltas indicate slower runs. Compare the same machine, filters, worker count and engine versions. These are diagnostic commands with no timing gates.
 
@@ -41,14 +41,14 @@ Run `nub run bench:migrations small`, `medium` or `large`. [schema-gen.ts](../..
 
 Each command runs in a fresh CLI process with [chdb-probe.ts](../../tests/perf/chdb-probe.ts) preloaded. The probe counts embedded chDB sessions and history replays, which are sessions that execute DDL, and records peak RSS. Live commands send their HTTP traffic through a counting proxy in the benchmark process, which records the number of requests and the longest request line. Neither touches product code. Offline commands run first. Live commands then apply the history to an empty database, plan, read status, diff, run a backfill with batches of one key value each, and plan and apply one destructive follow-up migration. Finally, the benchmark adopts the same schema from a second database. Every command's JSON output is checked, so a wrong result fails the run.
 
-The live part starts the E2E Compose server like the E2E suite and creates two disposable `cb_` databases. Set `CLICKBOX_E2E_URL` to use another disposable server, or pass `--offline` to skip it. To keep the run off a server that other suites share, give it its own Compose project and port:
+The live part starts the E2E Compose server like the E2E suite and creates two disposable `cb_` databases. Set `CLICKBOX_E2E_URL` to use another disposable server over plain HTTP, because the counting proxy does not support HTTPS, or pass `--offline` to skip it. To keep the run off a server that other suites share, give it its own Compose project and port:
 
 ```sh
 COMPOSE_PROJECT_NAME=clickbox-e2e-bench CLICKBOX_E2E_PORT=18243 nub run bench:migrations medium
 COMPOSE_PROJECT_NAME=clickbox-e2e-bench docker compose -f e2e/compose.yaml down -v
 ```
 
-Small and medium take the median of three samples per read-only command, and large takes one. Change this with `--samples N`. `--limit-minutes N` stops one command after N minutes, 20 by default, and records it as failed. `--only "migrate check,plan (applied target)"` measures a subset. It still runs the empty-target plan and apply that live commands need. The JSON goes to `.profiles/migrations-<tier>-*/benchmark.json`. Compare runs with `--baseline <file>` on the same machine and engine versions. There are no timing gates.
+Small and medium take the median of three samples per read-only command, and large takes one. Change this with `--samples N`. The plan on the empty target and `migrate adopt` always run once. `--limit-minutes N` stops one command after N minutes, 20 by default, and records it as failed. `--only "migrate check,plan (applied target)"` measures a subset. It still runs the empty-target plan and apply that live commands need. The JSON goes to `.profiles/migrations-<tier>-*/benchmark.json`. Compare runs with `--baseline <file>` on the same machine and engine versions. There are no timing gates.
 
 ### What the times depend on
 
