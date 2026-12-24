@@ -71,7 +71,7 @@ What Clickbox refuses:
 
 To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
 
-**Keep the old view for now, and do not drop it on the server.** Clickbox cannot record yet that it is gone. `migrate plan` and `apply` would stop with drift until you create the view again and [accept its new identity](drift.md#replaced-tables).
+**Keep the old view for now, and do not drop it on the server.** Clickbox cannot record yet that it is gone. The next pending migration would stop with drift until you create the view again and [accept its new identity](drift.md#replaced-tables).
 
 To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
 
@@ -91,7 +91,17 @@ The view knows its internal table by UUID. If someone swapped that table with an
    SELECT database, name FROM system.tables WHERE uuid = '<uuid>'
    ```
 
-3. If it exists, swap it back with `EXCHANGE TABLES`. If it was dropped, its rows are gone. Drop the view and create it again, then [accept its new identity](drift.md#replaced-tables).
+3. If it exists, swap it back with `EXCHANGE TABLES`.
+
+4. If it was dropped, **act quickly**. ClickHouse keeps a dropped table for a few minutes, 8 by default. Look for it:
+
+   ```sql
+   SELECT database, table FROM system.dropped_tables WHERE uuid = '<uuid>'
+   ```
+
+   If it is there, bring it back with [`UNDROP TABLE <database>.<table> UUID '<uuid>'`](https://clickhouse.com/docs/sql-reference/statements/undrop). If its name is taken, rename the table that has it first. Then go back to step 3 if the table still has another name than `.inner_id.<uuid of the view>`.
+
+5. Only if it is in neither list, its rows are gone. Drop the view and create it again, then [accept its new identity](drift.md#replaced-tables).
 
 ### If the view and its internal table have different columns
 

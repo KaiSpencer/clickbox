@@ -467,15 +467,22 @@ serverTests("Materialized views that keep their own rows", (it) => {
       yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
       for (const action of ["diff", "accept", "restore"])
         yield* project.exec(["schema", action], replaced);
-      // The way back in the docs.
+      // The way back in the docs, also after someone dropped the original.
       const [row] = yield* project.rows(
-        "SELECT extract(create_table_query, 'TO INNER UUID ''([^'']+)') AS uuid FROM system.tables WHERE database = currentDatabase() AND name = 'counts' SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1",
+        "SHOW CREATE TABLE counts SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1",
       );
+      const uuid = /TO INNER UUID '([^']+)'/.exec(
+        String(Object.values(row as object)[0]),
+      )![1];
+      yield* project.command("DROP TABLE other");
       expect(
         yield* project.rows(
-          `SELECT name FROM system.tables WHERE uuid = '${(row as { uuid: string }).uuid}'`,
+          `SELECT table FROM system.dropped_tables WHERE uuid = '${uuid}'`,
         ),
-      ).toEqual([{ name: "other" }]);
+      ).toEqual([{ table: "other" }]);
+      yield* project.command(
+        `UNDROP TABLE ${project.database}.other UUID '${uuid}'`,
+      );
       yield* project.command(`EXCHANGE TABLES ${hidden} AND other`);
       expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
       expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);

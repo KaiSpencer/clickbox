@@ -114,8 +114,9 @@ export const storedDefinition = Effect.fn("Schema.storedDefinition")(function* (
   // The view knows its table by UUID. Another one with that name breaks the view.
   const [kept] = yield* Schema.decodeUnknownEffect(keptUuids)(
     yield* db.rows(
-      `SELECT extract(create_table_query, 'TO INNER UUID ''([0-9a-f-]{36})''') AS uuid FROM system.tables WHERE database = currentDatabase() AND name = {name:String} SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1`,
-      { name: view.name },
+      `SELECT extract(replaceRegexpAll(create_table_query, {quoted:String}, ''), 'TO INNER UUID ''([0-9a-f-]{36})''') AS uuid FROM system.tables WHERE database = currentDatabase() AND name = {name:String} SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1`,
+      // Without the quoted names, the first match is the clause itself.
+      { name: view.name, quoted: /`(?:\\.|[^`\\])*`/.source },
     ),
   );
   if (kept?.uuid && kept.uuid !== hidden.uuid)
