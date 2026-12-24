@@ -393,6 +393,14 @@ const describe = (error: DatabaseError) =>
 const because = (error: Error) =>
   error instanceof InvalidMigration ? error.reason : error.message;
 
+/** ClickHouse refused to create this, because something has the name by now. */
+const collided = ({ reason, cause }: DatabaseError) =>
+  /^(TABLE_ALREADY_EXISTS|DUPLICATE_COLUMN|ILLEGAL_COLUMN|ILLEGAL_PROJECTION)$/.test(
+    reason ?? "",
+  ) &&
+  cause instanceof Error &&
+  cause.message.includes("already exists");
+
 const run = (path: string, effect: Effect.Effect<void, DatabaseError>) =>
   effect.pipe(
     Effect.mapError(
@@ -663,7 +671,29 @@ const alter = Effect.fn("Dev.alter")(function* (
         if (i === 0) return { refused: path + ": " + reason };
         return yield* new Unfinished({ path, reason });
       }
-      yield* run(path, checked.success.command(sql));
+      const sent = yield* Effect.result(checked.success.command(sql));
+      if (sent._tag === "Failure") {
+        const error = sent.failure;
+        const taken = collided(error);
+        const reason =
+          describe(error) +
+          (taken
+            ? " These definitions did not create what has the name now."
+            : "");
+        // This statement changed nothing, and there was none before it.
+        if (taken && i === 0)
+          return {
+            refused: `${path}: ${reason} To continue without a reset, remove or rename it yourself and restart clickbox dev.`,
+          };
+        return yield* new Unfinished({
+          path,
+          reason:
+            reason +
+            (taken
+              ? " A reset deletes it too, so first copy what you want to keep to another database."
+              : ""),
+        });
+      }
       if (!view) continue;
       if (view.kind === "dropView") uuids.delete(view.target);
       else

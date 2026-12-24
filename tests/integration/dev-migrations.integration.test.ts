@@ -2,7 +2,10 @@ import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { Effect, FileSystem } from "effect";
 import { join } from "node:path";
-import { migrationChanges } from "../../packages/migrations/src/desired.ts";
+import {
+  inPlaceChanges,
+  migrationChanges,
+} from "../../packages/migrations/src/desired.ts";
 import {
   settled,
   sourceOf,
@@ -884,6 +887,152 @@ it.live(
       );
       expect(objects).toEqual([mine]);
       expect(history.at(-1)!.phase).toBe("creating");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  30_000,
+);
+
+it.live(
+  "what the definitions create is sent without IF NOT EXISTS",
+  () =>
+    Effect.gen(function* () {
+      const table = events.replace(
+        "a String",
+        "a String, INDEX i id TYPE minmax",
+      );
+      const old = "CREATE VIEW o AS SELECT id FROM events";
+      const maybe = "CREATE TABLE IF NOT EXISTS o (id UInt64) ENGINE = Memory";
+      const alter = "ALTER TABLE events ADD ";
+      for (const [fresh, sent] of [
+        [[maybe], [maybe.replace("IF NOT EXISTS ", "")]],
+        [
+          [
+            "create table /* a */ if not exists /* b */ o (id UInt8) engine=Memory",
+          ],
+          ["create table /* a */ o (id UInt8) engine=Memory"],
+        ],
+        // The second one changes nothing, as the definitions say.
+        [
+          [maybe, maybe],
+          [maybe.replace("IF NOT EXISTS ", ""), maybe],
+        ],
+        [
+          [totals, view.replace("VIEW", "VIEW IF NOT EXISTS")],
+          [totals, view],
+        ],
+        [
+          ["CREATE VIEW IF NOT EXISTS n AS SELECT 1 AS x"],
+          ["CREATE VIEW n AS SELECT 1 AS x"],
+        ],
+        [
+          [alter + "COLUMN IF NOT EXISTS b String"],
+          [alter + "COLUMN b String"],
+        ],
+        // This one is there already, so it must stay without effect.
+        [
+          [
+            alter +
+              "COLUMN IF NOT EXISTS a String, ADD COLUMN IF NOT EXISTS b String DEFAULT concat('ADD COLUMN IF NOT EXISTS', 'x'), ADD INDEX IF NOT EXISTS i id TYPE minmax, ADD INDEX IF NOT EXISTS k (id, a) TYPE minmax",
+          ],
+          [
+            alter +
+              "COLUMN IF NOT EXISTS a String, ADD COLUMN b String DEFAULT concat('ADD COLUMN IF NOT EXISTS', 'x'), ADD INDEX IF NOT EXISTS i id TYPE minmax, ADD INDEX k (id, a) TYPE minmax",
+          ],
+        ],
+        [
+          [alter + "PROJECTION IF NOT EXISTS p (SELECT id ORDER BY a)"],
+          [alter + "PROJECTION p (SELECT id ORDER BY a)"],
+        ],
+      ] as const)
+        expect(
+          yield* changes([table], [table, ...fresh]),
+          fresh.join(),
+        ).toMatchObject({ safe: true, statements: sent });
+      // The name of a dropped view is free.
+      expect(
+        yield* changes([table, old], [table, old, "DROP VIEW o", maybe]),
+      ).toMatchObject({
+        statements: ["DROP VIEW o", maybe.replace("IF NOT EXISTS ", "")],
+      });
+      // The same with schema/, where a new view is sent as written.
+      const at = (...list: string[]) =>
+        list.map((sql, i) => ({ path: `../schema/${i}.sql`, sql }));
+      expect(
+        yield* inPlaceChanges(
+          at(events, totals),
+          at(events, totals, view.replace("VIEW", "VIEW IF NOT EXISTS")),
+        ),
+      ).toMatchObject({ safe: true, statements: [view] });
+    }).pipe(Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
+  "a table that takes a name at any moment of a change is never used",
+  () =>
+    Effect.gen(function* () {
+      const old = "CREATE VIEW o AS SELECT id FROM events";
+      const drop = "DROP VIEW o";
+      const maybe =
+        "CREATE TABLE IF NOT EXISTS o (id UInt64) ENGINE = MergeTree ORDER BY id";
+      const refresh =
+        "CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events";
+      for (const [byHand, fresh] of [
+        // The user has dropped the view already, so its DROP is not sent.
+        [true, [drop, maybe, refresh]],
+        [false, [drop, maybe, refresh]],
+        [false, [drop, insert, maybe, refresh]],
+      ] as const) {
+        const seen = new Set<string>();
+        for (let moment = 1; ; moment++) {
+          const { server, objects, history, reads, writes } = yield* devServer(
+            "/project",
+            steps(events, old),
+            (_, answer) => answer(),
+          );
+          if (!byHand) objects.push({ name: "o", engine: "View", uuid: "v" });
+          const mine = { name: "o", engine: "MergeTree", uuid: "mine" };
+          let count = 0;
+          reads.on = () => {
+            if (++count >= moment && !objects.some((o) => o.name === "o"))
+              objects.push(mine);
+          };
+          const exit = yield* apply(
+            server,
+            {
+              statements: steps(events, old, ...fresh),
+              notes: [],
+              tables: [],
+              source: "migrations",
+            },
+            "keep",
+            () => true,
+          ).pipe(connected(server), Effect.exit);
+          reads.on = undefined;
+          if (!objects.includes(mine)) {
+            // It came too late, because our own table has the name.
+            expect(exit).toMatchObject({ value: { is: "altered" } });
+            expect(history.at(-1)!.statements).toBe(
+              JSON.stringify(steps(events, old, ...fresh)),
+            );
+            break;
+          }
+          expect(writes).not.toContain("CREATE MATERIALIZED");
+          if (exit._tag === "Success") {
+            // Nothing has run, and the history says so.
+            expect(exit.value).toMatchObject({ is: "risky" });
+            expect(history.at(-1)).toMatchObject({
+              phase: "applied",
+              statements: JSON.stringify(steps(events, old)),
+            });
+            seen.add("refused");
+          } else {
+            expect(String(exit.cause)).toContain("A reset deletes it too");
+            expect(history.at(-1)!.phase).toBe("creating");
+            seen.add("unfinished");
+          }
+        }
+        expect([...seen]).toEqual([byHand ? "refused" : "unfinished"]);
+      }
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   30_000,
 );

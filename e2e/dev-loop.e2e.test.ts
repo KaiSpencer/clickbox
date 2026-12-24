@@ -2,6 +2,7 @@ import { cp, mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, test } from "vitest";
 import {
+  connect,
   createProject,
   dev,
   docker,
@@ -36,22 +37,6 @@ function reader(output: () => string) {
   };
 }
 
-async function connect(project: Project) {
-  const { stdout } = await dev(project, "url");
-  const url = new URL(stdout.trim());
-  return async (body: string) => {
-    const response = await fetch(url.origin + "/?database=dev", {
-      method: "POST",
-      body,
-      headers: {
-        authorization: "Basic " + btoa(url.username + ":" + url.password),
-      },
-    });
-    const text = (await response.text()).trim();
-    if (!response.ok) throw Error(text);
-    return text;
-  };
-}
 const columns =
   "SELECT arrayStringConcat(groupArray(name), ',') FROM (SELECT name FROM system.columns WHERE database = 'dev' AND table = 'events' ORDER BY position)";
 

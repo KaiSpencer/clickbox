@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import { expect, test } from "vitest";
 import {
+  connect,
   createProject,
   dev,
   requests,
@@ -447,5 +448,57 @@ test("dictionaries are created without their source", async () => {
     code: 0,
     stdout: "1\tknown\t0\n",
   });
+  expect(requests).toBe(0);
+}, 180_000);
+
+test("ClickHouse refuses a name that somebody took while a change ran", async () => {
+  const { project, write } = await onlyMigrations();
+  await write(first, events + ";\nCREATE VIEW o AS SELECT id FROM events;\n");
+  const session = start(project);
+  const said = (text: string) =>
+    until(text, () => session.output.stderr.includes(text));
+  await said("Listening on");
+  const query = await connect(project);
+  await query("CREATE TABLE theirs (id UInt64) ENGINE = MergeTree ORDER BY id");
+  await query("INSERT INTO theirs VALUES (7)");
+
+  // The user's table takes the name of the view while the INSERT sleeps.
+  await write(
+    second,
+    `DROP VIEW o;
+INSERT INTO events (id, name) SELECT 1 AS id, toString(sleep(3)) AS name;
+CREATE TABLE IF NOT EXISTS o (id UInt64) ENGINE = MergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW r REFRESH EVERY 1 HOUR TO o AS SELECT id FROM events;
+`,
+  );
+  await until(
+    "the INSERT",
+    async () =>
+      (await query(
+        "SELECT count() FROM system.processes WHERE query LIKE 'INSERT INTO events%'",
+      )) === "1",
+  );
+  await query("RENAME TABLE theirs TO o");
+  await said("The database is incomplete.");
+  expect(session.output.stderr).toContain("already exists");
+  expect(session.output.stderr).toContain("A reset deletes it too");
+  expect(await query("SELECT id FROM o")).toBe("7");
+  expect(
+    await query(
+      "SELECT count() FROM system.tables WHERE database = currentDatabase() AND name = 'r'",
+    ),
+  ).toBe("0");
+
+  // What the message says keeps the rows, and the definitions then work.
+  await query("CREATE DATABASE kept");
+  await query("RENAME TABLE o TO kept.o");
+  session.child.kill("SIGTERM");
+  await session.code;
+  const reset = await dev(
+    project,
+    "--reset",
+    ...sql("SELECT id FROM kept.o", rows),
+  );
+  expect(reset, reset.stderr).toMatchObject({ code: 0, stdout: "7\n1\t0\n" });
   expect(requests).toBe(0);
 }, 180_000);

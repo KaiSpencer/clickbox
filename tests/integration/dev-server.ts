@@ -78,6 +78,37 @@ export const devServer = Effect.fn(function* (
         columns.map((c) => JSON.stringify(c) + "\n").join(""),
       );
     if (sql.startsWith("SELECT")) return row({ name: "it" });
+    // As ClickHouse does, unless the statement has IF NOT EXISTS.
+    const refuse = (code: string) => {
+      response.statusCode = 500;
+      response.end(`Code: 1. DB::Exception: It already exists. (${code})`);
+    };
+    const [, made] =
+      /^CREATE (?:TABLE|MATERIALIZED VIEW) (?!IF )(\w+)/.exec(sql) ?? [];
+    if (made && objects.some((o) => o.name === made))
+      return refuse("TABLE_ALREADY_EXISTS");
+    if (made && !sql.startsWith("CREATE TABLE clickbox_dev"))
+      objects.push({ name: made, engine: "Made", uuid: "u" + writes.length });
+    const actions = sql.startsWith("ALTER") ? sql : "";
+    for (const [, kind, name] of actions.matchAll(
+      /DROP (INDEX|PROJECTION) (\w+)/gi,
+    )) {
+      const at = parts.findIndex(
+        (p) => p.part === kind!.toLowerCase() && p.name === name,
+      );
+      if (at >= 0) parts.splice(at, 1);
+    }
+    for (const [, kind, name] of actions.matchAll(
+      /ADD (COLUMN|INDEX|PROJECTION) (?!IF )(\w+)/g,
+    )) {
+      if (kind === "COLUMN" && columns.some((c) => c.name === name))
+        return refuse("DUPLICATE_COLUMN");
+      if (parts.some((p) => p.part === kind!.toLowerCase() && p.name === name))
+        return refuse(
+          kind === "INDEX" ? "ILLEGAL_COLUMN" : "ILLEGAL_PROJECTION",
+        );
+    }
+    if (sql.startsWith("DROP DATABASE")) objects.length = 0;
     writes.push(sql.trim().split(" ").slice(0, 2).join(" "));
     const [, change, view] =
       /^(CREATE|DROP)(?: OR REPLACE)? VIEW (?:IF (?:NOT )?EXISTS )?(\w+)/.exec(

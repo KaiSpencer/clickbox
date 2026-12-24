@@ -181,6 +181,23 @@ export async function dev(project: Project, ...args: string[]) {
   const { output, code } = start(project, ...args);
   return { code: await code, ...output };
 }
+/** Sends queries as the application, while a session runs. */
+export async function connect(project: Project) {
+  const { stdout } = await dev(project, "url");
+  const url = new URL(stdout.trim());
+  return async (body: string) => {
+    const response = await fetch(url.origin + "/?database=dev", {
+      method: "POST",
+      body,
+      headers: {
+        authorization: "Basic " + btoa(url.username + ":" + url.password),
+      },
+    });
+    const text = (await response.text()).trim();
+    if (!response.ok) throw Error(text);
+    return text;
+  };
+}
 export async function until(
   what: string,
   check: () => boolean | Promise<boolean>,
