@@ -1,5 +1,27 @@
 # clickbox-cli
 
+## 0.11.0
+
+### Minor Changes
+
+- 804e347: `migrate adopt` supports materialized views without a `TO` table. Clickbox checks them for drift, including their internal table, and lets queries and ordinary views read them. It stops if another table took the place of the internal one, because ClickHouse can then no longer use the view. It never changes or drops them, because that would delete their rows, and it cannot create them in another database yet. New views still need a `TO` table.
+- 7d22769: Read, check and generate definitions of replicated tables. `schema/`, `migrate generate`, `migrate check`, `ci`, `dev` and `migrate adopt` now accept `ReplicatedMergeTree` and its five variants without Keeper arguments. Clickbox still cannot apply migrations with these tables: `migrate plan` and `migrate apply` refuse them, and say so.
+
+### Patch Changes
+
+- 97faa2d: `clickbox check --compare live` now reports a dictionary that `schema/` no longer has, and a table that a migration renamed before `schema/` dropped it. It also works in projects with several thousand tables, where it stopped with `Cannot inspect live metadata`.
+- 7c47950: Stop writing and sending `[HIDDEN]` in place of a key. ClickHouse shows that text instead of the keys and passwords in a definition, and Clickbox copied it. For a default, a TTL or a view with `HMAC`, the result was valid SQL that **computed with the text `[HIDDEN]` as the key**, without an error.
+
+  In 0.9.0 this happened with `migrate adopt`, `migrate generate`, `migrate revert`, `schema accept`, `schema push`, `schema restore`, `schema pull --external`, and changes to an existing database in `clickbox dev`. `migrate adopt` in 0.8.0 did it too. These commands, and `rebuild create`, now stop before they write or send anything, and name the object. `migrate check` and `migrate plan` warn about existing migrations with that text.
+
+  **Check your project:** search `migrations/`, `schema/` and `external/` for `[HIDDEN]`. If you used `schema push` or `schema restore`, also look at the values in the database. If a migration with the text was not applied yet, write the right key into it. If it was, the objects use the wrong key and rows written since then have wrong values. Correcting the definition does not correct those rows. [Recover from failures](https://clickbox.dev/docs/recovery#a-key-that-became-hidden) has the steps.
+
+  `clickbox dev` also no longer keeps the old key when you change only the key in `schema/`. It asks for a reset. When it prints a statement, it shows `…` instead of each value, because the value can be a key.
+
+- 4db400f: Every error now calls the ID in `migrations/.clickbox.json` the project ID. Some said "project UUID".
+- e1ef46e: Refresh verified ClickHouse builds through 26.12.
+- 8a06010: Say what to do in two errors. In a project with a `tsconfig.json` that `clickbox init` has not changed yet, `migrate`, `check` and other commands now name that command. For another config file, such as `tsconfig.app.json`, they show the entry to add. With `enable_analyzer = 0` on ClickHouse 26.9 or later, which no longer accepts it, they say to remove the setting and no longer to allow it for the account. Errors of `clickbox` in your application no longer blame the account for it either.
+
 ## 0.10.0
 
 ### Minor Changes
