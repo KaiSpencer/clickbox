@@ -132,9 +132,10 @@ Generation never guesses when a change could lose data or has more than one mean
 | Change a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) | Pass `--allow-destructive`. Clickbox drops the view, changes the table and creates the view again. The new definition fills at the next refresh. |
 | Change an ordinary view, or a table that it reads | No flag. Clickbox also replaces the views that read it, where needed. See [ordinary views](migration-reference.md#ordinary-views). Confirm the deployment. |
 | Remove an ordinary view | Pass `--drop-view active_users`. Confirm the deployment. |
+| Remove a dictionary | Pass `--drop-dictionary countries`. Confirm the deployment. See [dictionaries](migration-reference.md#dictionaries-in-schema). |
 | Remove an incremental view | Pass `--drop-view country_counts --allow-destructive`. New source rows stop reaching its destination. Rows already there stay. |
 
-Repeat the table and view flags for independent changes. Removing or renaming a file never drops anything by itself: name the table with `--drop-table` or the view with `--drop-view`. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.
+Repeat the table, view and dictionary flags for independent changes. Removing or renaming a file never drops anything by itself: name the table with `--drop-table`, the view with `--drop-view` or the dictionary with `--drop-dictionary`. At least one desired object must remain. With `--json`, inspect `changes` for compatibility, stored data impact and approval requirements.
 
 ## Confirm destructive changes
 

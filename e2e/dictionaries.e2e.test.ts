@@ -546,7 +546,7 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
         expect(warnings).toEqual([
           {
             path,
-            reason: expect.stringMatching(/plan refuses this statement/),
+            reason: expect.stringMatching(/plan refuses this statement if no part/),
           },
         ]);
         expect(yield* p.phases(path)).toEqual([]);
@@ -818,34 +818,96 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
     }),
   );
 
-  it.effect("lets schema push change a table that none reads any more", () =>
+  it.effect("creates and drops dictionaries of schema/", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      const other = src.replace("TABLE src", "TABLE other");
-      yield* p.add("d", d);
-      yield* p.add(
-        "moved",
-        `DROP DICTIONARY d;\n${other};\n${dictionary("CLICKHOUSE(TABLE 'other')")}`,
-      );
+      const t = (columns: string) =>
+        `CREATE TABLE t (id UInt64${columns}) ENGINE=MergeTree ORDER BY id`;
+      const looked = ", x String DEFAULT dictGet('d', 'name', id)";
+      yield* p.file("schema/a.sql", t(looked));
+      yield* p.file("schema/d.sql", d);
+      yield* p.file("schema/src.sql", src);
+      yield* p.run(["migrate", "generate", "all"]);
       yield* p.apply();
-      const wider = (sql: string) => sql.replace("n UInt8", "n UInt8, x UInt8");
-      yield* p.file("schema/src.sql", wider(src));
-      yield* p.file("schema/other.sql", other);
+      yield* p.clean;
+      yield* p.run(["migrate", "check"]);
+
+      // The other commands work next to a dictionary that stays the same.
+      const confirmed = Effect.fnUntraced(function* (action: string) {
+        const args = ["schema", action, "--allow-destructive"];
+        const { sql, confirmation } = yield* p.run(args);
+        yield* p.run([...args, "--confirm", confirmation]);
+        yield* p.clean;
+        return sql.join() as string;
+      });
+      yield* p.command("ALTER TABLE t ADD COLUMN y UInt8");
+      expect(yield* confirmed("restore")).toMatch(/^ALTER TABLE t DROP COLUMN/);
+      yield* p.command(
+        "ALTER TABLE t ADD COLUMN y UInt8 DEFAULT dictHas('d', id)",
+      );
+      expect(yield* confirmed("accept")).toMatch(/dictHas\('d', id\)/);
+      const more = looked + ", y UInt8 DEFAULT dictHas('d', id)";
+      yield* p.run(["migrate", "check"], /t/);
+      yield* p.file("schema/a.sql", t(more + ", z UInt8"));
       expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
-        "ALTER TABLE src ADD COLUMN x UInt8",
+        "ALTER TABLE t ADD COLUMN z UInt8",
+      );
+      // The dictionary reads this table.
+      yield* p.file("schema/a.sql", t(more));
+      yield* p.file("schema/src.sql", src.replace("n UInt8", "n UInt16"));
+      expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
+        "ALTER TABLE src MODIFY COLUMN n UInt16",
       );
       yield* p.file("schema/src.sql", src);
-      yield* p.file("schema/other.sql", wider(other));
-      yield* p.run(["schema", "push"], /A dictionary reads this table/);
-      // A table can take the name of a dictionary.
-      const taken = src.replace("TABLE src", "TABLE d");
-      yield* p.add("table", `DROP DICTIONARY d;\n${taken}`);
-      yield* p.file("schema/other.sql", other);
-      yield* p.file("schema/d.sql", taken);
+      yield* p.file("schema/d.sql", d.replace("300", "400"));
+      yield* p.run(["schema", "push"], /change or drop a dictionary with/);
+      yield* p.run(
+        ["migrate", "generate", "next"],
+        /cannot change a dictionary yet/,
+      );
+
+      yield* p.fs.remove(p.dir + "/schema/d.sql");
+      yield* p.file("schema/a.sql", t(""));
+      const missing = /create the dictionary d, but schema\/ has no file for it/;
+      yield* p.run(["schema", "push"], missing);
+      yield* p.run(["migrate", "check"], missing);
+      const drop = ["migrate", "generate", "drop", "--allow-destructive"];
+      yield* p.run(drop, missing);
+      yield* p.run([...drop, "--drop-dictionary", "d"]);
       yield* p.apply();
-      yield* p.file("schema/other.sql", wider(other));
-      expect((yield* p.run(["schema", "push"])).sql.join()).toContain(
-        "ALTER TABLE other ADD COLUMN x UInt8",
+      yield* p.clean;
+      yield* p.run(["migrate", "check"]);
+      expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
+    }),
+  );
+
+  it.effect("never shows the credentials of a file in schema/", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.file("schema/src.sql", src);
+      yield* p.file(
+        "schema/d.sql",
+        dictionary(`CLICKHOUSE(TABLE 'src' PASSWORD '${marker}')`),
+      );
+      const seen = yield* proxy(p.url, {});
+      for (const args of [
+        ["migrate", "generate", "next"],
+        ["migrate", "check"],
+        ["schema", "push"],
+      ])
+        for (const json of [[], ["--json"]]) {
+          const { exitCode, stdout, stderr } = yield* clickbox(
+            [...args, p.migrations, ...json],
+            seen.url,
+            p.cwd,
+          );
+          expect(exitCode).not.toBe(0);
+          expect(stdout + stderr).toMatch(/cannot have PASSWORD/);
+          expect(stdout + stderr).not.toContain(marker);
+        }
+      expect(seen.requests.filter((r) => r.sql.includes(marker))).toEqual([]);
+      expect(readdirSync(p.migrations).filter((n) => /next/.test(n))).toEqual(
+        [],
       );
     }),
   );

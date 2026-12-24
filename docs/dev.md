@@ -75,7 +75,7 @@ A project that starts or stops using `schema/` always needs a reset.
 
 A reset is only about your local rows, so the migration can still be right. [`migrate plan`](migrations.md) shows what it does to a real database. `clickbox dev` keeps no migration journal and does not know which migrations you have deployed.
 
-A [dictionary](migration-reference.md#dictionaries) is empty in the local database, whatever its source is. `clickbox dev` does not connect to the source, because it can be another server. It says so for each dictionary. Lookups such as `dictGet` then return the default values. If you change the source of a dictionary that already ran, Clickbox still offers a reset. If your project has a `schema/` directory, dictionaries are not created at all, because `clickbox dev` does not read your migrations then, so `dictGet` fails.
+A [dictionary](migration-reference.md#dictionaries) is empty in the local database, whatever its source is. `clickbox dev` does not connect to the source, because it can be another server. It says so for each dictionary. Lookups such as `dictGet` then return the default values. If you change the source of a dictionary that already exists, Clickbox still offers a reset. With a `schema/` directory, only the dictionaries there are created, because `clickbox dev` does not read your migrations then.
 
 Backfills do not run here. A migration that [waits for a backfill](backfills.md) is applied without it, and Clickbox says so.
 

@@ -12,7 +12,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
 - **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
-- **Dictionaries.** `CREATE DICTIONARY` and `DROP DICTIONARY`, in a hand-written migration. See [dictionaries](#dictionaries).
+- **Dictionaries.** `CREATE DICTIONARY` and `DROP DICTIONARY`, in a migration or in `schema/`. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
@@ -412,7 +412,7 @@ If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery
 
 ### Dictionaries
 
-A dictionary keeps rows from another place in memory, so that queries can look them up quickly. Write the statement in a migration by hand:
+A dictionary keeps rows from another place in memory, so that queries can look them up quickly. Write the statement in a file in [`schema/`](#dictionaries-in-schema), or in a migration by hand:
 
 ```sql
 CREATE DICTIONARY countries (code String, name String DEFAULT '')
@@ -485,15 +485,16 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `CREATE OR REPLACE DICTIONARY`, `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
-- `dictGet` in a project with `schema/`, except in typed queries. See below
-- dictionaries in `schema/`. `migrate generate` leaves the ones from your migrations as they are and says so. `migrate revert` refuses a migration that creates or drops one
+- `migrate revert` for a migration that creates or drops a dictionary
 - `migrate adopt`, and `schema accept`, `restore` and `push` for a dictionary that somebody changed. `schema diff` shows the change
 
-**Projects with `schema/`.** Clickbox cannot read `dictGet` from `schema/` yet. If a hand-written migration adds a default or a view that uses a dictionary, `migrate check`, `migrate generate`, `migrate rebase`, `schema push` and `rebuild create` stop and name it, because they compare your migrations with `schema/`. Until Clickbox supports this, do one of these:
+#### Dictionaries in schema
 
-- write the lookup in your queries, not in a default or a view. If you have not applied the migration anywhere, take it out there
-- if you have applied it, remove the column or the view in a new migration
-- work without `schema/`, and write your migrations by hand
+Put `CREATE DICTIONARY` in a file there, like a table. Defaults and views in `schema/` can then use it. `migrate generate` writes the statements in an order that works: a dictionary after the table that it reads, and a table after the dictionaries that its defaults use. If no order works for all changes, it says so. Make the changes in two migrations then.
+
+- **A removed file does not drop the dictionary.** `migrate generate`, `migrate check` and `schema push` stop and show its statement. Add it to `schema/`, or run `migrate generate` with `--drop-dictionary countries`. If you wrote the `CREATE DICTIONARY` by hand, add the same statement to `schema/`.
+- **To change a dictionary,** write a migration with `DROP DICTIONARY` and `CREATE DICTIONARY` by hand, and put the same definition in `schema/`. `migrate generate` cannot do this yet. It is not possible while a default or a view uses the dictionary, so remove that use first.
+- `schema push` cannot create, change or drop a dictionary. It can change everything else.
 
 ### Older servers
 

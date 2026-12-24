@@ -1287,7 +1287,7 @@ it.live("removes a view only when it is named and approved", () =>
     );
     expect(
       yield* refused({ destructive: true, dropView: ["by_country", "none"] }),
-    ).toContain("Unused table rename, table drop or view drop hints.");
+    ).toContain("Unused table rename, table drop, view drop or dictionary drop hints.");
     expect(
       yield* refused({ destructive: true, dropView: ["none", "none"] }),
     ).toContain("Duplicate hints.");

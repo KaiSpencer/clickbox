@@ -37,7 +37,12 @@ import {
   viewParts,
   withoutColumns,
 } from "./definition.ts";
-import { creationOrder, ordered } from "./order.ts";
+import {
+  creationOrder,
+  dictionarySource,
+  ordered,
+  usedDictionaries,
+} from "./order.ts";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -84,6 +89,7 @@ export type Options = {
   renameTable?: string[];
   dropTable?: string[];
   dropView?: string[];
+  dropDictionary?: string[];
   rewrite?: boolean;
   destructive?: boolean;
   preserve?: boolean;
@@ -128,7 +134,9 @@ const kindOf = (engine: string) =>
     ? "an ordinary view"
     : engine === "MaterializedView"
       ? "a materialized view"
-      : "a table";
+      : engine === "Dictionary"
+        ? "a dictionary"
+        : "a table";
 
 type Touched = {
   readonly table: string;
@@ -207,6 +215,58 @@ export const affectedReaders = Effect.fn("Schema.affectedReaders")(function* (
   return readers;
 });
 
+type Edits = { readonly name: string; readonly sql: readonly string[] };
+// Puts what happens to a dictionary between the changes to the table that it
+// reads and those to the tables that use it. Without a new or a dropped one, the
+// order stays as it is.
+const aroundDictionaries = Effect.fn("Schema.aroundDictionaries")(function* (
+  before: Snapshot,
+  after: Snapshot,
+  edits: readonly Edits[],
+) {
+  const isNew = (name: string, tables: Snapshot, others: Snapshot) =>
+    tables.some((t) => t.name === name && t.engine === "Dictionary") &&
+    !others.some((t) => t.name === name);
+  const created = (name: string) => isNew(name, after, before);
+  const dropped = (name: string) => isNew(name, before, after);
+  if (!edits.some(({ name }) => created(name) || dropped(name))) return edits;
+  // By name, what has to come first.
+  const first = new Map(edits.map(({ name }) => [name, new Set<string>()]));
+  for (const { name } of edits) {
+    const [was, is] = [before, after].map(
+      (tables) => tables.find((t) => t.name === name)?.sql ?? "",
+    ) as [string, string];
+    if (created(name)) {
+      const source = yield* dictionarySource(is);
+      if (source) first.get(name)!.add(source);
+      continue;
+    }
+    if (dropped(name)) {
+      const source = yield* dictionarySource(was);
+      if (source) first.get(source)?.add(name);
+      continue;
+    }
+    for (const used of yield* usedDictionaries(is))
+      if (created(used)) first.get(name)!.add(used);
+    for (const used of yield* usedDictionaries(was))
+      if (dropped(used)) first.get(used)?.add(name);
+  }
+  const sorted: Edits[] = [];
+  const left = [...edits];
+  while (left.length) {
+    const next = left.findIndex(
+      ({ name }) => !left.some((other) => first.get(name)!.has(other.name)),
+    );
+    if (next < 0)
+      return yield* fault(
+        left.map(({ name }) => name).join(", "),
+        "Clickbox cannot put these changes in an order that works for the dictionaries among them. Undo one of them in schema/, generate a migration, then make that change and generate another.",
+      );
+    sorted.push(...left.splice(next, 1));
+  }
+  return sorted;
+});
+
 // What happens to the ordinary views of both snapshots. Each statement creates
 // one view, and a view comes after the views that it reads.
 const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
@@ -216,6 +276,8 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
   declared: ReadonlySet<string>,
   recreated: ReadonlySet<string>,
   restated: ReadonlySet<string>,
+  // The dictionaries that go before the views are replaced.
+  gone: ReadonlySet<string>,
 ) {
   const drops: string[] = [];
   const views: string[] = [];
@@ -235,6 +297,8 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
     if (
       !next ||
       recreated.has(view.name) ||
+      (gone.size > 0 &&
+        [...(yield* usedDictionaries(view.sql))].some((d) => gone.has(d))) ||
       touched.some((change) => inTheWay(reads, change))
     ) {
       dropped.add(view.name);
@@ -300,6 +364,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
   const deletions = new Set(options.dropTable);
   const requeried = new Set<string>();
   const retired = new Set(options.dropView);
+  const unwanted = new Set(options.dropDictionary);
+  // Where the edits of each object start.
+  const starts: { name: string; at: number }[] = [];
+  const retiredDictionaries: Snapshot[number][] = [];
   // A refresh can undo a change to the table that it replaces, so its view goes
   // before the change and comes back after it.
   const recreated = new Set<string>();
@@ -313,6 +381,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
   if (
     deletions.size !== (options.dropTable?.length ?? 0) ||
     retired.size !== (options.dropView?.length ?? 0) ||
+    unwanted.size !== (options.dropDictionary?.length ?? 0) ||
     hints.size !== (options.rename?.length ?? 0)
   )
     return yield* fault("generation", "Duplicate hints.");
@@ -340,12 +409,35 @@ export const changes = Effect.fn("Schema.changes")(function* (
     const name = previous.name;
     if (!identifier.test(name))
       return yield* fault(name, "Unsupported identifier.");
-    if (previous.engine === "View" || next?.engine === "View") {
+    if (previous.engine !== "Dictionary")
+      starts.push({ name, at: edits.length });
+    if (
+      [previous.engine, next?.engine].some((e) =>
+        /^(View|Dictionary)$/.test(e ?? ""),
+      )
+    ) {
       if (next && previous.engine !== next.engine)
         return yield* fault(
           name,
           `Clickbox cannot turn ${kindOf(previous.engine)} into ${kindOf(next.engine)} with the same name. Use another name, or remove ${name} in one migration and create it again in the next.`,
         );
+      if (previous.engine === "Dictionary") {
+        if (next)
+          return yield* fault(
+            name,
+            "Clickbox cannot change a dictionary yet. Write a migration with DROP DICTIONARY and CREATE DICTIONARY by hand, and put the same definition in schema/. This does not work while the default of a column uses the dictionary, because ClickHouse then refuses to drop it.",
+          );
+        if (!unwanted.delete(name))
+          return yield* fault(
+            name,
+            "Refusing automatic dictionary deletion. Specify --drop-dictionary name explicitly.",
+          );
+        retiredDictionaries.push(previous);
+        warnings.push(
+          name + ": queries that use the dictionary fail once it is gone.",
+        );
+        continue;
+      }
       // A missing file alone never removes a view.
       if (!next && !retired.delete(name))
         return yield* fault(
@@ -1002,6 +1094,24 @@ export const changes = Effect.fn("Schema.changes")(function* (
       edits.push(alter + ttl.to + "TTL " + ttl.wants!.sql + ";");
     edits.splice(firstEdit, 0, ...early);
   }
+  // A dictionary goes last, so that a view can first be changed in place to do
+  // without it. If the table that it reads changes too, it goes before that.
+  const late: string[] = [];
+  const gone = new Set<string>();
+  for (const { name, sql } of retiredDictionaries) {
+    const source = yield* dictionarySource(sql);
+    const statement = "DROP DICTIONARY " + name + ";";
+    if (
+      starts.some(
+        (s, i) =>
+          s.name === source && s.at < (starts[i + 1]?.at ?? edits.length),
+      )
+    ) {
+      starts.push({ name, at: edits.length });
+      edits.push(statement);
+      gone.add(name);
+    } else late.push(statement);
+  }
   const ordinary = yield* ordinaryChanges(
     before,
     after,
@@ -1009,6 +1119,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
     options.declaredViews ?? new Set(),
     options.recreatedViews ?? new Set(),
     options.restatedViews ?? new Set(),
+    gone,
   );
   warnings.push(...ordinary.warnings);
   for (const t of yield* creationOrder(after, ordered)) {
@@ -1035,28 +1146,40 @@ export const changes = Effect.fn("Schema.changes")(function* (
             ": the view first runs at its next scheduled time. Remove EMPTY to also run it at once.",
         );
       views.push(sql);
-    } else if (!previous && !destinations.has(t.name)) edits.push(t.sql);
+    } else if (!previous && !destinations.has(t.name)) {
+      starts.push({ name: t.name, at: edits.length });
+      edits.push(t.sql);
+    }
   }
-  if (renames.size || deletions.size || retired.size)
+  if (renames.size || deletions.size || retired.size || unwanted.size)
     return yield* fault(
       "generation",
-      "Unused table rename, table drop or view drop hints.",
+      "Unused table rename, table drop, view drop or dictionary drop hints.",
     );
   if (hints.size)
     return yield* fault(
       "rename",
       "Unused rename hints: " + [...hints].join(", "),
     );
+  const placed = yield* aroundDictionaries(
+    before,
+    after,
+    starts.map(({ name, at }, i) => ({
+      name,
+      sql: edits.slice(at, starts[i + 1]?.at),
+    })),
+  );
   const first = options.views === "first";
   const sql = [
     ...drops,
     // A view goes before a change that it is in the way of.
     ...ordinary.drops,
     ...(first ? queries : []),
-    ...edits,
+    ...placed.flatMap(({ sql }) => sql),
     ...(first ? [] : queries),
     ...ordinary.views,
     ...views,
+    ...late,
   ];
   if (risks.length && !options.destructive && !options.preview)
     return yield* fault(
