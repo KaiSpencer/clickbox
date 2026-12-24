@@ -418,7 +418,7 @@ Always name the user: Clickbox refuses `CURRENT_USER`, `SQL SECURITY DEFINER` wi
 
 Before the first statement, `apply` checks that the user exists, and that your account may use the clause. That needs `SET DEFINER ON reporting`, or `ALLOW SQL SECURITY NONE ON *.*`. If it cannot read `system.users`, it says so and leaves the check to ClickHouse. It also stops if your account has another value for `default_normal_view_sql_security` than `INVOKER`, unless it can see in `system.server_settings` that the server ignores that. Then write the clause in every view.
 
-To change the clause, replace the view. `ALTER TABLE … MODIFY SQL SECURITY` is not supported.
+To change the clause, replace the view. `ALTER TABLE … MODIFY SQL SECURITY` is not supported. On ClickHouse 26.3, `DROP USER` may then still refuse the former definer as in use, until the server restarts.
 
 **Views that Clickbox does not manage.** `plan` and `apply` stop before a view is dropped or replaced if an unmanaged object reads it, as described in [checks on dependent objects](#checks-on-dependent-objects).
 
