@@ -1502,6 +1502,12 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     "verified",
     crypto.randomUUID() + ":" + target.digest,
   );
+  // Read only now, so that no restart can come between this and the row above.
+  if ((yield* journal.read).some((e) => e.path === job + "/closed"))
+    return yield* fault(
+      r.fresh,
+      `clickbox rebuild restart ${table} has given up this copy, so it does not count. Run clickbox rebuild status ${table}.`,
+    );
   return result({ state: "verified", completed }, swap);
 });
 
@@ -1768,12 +1774,22 @@ const restart = Effect.fn("Rebuild.restart")(function* (
         r.fresh,
         "Another migrate apply has run statements since this restart began. Nothing was dropped. Check migrate status.",
       );
+    const writes = openWrites(eventsFor(log, job));
     // An insert of version 0.10.0 or older could write to the new table.
-    const [open] = openWrites(eventsFor(log, job)).filter((e) => !isBound(e));
+    const open = writes.find((e) => !isBound(e));
     if (open)
       return yield* fault(
         r.fresh,
         `The copy is given up, but nobody recorded the end of an insert into ${r.fresh} (batch ${open.path.split("/")[2]}, ${open.attempt}). Nothing was dropped. Run clickbox rebuild resolve ${r.table}, then this command again.`,
+      );
+    // The approval names every insert whose outcome is unknown.
+    const later = writes.find(
+      (e) => !unknown.some((known) => known.attempt === e.attempt),
+    );
+    if (later)
+      return yield* fault(
+        r.fresh,
+        `Another run has started an insert into this table since the approval (batch ${later.path.split("/")[2]}, ${later.attempt}). Nothing was dropped. Run this command again.`,
       );
     if (
       (yield* recordedIdentities(applied, now)).get(r.fresh) !== tracked.uuid ||

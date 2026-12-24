@@ -1,7 +1,9 @@
 import type { ClickHouseSettings } from "@clickhouse/client";
 import { expect } from "@effect/vitest";
 import { Effect, Schedule } from "effect";
+import { hold, start } from "./hold.ts";
 import {
+  CLOSED,
   COPY,
   asOldVersion,
   created,
@@ -102,6 +104,57 @@ serverTests("Rebuild", (it) => {
       yield* Effect.promise(() => running);
       yield* p.command("DROP TABLE other");
       yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("asks again if an insert started after the approval", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const old = yield* p.uuid("events_new");
+      const { confirmation } = yield* p.rebuild("restart");
+      // It has read the journal, but not closed the copy yet.
+      const closing = yield* hold(p.url, (sql) => CLOSED.test(sql));
+      const restart = start(p, closing.url, [
+        "rebuild",
+        "restart",
+        "events",
+        "--confirm",
+        confirmation,
+      ]);
+      yield* closing.waiting;
+      const slow = yield* hold(p.url, (sql) => COPY.test(sql));
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      closing.release();
+      expect(yield* Effect.promise(() => restart)).toMatch(
+        /Another run has started an insert.*batch 0.*Nothing was dropped/s,
+      );
+      expect(yield* p.uuid("events_new")).toBe(old);
+      const { next } = yield* p.rebuild("restart");
+      expect(next).toContain("earlier insert is unknown (batch 0)");
+      slow.release();
+      yield* Effect.promise(() => run);
+      yield* p.restart();
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("does not report a copy as verified after a restart", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      // Every check has passed. Only the last row is missing.
+      const slow = yield* hold(p.url, (sql) =>
+        /"path":"rebuild:[^"]*\/verified"/.test(sql),
+      );
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      yield* p.restart();
+      slow.release();
+      const output = yield* Effect.promise(() => run);
+      expect(output).toMatch(/restart events has given up this copy/);
+      expect(output).not.toContain("migrate apply to swap");
+      expect(yield* p.count("events_new")).toBe(0);
       yield* p.finish();
     }),
   );

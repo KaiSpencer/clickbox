@@ -41,7 +41,7 @@ serverTests("Target of an INSERT", (it) => {
         yield* create(table);
         const active = Effect.map(
           db.rows(
-            "SELECT toUInt32(ProfileEvents['SleepFunctionCalls'] > 0) AS slept FROM system.processes WHERE query_id = {id:String}",
+            "SELECT toUInt32(ProfileEvents['SleepFunctionCalls']) AS slept FROM system.processes WHERE query_id = {id:String}",
             { id },
           ),
           (rows) => rows as { slept: number }[],
@@ -50,8 +50,11 @@ serverTests("Target of an INSERT", (it) => {
           while (!(yield* active)[0]?.slept) yield* Effect.sleep("50 millis");
           yield* db.command(`RENAME TABLE ${table} TO ${table}_old`);
           yield* create(table);
-          // Otherwise this proves nothing.
-          expect(yield* active, sql).toEqual([{ slept: 1 }]);
+          // The condition sleeps 40 times. If it had ended by now, the server
+          // could have chosen the target after it, but before the new table.
+          const slept = (yield* active)[0]?.slept;
+          expect(slept, sql).toBeGreaterThan(0);
+          expect(slept, sql).toBeLessThan(40);
         }).pipe(Effect.timeout("20 seconds"));
         yield* Effect.all([db.command(sql, id), replace], {
           concurrency: "unbounded",
