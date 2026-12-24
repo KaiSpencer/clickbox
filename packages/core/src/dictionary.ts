@@ -15,6 +15,8 @@ export type Dictionary = {
   readonly collection?: string;
   // The columns that it reads there.
   readonly columns: readonly string[];
+  // The names that dictGet can ask for: all except the key and the range.
+  readonly attributes: readonly string[];
   // The tokens from SOURCE to its closing parenthesis.
   readonly source: readonly [from: number, to: number];
 };
@@ -63,6 +65,7 @@ export function readDictionary(
 ): Dictionary | { readonly refused: string } {
   let i = 0;
   let clause = "the start";
+  const keys = new Set<string>();
   const word = (at = i) =>
     tokens[at]?.word ? tokens[at].text.toUpperCase() : "";
   const refuse = (reason: string): never => {
@@ -218,7 +221,7 @@ export function readDictionary(
     expect("KEY");
     const open = at("(");
     if (open) i++;
-    do name();
+    do keys.add(name());
     while (at(",") && i++);
     if (open) expect(")");
   };
@@ -281,7 +284,7 @@ export function readDictionary(
         expect("(");
         while (word() === "MIN" || word() === "MAX") {
           i++;
-          name();
+          keys.add(name());
         }
         expect(")");
       }
@@ -306,6 +309,7 @@ export function readDictionary(
       ...(source.collection !== undefined && { collection: source.collection }),
       columns:
         source.table === undefined ? [] : [...attributes, ...source.columns],
+      attributes: attributes.filter((name) => !keys.has(name)),
       source: [source.from, source.to],
     };
   } catch (error) {

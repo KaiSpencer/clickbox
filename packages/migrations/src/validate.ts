@@ -1,3 +1,4 @@
+import { lookups } from "@clickbox/core/functions";
 import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { hasBytes, parseExact } from "@clickbox/core/exact";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
@@ -735,11 +736,70 @@ const validate = Effect.fn("Migration.validate")(function* (
   // The dictionaries that exist, with the table and the columns that they read.
   const dictionaries = new Map<
     string,
-    { source: string | undefined; columns: readonly string[] }
+    {
+      source: string | undefined;
+      columns: readonly string[];
+      attributes: readonly string[];
+    }
   >();
+  // The dictionaries that each view looks something up in.
+  const viewLookups = new Map<string, ReadonlySet<string>>();
+  const usesDictionary = (dictionary: string) => {
+    for (const [name, { uses }] of tables)
+      for (const use of uses)
+        if (use.dictionaries?.has(dictionary))
+          return `the ${use.clause} expression of ${name}.${use.owner}`;
+    for (const [name, used] of viewLookups)
+      if (used.has(dictionary)) return `the view ${name}`;
+    return undefined;
+  };
   const readsDictionary = (names: Iterable<string>) => {
     const found = [...names].find((name) => dictionaries.has(name));
-    return found && `A view cannot use the dictionary ${found} yet.`;
+    return (
+      found &&
+      `A view cannot read the dictionary ${found} as a table. Use dictGet or dictHas.`
+    );
+  };
+  // Whether a dictionary reads a table, also through the defaults of another.
+  const readsFrom = (
+    dictionary: string,
+    table: string,
+    seen = new Set<string>(),
+  ): boolean => {
+    const source = dictionaries.get(dictionary)?.source;
+    if (source === undefined || seen.has(source)) return false;
+    seen.add(source);
+    return (
+      source === table ||
+      (tables.get(source)?.uses ?? []).some((use) =>
+        [...(use.dictionaries ?? [])].some((d) => readsFrom(d, table, seen)),
+      )
+    );
+  };
+  // The dictionaries that a statement uses, or why it is refused.
+  const lookUp = (path: string, name: string, kind: string, ast: unknown) => {
+    const used = new Set<string>();
+    for (const use of lookups(ast)) {
+      if (typeof use === "string") return use;
+      const known = dictionaries.get(use.dictionary)?.attributes;
+      if (!known)
+        return `No dictionary ${use.dictionary} exists at this point. Clickbox supports dictGet and dictHas only for a dictionary that an earlier migration creates.`;
+      const missing = use.attributes.find((a) => !known.includes(a));
+      if (missing !== undefined)
+        return `Dictionary ${use.dictionary} has no attribute ${missing}.`;
+      if (kind === "addColumn" && readsFrom(use.dictionary, name))
+        return `Dictionary ${use.dictionary} needs the rows of ${name}, so no default of ${name} can use it. ClickHouse refuses such a cycle.`;
+      used.add(use.dictionary);
+    }
+    if (used.size)
+      note(
+        path,
+        `${name} uses the dictionary ${[...used].join(", ")}. While ClickHouse cannot load it, for example because its source is down, the inserts and queries that need it fail.` +
+          (kind === "addColumn"
+            ? " For older rows, ClickHouse looks the value up each time it reads them, until a merge stores it. So the value can still change."
+            : ""),
+      );
+    return used;
   };
   // ClickHouse refuses some of these, and only once the statement arrives. After
   // the others, the dictionary fails to load or reads something else.
@@ -834,6 +894,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         reason: "Expected a local table name",
       });
     let external: string | undefined;
+    let created: ReadonlySet<string> = new Set();
     const whole = together.get(step.path);
     const separate = (what: string) =>
       what + " must be in a statement of its own.";
@@ -878,6 +939,10 @@ const validate = Effect.fn("Migration.validate")(function* (
       const breaking = breaksDictionary(step);
       if (breaking) return breaking;
       if (step.kind === "dropDictionary") {
+        const user =
+          dictionaries.has(step.target) && usesDictionary(step.target);
+        if (user)
+          return `Dictionary ${step.target} is used by ${user}. Without the dictionary, inserts or queries there would fail. Remove that first.`;
         if (dictionaries.delete(step.target)) return true;
         if (tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";
@@ -889,7 +954,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         return true;
       }
       if (step.kind === "dictionary") {
-        const { target, source, columns } = step;
+        const { target, source, columns, attributes } = step;
         if (tables.has(target) || activeViews.has(target))
           return target + " already exists at this point.";
         const table = source === undefined ? undefined : tables.get(source);
@@ -901,7 +966,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         });
         if (table && missing)
           return `The dictionary reads ${source}.${missing}, which is not a column that ClickHouse can read.`;
-        dictionaries.set(target, { source, columns });
+        dictionaries.set(target, { source, columns, attributes });
         return true;
       }
       // A refresh copies the definition when it starts, and swaps in a table with
@@ -948,9 +1013,19 @@ const validate = Effect.fn("Migration.validate")(function* (
         return "No view " + step.target + " with REFRESH exists at this point.";
       const ast = yield* parseSql(step.sql);
       external = outside(ast);
+      if (
+        !external &&
+        /^(create|addColumn|view|ordinaryView)$/.test(step.kind)
+      ) {
+        const looked = lookUp(step.path, step.target, step.kind, ast);
+        if (typeof looked === "string") return looked;
+        if (step.kind === "view" || step.kind === "ordinaryView")
+          created = looked;
+      }
       const table = tables.get(step.target);
       if (table && !table.groups) engineOf.set(step.path, table.engine);
       if (step.kind === "dropView") {
+        viewLookups.delete(step.target);
         if (step.ifExists && tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";
         if (ordinaryViews.delete(step.target)) {
@@ -1388,6 +1463,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         // Also after DROP VIEW, if a view still reads it.
         missColumns(step.path, target);
         ordinaryViews.set(target, reads);
+        viewLookups.set(target, created);
         ordinary.set(step.path, {
           reads: hasBytes(step.sql)
             ? queryReads(
@@ -1710,6 +1786,7 @@ const validate = Effect.fn("Migration.validate")(function* (
       const writes = outputs.map(
         (t) => t.alias ?? (t.type === "Identifier" ? t.name : undefined),
       );
+      viewLookups.set(step.target, created);
       activeViews.set(step.target, {
         destination,
         reads,

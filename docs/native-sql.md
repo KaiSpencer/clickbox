@@ -23,6 +23,22 @@ Joins, windows, CTEs, unions and parametric aggregates are all described by the 
 
 Clickbox rejects user-defined functions and selected sensitive built-ins, whether called directly or by name, as in `* APPLY(sleep)` and `arrayMap(sleep, xs)`. A column can share a name with one of these functions, but not as the first of several arguments to a function like `arrayMap`. It also rejects dynamic table names and external table functions. Local generators such as `numbers` are allowed.
 
+## Dictionaries
+
+A query can look values up in a [dictionary that your migrations create](migration-reference.md#dictionaries):
+
+```sql
+SELECT id, dictGet('countries', 'name', country) AS country_name
+FROM orders
+WHERE dictHas('countries', country)
+```
+
+`dictGet`, `dictGetOrDefault`, `dictGetOrNull`, `dictHas` and the forms with a type, such as `dictGetString`, get their types from the definition of the dictionary. Offline analysis uses an empty dictionary and never contacts the source. With a live database, the dictionary must exist there. ClickHouse converts a key to its type only when the query runs, so Clickbox does not report one that cannot be converted, such as an array for a `UInt64` key.
+
+Write the names of the dictionary and the attribute in single quotes, without the database. A parameter or an expression there is an error, because Clickbox could not know the type.
+
+The key can be a parameter, as in `dictGet('countries', 'name', {code:String}) AS name`. The alias is needed, because the name of the column would otherwise contain the value. Inside another expression, as in `upper(dictGet('countries', 'name', country))`, the key must be a column, a tuple with a column, or a column in `lower`, `upper`, `concat`, `CAST`, `toString`, `toDate`, `toDateTime`, `toUUID` or `toInt8` to `toUInt64`. An alias or a lambda parameter in the query must not have the same name. With any other key, or for a subquery with a lookup, the row type is `Record<string, unknown>`: a stored value could then decide the type, as in `toDateTime(0, dictGet('users', 'time_zone', 1))`. ClickHouse also runs a lookup with a constant key while it describes the query. Offline it gets an empty value, so `toDate(dictGet('users', 'birthday', 1))` fails if `birthday` is a `String`. Declare the attribute as a `Date` instead.
+
 ## Optional filters
 
 A list page or dashboard often has filters that a user can leave empty. Give each one a `Nullable` parameter and let the condition pass when the value is `null`. For a list of values, let an empty array pass. Save this one as `queries/list-activity.sql`.
@@ -225,6 +241,7 @@ ClickHouse does not run the query itself, but it can run some subqueries to work
 | --- | --- |
 | Scalar subquery, such as `(SELECT max(id) FROM events)`, including one in `WITH` that the query uses | Runs, and reads the rows it needs |
 | `EXISTS (SELECT …)` | Runs, and reads the rows it needs |
+| `dictGet(…)` and similar functions with a key that uses no column | Runs, and loads the dictionary if needed |
 | `IN (SELECT …)`, a subquery in `FROM` or a named CTE | Does not run on its own, but can run as part of a scalar subquery |
 
 A subquery that uses a column of the outermost query does not run. A scalar subquery inside an `IN`, `FROM` or CTE still can.

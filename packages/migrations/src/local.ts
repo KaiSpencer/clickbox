@@ -170,6 +170,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
 export {
   checkOwnership,
   readSchema,
+  reconstruct,
   replayed,
   type Snapshot,
 } from "./schema.ts";
