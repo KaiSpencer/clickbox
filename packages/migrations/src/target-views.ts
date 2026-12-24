@@ -10,7 +10,12 @@ import {
   type Snapshot,
 } from "./catalog.ts";
 import { fault, readsOf } from "./changes.ts";
-import { definedViews, ordinaryParts, sameViewQuery } from "./definition.ts";
+import {
+  allGlobalWith,
+  definedViews,
+  ordinaryParts,
+  sameViewQuery,
+} from "./definition.ts";
 import { declarations, hasScalarSubquery, hidesOuterWith } from "./facts.ts";
 import { batchKey, rebuildsIn, waits } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
@@ -89,7 +94,11 @@ const returns = Effect.fn("Schema.returns")(function* (
   if (affected || found.length) {
     const query = yield* parseSql(parts.select);
     // It would read what is there now, and not the stand-ins.
-    if (found.length && hidesOuterWith(query)) return undefined;
+    if (
+      found.length &&
+      (hidesOuterWith(query) || !(yield* allGlobalWith(parts.select)))
+    )
+      return undefined;
     // Its value can decide a type. The stand-ins do not have the real rows, and
     // the pending statements can write others.
     if (hasScalarSubquery(query)) return undefined;

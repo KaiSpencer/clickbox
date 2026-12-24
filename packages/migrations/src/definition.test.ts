@@ -18,6 +18,7 @@ import {
   sameType,
   settingNames,
   viewParts,
+  allGlobalWith,
   withGlobalWith,
   withoutInjected,
 } from "./definition.ts";
@@ -767,39 +768,33 @@ it.effect.each([
     "SELECT 'é' FROM (SELECT 1 SETTINGS max_threads = 2, `enable_global_with_statement` = 1) SETTINGS distributed_ddl_task_timeout = -1, enable_global_with_statement = 1, max_threads = 1",
   ],
   [
-    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement = 0",
-    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement = 1",
+    "SELECT 1 SETTINGS join_use_nulls, a, enable_global_with_statement = 0",
+    "SELECT 1 SETTINGS join_use_nulls, a, enable_global_with_statement = 1",
   ],
   [
-    "SELECT 1 SETTINGS additional_table_filters = {'t': 'x, y = 1'}, enable_global_with_statement = false",
-    "SELECT 1 SETTINGS additional_table_filters = {'t': 'x, y = 1'}, enable_global_with_statement = 1",
-  ],
-  [
-    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement == 0",
-    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement == 1",
-  ],
-  [
-    "SELECT 1 SETTINGS/* a */enable_global_with_statement/* b */=/* c */'0', max_threads = 2",
-    "SELECT 1 SETTINGS/* a */enable_global_with_statement/* b */=/* c */1, max_threads = 2",
-  ],
-  [
-    "SELECT 1 SETTINGS enable_global_with_statement, max_threads = 2",
-    "SELECT 1 SETTINGS enable_global_with_statement, max_threads = 2",
-  ],
-  [
-    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS max_threads = 2",
-    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS max_threads = 2",
-  ],
-  [
-    "WITH t AS (SELECT 1 AS x FROM t) SELECT x, enable_global_with_statement = 0 AS y FROM (SELECT x FROM t) SETTINGS join_use_nulls, enable_global_with_statement = -0",
-    "WITH t AS (SELECT 1 AS x FROM t) SELECT x, enable_global_with_statement = 0 AS y FROM (SELECT x FROM t) SETTINGS join_use_nulls, enable_global_with_statement = 1",
-  ],
-  [
-    "SELECT 1 SETTINGS `enable_global_with_stat\\x65ment` = 0",
-    "SELECT 1 SETTINGS `enable_global_with_stat\\x65ment` = 1",
+    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS join_use_nulls, enable_global_with_statement = 0",
+    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS join_use_nulls, enable_global_with_statement = 1",
   ],
 ] as const)("only changes the setting in %s", ([query, expected]) =>
   Effect.gen(function* () {
     expect(yield* withGlobalWith(query)).toBe(expected);
+    expect(yield* allGlobalWith(query)).toBe(true);
+  }),
+);
+
+it.effect.each([
+  ["SELECT 1 SETTINGS max_threads = 2", true],
+  ["SELECT 1 SETTINGS enable_global_with_statement, max_threads = 2", true],
+  ["SELECT 1 SETTINGS enable_global_with_statement == 0", false],
+  ["SELECT 1 SETTINGS enable_global_with_statement = \u2212 0", false],
+  ["SELECT 1 SETTINGS enable_global_with_statement = \u22120", false],
+  ["SELECT 1 SETTINGS `enable_global_with_stat\\x65ment` = 0", false],
+  [
+    "SELECT 1 SETTINGS additional_table_filters = {'t': 'x'}, enable_global_with_statement = 0",
+    false,
+  ],
+] as const)("knows whether the setting is on in %s", ([query, on]) =>
+  Effect.gen(function* () {
+    expect(yield* allGlobalWith(query)).toBe(on);
   }),
 );

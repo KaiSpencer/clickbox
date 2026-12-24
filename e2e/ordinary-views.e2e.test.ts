@@ -2037,6 +2037,38 @@ serverTests("ordinary views", (it) => {
   );
 
   it.effect.skipIf(!createUsers)(
+    "cannot ask about a setting in a rare spelling before it runs",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        yield* p.addMigration(
+          "base",
+          [
+            dates.table,
+            ...[dates.v, dates.a, dates.b].map((view) => "CREATE " + view),
+          ].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        // The new a returns another type, and b keeps the old one.
+        const a =
+          "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM (SELECT ts FROM v) AS s SETTINGS enable_global_with_statement == 0";
+        yield* p.addMigration(
+          "change",
+          [dates.change, "CREATE OR REPLACE " + a].join(";\n"),
+        );
+        const { statements, confirmation } = yield* at(["migrate", "plan"]);
+        expect(
+          statements.map((s: { warning?: string }) => s.warning).join("\n"),
+        ).toMatch(/The target cannot tell yet whether b keeps the right types/);
+        yield* at(
+          ["migrate", "apply", "--confirm", confirmation],
+          /b: The migrations ran, but this view needs another one\. It has x as Date, but .* Date32/,
+        );
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
     "compares a view that has a nested WITH by the types that it gets",
     () =>
       Effect.gen(function* () {

@@ -417,35 +417,55 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
   };
 });
 
-// A query without its own values for enable_global_with_statement. Tokens cannot
-// tell a setting from a column of that name. So this tries each value alone, and
-// keeps the change if the parser says that only the setting is different.
+// A query without its own values for enable_global_with_statement.
 export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
   select: string,
 ) {
-  if (!/settings/i.test(select)) return select;
-  const parsed = yield* Effect.option(parseSql(select));
+  const tokens = yield* editorTokens(select);
+  const values: (readonly [number, number])[] = [];
+  for (const [start, token] of tokens.entries()) {
+    if (upper(token) !== "SETTINGS") continue;
+    // SETTINGS a = 1, b, c = -1
+    for (let i = start + 1; /^[=,]$/.test(tokens[i + 1]?.text ?? "");) {
+      if (tokens[i + 1]!.text === ",") {
+        i += 2;
+        continue;
+      }
+      const signed = /^[-+]$/.test(tokens[i + 2]?.text ?? "");
+      const value = tokens[signed ? i + 3 : i + 2];
+      if (
+        value &&
+        /^[`"]?enable_global_with_statement[`"]?$/.test(tokens[i]!.text)
+      )
+        values.push([tokens[i + 2]!.begin, value.end]);
+      i += signed ? 4 : 3;
+      if (tokens[i]?.text !== ",") break;
+      i++;
+    }
+  }
+  return values.reduceRight((query, at) => splice(query, at, "1"), select);
+});
+// Whether withGlobalWith changes every value of the setting and nothing else. It
+// does not know all spellings that ClickHouse accepts.
+export const allGlobalWith = Effect.fn("Definition.allGlobalWith")(function* (
+  select: string,
+) {
+  const parse = (sql: string) => Effect.option(parseSql(sql));
+  const before = yield* parse(select);
+  const after = yield* parse(yield* withGlobalWith(select));
+  if (before._tag === "None" || after._tag === "None") return false;
   const own = (ast: unknown) =>
     settingChanges(ast, "enable_global_with_statement");
-  if (parsed._tag === "None" || !own(parsed.value).length) return select;
   const others = (ast: unknown) => {
     const changes = new Set<unknown>(own(ast));
     return JSON.stringify(ast, (_, value) => (changes.has(value) ? 1 : value));
   };
-  const expected = others(parsed.value);
-  const tokens = yield* editorTokens(select);
-  let query = select;
-  // SETTINGS a = 1, b == -1
-  for (let i = tokens.length - 1; i > 0; i--) {
-    if (!/^==?$/.test(tokens[i]!.text)) continue;
-    const first = tokens[i + 1];
-    const last = /^[-+]$/.test(first?.text ?? "") ? tokens[i + 2] : first;
-    if (!first || !last) continue;
-    const changed = splice(query, [first.begin, last.end], "1");
-    const ast = yield* Effect.option(parseSql(changed));
-    if (ast._tag === "Some" && others(ast.value) === expected) query = changed;
-  }
-  return query;
+  return (
+    own(after.value).every(({ shorthand, value }) => {
+      const { value: number } = value as { value?: unknown };
+      return shorthand || number === 1;
+    }) && others(before.value) === others(after.value)
+  );
 });
 
 // The same view, with the columns that ClickHouse infers from its query.
