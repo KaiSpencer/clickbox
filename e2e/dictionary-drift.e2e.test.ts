@@ -16,8 +16,8 @@ const replace = (sql: string) => sql.replace("CREATE", "CREATE OR REPLACE");
 const REPLACE = /^CREATE OR REPLACE DICTIONARY/;
 const t = table("t", "id UInt64, x String DEFAULT dictGet('d', 'name', id)");
 const both = "name String, more String DEFAULT 'x'";
-// The names of the dictionaries, as the reads of their UUIDs ask for them.
-const IDS = /engine='Dictionary' ORDER BY name/;
+// The read of what has each name.
+const IDS = /if\(engine='Dictionary', toString\(uuid\)/;
 
 const project = Effect.fnUntraced(function* (...migrations: string[]) {
   const p = yield* emptyProject;
@@ -204,6 +204,23 @@ serverTests("Dictionaries that somebody changed", (it) => {
       }),
   );
 
+  it.effect("does not accept a drop after a table takes the name", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d);
+      yield* p.command("DROP DICTIONARY d");
+      const args = ["schema", "accept", "--drop-dictionary", "d"];
+      const { confirmation } = yield* p.run(args);
+      yield* during(p, IDS, 3, [table("d")], (url) =>
+        p.run(
+          [...args, "--confirm", confirmation],
+          /Nothing was written\. Preview again/,
+          url,
+        ),
+      );
+      expect(p.files()).toHaveLength(1);
+    }),
+  );
+
   it.effect("restores a dictionary, alone and with its table", () =>
     Effect.gen(function* () {
       const p = yield* project(src, d, t);
@@ -278,6 +295,21 @@ serverTests("Dictionaries that somebody changed", (it) => {
       const { sql } = yield* p.schema(named);
       expect(sql).toEqual(["DROP DICTIONARY d;"]);
       expect(yield* p.rows("EXISTS DICTIONARY e")).toEqual([{ result: 1 }]);
+    }),
+  );
+
+  it.effect("pushes a use that it creates before it removes the rest", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, dictionary(both));
+      yield* p.fs.makeDirectory(p.dir + "/schema");
+      const v = "CREATE VIEW v AS SELECT dictGet('d', 'name', id) AS x FROM t";
+      for (const [i, sql] of [src, d, t, v].entries())
+        yield* p.file(`schema/${i}.sql`, sql);
+      expect((yield* p.schema(["push"])).sql).toEqual([
+        expect.stringMatching(/^CREATE TABLE t/),
+        expect.stringMatching(/^CREATE VIEW v/),
+        expect.stringMatching(REPLACE),
+      ]);
     }),
   );
 

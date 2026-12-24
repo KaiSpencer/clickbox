@@ -64,6 +64,7 @@ import {
   dropWarning,
   reviewDictionaries,
   liveDependencies,
+  managedAfter,
   deploymentIdentity,
   rewriteState,
 } from "./deploy.ts";
@@ -141,17 +142,17 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
   return { base, resets };
 });
 
-// The dictionaries of the target. Nothing changes one in place, so the UUID also
-// stands for the definition.
+// What has each name. Nothing changes a dictionary in place, so its UUID also
+// stands for the definition. Another object only matters if it takes the name.
 const dictionaryIds = Effect.gen(function* () {
   const rows = yield* Schema.decodeUnknownEffect(
-    Schema.Array(Schema.Struct({ name: Schema.String, uuid: Schema.String })),
+    Schema.Array(Schema.Struct({ name: Schema.String, id: Schema.String })),
   )(
     yield* (yield* Database).rows(
-      "SELECT name, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND engine='Dictionary' ORDER BY name",
+      "SELECT name, if(engine='Dictionary', toString(uuid), engine) AS id FROM system.tables WHERE database=currentDatabase()",
     ),
   );
-  return new Map(rows.map((row) => [row.name, row.uuid]));
+  return new Map(rows.map((row) => [row.name, row.id]));
 });
 
 const engines = Schema.Array(
@@ -190,10 +191,9 @@ const send = Effect.fn("Schema.send")(function* (
   others: Effect.Success<ReturnType<typeof reviewDictionaries>>,
 ) {
   const db = yield* Database;
-  const present = new Map(actual.map((t) => [t.name, t.engine]));
-  const added = yield* additions(
-    statements.filter((s): s is MigrationSteps[number] => s.kind !== undefined),
-  );
+  const parsed = (all: typeof statements) =>
+    all.filter((s): s is MigrationSteps[number] => s.kind !== undefined);
+  const added = yield* additions(parsed(statements));
   for (const [i, step] of statements.entries()) {
     const { target, kind } = step;
     const sql = step.sql.trim();
@@ -242,7 +242,7 @@ const send = Effect.fn("Schema.send")(function* (
         if (drops.some((s) => s.path === step.path))
           yield* checkDictionaryDrop(
             step,
-            Array.from(present, ([name, engine]) => ({ name, engine })),
+            managedAfter(parsed(statements.slice(0, i)), actual),
             others,
           );
         yield* asPlanned(step, uuid, "Dictionary");
@@ -289,11 +289,8 @@ const send = Effect.fn("Schema.send")(function* (
           ),
         ),
       );
-    if (/^drop(View|Table|Dictionary)$/.test(kind ?? "")) {
+    if (/^drop(View|Table|Dictionary)$/.test(kind ?? ""))
       approved.delete(target);
-      present.delete(target);
-    }
-    if (kind === "dictionary") present.set(target, "Dictionary");
     if (kind === "renameTable" && uuid !== undefined) {
       approved.delete(target);
       approved.set(step.to, uuid);
@@ -813,7 +810,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       if (now.get(name) !== seen.get(name))
         return yield* fault(
           name,
-          "This dictionary was replaced, created or dropped while Clickbox read it. " +
+          "This object was replaced, created or dropped while Clickbox read it. " +
             rest,
         );
   });

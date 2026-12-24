@@ -1067,8 +1067,11 @@ function callsDictionary(
   return either(uses);
 }
 /** What these steps leave behind. The engine of a table is not known here. */
-export const managedAfter = (steps: MigrationSteps) => {
-  const engines = new Map<string, string>();
+export const managedAfter = (
+  steps: MigrationSteps,
+  before: readonly { name: string; engine: string }[] = [],
+) => {
+  const engines = new Map(before.map((t) => [t.name, t.engine]));
   for (const step of singleSteps(steps)) {
     if (step.kind === "create") engines.set(step.target, "");
     if (step.kind === "view") engines.set(step.target, "MaterializedView");
