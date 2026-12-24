@@ -162,6 +162,13 @@ The token is bound to the reviewed SQL and the target. Plan again if either chan
 
 During a confirmed `apply`, each statement first checks that its table is still the one you approved. If a table was replaced after the plan, that statement does not run and `apply` stops. Earlier statements stay applied, so review the target and plan again.
 
+## Save SQL files as UTF-8
+
+Clickbox reads SQL files as UTF-8. Invalid byte sequences become `�`, which ClickHouse can then store in place of the intended value. No command warns about it, so check the encoding of files that come from another tool or an old system.
+
+- **No statement of the migration has run yet:** save the file as UTF-8. If you want a single byte in a string, write it as an escape, such as `'\xFF'`.
+- **Any statement of the migration has run:** leave all its files as they are, even those that are still pending. The first statement that succeeds fixes the checksum of the whole migration, so `migrate plan` and `apply` would stop after an edit. If a wrong value was stored, correct it with a new migration.
+
 ## Apply only the plan you reviewed
 
 Without `--confirm`, `apply` runs every pending migration unless one of them needs approval. A migration merged after your review runs too.
