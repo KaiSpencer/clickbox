@@ -775,7 +775,10 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       const plain = (name: string) => t.replace(" t ", ` ${name} `);
       const p = yield* saved(
         [
-          ...[plain("b"), src, o.replace("x String", "name String"), d],
+          plain("b"),
+          src,
+          o.replace("x String", "name String"),
+          d,
           using("d", "z"),
           "CREATE VIEW v AS SELECT dictGet('d', 'name', id) AS x FROM o",
         ],
