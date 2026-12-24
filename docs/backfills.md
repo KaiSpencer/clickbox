@@ -290,7 +290,7 @@ A pause lets running batches finish and starts no new ones. Wait for the `run` c
 | The server doesn't let Clickbox change a setting | Set the value that the error names for your ClickHouse user, then run the same command again. With `group_by_overflow_mode = 'any'`, for example, ClickHouse skips groups without an error, in the copy and in the check. Clickbox sends safe values itself where the server allows it. |
 | The error is `AMBIGUOUS_COLUMN_NAME` and your ClickHouse user has `enable_analyzer = 0` | Set it to 1, the default, then run the same command again. |
 | The error says that a migration has run or started since the backfill began | The batch was not sent. Wait for the migration, then run the job again. If the migration changed or swapped one of the job's tables, first check that the job still copies what you want. It starts from the beginning if it has copied nothing yet. |
-| The error says that a migration ran in the meantime | Every batch is written, but the job is not verified. If the migration has nothing to do with the job, `resume`. Otherwise see [After a schema change](#after-a-schema-change). |
+| The error says that a migration ran in the meantime | Every batch is written, but the job is not verified. If the migration has nothing to do with the job, `resume`, or `reverify` if that is what stopped. Otherwise see [After a schema change](#after-a-schema-change). |
 | The error says that another run is or was working on the backfill | The batch was not sent, so no rows are written twice. Make sure that no other run is active, then check `status`. If the job is not verified, run it again. Two runs that only check the same batches do no harm, because a check only reads. |
 | The connection dropped and the batch is uncertain | Use `resolve`, as shown below. |
 | A batch is slow although the source has a projection for its query | Jobs don't use projections, because one can hold days from before the time zone changed. |
@@ -328,11 +328,11 @@ Some migrations are only safe after the backfill, such as dropping an old column
 
 Don't run migrations on the source, the destination or the view while a job is unfinished, also while it is paused. Batches before and after the change could then follow different values.
 
-If any migration runs during a job, also one on other tables, the run stops before it records the job as verified. If the migration didn't change the tables or the view of the job, `resume` repeats only the checks and inserts nothing again. The same goes for `reverify` if that is what stopped.
+If any migration runs while `run`, `resume` or `reverify` is working, also one on other tables, the command stops before it records the job as verified. If the migration didn't change the tables or the view of the job, `resume` repeats only the checks and inserts nothing again. The same goes for `reverify` if that is what stopped.
 
 If it did change them, Clickbox can't tell whether earlier batches still fit. For example, a column that was dropped and added again looks the same but has other values. Compare the migration with the columns and the view that the job uses. If it changed their values, start over with a new destination table and a new job. If it only changed the schema, restore the earlier one, then `resume`.
 
-Clickbox doesn't notice a change that was made by hand and left the tables looking the same. It also misses a migration that began before the run and continues only after the last check. If a migration changed the schema and changed it back, `status` can still say `verified` from before, although values changed.
+Clickbox doesn't notice a migration between two runs of a job, or a change made by hand, that left the tables looking the same. It also misses a migration that began before the run and continues only after the last check. If a migration changed the schema and changed it back, `status` can still say `verified` from before, although values changed.
 
 Adding an unused column to the source table usually leaves a job valid. If `status` reports `needs verification`, every batch had already finished and been verified, but a table has changed since. Check the change, then run the verification again.
 
