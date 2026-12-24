@@ -1,5 +1,5 @@
 import { expect } from "@effect/vitest";
-import { Effect } from "effect";
+import { Cause, Effect } from "effect";
 import { randomUUID } from "node:crypto";
 import { Database } from "@clickbox/core";
 import { database, serverTests } from "./server.ts";
@@ -57,11 +57,13 @@ serverTests("Target of an INSERT", (it) => {
           concurrency: "unbounded",
         });
       });
-      yield* Effect.forEach(
+      // One failure does not hide the others.
+      const results = yield* Effect.forEach(
         [
           "",
           "enable_analyzer = 0",
-          "async_insert = 1, wait_for_async_insert = 0",
+          // Clickbox sends these. Otherwise ClickHouse can queue this insert.
+          "async_insert = 0, async_insert_max_data_size = 0, wait_for_async_insert = 1",
           "enable_scalar_subquery_optimization = 0",
           "optimize_trivial_insert_select = 1, max_insert_threads = 4",
           "parallel_distributed_insert_select = 2",
@@ -75,12 +77,15 @@ serverTests("Target of an INSERT", (it) => {
               table,
               `INSERT INTO ${table} (n) SELECT n FROM t WHERE ${slow}${suffix}`,
             );
-            expect(
-              [yield* count(table + "_old"), yield* count(table)],
-              settings,
-            ).toEqual([1000, 0]);
-          }),
+            return [yield* count(table + "_old"), yield* count(table)];
+          }).pipe(
+            Effect.catchCause((cause) => Effect.succeed(Cause.pretty(cause))),
+            Effect.map((rows) => ({ settings, rows })),
+          ),
         { concurrency: "unbounded" },
+      );
+      expect(results).toEqual(
+        results.map(({ settings }) => ({ settings, rows: [1000, 0] })),
       );
 
       // The other order would fill the new table. This shows that the test sees it.
