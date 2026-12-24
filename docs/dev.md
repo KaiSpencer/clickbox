@@ -33,6 +33,8 @@ A new column runs in place only in a `MergeTree` or `ReplacingMergeTree` table, 
 
 After each valid schema change, your queries are checked against the new schema, as with [`clickbox check --source desired`](checks.md#preview-a-schema-change), or `--source history` without a `schema/` directory. Saving only a query does not start a check. The [editor](editor.md) and TypeScript do that.
 
+If ClickHouse [hides a key](drift.md#keys-and-passwords) in a definition, such as the one in `HMAC`, every change to that table or view needs a reset. So does a new table or ordinary view with a key. When `clickbox dev` prints a statement, it shows `…` instead of each value.
+
 A new materialized view only processes rows that arrive after it, unless it has a `REFRESH` schedule. To fill it from the seed data, reset the database.
 
 If you made a table, column, index or projection in the local database yourself and then add it to a definition, Clickbox names it and changes nothing. To continue without a reset, remove or rename it and restart `clickbox dev`. If you changed the type of a column yourself, the same happens when a definition gives that column another default. To continue without a reset, change the type back, which can change values that do not fit it.

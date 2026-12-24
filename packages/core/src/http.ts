@@ -27,12 +27,12 @@ export function withoutParameters(text: string, ignored: RegExp) {
   return url.href;
 }
 // Driver logs quote server errors, which contain SQL and parameter values, and
-// some go to stdout. Quiet clients stay quiet even with log_level in the URL,
+// some go to stdout. So clients stay quiet, even with log_level in the URL,
 // which an application can share with the CLI.
-export function connect(url: string, quiet: boolean, timeout?: number) {
+export function connect(url: string, timeout?: number) {
   return createClient({
-    url: quiet ? withoutParameters(url, /^log_level$/) : url,
-    log: quiet ? { level: ClickHouseLogLevel.OFF } : undefined,
+    url: withoutParameters(url, /^log_level$/),
+    log: { level: ClickHouseLogLevel.OFF },
     ...patient(timeout),
   });
 }

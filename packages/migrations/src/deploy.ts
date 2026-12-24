@@ -68,7 +68,13 @@ import {
   type Event,
 } from "./plan.ts";
 import * as Result from "effect/Result";
-import { createdBy, creates, objectOf, type ObjectKind } from "./objects.ts";
+import {
+  createdBy,
+  creates,
+  objectOf,
+  storedView,
+  type ObjectKind,
+} from "./objects.ts";
 
 // The stored UUID, all zeros in a database without table UUIDs.
 export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
@@ -179,6 +185,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
         | "dropView"
         | "create"
         | "view"
+        | "storedView"
         | "dictionary"
         | "dropDictionary";
     }
@@ -783,8 +790,9 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
         });
     }
     if (!creates(step, "materialized view")) continue;
-    // An insert does not run a view with REFRESH.
-    if (step.refresh) {
+    // An insert does not run a view with REFRESH. A view without a TO table leads
+    // nowhere, because ClickHouse runs no view that reads from it.
+    if (step.kind === "storedView" || step.refresh) {
       own.delete(step.target);
       continue;
     }
@@ -1088,7 +1096,11 @@ export const managedAfter = (
   const engines = new Map(before.map((t) => [t.name, t.engine]));
   for (const step of singleSteps(steps)) {
     const object = createdBy(step.kind);
-    if (object) engines.set(step.target, engineOf[object]);
+    if (object)
+      engines.set(
+        step.target,
+        step.kind === "storedView" ? storedView : engineOf[object],
+      );
     if (step.kind === "renameTable")
       engines.set(step.to, engines.get(step.target) ?? "");
     if (/^(drop(Table|View|Dictionary)|renameTable)$/.test(step.kind))
@@ -1357,7 +1369,9 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   // Validation checks what these read.
   const checked = new Set(
     managed
-      .filter((t) => /^(MaterializedView|Dictionary)$/.test(t.engine))
+      .filter((t) =>
+        ["materialized view", "dictionary"].includes(objectOf(t.engine)),
+      )
       .map((t) => t.name),
   );
   const dropped = new Map(
@@ -1665,6 +1679,26 @@ export const checkReplacing = Effect.fn("Migration.checkReplacing")(function* (
         : `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
     );
 });
+// The name of the hidden table has the UUID of its view, and nothing else proves
+// that a view is still the one that Clickbox recorded.
+export const needsUuids = Effect.fn("Migration.needsUuids")(function* (
+  pending: MigrationSteps,
+) {
+  const step = pending.find((s) => s.kind === "storedView");
+  if (!step) return;
+  const [database] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+    ),
+  );
+  if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
+    return yield* fault(
+      step.path,
+      `${step.target} is a materialized view that keeps its own rows. Clickbox supports that only in a database that gives views a UUID, and this one uses the ${database.engine} engine.`,
+    );
+});
 // Elsewhere another replica can still finish a refresh after DROP VIEW.
 export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   pending: MigrationSteps,
@@ -1739,6 +1773,12 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
+  const stored = pending.find((s) => s.kind === "storedView");
+  if (stored)
+    return yield* fault(
+      stored.path,
+      `${stored.target} is a materialized view that keeps its own rows. Clickbox can only adopt one, not create it in another database yet.`,
+    );
   const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (

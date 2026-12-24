@@ -25,7 +25,11 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { applySteps, type ExecutionUncertain } from "./index.ts";
-import { InvalidMigration, type MigrationSteps } from "./source.ts";
+import {
+  adoptedOnly,
+  InvalidMigration,
+  type MigrationSteps,
+} from "./source.ts";
 import { creates } from "./objects.ts";
 
 function replayFailure(error: ExecutionUncertain) {
@@ -119,7 +123,6 @@ export const localAnalysis = (
     }),
   );
 
-export { validateReplay };
 const missing = (path: string, name: string) =>
   new InvalidMigration({ path, reason: "Missing view dependency " + name });
 // Share discovery with generation without invoking its DDL planner.
@@ -144,6 +147,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
     ...managed.filter((s) => s.kind === "create").map((s) => s.target),
   ]);
   const steps = managed.map((s) => ({ ...s, path: "../schema/" + s.path }));
+  yield* adoptedOnly(root, steps);
   for (const step of steps) {
     if (
       names.has(step.target) ||
@@ -172,7 +176,6 @@ export {
   checkOwnership,
   earlyLookups,
   readSchema,
-  reconstruct,
   replayed,
   type Snapshot,
 } from "./schema.ts";

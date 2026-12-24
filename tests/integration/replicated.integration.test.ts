@@ -1,0 +1,92 @@
+import { expect, it } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { Effect, FileSystem } from "effect";
+import { join, resolve } from "node:path";
+import { capture } from "./process.ts";
+
+const project = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "cb-replicated-" });
+  const run = Effect.fn(function* (args: string, code = 0) {
+    const result = yield* capture(
+      process.execPath,
+      [resolve("packages/cli/dist/index.js"), ...args.split(" "), "--json"],
+      cwd,
+      { CLICKBOX_URL: "" },
+    );
+    expect(result.status, result.stderr + result.stdout).toBe(code);
+    return JSON.parse(result.stdout);
+  });
+  yield* run("migrate init");
+  yield* fs.makeDirectory(join(cwd, "schema"));
+  yield* fs.makeDirectory(join(cwd, "external"));
+  return {
+    run,
+    save: (name: string, text: string) =>
+      fs.writeFileString(join(cwd, "schema", name + ".sql"), text),
+    edit: Effect.fnUntraced(function* (name: string, from: string, to: string) {
+      const file = join(cwd, "schema", name + ".sql");
+      const text = yield* fs.readFileString(file);
+      expect(text).toContain(from);
+      yield* fs.writeFileString(file, text.replace(from, to));
+    }),
+  };
+});
+const events = (engine: string) =>
+  `CREATE TABLE events (id UInt64, n UInt32) ENGINE = ${engine} ORDER BY id;`;
+
+it.live("generates and checks migrations for replicated tables", () =>
+  Effect.gen(function* () {
+    const { run, save, edit } = yield* project;
+    yield* save("events", events("ReplicatedMergeTree"));
+    yield* save(
+      "totals",
+      "CREATE TABLE totals (id UInt64, n UInt64) ENGINE = ReplicatedSummingMergeTree(n) ORDER BY id;",
+    );
+    yield* save(
+      "to_totals",
+      "CREATE MATERIALIZED VIEW to_totals TO totals AS SELECT id, sum(n) AS n FROM events GROUP BY id;",
+    );
+    const { sql } = yield* run("migrate generate initial");
+    expect(sql[0]).toContain("ENGINE = ReplicatedMergeTree ORDER BY id");
+    expect(sql[1]).toContain("ENGINE = ReplicatedSummingMergeTree(n) ORDER");
+    expect((yield* run("migrate check")).adaptations).toHaveLength(2);
+
+    // The same plan as for a plain table.
+    yield* edit("events", "n UInt32", "n UInt32, note String");
+    expect((yield* run("migrate generate note --preview")).sql).toEqual([
+      "ALTER TABLE events ADD COLUMN note String;",
+    ]);
+
+    // What Clickbox will not do for them, with the reason.
+    const table = events("ReplicatedMergeTree");
+    for (const [sql, reason] of [
+      [
+        table.replace("BY id", "BY (id, n)"),
+        /rebuild_required.*Create a replacement/,
+      ],
+      [
+        table.replace("UInt32", "UInt64"),
+        /replicated table yet\. Add a column/,
+      ],
+      [events("MergeTree"), /engine ReplicatedMergeTree to MergeTree/],
+      [events("ReplicatedMergeTree('/t', 'r')"), /own path or replica name/],
+    ] as const) {
+      yield* save("events", sql);
+      expect((yield* run("migrate generate next", 1)).error).toMatch(reason);
+    }
+    yield* save("events", table.replace("BY id", "BY (id, n)"));
+    expect((yield* run("rebuild create events", 1)).error).toMatch(
+      /uses ReplicatedMergeTree\. Create a second table/,
+    );
+    // An external table that is replicated, for each side of the rule.
+    yield* save("events", table);
+    yield* save(
+      "../external/theirs",
+      events("ReplicatedMergeTree").replace("events", "theirs"),
+    );
+    expect((yield* run("migrate generate next", 1)).error).toMatch(
+      /cannot use replicated external tables yet, and theirs uses/,
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);

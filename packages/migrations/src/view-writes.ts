@@ -7,6 +7,7 @@ import {
 import { Database, DatabaseError } from "@clickbox/core";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { hidesValue } from "./hidden.ts";
 import { readSchema, replayReason, returnedColumns } from "./catalog.ts";
 import { parseSql } from "@clickbox/core/parser";
 import { fault } from "./changes.ts";
@@ -20,7 +21,7 @@ import { appendingView, definedViews, exactly } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import { batchKey, type Reviewed } from "./model.ts";
 import type { ViewEdges } from "./validate.ts";
-import { creates } from "./objects.ts";
+import { creates, destinationOf } from "./objects.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: DefinitionText }));
 const tables = Schema.Array(Schema.Struct({ name: Schema.String }));
@@ -48,6 +49,30 @@ export const quoteIdentifier = (name: string) =>
 export const quoteString = (value: string) =>
   "'" + value.replace(/[\\']/g, "\\$&") + "'";
 
+// Replay has only the query that ClickHouse returns. With a hidden value, some
+// functions, such as encrypt, lose arguments, so the view itself can be right.
+// Other mistakes can fail in the same way, so keep the reason. A missing column
+// or table never comes from a hidden value.
+const failedQuery =
+  (
+    path: string,
+    name: string,
+    query: string,
+    otherwise: (reason: string) => string,
+  ) =>
+  <E>(error: E | DatabaseError) =>
+    Effect.gen(function* () {
+      if (!(error instanceof DatabaseError)) return yield* Effect.fail(error);
+      const reason = replayReason(error);
+      return yield* fault(
+        path,
+        otherwise(reason) +
+          (!reason.startsWith("UNKNOWN_") && (yield* hidesValue(query))
+            ? " ClickHouse also returns [HIDDEN] instead of a value in this query. Some functions, such as encrypt, fail in this check only because of that. Clickbox does not support a view with one, so create it outside your migrations."
+            : ""),
+      );
+    });
+
 // ClickHouse creates a view whose results cannot be converted to the types of
 // its destination, and then refuses every insert into the source. Ask it to
 // plan the write without any rows. Run this only in a disposable chDB session,
@@ -74,15 +99,17 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     if (!view) continue;
     const broken = edges.get(step.path)?.broken;
     if (broken) return yield* fault(step.path, broken);
-    const fails = step.refresh
-      ? "Every refresh would fail."
-      : "Every insert into the source table would fail.";
+    const fails =
+      step.kind === "view" && step.refresh
+        ? "Every refresh would fail."
+        : "Every insert into the source table would fail.";
     const describe = (source: string) =>
       db
         .rows("DESCRIBE TABLE " + source)
         .pipe(Effect.flatMap(Schema.decodeUnknownEffect(columns)));
     const source = "(" + view.query + ")";
-    const destination = quoteIdentifier(step.destination);
+    const to = destinationOf(step);
+    const destination = quoteIdentifier(to);
     const stored = new Map(
       (yield* describe(destination))
         .filter((c) => !/^(MATERIALIZED|ALIAS)$/.test(c.default_type))
@@ -95,7 +122,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       for (const { text, ...column } of yield* exactColumns(
         yield* db.rows(
           `SELECT c.name AS text, ${definitionText("c.name")} AS name, ${definitionText("c.type")} AS type FROM system.columns AS c WHERE database = currentDatabase() AND table = {name:String}`,
-          { name: step.destination },
+          { name: to },
         ),
       )) {
         if (seen.has(text)) alike.add(text);
@@ -105,13 +132,14 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     // SELECT * can return more columns than the destination has, once the source
     // gets a new one. ClickHouse ignores the others.
     const outputs = (yield* describe(source).pipe(
-      Effect.mapError((error) =>
-        error instanceof DatabaseError
-          ? fault(
-              step.path,
-              `ClickHouse cannot run the query of view ${name}: ${replayReason(error)}. ${fails}`,
-            )
-          : error,
+      Effect.catch(
+        failedQuery(
+          step.path,
+          name,
+          view.query,
+          (reason) =>
+            `ClickHouse cannot run the query of view ${name}: ${reason}. ${fails}`,
+        ),
       ),
     )).filter((c) => stored.has(c.name));
     if (!outputs.length) continue;
@@ -145,7 +173,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
     if (!(yield* writes(outputs, `null(${quoteString(same.join(", "))})`))) {
       unwritable ??= fault(
         step.path,
-        `View ${name} writes to ${step.destination}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. ${fails}`,
+        `View ${name} writes to ${to}, which cannot take new rows. Another view that reads from it fails, or the views lead back to their own source table. ${fails}`,
       );
       continue;
     }
@@ -153,11 +181,11 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
       if (!(yield* writes([output])))
         return yield* fault(
           step.path,
-          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)!.type} in ${step.destination}. ${fails}`,
+          `View ${name} returns ${output.name} as ${output.type}, which ClickHouse cannot convert to ${stored.get(output.name)!.type} in ${to}. ${fails}`,
         );
     return yield* fault(
       step.path,
-      `ClickHouse cannot write what view ${name} returns to ${step.destination}. ${fails}`,
+      `ClickHouse cannot write what view ${name} returns to ${to}. ${fails}`,
     );
   }
   if (unwritable) return yield* unwritable;
@@ -272,13 +300,14 @@ export const checkOrdinaryViews = Effect.fn("Schema.checkOrdinaryViews")(
           query,
           kept.map(([column]) => column),
         ).pipe(
-          Effect.mapError((error) =>
-            error instanceof DatabaseError
-              ? fault(
-                  path,
-                  `View ${name} cannot be read after this migration: ${replayReason(error)}. Drop the view in this migration, or replace it with CREATE OR REPLACE VIEW.`,
-                )
-              : error,
+          Effect.catch(
+            failedQuery(
+              path,
+              name,
+              query,
+              (reason) =>
+                `View ${name} cannot be read after this migration: ${reason}. Drop the view in this migration, or replace it with CREATE OR REPLACE VIEW.`,
+            ),
           ),
         ),
       );
@@ -396,6 +425,11 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
       : [...(edges.ordinary.get(view.path)?.reads?.tables ?? [])];
     return swapped.some((name) => uses.includes(name));
   });
+  // One with its own rows cannot be created again.
+  const instead = (view: MigrationSteps[number]) =>
+    view.kind === "storedView"
+      ? "Clickbox cannot drop this view, because it keeps its own rows."
+      : "Drop the view first and create it again after the swap.";
   if (using.length) {
     const live = yield* readSchema(yield* Database, new Set(swapped));
     const [a, b] = yield* Effect.forEach(swapped, (name) => {
@@ -411,14 +445,14 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
     if (a!.columns !== b!.columns)
       return yield* fault(
         step.path,
-        `View ${using[0]!.target} uses one of these tables, so both need the same columns with the same types and defaults, in the same order, and the same constraints. Drop the view first and create it again after the swap.`,
+        `View ${using[0]!.target} uses one of these tables, so both need the same columns with the same types and defaults, in the same order, and the same constraints. ${instead(using[0]!)}`,
       );
     if (a!.storage !== b!.storage)
       for (const view of using)
         if (readsStorage(yield* parseSql(view.sql)))
           return yield* fault(
             step.path,
-            `The query of view ${view.target} uses FINAL, SAMPLE or a virtual column, so both tables need the same engine, keys, indexes and projections. Drop the view first and create it again after the swap.`,
+            `The query of view ${view.target} uses FINAL, SAMPLE or a virtual column, so both tables need the same engine, keys, indexes and projections. ${instead(view)}`,
           );
   }
   yield* change;

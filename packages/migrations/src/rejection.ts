@@ -1,17 +1,7 @@
 // Names what made validation refuse a statement. createClauses and viewClauses
 // also decide: admission accepts a CREATE only when they find nothing to name.
 import { alteredSettings, sourceClauses } from "./facts.ts";
-
-type Node = Readonly<Record<string, unknown>>;
-
-const isNode = (value: unknown): value is Node =>
-  !!value && typeof value === "object" && !Array.isArray(value);
-const node = (value: unknown): Node => (isNode(value) ? value : {});
-const text = (value: unknown) => (typeof value === "string" ? value : "");
-const children = (value: unknown): readonly Node[] => {
-  const list = node(value).children;
-  return Array.isArray(list) ? list.filter(isNode) : [];
-};
+import { children, node, text, type Node } from "@clickbox/core/tree";
 
 // One entry per clause, with the first few names that use it.
 class Clauses {
@@ -475,6 +465,31 @@ export function ordinaryClauses(
   settings(query.select);
   viewSyntax(found, query, ordinaryNodes, local);
   return String(found);
+}
+
+// A materialized view without a TO table: the columns and the engine of a table,
+// and the query of a view.
+export function storedClauses(
+  ast: unknown,
+  engines: readonly string[],
+  local: (name: string) => boolean,
+) {
+  const { targets, columns_list, select, ...view } = node(ast);
+  const [target] = children({ children: node(targets).targets });
+  return [
+    createClauses(
+      {
+        database: view.database,
+        has_uuid: view.has_uuid,
+        columns_list,
+        storage: target?.inner_engine,
+      },
+      engines,
+    ),
+    viewClauses({ ...view, database: undefined, select }, local),
+  ]
+    .filter(Boolean)
+    .join(", ");
 }
 
 export function viewClauses(ast: unknown, local: (name: string) => boolean) {

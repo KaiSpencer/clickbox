@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
+import { plainSteps, refuseExternal, withReplicated } from "./replicated.ts";
 import { validateReplay } from "./validate.ts";
 import { batchKey, exchange, type ReplacedDictionary } from "./model.ts";
 import { readDictionary, takenAway } from "@clickbox/core/dictionary";
@@ -93,7 +94,8 @@ export const inOrder = (steps: MigrationSteps) =>
   creationOrder(steps, (s) => ({
     name: s.target,
     sql: s.sql,
-    kind: createdBy(s.kind) ?? "table",
+    kind:
+      s.kind === "storedView" ? "stored view" : (createdBy(s.kind) ?? "table"),
   }));
 export const definitions = Effect.fn("Schema.definitions")(function* (
   directory: string,
@@ -252,7 +254,7 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
   const statements = creates(step, "materialized view")
     ? [
         yield* localView(step.sql),
-        ...(step.refresh ? ["SYSTEM STOP VIEWS"] : []),
+        ...("refresh" in step && step.refresh ? ["SYSTEM STOP VIEWS"] : []),
       ]
     : [step.sql];
   for (const sql of statements)
@@ -335,6 +337,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   useCache = true,
 ) {
   const external = root ? yield* externalSteps(root) : [];
+  yield* refuseExternal(external);
   const names = new Set(external.map((s) => s.target));
   const parent = yield* Effect.scope;
   type Engine = {
@@ -387,7 +390,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       early: [],
     });
   });
-  const run = Effect.fn("Schema.reconstruct")(function* (
+  const runPlain = Effect.fn("Schema.reconstruct")(function* (
     steps: MigrationSteps,
     // Seeds here also run, because an insert can fail in a view that a later
     // statement drops. Views here must be able to write if they still exist at
@@ -454,7 +457,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
         ? yield* snapshotCache(
             root,
             hash([
-              "schema-v7",
+              "schema-v8",
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),
@@ -544,6 +547,13 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     engine = { ...current, done: replay, state };
     if (cache) yield* cache.write(state);
     return state;
+  });
+  const run = Effect.fnUntraced(function* (
+    steps: MigrationSteps,
+    ...rest: MigrationSteps[]
+  ) {
+    const state = yield* runPlain(yield* plainSteps(steps), ...rest);
+    return yield* withReplicated(state, steps);
   });
   const contracts = Effect.gen(function* () {
     if (!external.length) return [];

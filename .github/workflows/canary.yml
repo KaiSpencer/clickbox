@@ -36,6 +36,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       jobs: ${{ steps.resolve.outputs.jobs }}
+      replicas: ${{ steps.resolve.outputs.replicas }}
       reference: ${{ steps.resolve.outputs.reference }}
       maximum: ${{ steps.resolve.outputs.maximum }}
     steps:
@@ -117,6 +118,23 @@ jobs:
           CLICKBOX_UPGRADE_FROM: ${{ needs.discover.outputs.reference }}
           CLICKBOX_UPGRADE_TO: ${{ needs.discover.outputs.maximum }}
 
+  replicas:
+    needs: discover
+    name: Replicas ${{ matrix.tag }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.discover.outputs.replicas) }}
+    env:
+      CLICKBOX_REPLICAS_IMAGE: ${{ matrix.image }}
+    steps:
+      - *checkout
+      - *setup
+      - *install
+      - run: nub run test:replicas
+
   embedded:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04-arm
@@ -128,7 +146,7 @@ jobs:
       - run: nub run test:integration
 
   report:
-    needs: [discover, e2e, upgrade, embedded]
+    needs: [discover, e2e, upgrade, replicas, embedded]
     if: always() && github.event_name == 'schedule'
     permissions:
       contents: read
@@ -150,8 +168,8 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
 
   propose:
-    needs: [discover, e2e, upgrade, embedded]
-    if: always() && github.event_name == 'schedule' && needs.discover.result == 'success' && needs.embedded.result == 'success' && (needs.upgrade.result == 'success' || needs.upgrade.result == 'skipped')
+    needs: [discover, e2e, upgrade, replicas, embedded]
+    if: always() && github.event_name == 'schedule' && needs.discover.result == 'success' && needs.embedded.result == 'success' && needs.replicas.result == 'success' && (needs.upgrade.result == 'success' || needs.upgrade.result == 'skipped')
     permissions:
       contents: write
       pull-requests: write

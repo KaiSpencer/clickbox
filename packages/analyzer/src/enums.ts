@@ -1,7 +1,7 @@
+import { isNode, type Node } from "@clickbox/core/tree";
 import { definition, hasEnum, type Definition } from "clickbox/sql";
 import { literalNames } from "./choices.ts";
 
-type Node = Record<string, unknown>;
 interface Parameter {
   name: string;
   array: boolean;
@@ -12,8 +12,6 @@ interface Parameter {
 // The Enum parameter that each alias stands for.
 type Scope = ReadonlyMap<string, Parameter>;
 
-const isNode = (value: unknown): value is Node =>
-  !!value && typeof value === "object" && !Array.isArray(value);
 const list = (value: unknown): unknown[] =>
   isNode(value) && Array.isArray(value.children) ? value.children : [];
 const enumNames = (type: Definition): string[] =>

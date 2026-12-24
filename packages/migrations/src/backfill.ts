@@ -13,6 +13,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
 import { checkReplicas } from "./replicas.ts";
+import { refuseReplicatedSteps } from "./replicated.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -63,12 +64,6 @@ import {
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
-export {
-  loadDefinition,
-  planDefinition,
-  verified,
-} from "./backfill/planner.ts";
-export { params } from "./backfill/ranges.ts";
 import { checkFilter, unchecked } from "./backfill/scaffold.ts";
 export { scaffoldJob } from "./backfill/scaffold.ts";
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
@@ -887,6 +882,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);
+  if (["run", "resume", "reverify"].includes(action))
+    yield* refuseReplicatedSteps(steps);
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );

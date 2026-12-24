@@ -24,6 +24,34 @@ const compose = (...args: string[]) =>
     ["compose", "-f", "replicas.compose.yaml", ...args],
     { cwd: root, env: { ...process.env, CLICKBOX_REPLICAS_IMAGE: image } },
   );
+// The servers write their log to a file, so docker compose logs lacks it.
+const reasons = async () => {
+  const read = (command: Promise<{ stdout: string }>) =>
+    command.then(({ stdout }) => stdout.trim(), String);
+  const found = ["replica1", "replica2"].map(async (name) => {
+    const id = await read(compose("ps", "--all", "--quiet", name));
+    const state = await read(
+      promisify(execFile)("docker", [
+        "inspect",
+        "--format",
+        "{{.State.Status}} {{range .State.Health.Log}}{{.Output}}{{end}}",
+        id,
+      ]),
+    );
+    // As a tar stream, because newer images have no shell or tail.
+    const log = await read(
+      compose(
+        "cp",
+        name + ":/var/log/clickhouse-server/clickhouse-server.err.log",
+        "-",
+      ),
+    );
+    // Without the padding of the tar stream and the stack traces.
+    const errors = log.split(/[\0\n]+/).filter((line) => line.includes("} <"));
+    return [name, state, ...errors.slice(-30)].join("\n");
+  });
+  return (await Promise.all(found)).join("\n\n");
+};
 const servers = [
   process.env.CLICKBOX_E2E_REPLICA1_PORT || "18125",
   process.env.CLICKBOX_E2E_REPLICA2_PORT || "18126",
@@ -31,13 +59,19 @@ const servers = [
 
 beforeAll(async () => {
   await compose("down", "--volumes");
-  await compose("up", "--detach", "--wait");
+  try {
+    await compose("up", "--detach", "--wait");
+  } catch (error) {
+    throw new Error("The servers did not start.\n" + (await reasons()), {
+      cause: error,
+    });
+  }
 });
 afterAll(() => compose("down", "--volumes"));
 
-const send = (server: 0 | 1, query: string) =>
+const send = (server: 0 | 1, query: string, database = "default") =>
   Effect.tryPromise(async () => {
-    const client = createClient({ url: servers[server] });
+    const client = createClient({ url: servers[server], database });
     try {
       await client.command({ query });
     } finally {
@@ -318,6 +352,204 @@ it.effect("names the grant that it needs to count replicas", () =>
     expect(
       (yield* clickboxJson(["migrate", "apply", migrations], url)).applied,
     ).toHaveLength(4);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("describes replicated tables, and does not change them yet", () =>
+  Effect.gen(function* () {
+    const { fs, dir, job } = yield* project;
+    yield* replica(0, "defined");
+    yield* replica(1, "defined");
+    // A project of its own in a new directory.
+    const start = Effect.fnUntraced(function* (name: string) {
+      const cwd = join(dir, name);
+      yield* fs.makeDirectory(cwd);
+      yield* clickboxJson(["migrate", "init"], undefined, undefined, cwd);
+      return {
+        cwd,
+        at: (server: 0 | 1, args: string, failure?: RegExp) =>
+          clickboxJson(
+            args.split(" "),
+            servers[server] + "/defined",
+            failure,
+            cwd,
+          ),
+      };
+    });
+    const mine = yield* start("mine");
+    yield* fs.makeDirectory(join(mine.cwd, "schema"));
+    const engines = {
+      plain: "ReplicatedMergeTree",
+      replacing: "ReplicatedReplacingMergeTree(ver, gone)",
+      // Servers before 26.8 write ((n)) as (n).
+      summing: "ReplicatedSummingMergeTree(n)",
+      aggregating: "ReplicatedAggregatingMergeTree",
+      collapsing: "ReplicatedCollapsingMergeTree(sign)",
+      versioned: "ReplicatedVersionedCollapsingMergeTree(sign, ver)",
+    };
+    for (const [name, engine] of Object.entries(engines)) {
+      const n =
+        name === "aggregating"
+          ? "SimpleAggregateFunction(sum, UInt64)"
+          : "UInt64";
+      const [ver, gone, sign] =
+        name === "aggregating"
+          ? ["", "", ""]
+          : [", ver UInt64", ", gone UInt8", ", sign Int8"];
+      yield* fs.writeFileString(
+        join(mine.cwd, "schema", name + ".sql"),
+        `CREATE TABLE ${name} (id UInt64, n ${n}${ver}${gone}${sign}) ENGINE = ${engine} PARTITION BY id % 4 ORDER BY id SETTINGS min_bytes_for_wide_part = 0;`,
+      );
+    }
+    yield* fs.writeFileString(
+      join(mine.cwd, "schema", "to_summing.sql"),
+      "CREATE MATERIALIZED VIEW to_summing TO summing AS SELECT id, sum(n) AS n FROM plain GROUP BY id;",
+    );
+    const { sql } = yield* mine.at(0, "migrate generate initial");
+    expect(sql).toHaveLength(7);
+
+    // It says so before anybody approves the plan, and sends nothing.
+    const refused = /cannot change a database with replicated tables yet/;
+    yield* mine.at(0, "migrate plan", refused);
+    yield* mine.at(0, "migrate apply", refused);
+    // One replica does not make it possible either. Without any migrations,
+    // schema push would create the tables itself.
+    yield* replica(0, "alone");
+    const pushed = yield* start("pushed");
+    yield* fs.copy(join(mine.cwd, "schema"), join(pushed.cwd, "schema"));
+    for (const [args, cwd] of [
+      ["migrate apply", mine.cwd],
+      ["schema push", pushed.cwd],
+    ] as const)
+      yield* clickboxJson(args.split(" "), servers[0] + "/alone", refused, cwd);
+    yield* job("copy", {});
+    yield* fs.copy(join(dir, "backfills"), join(mine.cwd, "backfills"));
+    yield* clickboxJson(
+      ["backfill", "run", "copy", "--ingestion-paused"],
+      servers[0] + "/alone",
+      refused,
+      mine.cwd,
+    );
+    expect(
+      yield* count(0, "system.tables WHERE database IN ('defined', 'alone')"),
+    ).toBe(0);
+
+    // Something else creates the tables. Both servers then show what Clickbox
+    // expects, and the same definitions come back.
+    for (const statement of sql) yield* send(0, statement, "defined");
+    for (const server of [0, 1] as const) {
+      const found = yield* start("adopted" + server);
+      const { objects } = yield* found.at(server, "migrate adopt");
+      expect(objects).toHaveLength(7);
+      for (const name of Object.keys(engines)) {
+        const text = yield* fs.readFileString(
+          join(found.cwd, "schema", name + ".sql"),
+        );
+        expect(sql).toContain(text.trim());
+      }
+      expect((yield* found.at(server, "migrate check")).replayed).toBe(7);
+      const { stdout } = yield* clickbox(
+        ["migrate", "adopt"],
+        servers[server] + "/defined",
+        (yield* start("text" + server)).cwd,
+      );
+      expect(stdout).toContain("cannot record a baseline with replicated");
+      yield* found.at(server, "migrate adopt --apply", refused);
+      yield* found.at(server, "migrate plan", refused);
+    }
+
+    // Tables of somebody else come later, because a view could miss their rows.
+    const reader = yield* start("reader");
+    yield* reader.at(
+      0,
+      "schema pull --external --table plain",
+      /plain: Clickbox cannot use replicated external tables yet, and plain uses ReplicatedMergeTree/,
+    );
+
+    // A view without a TO table keeps its rows in a hidden table.
+    yield* replica(0, "held");
+    yield* replica(1, "held");
+    const url = servers[0] + "/held";
+    const columns = "(id UInt64, n UInt64)";
+    const counts = (engine: string) =>
+      `CREATE MATERIALIZED VIEW counts ENGINE = ${engine} ORDER BY id AS SELECT id, sum(n) AS n FROM source GROUP BY id`;
+    yield* send(
+      0,
+      `CREATE TABLE source ${columns} ENGINE = MergeTree ORDER BY id`,
+      "held",
+    );
+    yield* send(0, counts("ReplicatedSummingMergeTree"), "held");
+    const kept = yield* start("kept");
+    yield* clickboxJson(
+      ["migrate", "adopt"],
+      url,
+      /counts: counts is a materialized view that keeps its own rows in a table with the engine ReplicatedSummingMergeTree/,
+      kept.cwd,
+    );
+    // With a plain engine, each replica would have other rows.
+    yield* send(0, "DROP VIEW counts SYNC", "held");
+    yield* send(0, counts("SummingMergeTree"), "held");
+    const preview = yield* clickboxJson(
+      ["migrate", "adopt"],
+      url,
+      undefined,
+      kept.cwd,
+    );
+    expect(preview.objects).toEqual(["source", "counts"]);
+    yield* clickboxJson(
+      ["migrate", "adopt", "--apply"],
+      url,
+      /It has 2 replicas/,
+      kept.cwd,
+    );
+
+    // Someone replaces a managed table with a replicated one.
+    yield* send(0, "CREATE DATABASE swapped");
+    const swapped = yield* start("swapped");
+    const live = (args: string, failure?: RegExp) =>
+      clickboxJson(
+        args.split(" "),
+        servers[0] + "/swapped",
+        failure,
+        swapped.cwd,
+      );
+    const { path } = yield* live("migrate create first");
+    const table = "(id UInt64) ENGINE = MergeTree ORDER BY id";
+    yield* fs.writeFileString(path, `CREATE TABLE t ${table};\n`);
+    yield* live("migrate apply");
+    yield* send(0, "DROP TABLE swapped.t SYNC");
+    yield* send(
+      0,
+      `CREATE TABLE swapped.t ${table.replace("MergeTree", "ReplicatedMergeTree('/swapped/t', '{replica}')")}`,
+    );
+    yield* live("schema accept", refused);
+
+    // The server hides the key in this definition.
+    yield* replica(0, "keyed");
+    yield* send(
+      0,
+      "CREATE TABLE keyed.t (id UInt64, s String, h String DEFAULT hex(HMAC('sha256', s, 'a-secret-key'))) ENGINE = ReplicatedMergeTree ORDER BY id",
+    );
+    const keyed = yield* start("keyed");
+    yield* clickboxJson(
+      ["migrate", "adopt"],
+      servers[0] + "/keyed",
+      /^(?!.*a-secret-key).*t: ClickHouse returns \[HIDDEN\] instead of a value/s,
+      keyed.cwd,
+    );
+    expect(yield* fs.exists(join(keyed.cwd, "schema"))).toBe(false);
+
+    yield* send(0, "CREATE DATABASE custom");
+    yield* send(
+      0,
+      "CREATE TABLE custom.t (id UInt64) ENGINE = ReplicatedMergeTree('/custom/t', '{replica}') ORDER BY id",
+    );
+    yield* clickboxJson(
+      ["migrate", "adopt"],
+      servers[0] + "/custom",
+      /own path or replica name in Keeper/,
+      (yield* start("custom")).cwd,
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

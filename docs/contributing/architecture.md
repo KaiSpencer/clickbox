@@ -36,7 +36,7 @@ Prefer official ClickHouse packages for SQL parsing, tokenization, type parsing,
 | `clickbox` | Public query runtime, native parameters, shared SQL primitives and value codecs | None |
 | `clickbox/effect` | Entry point of `clickbox`, not a package: optional service, Layer, typed failures and Effect Schema integration | None |
 | `analyzer` | Statement analysis, metadata, diagnostics and source locations | core, migrations, clickbox |
-| `mapper` | TypeScript protocol, virtual modules and separate Node loader entry points | core, analyzer, migrations, clickbox |
+| `mapper` | TypeScript protocol, virtual modules and separate Node loader entry points | core, analyzer, clickbox |
 | `lsp` | The SQL language server: diagnostics, completion, hover and formatting | core, analyzer, clickbox |
 | `migrations` | Migration sources, planner, journal and execution | core |
 | `cli` | Configuration, commands and `clickbox dev`. | core, analyzer, migrations, mapper, lsp |

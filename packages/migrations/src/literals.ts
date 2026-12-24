@@ -1,18 +1,10 @@
 import type { EditorToken } from "@clickbox/core/lexer";
+import { children, node, text, type Node } from "@clickbox/core/tree";
 
 // ClickHouse stores another number, without an error, when a literal does not
 // fit an integer column. Read the literal from the statement: the parser's tree
 // rounds large numbers and reports some of them wrongly. ClickHouse has many
 // ways to write a value, so accept only what is read exactly here.
-type Node = Readonly<Record<string, unknown>>;
-const isNode = (value: unknown): value is Node =>
-  !!value && typeof value === "object" && !Array.isArray(value);
-const node = (value: unknown): Node => (isNode(value) ? value : {});
-const text = (value: unknown) => (typeof value === "string" ? value : "");
-const children = (value: unknown): readonly Node[] => {
-  const list = node(value).children;
-  return Array.isArray(list) ? list.filter(isNode) : [];
-};
 
 type Literal =
   // Without a value, the number is not an integer or cannot be read.

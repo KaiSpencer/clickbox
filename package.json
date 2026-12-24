@@ -34,7 +34,6 @@
     "build:tools": "node scripts/build-tools.mjs",
     "prepare": "node scripts/build-tools.mjs",
     "bench:memory": "nub run build:tools && node tests/perf/memory.ts",
-    "build:packages": "nub run build:tools && node scripts/packages.ts build",
     "pack:packages": "nub run build:tools && node scripts/packages.ts pack",
     "check:packages": "nub run pack:packages && node scripts/smoke.ts",
     "package:extension": "cd editors/vscode && nub run package",

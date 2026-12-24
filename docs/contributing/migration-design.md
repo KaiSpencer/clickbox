@@ -45,6 +45,14 @@ Use SHA-256 over UTF-8 SQL with CRLF normalized to LF. Record the checksum schem
 3. Include and exclude patterns limit scope. Widening a pattern cannot silently claim existing objects. Removing an object from scope never implies a drop. Block changes outside ownership, including a database drop that would remove unmanaged children.
 4. Capture referenced external definitions as native SQL under `external/` for offline analysis. Refresh explicitly with `npx clickbox schema pull --external`. Report incompatible dependency changes and block affected operations. Never generate deployment DDL for external objects.
 
+### Views that keep their own rows
+
+A materialized view without a `TO` table keeps its rows in `.inner_id.<uuid of the view>`, and `DROP VIEW` deletes both. It has its own step kind, `storedView`, and its own engine in a snapshot, `StoredView`, so code that does not know it refuses it instead of treating it like a view that can be dropped and created again.
+
+The definition of the view does not follow an `ALTER` of the internal table, so a snapshot takes the columns and the engine clauses from that table and the query from the view. `readSchema` is the only place that joins them, and it never returns the internal table. `MODIFY QUERY` with the same query makes ClickHouse read the columns of the internal table again without touching a part. It fails if the query returns a column that is gone.
+
+Only the first migration may have the statement, and only if `migrate adopt` wrote it. `preflight` refuses to create it, so the baseline cannot be applied to another database yet.
+
 ## Schema comparison and replay
 
 Keep four inputs separate. Generate compares the desired schema with all committed migrations replayed in order. Drift detection compares live managed objects with the successfully applied prefix on that target. The journal alone cannot establish either comparison. Resolve interrupted attempts before treating a partial migration as drift.
@@ -86,6 +94,20 @@ Clickbox allows `dictGet` only with literal names, so that validation always kno
 Within a command, one chDB session replays the history once and continues when the expected schema only gains statements, so approval, preflight and the final check compare the live target with one expectation. The cache holds only that expected schema. Anything read from the target (definitions, identities, journal, mutations and grants) is read again at every step and never kept.
 
 Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
+
+`replicated.ts` holds what is special about replicated tables. `openReplay` runs them in chDB without the `Replicated` prefix, and `withReplicated` gives the engine its name back in the snapshot, so generated SQL and comparisons with a server have the real one. `portable.ts` removes the default Keeper arguments that a server shows. The replay refuses other arguments, because no server would show the same definition. `adaptLocal` is only for offline analysis and still accepts them. `validateDeployment` refuses every replicated table, and `openReplay` refuses one in `external/`.
+
+### Hidden values
+
+A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` where the user wrote a key or a password. Comparing two such definitions is fine, but nothing made from one may be written, or sent as a change. The checks of types may still `DESCRIBE` such a query on the server: that stores nothing. The text could change a type only where a constant expression chooses the type by such a value, such as `toFixedString(s, if(HMAC('md5', 'x', 'a') = HMAC('md5', 'x', 'b'), 16, 32))`. Replay has the same problem there. `hidden.ts` finds the text, and these places stop:
+
+- `verifiedChanges`, for every planned statement of generate, revert, accept, push, restore and a change in place in `clickbox dev`
+- `createMigration`, for every generated migration. This is the second line for a new command.
+- `inspect` in `adopt.ts`, because adopt and pull write their files themselves
+
+SQL from the user's files is never checked, only named in a warning, because the text can be theirs. `backfill.json` can hold it too. Those definitions are only compared and never run.
+
+`clickbox dev` runs a new materialized view as the user wrote it, so it has the real key. `shownStatement` prints a statement without its literals, numbers and comments. The error texts of ClickHouse need nothing, because it hides keys there itself. Use it for every message there that names one.
 
 ## CLI behavior
 

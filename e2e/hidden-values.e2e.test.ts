@@ -1,0 +1,316 @@
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { clickbox } from "./fixtures.ts";
+import { emptyProject, serverTests } from "./server.ts";
+
+const KEY = "a-secret-key";
+const hmac = (key = KEY) => `hex(HMAC('sha256', s, '${key}'))`;
+const table = (rest = "") =>
+  `CREATE TABLE t (id UInt32, s String${rest}) ENGINE = MergeTree ORDER BY id`;
+const target =
+  "CREATE TABLE d (id UInt32, h String) ENGINE = MergeTree ORDER BY id";
+const view = (value = hmac()) =>
+  `CREATE VIEW v AS SELECT id, ${value} AS h FROM t`;
+const writes = (value = hmac()) =>
+  `CREATE MATERIALIZED VIEW m TO d AS SELECT id, ${value} AS h FROM t`;
+const loose = ["--allow-destructive", "--preserve-history"];
+
+const project = Effect.gen(function* () {
+  const p = yield* emptyProject;
+  yield* p.fs.remove(join(p.dir, "schema"), { recursive: true });
+  const run = (...statements: string[]) =>
+    Effect.forEach(statements, p.command);
+  return {
+    ...p,
+    run,
+    // No project file, and nothing in the history.
+    state: Effect.gen(function* () {
+      const files = yield* p.fs.readDirectory(p.dir, { recursive: true });
+      return {
+        files: files.filter((file) => !file.startsWith(".clickbox")).sort(),
+        history: yield* p
+          .rows(`SELECT count() AS n FROM ${p.journal}`)
+          .pipe(Effect.catch(() => Effect.succeed([]))),
+        definitions: yield* p.rows(
+          "SELECT name, toString(uuid), create_table_query FROM system.tables WHERE database = currentDatabase() ORDER BY name",
+        ),
+      };
+    }),
+    // Refused by name, without the key, whether or not it is confirmed.
+    refused: (names: string[], args: string[]) =>
+      Effect.gen(function* () {
+        const { exitCode, stdout, stderr } = yield* clickbox(
+          [...args, p.migrations, "--json"],
+          p.url,
+          p.cwd,
+        );
+        const error = stdout + stderr;
+        expect(exitCode, error).toBe(1);
+        expect(error).toContain("ClickHouse returns [HIDDEN]");
+        for (const name of names) expect(error).toContain(name);
+        expect(error).not.toContain(KEY);
+        return error;
+      }),
+    // A migration has the key as the user wrote it.
+    applied: Effect.fnUntraced(function* (...statements: string[]) {
+      const name = yield* p.addMigration("initial", statements.join(";\n"));
+      yield* p.exec(["migrate", "apply"]);
+      return name;
+    }),
+    // The key that each object computes with.
+    computed: Effect.gen(function* () {
+      yield* p.command("TRUNCATE TABLE d");
+      yield* p.command("INSERT INTO t (id, s) VALUES (1, 'x')");
+      const [row] = yield* p.rows(
+        `SELECT (SELECT any(h) FROM t) = ${hmac().replace("s,", "'x',")} AS t, (SELECT any(h) FROM v) = ${hmac().replace("s,", "'x',")} AS v, (SELECT any(h) FROM d) = ${hmac().replace("s,", "'x',")} AS m`,
+      );
+      return row;
+    }),
+  };
+});
+
+serverTests("values that ClickHouse hides", (it) => {
+  it.effect("shows them with one text on every supported version", () =>
+    Effect.gen(function* () {
+      const { run, rows } = yield* project;
+      yield* run(
+        "CREATE VIEW a (x String) AS SELECT * FROM url('http://user:PWD@127.0.0.1/x', CSV, 'x String')",
+        "CREATE VIEW b (x String) AS SELECT * FROM remote('127.0.0.1', 'system', 'one', 'u', 'PWD')",
+        "CREATE VIEW c AS SELECT HMAC('sha256', 'a', 'PWD') AS x",
+        "CREATE VIEW d AS SELECT encrypt('aes-128-ecb', 'a', 'PWD3456789abcdef') AS x",
+        "CREATE VIEW e AS SELECT sipHash64Keyed((toUInt64(987), toUInt64(987)), 'a') AS x",
+        "CREATE TABLE f (x String) ENGINE = URL('http://user:PWD@127.0.0.1/x', CSV)",
+        "CREATE TABLE g (x String) ENGINE = MySQL('127.0.0.1:3306', 'db', 't', 'u', 'PWD')",
+        "CREATE DICTIONARY h (id UInt64, x String) PRIMARY KEY id SOURCE(HTTP(URL 'http://user:PWD@127.0.0.1/x' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
+      );
+      const found = yield* rows(
+        "SELECT name, position(create_table_query, '[HIDDEN]') > 0 AS hides, match(create_table_query, 'PWD|987') AS shows FROM system.tables WHERE database = currentDatabase() ORDER BY name",
+      );
+      expect(found).toEqual(
+        [..."abcdefgh"].map((name) => ({ name, hides: 1, shows: 0 })),
+      );
+    }),
+  );
+
+  it.effect("adopt and pull write nothing", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.run(
+        table(`, h String DEFAULT ${hmac()}`),
+        target,
+        view(),
+        writes(),
+        "CREATE VIEW w AS SELECT hex(encrypt('aes-128-ecb', s, 'a-secret-key-123')) AS h FROM t",
+        `CREATE MATERIALIZED VIEW stored ENGINE = MergeTree ORDER BY id AS SELECT id, ${hmac()} AS h FROM t`,
+        "CREATE TABLE expires (id UInt32, s String) ENGINE = MergeTree ORDER BY id TTL toDate(id) + toIntervalDay(length(" +
+          hmac() +
+          "))",
+      );
+      const before = yield* p.state;
+      const error = yield* p.refused(
+        ["t", "v", "m", "w", "stored", "expires"],
+        ["migrate", "adopt"],
+      );
+      expect(error).toContain("--table");
+      yield* p.refused(["t"], ["schema", "pull", "--external", "--table", "t"]);
+      expect(yield* p.state).toEqual(before);
+      // The rest can still be adopted.
+      yield* p.exec(["migrate", "adopt", "--table", "d"]);
+      yield* p.exec(["migrate", "adopt", "--apply"]);
+      expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("a baseline from an earlier version is not recorded", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.run(table(), view("s"));
+      yield* p.exec(["migrate", "adopt"]);
+      const [baseline] = (yield* p.state).files.filter((file) =>
+        file.endsWith("migration.sql"),
+      );
+      const path = join(p.dir, baseline!);
+      yield* p.run(view().replace("CREATE", "CREATE OR REPLACE"));
+      yield* p.fs.writeFileString(
+        path,
+        (yield* p.fs.readFileString(path)).replace(
+          "s AS h",
+          hmac("[HIDDEN]") + " AS h",
+        ),
+      );
+      const before = yield* p.state;
+      yield* p.refused(["v"], ["migrate", "adopt", "--apply"]);
+      expect(yield* p.state).toEqual(before);
+    }),
+  );
+
+  it.effect("accept records nothing", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.applied(table(), target, view("s"), writes("s"));
+      for (const [name, change, undo] of [
+        [
+          "t",
+          `ALTER TABLE t ADD COLUMN h String DEFAULT ${hmac()}`,
+          "ALTER TABLE t DROP COLUMN h",
+        ],
+        [
+          "v",
+          view().replace("CREATE", "CREATE OR REPLACE"),
+          view("s").replace("CREATE", "CREATE OR REPLACE"),
+        ],
+        [
+          "m",
+          `ALTER TABLE m MODIFY QUERY SELECT id, ${hmac()} AS h FROM t`,
+          "ALTER TABLE m MODIFY QUERY SELECT id, s AS h FROM t",
+        ],
+      ] as const) {
+        yield* p.run(change);
+        const before = yield* p.state;
+        yield* p.refused([name], ["schema", "accept", ...loose]);
+        expect(yield* p.state).toEqual(before);
+        yield* p.run(undo);
+      }
+      expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("restore and push send nothing with the wrong key", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const all = [
+        table(`, h String DEFAULT ${hmac()}`),
+        target,
+        view(),
+        writes(),
+      ];
+      yield* p.applied(...all);
+      yield* p.fs.makeDirectory(join(p.dir, "schema"));
+      yield* p.file("schema/all.sql", all.join(";\n"));
+      expect(yield* p.computed).toEqual({ t: 1, v: 1, m: 1 });
+      // These objects are as they should be, so everything else still works.
+      yield* p.run("ALTER TABLE t ADD COLUMN extra String");
+      for (const action of ["restore", "push"]) {
+        const args = ["schema", action, ...loose];
+        const { sql, confirmation } = yield* p.exec(args);
+        expect(sql).toEqual(["ALTER TABLE t DROP COLUMN extra;"]);
+        yield* p.exec([...args, "--confirm", confirmation]);
+        yield* p.run("ALTER TABLE t ADD COLUMN extra String");
+      }
+      yield* p.run("ALTER TABLE t DROP COLUMN extra");
+      for (const [name, undo] of [
+        ["v", view()],
+        ["m", writes()],
+      ] as const) {
+        yield* p.run("DROP VIEW " + name);
+        // The first half of this must not run either.
+        yield* p.run("ALTER TABLE t ADD COLUMN extra String");
+        const before = yield* p.state;
+        for (const action of ["restore", "push"])
+          yield* p.refused([name], ["schema", action, ...loose]);
+        expect(yield* p.state).toEqual(before);
+        yield* p.run(undo, "ALTER TABLE t DROP COLUMN extra");
+      }
+      expect(yield* p.computed).toEqual({ t: 1, v: 1, m: 1 });
+      expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("check and plan warn about a migration that has one", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const text = (...args: string[]) =>
+        Effect.map(
+          clickbox([...args, p.migrations], p.url, p.cwd),
+          ({ stdout }) => stdout,
+        );
+      const first = yield* p.addMigration("initial", table());
+      // As an earlier version wrote it.
+      yield* p.file(
+        `migrations/${first}/migration.sql`,
+        [table(), view(hmac("[HIDDEN]"))].join(";\n"),
+      );
+      const line = `Warning: ${first}/migration.sql#00000002: v: `;
+      const lines = (output: string) =>
+        output
+          .split("\n")
+          .filter((l) => l.includes("[HIDDEN]") && l.startsWith("Warning"));
+      const pending = yield* p.exec(["migrate", "plan"]);
+      // It needs no approval.
+      expect(pending.confirmation).toBeUndefined();
+      expect(pending.warnings).toHaveLength(1);
+      yield* p.exec(["migrate", "apply", "--confirm", pending.token]);
+      for (const args of [
+        ["migrate", "check"],
+        ["migrate", "plan"],
+      ]) {
+        const found = lines(yield* text(...args));
+        expect(found).toHaveLength(1);
+        expect(found[0]).toContain(line);
+      }
+      expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+
+  it.effect("the documented steps correct a wrong key", () =>
+    Effect.gen(function* () {
+      const page = readFileSync(
+        new URL("../docs/recovery.md", import.meta.url),
+        "utf8",
+      );
+      const section = page
+        .split("\n## A key that became hidden\n")[1]!
+        .split("\n## ")[0]!;
+      const [find, migration, byHand, rows] = Array.from(
+        section.matchAll(/```sql\n(.*?)\n```/gs),
+        ([, sql]) => sql!.replace(/;$/, ""),
+      );
+      const p = yield* project;
+      const hash = "hex(HMAC('sha256', email, '[HIDDEN]')) AS email_hash";
+      const first = yield* p.addMigration("initial", "SELECT 1");
+      yield* p.file(
+        `migrations/${first}/migration.sql`,
+        [
+          "CREATE TABLE users (id UInt32, email String, created Date, email_hash String DEFAULT hex(HMAC('sha256', email, '[HIDDEN]'))) ENGINE = MergeTree ORDER BY id TTL created + INTERVAL 30 DAY DELETE WHERE email_hash = hex(HMAC('sha256', 'test@example.com', '[HIDDEN]'))",
+          "CREATE TABLE hashes (id UInt32, email_hash String) ENGINE = MergeTree ORDER BY id",
+          `CREATE VIEW hashed_users AS SELECT id, ${hash} FROM users`,
+          `CREATE MATERIALIZED VIEW write_hashes TO hashes AS SELECT id, ${hash} FROM users`,
+        ].join(";\n"),
+      );
+      const { token, confirmation } = yield* p.exec(["migrate", "plan"]);
+      yield* p.exec(["migrate", "apply", "--confirm", confirmation ?? token]);
+      const insert = (id: number) =>
+        p.command(
+          `INSERT INTO users (id, email, created) VALUES (${id}, 'a@example.com', '2100-01-01')`,
+        );
+      const wrong = Effect.map(p.rows(find!), ([row]) =>
+        Number(Object.values(row as object)[0]),
+      );
+      yield* insert(1);
+      expect(yield* wrong).toBe(1);
+
+      yield* p.addMigration("fix_key", migration!);
+      yield* p.exec(["migrate", "check"]);
+      const plan = yield* p.exec(["migrate", "plan"]);
+      yield* p.exec([
+        "migrate",
+        "apply",
+        "--confirm",
+        plan.confirmation ?? plan.token,
+      ]);
+      yield* p.command(byHand!);
+      yield* p.command(rows! + " SETTINGS mutations_sync = 2");
+      yield* insert(2);
+      expect(yield* wrong).toBe(0);
+      const right = "hex(HMAC('sha256', 'a@example.com', 'your-key'))";
+      expect(
+        yield* p.rows(
+          `SELECT (SELECT groupArray(email_hash = ${right}) FROM users) AS users, (SELECT groupArray(email_hash = ${right}) FROM hashed_users) AS view, (SELECT groupArray(email_hash = ${right}) FROM hashes WHERE id = 2) AS hashes`,
+        ),
+      ).toEqual([{ users: [1, 1], view: [1, 1], hashes: [1] }]);
+      expect((yield* p.exec(["schema", "diff"])).changes).toEqual([]);
+    }),
+  );
+});

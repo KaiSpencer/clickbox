@@ -161,6 +161,11 @@ if (import.meta.main) {
     );
     const outputs = [
       "jobs=" + JSON.stringify(jobs),
+      // Two servers for each, so a nightly run tests only the pinned series.
+      "replicas=" +
+        JSON.stringify(
+          jobs.filter(({ tag }) => request || Object.hasOwn(range.pins, tag)),
+        ),
       "reference=" + range.reference,
       "maximum=" + range.testedThrough,
     ];

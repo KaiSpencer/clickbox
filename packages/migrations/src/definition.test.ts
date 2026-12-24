@@ -8,6 +8,7 @@ import {
   replayed,
   type Snapshot,
 } from "./catalog.ts";
+import { editorTokens } from "@clickbox/core/lexer";
 import { parseSql } from "@clickbox/core/parser";
 import {
   emptyView,
@@ -16,10 +17,14 @@ import {
   namesStateVersion,
   sameDefinition,
   sameType,
+  securityOf,
   settingNames,
+  storageSettings,
+  storedParts,
   viewParts,
   withGlobalWith,
   withoutInjected,
+  withStorage,
 } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -83,6 +88,12 @@ it.effect.each([
     "parentheses around whole expressions",
     "CREATE TABLE t (`id` UInt32, INDEX i (id) TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree((id)) PARTITION BY (id % 2) PRIMARY KEY (id) ORDER BY (id) TTL (d + 1) SETTINGS a = 1;",
     "CREATE TABLE t (`id` UInt32, INDEX i id TYPE minmax GRANULARITY 1) ENGINE = SummingMergeTree(id) PARTITION BY id % 2 PRIMARY KEY id ORDER BY id TTL d + 1 SETTINGS a = 1;",
+    true,
+  ],
+  [
+    "parentheses around a column of a replicated engine",
+    "CREATE TABLE t (`id` UInt32) ENGINE = ReplicatedSummingMergeTree((id)) ORDER BY id;",
+    "CREATE TABLE t (`id` UInt32) ENGINE = ReplicatedSummingMergeTree(id) ORDER BY id;",
     true,
   ],
   [
@@ -769,5 +780,58 @@ it.effect.each([
 ] as const)("only changes the setting in %s", ([query, expected]) =>
   Effect.gen(function* () {
     expect(yield* withGlobalWith(query)).toBe(expected);
+  }),
+);
+
+// A view without a TO table. Key columns can have the names of clauses.
+const own = (tail: string, columns = "(`as` UInt32, `sql` String)") =>
+  `CREATE MATERIALIZED VIEW v ${columns} ENGINE = MergeTree ORDER BY (as, sql)${tail} AS SELECT id AS as, s AS sql FROM s`;
+it.effect.each([
+  ["nothing", "", undefined, []],
+  ["settings", " SETTINGS index_granularity = 1", undefined, ["1"]],
+  [
+    "TTL, settings and a user",
+    " TTL toDate(as) SETTINGS index_granularity = 2 DEFINER = `a b` SQL SECURITY DEFINER",
+    "DEFINER = `a b` SQL SECURITY DEFINER",
+    ["2"],
+  ],
+  ["a comment", " COMMENT 'AS SELECT DEFINER = x'", undefined, []],
+] as const)(
+  "reads a view that keeps its rows, with %s",
+  ([, tail, security, values]) =>
+    Effect.gen(function* () {
+      const sql = own(tail);
+      const parts = yield* storedParts(sql);
+      expect(parts).toMatchObject({
+        security,
+        select: "SELECT id AS as, s AS sql FROM s",
+      });
+      expect(yield* viewParts(sql)).toBeUndefined();
+      expect((yield* securityOf(sql))?.security).toBe(security);
+      const tokens = yield* editorTokens(sql);
+      expect(
+        (storageSettings(tokens)?.entries ?? []).map(({ value }) => value),
+      ).toEqual(values);
+      // The table brings its columns and its engine, and nothing else.
+      expect(
+        yield* withStorage(
+          sql,
+          "CREATE TABLE `.inner_id.x` (`as` UInt64) ENGINE = Memory COMMENT 'AS SELECT';",
+        ),
+      ).toBe(
+        "CREATE MATERIALIZED VIEW v (`as` UInt64) ENGINE = Memory" +
+          tail.replace(/^.*?(?= DEFINER| COMMENT|$)/, "") +
+          " AS SELECT id AS as, s AS sql FROM s",
+      );
+    }),
+);
+it.effect.each([
+  "CREATE MATERIALIZED VIEW v TO d (`id` UInt32) AS SELECT id FROM s",
+  "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 DAY (`id` UInt32) ENGINE = Memory AS SELECT id FROM s",
+  "CREATE VIEW v (`id` UInt32) AS SELECT id FROM s",
+  "CREATE TABLE v (`id` UInt32) ENGINE = Memory AS SELECT id FROM s",
+])("takes %s for no such view", (sql) =>
+  Effect.gen(function* () {
+    expect(yield* storedParts(sql)).toBeUndefined();
   }),
 );

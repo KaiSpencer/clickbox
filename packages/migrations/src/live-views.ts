@@ -7,7 +7,7 @@ import { fault } from "./changes.ts";
 import { definedViews, viewParts } from "./definition.ts";
 import { trigger } from "./facts.ts";
 import type { MigrationSteps } from "./source.ts";
-import { creates, objectOf } from "./objects.ts";
+import { creates, destinationOf, objectOf } from "./objects.ts";
 
 export const destinationView = Schema.is(
   Schema.Struct({
@@ -165,10 +165,10 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
       const created = creates(pending[i]!, "materialized view");
       if (created) {
         scheduled.delete(step.target);
-        if (step.refresh) scheduled.add(step.target);
+        if (step.kind === "view" && step.refresh) scheduled.add(step.target);
         uses.push({
           path: step.path,
-          table: step.destination,
+          table: destinationOf(step),
           reason: "and would delete the rows that " + step.target + " writes",
         });
       }
