@@ -971,7 +971,6 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       yield* p.file("queries/d.sql", "SELECT id FROM d");
       yield* p.add("next", "ALTER TABLE src ADD COLUMN x UInt8");
       const at = [p.migrations];
-      const recorded = /SOURCE\(CLICKHOUSE\(TABLE 'src'\)\)/;
       const commands: (readonly [string[], RegExp])[] = [
         [["schema", "diff", ...at], /not shown: it has inline credentials/],
         [["migrate", "plan", ...at], /Managed schema drift/],
@@ -1018,8 +1017,10 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
         join(p.migrations, readdirSync(p.migrations).sort().at(-1)!),
         { recursive: true },
       );
+      const refused = /has inline credentials, or something else/;
       for (const action of ["accept", "restore", "push"])
-        yield* show(["schema", action, ...at], recorded);
+        for (const json of [[], ["--json"]])
+          yield* show(["schema", action, ...at, ...json], refused);
       const files = (dir: string): string[] =>
         readdirSync(dir).flatMap((name) => {
           const path = join(dir, name);
@@ -1083,7 +1084,9 @@ CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS name 
       );
       yield* p.file("schema/src.sql", src);
       yield* p.file("schema/d.sql", d.replace("300", "400"));
-      yield* p.run(["schema", "push"], /change or drop a dictionary with/);
+      expect((yield* p.run(["schema", "push"])).sql).toEqual([
+        expect.stringMatching(REPLACE),
+      ]);
       yield* p.run(["migrate", "check"], /^.*d: .*migrate generate/s);
       const uuid = p.rows(
         "SELECT uuid FROM system.tables WHERE database = currentDatabase() AND name = 'd'",

@@ -1,0 +1,369 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { expect } from "@effect/vitest";
+import { Effect } from "effect";
+import { clickboxJson } from "./fixtures.ts";
+import { proxy, type Rule } from "./proxy.ts";
+import { createUsers, emptyProject, role, serverTests } from "./server.ts";
+
+const wide = "id UInt64, name String, more String";
+const table = (name: string, columns = wide) =>
+  `CREATE TABLE ${name} (${columns}) ENGINE=MergeTree ORDER BY id`;
+const src = table("src");
+const dictionary = (columns = "name String", source = "src", name = "d") =>
+  `CREATE DICTIONARY ${name} (id UInt64, ${columns}) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE '${source}')) LAYOUT(HASHED()) LIFETIME(300)`;
+const d = dictionary();
+const replace = (sql: string) => sql.replace("CREATE", "CREATE OR REPLACE");
+const REPLACE = /^CREATE OR REPLACE DICTIONARY/;
+const t = table("t", "id UInt64, x String DEFAULT dictGet('d', 'name', id)");
+const both = "name String, more String DEFAULT 'x'";
+// The names of the dictionaries, as the reads of their UUIDs ask for them.
+const IDS = /engine='Dictionary' ORDER BY name/;
+
+const project = Effect.fnUntraced(function* (...migrations: string[]) {
+  const p = yield* emptyProject;
+  yield* p.fs.remove(p.dir + "/schema", { recursive: true });
+  // Other tests have dictionaries with the same name on this server.
+  const { url } = createUsers
+    ? yield* role(p.url, [
+        `ALL ON ${p.database}.*`,
+        `ALL ON ${p.journal}`,
+        `ALL ON ${p.backfills}`,
+        "CREATE DATABASE ON clickbox.*",
+      ])
+    : p;
+  const run = (args: string[], failure?: RegExp, on = url) =>
+    clickboxJson(
+      [...args, p.migrations],
+      on,
+      failure,
+      p.cwd,
+    ) as Effect.Effect<any>;
+  yield* p.addMigration("first", migrations.join(";\n"));
+  yield* run(["migrate", "apply"]);
+  // Previews, then confirms on another address.
+  const schema = Effect.fnUntraced(function* (
+    args: string[],
+    failure?: RegExp,
+    on = url,
+    between: Effect.Effect<unknown, unknown> = Effect.void,
+  ) {
+    const { sql, risks, confirmation } = yield* run(["schema", ...args]);
+    yield* between;
+    const result = yield* run(
+      ["schema", ...args, "--confirm", confirmation],
+      failure,
+      on,
+    );
+    return { ...result, sql: sql as string[], risks: risks.join("\n") };
+  });
+  return {
+    ...p,
+    url,
+    run,
+    schema,
+    uuid: Effect.map(
+      p.rows(
+        "SELECT toString(uuid) AS uuid FROM system.tables WHERE database = currentDatabase() AND name = 'd'",
+      ),
+      (rows) => (rows as { uuid: string }[])[0]?.uuid,
+    ),
+    files: () => readdirSync(p.migrations).filter((name) => /^\d/.test(name)),
+    clean: Effect.gen(function* () {
+      expect(yield* run(["migrate", "status"])).toMatchObject({ pending: 0 });
+      expect(yield* run(["schema", "diff"])).toMatchObject({ changes: [] });
+    }),
+  };
+});
+
+// Runs the changes when request number `n` that matches arrives.
+const during = Effect.fnUntraced(function* (
+  p: Effect.Success<ReturnType<typeof project>>,
+  match: RegExp,
+  n: number,
+  changes: readonly string[],
+  run: (url: string) => Effect.Effect<unknown, unknown>,
+) {
+  const arrived = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  let count = 0;
+  const hold: Rule = {
+    match: (r) => match.test(r.sql) && ++count === n,
+    fault: {
+      holdRequest: () => {
+        arrived.resolve();
+        return gate.promise;
+      },
+    },
+  };
+  const slow = yield* proxy(p.url, { rules: [hold] });
+  yield* Effect.all(
+    [
+      run(slow.url),
+      Effect.gen(function* () {
+        yield* Effect.promise(() => arrived.promise);
+        for (const change of changes) yield* p.command(change);
+        gate.resolve();
+      }),
+    ],
+    { concurrency: 2 },
+  );
+  return slow;
+});
+
+serverTests("Dictionaries that somebody changed", (it) => {
+  it.effect("accepts what somebody changed, created again or dropped", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d, t);
+      yield* p.command(replace(dictionary(both)).replace("300", "400"));
+      const seen = yield* proxy(p.url, {});
+      const { sql, path } = yield* p.schema(["accept"], undefined, seen.url);
+      expect(sql).toEqual([expect.stringMatching(REPLACE)]);
+      expect(readFileSync(path, "utf8")).toMatch(/`more` String.*MAX 400/s);
+      expect(seen.sent(/DICTIONARY d/)).toEqual([]);
+      yield* p.clean;
+
+      yield* p.command("ALTER TABLE t DROP COLUMN x");
+      yield* p.command("DROP DICTIONARY d");
+      const drop = ["accept", "--allow-destructive"];
+      yield* p.run(["schema", ...drop], /Specify --drop-dictionary/);
+      const dropped = yield* p.schema([...drop, "--drop-dictionary", "d"]);
+      expect(dropped.sql.join()).toMatch(/DROP COLUMN x.*DROP DICTIONARY d/s);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect.each([
+    [
+      "that lacks a used attribute",
+      [dictionary("more String")],
+      /Dictionary d is used by .*t\.x, and the new definition has no attribute name/,
+    ],
+    [
+      "that reads an unknown table",
+      [table("extra"), dictionary(undefined, "extra")],
+      /can only read a table that an earlier migration creates, and extra is not one/,
+    ],
+    [
+      "that reads a view",
+      [
+        "CREATE VIEW extra AS SELECT * FROM src",
+        dictionary(undefined, "extra"),
+      ],
+      /extra is not one/,
+    ],
+  ] as const)("does not accept one %s", ([, changes, reason]) =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d, t);
+      for (const sql of changes)
+        yield* p.command(/DICTIONARY/.test(sql) ? replace(sql) : sql);
+      yield* p.run(["schema", "accept"], reason);
+      expect(p.files()).toHaveLength(1);
+    }),
+  );
+
+  it.effect("leaves a table with its name alone", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d);
+      yield* p.command("DROP DICTIONARY d");
+      yield* p.command(table("d"));
+      yield* p.command("INSERT INTO d VALUES (1, 'a', 'b')");
+      for (const action of ["accept", "restore"])
+        yield* p.run(
+          ["schema", action, "--drop-dictionary", "d"],
+          /define a dictionary with this name, but the target has a table/,
+        );
+      expect(yield* p.rows("SELECT name FROM d")).toEqual([{ name: "a" }]);
+    }),
+  );
+
+  it.effect.each([
+    [2, /while Clickbox read it\. Preview again/, 1],
+    [3, /Nothing was written\. Preview again/, 1],
+    [4, /Nothing was recorded\. Delete \S+ and preview again/, 2],
+  ] as const)(
+    "does not accept one that changes before step %i",
+    ([n, reason, files]) =>
+      Effect.gen(function* () {
+        const p = yield* project(src, d);
+        yield* p.command(replace(dictionary(both)));
+        const { confirmation } = yield* p.run(["schema", "accept"]);
+        yield* during(
+          p,
+          IDS,
+          n,
+          [replace(d).replace("HASHED", "FLAT")],
+          (url) =>
+            p.run(["schema", "accept", "--confirm", confirmation], reason, url),
+        );
+        expect(p.files()).toHaveLength(files);
+        expect(
+          yield* p.rows(
+            `SELECT phase FROM ${p.journal} WHERE database_name = currentDatabase() AND phase = 'accepted'`,
+          ),
+        ).toEqual([]);
+      }),
+  );
+
+  it.effect("restores a dictionary, alone and with its table", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d, t);
+      yield* p.command(replace(d).replace("300", "400"));
+      const old = yield* p.uuid;
+      const changed = yield* p.schema(["restore"]);
+      expect(changed.sql).toEqual([expect.stringMatching(REPLACE)]);
+      expect(changed.risks).toContain("has to load the dictionary again");
+      expect(yield* p.uuid).not.toBe(old);
+      yield* p.clean;
+
+      yield* p.command("ALTER TABLE src ADD COLUMN extra String");
+      yield* p.command(replace(dictionary(`${both}, extra String`)));
+      const args = ["restore", "--allow-destructive"];
+      expect((yield* p.schema(args)).sql).toEqual([
+        expect.stringMatching(REPLACE),
+        "ALTER TABLE src DROP COLUMN extra;",
+      ]);
+      yield* p.clean;
+
+      yield* p.command("ALTER TABLE t DROP COLUMN x");
+      yield* p.command("DROP DICTIONARY d");
+      expect((yield* p.schema(["restore"])).sql).toEqual([
+        expect.stringMatching(/^CREATE DICTIONARY d/),
+        expect.stringMatching(/^ALTER TABLE t ADD COLUMN x/),
+      ]);
+      yield* p.clean;
+    }),
+  );
+
+  it.effect("does not restore over one that reads an unknown table", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d, t);
+      yield* p.command(table("extra"));
+      yield* p.command(replace(dictionary(undefined, "extra")));
+      yield* p.run(
+        ["schema", "restore"],
+        /reads a table or a column that your migrations do not have.*CREATE OR REPLACE DICTIONARY d .*TABLE 'src'/s,
+      );
+    }),
+  );
+
+  it.effect("pushes tables and dictionaries of schema/ in order", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d);
+      const e = dictionary(undefined, undefined, "e");
+      const files = Effect.fnUntraced(function* (...sql: string[]) {
+        yield* p.fs.remove(p.dir + "/schema", { recursive: true, force: true });
+        yield* p.fs.makeDirectory(p.dir + "/schema");
+        for (const [i, text] of sql.entries())
+          yield* p.file(`schema/${i}.sql`, text);
+      });
+      const more = table("src", wide + ", extra String");
+      const all = dictionary("name String, extra String");
+      const used = t.replace("'name'", "'extra'");
+      yield* files(used, e, all, more);
+      expect((yield* p.schema(["push"])).sql).toEqual([
+        "ALTER TABLE src ADD COLUMN extra String;",
+        expect.stringMatching(REPLACE),
+        expect.stringMatching(/^CREATE TABLE t/),
+        expect.stringMatching(/^CREATE DICTIONARY e/),
+      ]);
+      // No migration or file has e and t now, so nothing touches them.
+      yield* files(more, all);
+      expect((yield* p.run(["schema", "push"])).sql).toEqual([]);
+      yield* files(more);
+      const drop = ["push", "--allow-destructive"];
+      yield* p.run(["schema", ...drop], /schema\/ has no file for it/);
+      const named = [...drop, "--drop-dictionary", "d"];
+      yield* p.run(["schema", ...named], /t uses d\. Without the dictionary/);
+      yield* p.command("DROP TABLE t SYNC");
+      const { sql } = yield* p.schema(named);
+      expect(sql).toEqual(["DROP DICTIONARY d;"]);
+      expect(yield* p.rows("EXISTS DICTIONARY e")).toEqual([{ result: 1 }]);
+    }),
+  );
+
+  // Restoring it takes the attribute `more` away.
+  const using = `CREATE TABLE other (id UInt64, x String DEFAULT dictGet('d', 'more', id)) ENGINE=MergeTree ORDER BY id`;
+  it.effect("does not restore over a use outside the migrations", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d);
+      yield* p.command(replace(dictionary(both)));
+      yield* p.command(using);
+      yield* p.run(["schema", "restore"], /other uses d\. The new definition/);
+      yield* p.command("DROP TABLE other SYNC");
+      const other = dictionary(undefined, undefined, "other");
+      yield* p.command(other);
+      // Its name stays the same, so only its UUID shows that it is another one.
+      yield* p.schema(
+        ["restore"],
+        /Stale approval/,
+        p.url,
+        p.command(replace(other)),
+      );
+      const listed = yield* p.run(["schema", "restore"]);
+      expect(listed.risks.join()).toContain(
+        `No migration created these dictionaries: ${p.database}.other. `,
+      );
+      yield* p.command("DROP DICTIONARY other");
+      const { confirmation } = yield* p.run(["schema", "restore"]);
+      const confirm = ["schema", "restore", "--confirm", confirmation];
+      // The preview is checked again, and then something changes before it is sent.
+      for (const [match, n, changes, reason] of [
+        [/\(\?i\)dict/, 2, [using], /other uses d.*was not sent/s],
+        [
+          /AND name=\{target:String\}/,
+          1,
+          [replace(dictionary(both))],
+          /d is not the dictionary that was planned.*was not sent/s,
+        ],
+      ] as const) {
+        const slow = yield* during(p, match, n, changes, (url) =>
+          p.run(confirm, reason, url),
+        );
+        yield* p.command("DROP TABLE IF EXISTS other SYNC");
+        expect(slow.sent(REPLACE)).toEqual([]);
+      }
+    }),
+  );
+
+  it.effect("never sends a statement twice, and says what ran", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d);
+      const all = replace(dictionary(`${both}, extra String`));
+      yield* p.command("ALTER TABLE src ADD COLUMN extra String");
+      yield* p.command(all);
+      const args = ["restore", "--allow-destructive"];
+      const lost = yield* proxy(p.url, {
+        rules: [{ match: REPLACE, fault: "loseResponse" }],
+      });
+      yield* p.schema(
+        args,
+        /response was lost.*does not send it again.*It would then replace whatever dictionary has this name.*No later statement was sent/s,
+        lost.url,
+      );
+      expect(lost.sent(REPLACE)).toHaveLength(1);
+      expect(lost.sent(/DROP COLUMN/)).toEqual([]);
+      // It ran, so only the column is left.
+      expect((yield* p.run(["schema", ...args])).sql).toHaveLength(1);
+
+      yield* p.command(all);
+      const failing = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /DROP COLUMN/,
+            fault: {
+              status: 500,
+              body: "Code: 241. DB::Exception: Memory limit (total) exceeded. (MEMORY_LIMIT_EXCEEDED)",
+            },
+          },
+        ],
+      });
+      yield* p.schema(
+        args,
+        /MEMORY_LIMIT_EXCEEDED.*Of 2 statements, the first 1 ran/s,
+        failing.url,
+      );
+      yield* p.schema(args);
+      yield* p.clean;
+    }),
+  );
+});

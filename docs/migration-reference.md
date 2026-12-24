@@ -485,7 +485,7 @@ To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on 
 - types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
 - `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
 - `dictIsIn`, `dictGetHierarchy`, `dictGetAll` and similar functions, `dictGet` in an index, projection, constraint, TTL or key, and reading a dictionary as a table in a view
-- `migrate adopt`, and `schema accept`, `restore` and `push` for a dictionary that somebody changed. `schema diff` shows the change
+- `migrate adopt`
 
 #### Replace a dictionary
 
@@ -515,9 +515,9 @@ A revert does not change stored rows. They keep the values that were looked up w
 
 Put `CREATE DICTIONARY` in a file there, like a table. Defaults and views in `schema/` can then use it. `migrate generate` writes the statements in an order that works: a dictionary after the table that it reads, and a table after the dictionaries that its defaults use. If no order works for all changes, it says so. Make the changes in two migrations then.
 
-- **A removed file does not drop the dictionary.** `migrate generate`, `migrate check` and `schema push` stop. They show its statement, or name what in `schema/` still uses it. Add the statement to `schema/`, or run `migrate generate` with `--drop-dictionary countries`. If you wrote the `CREATE DICTIONARY` by hand, add the same statement to `schema/`.
+- **A removed file does not drop the dictionary.** `migrate generate`, `migrate check` and `schema push` stop. They show its statement, or name what in `schema/` still uses it. Add the statement to `schema/`, or run `migrate generate` or `schema push` with `--drop-dictionary countries`. If you wrote the `CREATE DICTIONARY` by hand, add the same statement to `schema/`.
 - **To change a dictionary,** edit its file. `migrate generate` writes `CREATE OR REPLACE DICTIONARY`. A new attribute comes before the tables and views that use it, and a removed one after its last use is gone. See [replace a dictionary](#replace-a-dictionary) for what it refuses. If you also rename the table that the dictionary reads, write that migration by hand.
-- `schema push` cannot create, change or drop a dictionary. It can change everything else.
+- **If somebody changed a dictionary outside your migrations,** see [dictionaries and drift](drift.md#dictionaries).
 
 ### Older servers
 

@@ -38,9 +38,10 @@ import {
   waiting,
 } from "./leftovers.ts";
 import { isView, outdatedColumns } from "./catalog.ts";
-import { changedViews, readsOf, affectedReaders } from "./changes.ts";
+import { changedViews, kindOf, readsOf, affectedReaders } from "./changes.ts";
+import { mayReplace } from "./model.ts";
 import { declarations } from "./facts.ts";
-import { creationOrder, ordered } from "./order.ts";
+import { creationOrder, dictionaryOf, ordered } from "./order.ts";
 import { placement } from "./rejection.ts";
 import { checkReplacedTables, replacingViews } from "./live-views.ts";
 import {
@@ -58,6 +59,10 @@ import { checkReplicas } from "./replicas.ts";
 import {
   asPlanned,
   atomicOnly,
+  checkDictionaryDrop,
+  checkReplacing,
+  dropWarning,
+  reviewDictionaries,
   liveDependencies,
   deploymentIdentity,
   rewriteState,
@@ -136,9 +141,31 @@ const restorationBase = Effect.fn("Schema.restorationBase")(function* <R>(
   return { base, resets };
 });
 
+// The dictionaries of the target. Nothing changes one in place, so the UUID also
+// stands for the definition.
+const dictionaryIds = Effect.gen(function* () {
+  const rows = yield* Schema.decodeUnknownEffect(
+    Schema.Array(Schema.Struct({ name: Schema.String, uuid: Schema.String })),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT name, toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND engine='Dictionary' ORDER BY name",
+    ),
+  );
+  return new Map(rows.map((row) => [row.name, row.uuid]));
+});
+
 const engines = Schema.Array(
   Schema.Struct({ engine: Schema.String, uuid: Schema.String }),
 );
+
+const late = (step: { readonly kind?: string; readonly replace?: unknown }) =>
+  step.kind === "dropView"
+    ? " It would then drop whatever view has this name."
+    : step.kind === "dropDictionary"
+      ? " It would then drop whatever dictionary has this name."
+      : step.kind === "dictionary" && step.replace
+        ? " It would then replace whatever dictionary has this name."
+        : "";
 
 // Send statements that no journal records. Look at the target right before each
 // one, and never send one twice.
@@ -157,8 +184,13 @@ const send = Effect.fn("Schema.send")(function* (
   actual: Snapshot,
   // The views that got a column list which no migration declares.
   listed: ReadonlySet<string>,
+  // The statements that take something away from who uses a dictionary, and the
+  // other dictionaries that were approved with them.
+  drops: MigrationSteps,
+  others: Effect.Success<ReturnType<typeof reviewDictionaries>>,
 ) {
   const db = yield* Database;
+  const present = new Map(actual.map((t) => [t.name, t.engine]));
   const added = yield* additions(
     statements.filter((s): s is MigrationSteps[number] => s.kind !== undefined),
   );
@@ -205,6 +237,17 @@ const send = Effect.fn("Schema.send")(function* (
         yield* asPlanned(step, undefined);
         return db;
       }
+      if (step.kind === "dictionary" || step.kind === "dropDictionary") {
+        // Something can use it since the preview. The target itself comes last.
+        if (drops.some((s) => s.path === step.path))
+          yield* checkDictionaryDrop(
+            step,
+            Array.from(present, ([name, engine]) => ({ name, engine })),
+            others,
+          );
+        yield* asPlanned(step, uuid, "Dictionary");
+        return db;
+      }
       // Without UUIDs, only the engine can tell two tables apart.
       const [found] = yield* Schema.decodeUnknownEffect(engines)(
         yield* db.rows(
@@ -242,11 +285,15 @@ const send = Effect.fn("Schema.send")(function* (
           stopped(
             serverException(error)
               ? `ClickHouse answered with an error (${error.reason}): ${sql} Part of the statement can have run. See what the target has with schema diff before you preview ${command} again.`
-              : `The response was lost, so this statement may have run, or may still run later: ${sql} Clickbox does not send it again. Do not run it or ${command} until you know that it has ended. Its query ID is ${id}. Look for it in system.processes, and then in system.query_log on the server that ran it. If neither has it, the request may still arrive.${kind === "dropView" ? " It would then drop whatever view has this name." : ""} Then see what the target has with schema diff.`,
+              : `The response was lost, so this statement may have run, or may still run later: ${sql} Clickbox does not send it again. Do not run it or ${command} until you know that it has ended. Its query ID is ${id}. Look for it in system.processes, and then in system.query_log on the server that ran it. If neither has it, the request may still arrive.${late(step)} Then see what the target has with schema diff.`,
           ),
         ),
       );
-    if (kind === "dropView" || kind === "dropTable") approved.delete(target);
+    if (/^drop(View|Table|Dictionary)$/.test(kind ?? "")) {
+      approved.delete(target);
+      present.delete(target);
+    }
+    if (kind === "dictionary") present.set(target, "Dictionary");
     if (kind === "renameTable" && uuid !== undefined) {
       approved.delete(target);
       approved.set(step.to, uuid);
@@ -311,32 +358,41 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       "Finish or set aside pending migrations before reconciliation.",
     );
   const replay = yield* openReplay(root);
-  const observed = yield* drift(
-    steps,
-    root,
-    [],
-    events,
-    yield* expectedFrom(replay, steps),
-  );
-  const dictionaryDrift = differences(
-    observed.expected.filter((t) => t.engine === "Dictionary"),
-    observed.actual.filter(
-      (t) =>
-        t.engine === "Dictionary" ||
-        observed.expected.some(
-          (o) => o.name === t.name && o.engine === "Dictionary",
-        ),
-    ),
-  )[0];
-  if (dictionaryDrift)
-    return yield* fault(
-      dictionaryDrift.name,
-      "Clickbox cannot accept, restore or push changes to dictionaries yet. " +
-        (dictionaryDrift.before
-          ? "To get back the one from your migrations, drop what has this name now if you do not need it, and run this. Then write any change that you want to keep in a new migration.\n" +
-            dictionaryDrift.before
-          : "Find out who created it before you change anything."),
+  const known = yield* expectedFrom(replay, steps);
+  const seen = yield* dictionaryIds;
+  const observed = yield* drift(steps, root, [], events, known);
+  for (const { name } of observed.changes) {
+    const [recorded, found] = [observed.expected, observed.actual].map(
+      (tables) => tables.find((t) => t.name === name),
     );
+    if (![recorded, found].some((t) => t?.engine === "Dictionary")) continue;
+    if (recorded && found && recorded.engine !== found.engine)
+      return yield* fault(
+        name,
+        `Your migrations define ${kindOf(recorded.engine)} with this name, but the target has ${kindOf(found.engine)}. Find out who created it before you change anything.`,
+      );
+    if (!found) continue;
+    const definition = yield* dictionaryOf(found.sql);
+    const source = observed.actual.find((t) => t.name === definition?.table);
+    const columns = new Set(source?.columns.map(([column]) => column));
+    // Its text is not here if it can hold a password: see shownDictionary.
+    const problem = !definition
+      ? "has inline credentials, or something else that Clickbox does not support, so Clickbox neither shows, records nor replaces it"
+      : action !== "schema-accept" &&
+          definition.table !== undefined &&
+          !definition.columns.every((column) => columns.has(column))
+        ? "reads a table or a column that your migrations do not have, so Clickbox cannot check its replacement"
+        : undefined;
+    if (problem)
+      return yield* fault(
+        name,
+        `The dictionary on the target ${problem}. ` +
+          (action === "schema-accept"
+            ? "To keep it, put its address and credentials in a named collection on the server, create it again with that collection, and run this again."
+            : "If nobody needs it, replace it yourself with the one from your migrations, and run this again:\n" +
+              recorded!.sql.replace(/^CREATE/, "CREATE OR REPLACE")),
+      );
+  }
   const { expected } = observed;
   let actual: Snapshot = observed.actual;
   const accept = action === "schema-accept";
@@ -354,7 +410,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   if (
     !accept &&
     expected.some(
-      (t) => !isView(t.engine) && !actual.some((o) => o.name === t.name),
+      (t) =>
+        !isView(t.engine) &&
+        t.engine !== "Dictionary" &&
+        !actual.some((o) => o.name === t.name),
     )
   )
     return yield* fault(
@@ -430,16 +489,6 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
   if (push) {
-    const dictionary = differences(expected, desired).find(({ name }) =>
-      [...expected, ...desired].some(
-        (t) => t.name === name && t.engine === "Dictionary",
-      ),
-    );
-    if (dictionary)
-      return yield* fault(
-        dictionary.name,
-        "Clickbox cannot create, change or drop a dictionary with schema push yet. Write a migration with clickbox migrate generate.",
-      );
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)
       if (!actual.some((o) => o.name === t.name))
@@ -714,12 +763,30 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       table,
       `View ${view} replaces this table on every refresh, which can undo this change. Review and drop that view first.`,
     );
+  let drops: MigrationSteps = [];
+  let others: Effect.Success<ReturnType<typeof reviewDictionaries>>;
   if (verified.sql.length) {
     const parsed = yield* Effect.scoped(parseChanges(verified.sql));
     yield* Effect.gen(function* () {
       yield* atomicOnly(parsed);
       yield* checkReplacedTables(parsed, actual);
-      if (!accept) yield* liveDependencies(parsed, actual);
+      if (accept) return;
+      yield* checkReplacing(parsed.find(mayReplace));
+      const { replacedDictionaries } = yield* validateReplay([
+        ...base,
+        ...parsed,
+      ]);
+      drops = parsed.filter(
+        (s) =>
+          s.kind === "dropDictionary" ||
+          replacedDictionaries.get(s.path)?.takes,
+      );
+      others = yield* reviewDictionaries(drops, actual);
+      yield* liveDependencies(
+        parsed,
+        actual,
+        new Set(drops.map((s) => s.path)),
+      );
     }).pipe(
       nameFaults(
         "migration.sql",
@@ -731,10 +798,26 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     result.risks.push(
       reset.target + ": resetting a table setting restores the server default.",
     );
+  for (const { target } of drops) {
+    const warning = others && dropWarning(target, others);
+    if (warning) result.risks.push(`${target}: ${warning}`);
+  }
   const identity = yield* deploymentIdentity(id, actual, refreshed);
   const identities = identity.objects.filter(
     Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String })),
   );
+  // The definition is from before that, so it has to be the same dictionary.
+  const sameDictionaries = Effect.fnUntraced(function* (rest: string) {
+    const now = yield* dictionaryIds;
+    for (const { name } of [...observed.changes, ...actual])
+      if (now.get(name) !== seen.get(name))
+        return yield* fault(
+          name,
+          "This dictionary was replaced, created or dropped while Clickbox read it. " +
+            rest,
+        );
+  });
+  yield* sameDictionaries("Preview again.");
   const token = hash([
     action,
     identity,
@@ -743,6 +826,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     current,
     desired,
     result,
+    ...(others ? [others] : []),
   ]).slice(0, 20);
   if (confirm && confirm !== token)
     return yield* fault(action, "Stale approval. Preview again.");
@@ -767,6 +851,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       "Also pass --allow-destructive after reviewing risks.",
     );
   if (accept) {
+    yield* sameDictionaries("Nothing was written. Preview again.");
     const path = yield* createMigration(
       root,
       "accept_drift",
@@ -798,6 +883,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       identities.filter((row) => released.includes(row.name)),
     );
     yield* journal.prepare;
+    yield* sameDictionaries(
+      `Nothing was recorded. Delete ${path} and preview again.`,
+    );
     yield* journal.append({
       ...(ids !== "[]" && { table_ids: ids }),
       path: appended.length === 1 ? step.path : step.path.split("/")[0]!,
@@ -826,6 +914,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     new Map(identities.map((row) => [row.name, row.uuid])),
     actual,
     listed,
+    drops,
+    others,
   );
   const managed = new Set([...current, ...desired].map((t) => t.name));
   if (

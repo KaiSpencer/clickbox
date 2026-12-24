@@ -1205,8 +1205,26 @@ export const sameDictionaries = Effect.fn("Migration.sameDictionaries")(
         (added
           ? `Dictionary ${added.db ? added.db + "." : ""}${added.name} is new since the approval, and no migration created it.`
           : "The account can see less than at the approval.") +
-          " This statement did not run. Review migrate plan again.",
+          " Review the change again.",
       );
+  },
+);
+/** Without a journal: what a preview has to check, and what it approves. */
+export const reviewDictionaries = Effect.fn("Migration.reviewDictionaries")(
+  function* (
+    // The statements that drop one, or replace it and take something away.
+    drops: MigrationSteps,
+    managed: readonly { name: string; engine: string }[],
+  ) {
+    if (!drops.length) return undefined;
+    const own = dictionariesOf(managed);
+    yield* checkDictionaryUses(
+      new Map(drops.map((s) => [s.target, s])),
+      own,
+      // An earlier statement can still remove the use.
+      new Set(managed.map((t) => t.name)),
+    );
+    return yield* otherDictionaries(own);
   },
 );
 /**
@@ -1613,6 +1631,26 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   }
 });
 
+// The UUID shows whether a replacement ran, and what it would replace.
+export const checkReplacing = Effect.fn("Migration.checkReplacing")(function* (
+  replacing: MigrationSteps[number] | undefined,
+) {
+  if (!replacing) return;
+  const [database] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+    ),
+  );
+  if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
+    return yield* fault(
+      replacing.path,
+      replacing.kind === "dictionary"
+        ? `CREATE OR REPLACE DICTIONARY needs a database that gives dictionaries a UUID, and this one uses the ${database.engine} engine. Use DROP DICTIONARY and CREATE DICTIONARY.`
+        : `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
+    );
+});
 // Elsewhere another replica can still finish a refresh after DROP VIEW.
 export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
   pending: MigrationSteps,
@@ -1807,23 +1845,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const names = new Set(expected.map((o) => o.name));
   // It may replace a view that is created in the same run.
-  const replacing = pending.find(mayReplace);
-  if (replacing) {
-    const [database] = yield* Schema.decodeUnknownEffect(
-      Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
-    )(
-      yield* (yield* Database).rows(
-        "SELECT engine FROM system.databases WHERE name=currentDatabase()",
-      ),
-    );
-    if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
-      return yield* fault(
-        replacing.path,
-        replacing.kind === "dictionary"
-          ? `CREATE OR REPLACE DICTIONARY needs a database that gives dictionaries a UUID, and this one uses the ${database.engine} engine. Use DROP DICTIONARY and CREATE DICTIONARY.`
-          : `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
-      );
-  }
+  yield* checkReplacing(pending.find(mayReplace));
   // Renames and changes in place prove identity by UUID. Refuse before the
   // first statement, not after part of the migration has run.
   for (const target of new Set(
