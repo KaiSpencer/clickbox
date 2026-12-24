@@ -467,18 +467,18 @@ it.effect("describes replicated tables, and does not change them yet", () =>
     );
 
     // A view without a TO table keeps its rows in a hidden table.
-    yield* replica(0, "hidden");
-    yield* replica(1, "hidden");
-    const url = servers[0] + "/hidden";
+    yield* replica(0, "held");
+    yield* replica(1, "held");
+    const url = servers[0] + "/held";
     const columns = "(id UInt64, n UInt64)";
     const counts = (engine: string) =>
       `CREATE MATERIALIZED VIEW counts ENGINE = ${engine} ORDER BY id AS SELECT id, sum(n) AS n FROM source GROUP BY id`;
     yield* send(
       0,
       `CREATE TABLE source ${columns} ENGINE = MergeTree ORDER BY id`,
-      "hidden",
+      "held",
     );
-    yield* send(0, counts("ReplicatedSummingMergeTree"), "hidden");
+    yield* send(0, counts("ReplicatedSummingMergeTree"), "held");
     const kept = yield* start("kept");
     yield* clickboxJson(
       ["migrate", "adopt"],
@@ -487,8 +487,8 @@ it.effect("describes replicated tables, and does not change them yet", () =>
       kept.cwd,
     );
     // With a plain engine, each replica would have other rows.
-    yield* send(0, "DROP VIEW counts SYNC", "hidden");
-    yield* send(0, counts("SummingMergeTree"), "hidden");
+    yield* send(0, "DROP VIEW counts SYNC", "held");
+    yield* send(0, counts("SummingMergeTree"), "held");
     const preview = yield* clickboxJson(
       ["migrate", "adopt"],
       url,
