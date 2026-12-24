@@ -65,10 +65,7 @@ it.live("generates and checks migrations for replicated tables", () =>
         table.replace("BY id", "BY (id, n)"),
         /rebuild_required.*Create a replacement/,
       ],
-      [
-        table.replace("UInt32", "UInt64"),
-        /replicated table yet\. Add a column/,
-      ],
+      [table.replace("UInt32", "UInt64"), /pass --allow-rewrite/],
       [events("MergeTree"), /engine ReplicatedMergeTree to MergeTree/],
       [events("ReplicatedMergeTree('/t', 'r')"), /own path or replica name/],
     ] as const) {
@@ -94,6 +91,19 @@ it.live("generates and checks migrations for replicated tables", () =>
     yield* theirs("ReplicatedMergeTree");
     expect((yield* run("migrate generate next")).sql).toEqual([
       expect.stringContaining("FROM theirs"),
+    ]);
+    yield* run("migrate check");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("generates a wider type for a replicated table", () =>
+  Effect.gen(function* () {
+    const { run, save, edit } = yield* project;
+    yield* save("events", events("ReplicatedMergeTree"));
+    yield* run("migrate generate initial");
+    yield* edit("events", "UInt32", "UInt64");
+    expect((yield* run("migrate generate wider --allow-rewrite")).sql).toEqual([
+      "ALTER TABLE events MODIFY COLUMN n UInt64;",
     ]);
     yield* run("migrate check");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
