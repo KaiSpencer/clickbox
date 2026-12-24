@@ -23,7 +23,13 @@ const forms = (key: string, fallback: string) => [
 
 export const accepted = [
   ...forms("id", "code").flatMap((form) => [add(form), view(form)]),
-  ...["stored", "cityHash64(code)", "if(id = 1, id, fixed)", "coalesce(id, 1)"]
+  ...[
+    "stored",
+    "rand64()",
+    "cityHash64(code)",
+    "if(id = 1, id, fixed)",
+    "coalesce(id, 1)",
+  ]
     .map(get)
     .flatMap((form) => [add(form), view(form)]),
   // The default needs a row, so ClickHouse waits.

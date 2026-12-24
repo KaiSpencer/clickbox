@@ -109,12 +109,13 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
   const uses: ColumnUse[] = [];
   const add = (clause: string, value: unknown, owner?: string) => {
     const columns = identifiers(value);
-    if (!columns.size) return;
     const dictionaries = new Set(
       lookups(value).flatMap((use) =>
         typeof use === "string" ? [] : [use.dictionary],
       ),
     );
+    // A key such as rand64() uses no column.
+    if (!columns.size && !dictionaries.size) return;
     uses.push({
       clause,
       columns,

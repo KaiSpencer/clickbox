@@ -236,6 +236,23 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
     "Dictionary d needs the rows of src, so no default of src can use it.",
   ],
   [
+    "the same with a key without a column",
+    [
+      src,
+      d,
+      t,
+      byName.replace("id)", "rand64())"),
+      dictionary("e", "CLICKHOUSE(TABLE 't')", "x String"),
+      "ALTER TABLE src ADD COLUMN x String DEFAULT dictGet('e', 'x', id)",
+    ],
+    "Dictionary e needs the rows of src, so no default of src can use it.",
+  ],
+  [
+    "a dictionary that a default uses with such a key",
+    [src, d, t, byName.replace("id)", "rand64())"), drop],
+    used("the DEFAULT expression of t.x"),
+  ],
+  [
     "the same through another table",
     [
       src,
