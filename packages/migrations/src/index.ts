@@ -213,11 +213,15 @@ const execute = Effect.fn("Migrator.execute")(function* (
           " was replaced after approval. This statement did not run. Review migrate plan again.",
       });
   });
+  // Without an approval, the last check compares with this one.
+  let seen: string | undefined;
   for (const name of step.kind === "exchangeTables"
     ? [step.target, step.to]
     : [table])
-    if (live?.identities.has(name))
-      yield* unchanged(name, yield* tableUuid(name));
+    if (live && (live.identities.has(name) || !creates(step))) {
+      seen = yield* tableUuid(name);
+      yield* unchanged(name, seen);
+    }
   // Before the attempt is recorded. So if its outcome is lost, nothing had this
   // name when it started, and a dictionary with the same definition is its own.
   const replacesDictionary = live?.replacedDictionaries.get(step.path);
@@ -405,11 +409,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
                   step.kind === "ordinaryView" ? "View" : "Dictionary",
                 )
               : Effect.flatMap(tableUuid(table), (uuid) =>
-                  unchanged(
-                    table,
-                    uuid,
-                    live.identities.get(table) ?? identity,
-                  ),
+                  unchanged(table, uuid, live.identities.get(table) ?? seen),
                 ),
         ),
         Effect.catch((error) =>

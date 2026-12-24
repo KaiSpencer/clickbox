@@ -140,23 +140,36 @@ serverTests("What a run creates and then drops", (it) => {
         expect(status).not.toHaveProperty("blocked");
       }),
     );
-  it.effect("a table from an earlier run without an approval, too", () =>
-    Effect.gen(function* () {
-      const p = yield* project(["ALTER TABLE d COMMENT COLUMN id 'note'"]);
-      expect(yield* p.exec(["migrate", "plan"])).not.toHaveProperty(
-        "confirmation",
-      );
-      const slow = yield* p.race(
-        /_view[^]*"phase":"started"/,
-        [
-          "DROP TABLE d",
-          "CREATE TABLE d (id UInt32) ENGINE = MergeTree ORDER BY id",
-        ],
-        /d was replaced after approval.* This statement was not sent/,
-      );
-      expect(slow.requests.some((r) => r.sql.startsWith("ALTER"))).toBe(false);
-    }),
-  );
+  for (const change of [
+    "ALTER TABLE d COMMENT COLUMN id 'note'",
+    "ALTER TABLE d ADD COLUMN e UInt8",
+    "ALTER TABLE d ADD COLUMN IF NOT EXISTS e UInt8",
+    "ALTER TABLE d ADD COLUMN e UInt8, COMMENT COLUMN id 'note'",
+  ])
+    it.effect(
+      `a table from an earlier run without an approval: ${change}`,
+      () =>
+        Effect.gen(function* () {
+          const p = yield* project([change]);
+          expect(yield* p.exec(["migrate", "plan"])).not.toHaveProperty(
+            "confirmation",
+          );
+          const slow = yield* p.race(
+            /_view[^]*"phase":"started"/,
+            [
+              "DROP TABLE d",
+              "CREATE TABLE d (id UInt32) ENGINE = MergeTree ORDER BY id",
+            ],
+            /d was replaced after approval.* This statement was not sent/,
+          );
+          expect(slow.requests.some((r) => r.sql.startsWith("ALTER"))).toBe(
+            false,
+          );
+          const status = yield* p.exec(["migrate", "status"]);
+          expect(status).toMatchObject({ pending: 1 });
+          expect(status).not.toHaveProperty("blocked");
+        }),
+    );
   it.effect("a view that refreshes does not replace the rows of another", () =>
     Effect.gen(function* () {
       const change =
