@@ -17,7 +17,7 @@ Stopping writes includes waiting for asynchronous inserts. ClickHouse can queue 
 SYSTEM FLUSH ASYNC INSERT QUEUE;
 ```
 
-This needs the privilege of the same name. Run it without a table name, because only then does it also wait for inserts that ClickHouse is already writing. It reports no error if an insert fails, so check `system.asynchronous_insert_log` if that table is enabled. `system.asynchronous_inserts` lists the inserts that still wait in the queue of one server, but not those that are being written. Without the `SHOW USERS` privilege it lists only your own.
+This needs the privilege of the same name. Run it without a table name, because only then does it also wait for inserts that ClickHouse is already writing. On ClickHouse 26.3 it can miss an insert that is just leaving the queue, so run it again after a few seconds. It reports no error if an insert fails, so check `system.asynchronous_insert_log` if that table is enabled. `system.asynchronous_inserts` lists the inserts that still wait in the queue of one server, but not those that are being written. Without the `SHOW USERS` privilege it lists only your own.
 
 A backfill cannot read from or write to a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table).
 
@@ -324,11 +324,11 @@ Some migrations are only safe after the backfill, such as dropping an old column
 
 ## After a schema change
 
-`verified` means that the destination matched the source when Clickbox compared them. A later change to the source doesn't change that status.
+`verified` means that the destination matched the source when Clickbox compared them. Rows that are added or changed later don't change that status. A later schema change can turn it into `needs verification`, but not if the tables end up looking the same.
 
 Don't run migrations on the source, the destination or the view while a job is unfinished, also while it is paused. Batches before and after the change could then follow different values.
 
-If such a migration starts during a run and the job sees no difference in its tables afterwards, the run stops before it records the job as verified. This happens, for example, if a column was dropped and added again. A migration that is missing from your checkout also stops it. Compare the migration with the columns and the view that the job uses. If it changed none of their values, `resume` repeats only the last check and inserts nothing again. Otherwise start over with a new destination table and a new job. Clickbox doesn't notice a change that was made by hand and left the tables looking the same.
+If such a migration starts during a run, the run can stop before it records the job as verified. It does so if the migration has not finished, or if the job sees no difference in its tables afterwards, for example because a column was dropped and added again. A migration that is missing from your checkout, or has other SQL there, also stops it. Restore its files and let it finish first. Then compare it with the columns and the view that the job uses. If it changed none of their values, run the command again: `resume`, or `reverify` if that is what stopped. It repeats only the last check and inserts nothing again. Before the job is verified, `resume` also needs the earlier schema. Otherwise start over with a new destination table and a new job. Clickbox doesn't notice a change that was made by hand and left the tables looking the same.
 
 Adding an unused column to the source table usually leaves a job valid. If `status` reports `needs verification`, every batch had already finished and been verified, but a table has changed since. Check the change, then run the verification again.
 
