@@ -524,6 +524,161 @@ serverTests("Backfill faults", (it) => {
       }),
   );
 
+  // The same three outcomes for a job in the newer format, which has code of its
+  // own for them. The tests above use the older one.
+  const rangeJob = Effect.gen(function* () {
+    const p = yield* project();
+    yield* p.file(
+      "backfills/copy/backfill.json",
+      JSON.stringify({
+        version: 2,
+        source: "events",
+        destination: "copies",
+        strategy: "range",
+        range: { type: "UInt64", column: "id", from: 1, to: 11 },
+        batchSize: 3,
+      }),
+    );
+    return p;
+  });
+  const checked = (...batches: number[]) => [
+    ...batches.map((i) => `copy/v2/check/${i} verified`),
+    ...batches.flatMap((i) => [
+      `copy/v2/insert/${i} started`,
+      `copy/v2/insert/${i} succeeded`,
+    ]),
+  ];
+  // Reads everything and writes the journal, but not the destination.
+  const reader = (p: Effect.Success<ReturnType<typeof project>>) =>
+    role(p.url, [
+      `SELECT ON ${p.database}.*`,
+      `SELECT ON ${p.journal}`,
+      `SELECT, INSERT, CREATE TABLE ON ${p.backfills}`,
+      "CREATE DATABASE ON clickbox.*",
+    ]);
+
+  it.effect(
+    "names a lost batch of a range job and does not send it again",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* rangeJob;
+        const faulty = yield* proxy(p.url, {
+          rules: [{ match: batch(4), fault: "loseResponse" }],
+        });
+        expect(yield* p.run("copy", faulty.url)).toEqual({
+          code: 1,
+          json: {
+            error: `copy: Unknown outcome for batch 1 (${faulty.sent(batch(4))[0]!.queryId}). Automatic retry blocked.`,
+          },
+        });
+        expect(yield* p.entries).toEqual([
+          ...checked(0),
+          "copy/v2/insert/1 started",
+        ]);
+        expect((yield* p.resume("copy", faulty.url)).code).toBe(1);
+        expect(faulty.sent(batch(4))).toHaveLength(1);
+        expect(yield* p.ids()).toEqual(range(1, 7));
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "records a refused batch of a range job as failed and sends it again once granted",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* rangeJob;
+        const user = yield* reader(p);
+        expect(yield* p.run("copy", user.url)).toEqual({
+          code: 1,
+          json: {
+            error:
+              "copy: Rejected batch 0. Grant " +
+              (yield* missingInsert(p.rows, "id", p.database + ".copies")) +
+              " and resume.",
+          },
+        });
+        const refused = ["copy/v2/insert/0 failed", "copy/v2/insert/0 started"];
+        expect(yield* p.entries).toEqual(refused);
+        expect(yield* p.ids()).toEqual([]);
+        const admin = yield* connect(p.url);
+        yield* Effect.promise(() =>
+          admin.command({
+            query: `GRANT INSERT ON ${p.database}.copies TO ${user.name}`,
+          }),
+        );
+        expect(yield* p.resume("copy", user.url)).toMatchObject({
+          code: 0,
+          json: { completed: 4, state: "verified" },
+        });
+        expect(yield* p.ids()).toEqual(range(1, 11));
+        expect(yield* p.entries).toEqual(
+          [...refused, ...checked(0, 1, 2, 3), "copy/verified verified"].sort(),
+        );
+      }),
+  );
+
+  it.effect(
+    "never repeats a committed batch of a range job that could not be recorded",
+    () =>
+      Effect.gen(function* () {
+        const recorded = append("copy/v2/insert/1", "succeeded");
+        const p = yield* rangeJob;
+        const refused = yield* proxy(p.url, {
+          rules: [{ match: recorded, fault: { status: 503 } }],
+        });
+        expect(yield* p.run("copy", refused.url)).toEqual({
+          code: 1,
+          json: {
+            error: `copy: Unknown outcome for batch 1 (${refused.sent(batch(4))[0]!.queryId}). Automatic retry blocked.`,
+          },
+        });
+        expect(yield* p.entries).toEqual([
+          ...checked(0),
+          "copy/v2/insert/1 started",
+        ]);
+        expect((yield* p.resume()).code).toBe(1);
+        expect(yield* p.ids()).toEqual(range(1, 7));
+
+        // The record is there, only its answer is lost, so the next run goes on.
+        const q = yield* rangeJob;
+        const lost = yield* proxy(q.url, {
+          rules: [{ match: recorded, fault: "loseResponse" }],
+        });
+        expect((yield* q.run("copy", lost.url)).json.error).toMatch(
+          /^copy: Unknown outcome for batch 1 /,
+        );
+        expect(yield* q.resume("copy", lost.url)).toMatchObject({
+          code: 0,
+          json: { state: "verified" },
+        });
+        expect(lost.sent(batch(4))).toHaveLength(1);
+        expect(yield* q.ids()).toEqual(range(1, 11));
+      }),
+  );
+
+  it.effect.each(["older", "newer"])(
+    "keeps a refused batch uncertain if that could not be recorded, in the %s format",
+    (format) =>
+      Effect.gen(function* () {
+        if (!createUsers) return;
+        const p = yield* format === "older" ? project() : rangeJob;
+        const path = format === "older" ? "copy/0" : "copy/v2/insert/0";
+        const user = yield* reader(p);
+        const net = yield* proxy(user.url, {
+          rules: [{ match: append(path, "failed"), fault: { status: 503 } }],
+        });
+        expect(yield* p.run("copy", net.url)).toEqual({
+          code: 1,
+          json: {
+            error: `copy: Unknown outcome for batch 0 (${net.sent(batch(1))[0]!.queryId}). Automatic retry blocked.`,
+          },
+        });
+        expect(yield* p.entries).toEqual([path + " started"]);
+        // Not even with every grant.
+        expect((yield* p.resume()).code).toBe(1);
+        expect(yield* p.ids()).toEqual([]);
+      }),
+  );
+
   it.effect(
     "continues after the CLI dies between batches and blocks after it dies mid-batch",
     () =>
