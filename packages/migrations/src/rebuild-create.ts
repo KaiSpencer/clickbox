@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { safely } from "./backfill.ts";
 import { InvalidMigration } from "./changes.ts";
-import { isView, withoutDictionaries } from "./catalog.ts";
+import { isView } from "./catalog.ts";
 import { readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
@@ -365,10 +365,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         ? [{ view, ...edge }]
         : [],
     );
-    // schema/ cannot have dictionaries.
-    const others = differences(wanted, withoutDictionaries(current)).filter(
-      (d) => d.name !== table,
-    );
+    const others = differences(wanted, current).filter((d) => d.name !== table);
     return {
       rebuild,
       steps,

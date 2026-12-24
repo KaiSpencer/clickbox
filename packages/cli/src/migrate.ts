@@ -64,7 +64,7 @@ const usage = `Usage: clickbox migrate <command> [directory] [--json]
   plan            Preview pending SQL and historical data warnings
   apply           Apply pending statements in order [--confirm <plan-token>]
 
-Generation options: --rename-table old=new, --drop-table name, --drop-view name, --allow-rewrite, --no-rename, --allow-destructive, --preserve-history
+Generation options: --rename-table old=new, --drop-table name, --drop-view name, --drop-dictionary name, --allow-rewrite, --no-rename, --allow-destructive, --preserve-history
 Schema writes: preview first, then --confirm <token> [--allow-destructive]
 
 clickbox schema diff | push | accept | restore
@@ -225,6 +225,7 @@ const execute = Effect.fn("CLI.execute")(function* (
           "rename-table": { type: "string", multiple: true },
           "drop-table": { type: "string", multiple: true },
           "drop-view": { type: "string", multiple: true },
+          "drop-dictionary": { type: "string", multiple: true },
           "allow-rewrite": { type: "boolean" },
           "no-rename": { type: "boolean" },
           rename: { type: "string", multiple: true },
@@ -262,7 +263,7 @@ const execute = Effect.fn("CLI.execute")(function* (
     "preserve-history",
   ];
   const commands: Record<string, string[]> = {
-    generate: [...generation, "preview"],
+    generate: [...generation, "drop-dictionary", "preview"],
     revert: [...generation, "preview"],
     adopt: values.apply ? ["apply"] : ["table"],
     apply: ["confirm"],
@@ -403,6 +404,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         renameTable: values["rename-table"],
         dropTable: values["drop-table"],
         dropView: values["drop-view"],
+        dropDictionary: values["drop-dictionary"],
         rewrite: values["allow-rewrite"],
         preview: values.preview,
         chooseRename:

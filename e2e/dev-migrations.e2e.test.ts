@@ -428,8 +428,29 @@ test("dictionaries are created without their source", async () => {
       cwd: project.root,
     });
   await write("schema/events.sql", events.replace(")", ", y UInt8)") + ";\n");
+  const source = "CLICKHOUSE(TABLE 'events')";
+  await write("schema/here.sql", dictionary("here", source));
+  await write(
+    "schema/elsewhere.sql",
+    dictionary("elsewhere", "POSTGRESQL(NAME missing TABLE 'users')"),
+  );
   await clickbox("migrate", "generate", "y");
   await clickbox("migrate", "check");
+  // schema/ creates them empty too, and notices another source.
+  const looked = sql("SELECT dictGet('elsewhere', 'name', toUInt64(1))");
+  const fromSchema = await dev(project, "--reset", ...looked);
+  expect(fromSchema, fromSchema.stderr).toMatchObject({
+    code: 0,
+    stdout: "none\n",
+  });
+  expect(fromSchema.stderr).toContain("Using the definitions in schema/");
+  expect(fromSchema.stderr).toContain("here: this dictionary is empty here");
+  await write("schema/elsewhere.sql", dictionary("elsewhere", source));
+  const changed = await dev(project, ...looked);
+  expect(changed).toMatchObject({ code: 1, stdout: "" });
+  expect(changed.stderr).toContain(
+    "elsewhere: this change to a dictionary runs only in a new database",
+  );
   await rm(join(project.root, "schema"), { recursive: true });
   const [, , made] = (await readdir(join(project.root, "migrations")))
     .filter((name) => !name.startsWith("."))
@@ -441,6 +462,8 @@ test("dictionaries are created without their source", async () => {
   expect(text).not.toMatch(/DICTIONARY|NULL\(/);
   expect(await readFile(join(project.root, first), "utf8")).toBe(before);
   await rm(generated, { recursive: true });
+  const again = await dev(project, "--reset", ...sql(rows));
+  expect(again, again.stderr).toMatchObject({ code: 0, stdout: "1\tknown\n" });
   // Another change still runs in place.
   await write(third, "ALTER TABLE events ADD COLUMN x UInt8;\n");
   const altered = await dev(project, ...sql("SELECT * FROM events"));

@@ -19,7 +19,6 @@ import {
   openReplay,
   expectedFrom,
   type Snapshot,
-  tablesOnly,
 } from "./schema.ts";
 import {
   declaredViews,
@@ -38,7 +37,7 @@ import {
   unrecorded,
   waiting,
 } from "./leftovers.ts";
-import { isView, outdatedColumns, withoutDictionaries } from "./catalog.ts";
+import { isView, outdatedColumns } from "./catalog.ts";
 import { changedViews, readsOf, affectedReaders } from "./changes.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
@@ -311,14 +310,13 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       root,
       "Finish or set aside pending migrations before reconciliation.",
     );
-  const complete = yield* openReplay(root);
-  const replay = tablesOnly(complete);
+  const replay = yield* openReplay(root);
   const observed = yield* drift(
     steps,
     root,
     [],
     events,
-    yield* expectedFrom(complete, steps),
+    yield* expectedFrom(replay, steps),
   );
   const dictionaryDrift = differences(
     observed.expected.filter((t) => t.engine === "Dictionary"),
@@ -339,8 +337,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
             dictionaryDrift.before
           : "Find out who created it before you change anything."),
     );
-  const expected = withoutDictionaries(observed.expected);
-  let actual: Snapshot = withoutDictionaries(observed.actual);
+  const { expected } = observed;
+  let actual: Snapshot = observed.actual;
   const accept = action === "schema-accept";
   const refreshed = new Set((yield* replacedIn(actual)).values());
   // Accepting a view that replaces its table also accepts its refreshes.
@@ -432,23 +430,15 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
   if (push) {
-    // The statements of a push are checked without the migrations.
-    const sources = new Set(
-      observed.expected.map(({ name, engine }) => {
-        if (engine !== "Dictionary") return undefined;
-        const last = steps.findLast(
-          (s) => s.kind === "dictionary" && s.target === name,
-        );
-        return last?.kind === "dictionary" ? last.source : undefined;
-      }),
+    const dictionary = differences(expected, desired).find(({ name }) =>
+      [...expected, ...desired].some(
+        (t) => t.name === name && t.engine === "Dictionary",
+      ),
     );
-    const read = differences(actual, desired).find(({ name }) =>
-      sources.has(name),
-    );
-    if (read)
+    if (dictionary)
       return yield* fault(
-        read.name,
-        "A dictionary reads this table, so schema push cannot change it yet. Write the change in a migration.",
+        dictionary.name,
+        "Clickbox cannot create, change or drop a dictionary with schema push yet. Use clickbox migrate generate to create or drop one. To change one, write a migration with DROP DICTIONARY and CREATE DICTIONARY by hand.",
       );
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)
@@ -962,10 +952,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       .changes.length
   )
     return yield* fault(name, "Reconcile drift first.");
-  const next = yield* tablesOnly(replay).at(
-    [...rest, ...unpublished],
-    unpublished,
-  );
+  const next = yield* replay.at([...rest, ...unpublished], unpublished);
   const desired = yield* replay.at(
     yield* withKept(
       yield* definitions(yield* desiredDirectory(root)),

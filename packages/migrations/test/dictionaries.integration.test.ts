@@ -4,6 +4,7 @@ import { classifyMigration } from "@clickbox/core/lexer";
 import { AnalysisEngine, Database, DatabaseError } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import { Effect, FileSystem, Layer } from "effect";
+import { changes } from "../src/changes.ts";
 import { checkDesired, generate } from "../src/generate.ts";
 import { localAnalysis } from "../src/local.ts";
 import { classify } from "../src/model.ts";
@@ -512,6 +513,18 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("checks a lookup again that comes from another file now", () =>
+    Effect.gen(function* () {
+      const applied = yield* cases(refused[0]!);
+      const moved = applied.map((s) => ({ ...s, path: "new/" + s.path }));
+      const replay = yield* openReplay();
+      yield* replay.at(applied);
+      const error: any = yield* Effect.flip(replay.at(moved, moved));
+      expect(error.path).toBe(moved.at(-1)!.path);
+      expect(error.reason).toMatch(refusal);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("checks a dictionary again that was dropped and created", () =>
     Effect.gen(function* () {
       const view =
@@ -605,100 +618,356 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("generation leaves them alone", () =>
+  // A project whose migrations and schema/ are these.
+  const saved = Effect.fnUntraced(function* (
+    migrations: readonly string[],
+    files: Record<string, string>,
+  ) {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped();
+    const root = join(dir, "migrations");
+    const write = Effect.fnUntraced(function* (path: string, sql: string) {
+      const file = join(dir, path);
+      yield* fs.makeDirectory(dirname(file), { recursive: true });
+      yield* fs.writeFileString(file, sql);
+    });
+    yield* write(
+      "migrations/.clickbox.json",
+      JSON.stringify({ id: "11111111-1111-4111-8111-111111111111" }),
+    );
+    yield* write(
+      "migrations/20260101000000_a/migration.sql",
+      migrations.join(";\n"),
+    );
+    const schema = Effect.fnUntraced(function* (files: Record<string, string>) {
+      yield* fs.remove(join(dir, "schema"), { recursive: true, force: true });
+      for (const [name, sql] of Object.entries(files))
+        yield* write(`schema/${name}.sql`, sql);
+    });
+    yield* schema(files);
+    const check = Effect.flatMap(load(root), (steps) =>
+      checkDesired(root, steps),
+    );
+    // What the statements do, without their details.
+    const plan = (options: Parameters<typeof generate>[2] = {}) =>
+      Effect.map(generate(root, "next", { preview: true, ...options }), (r) =>
+        r.sql.map(
+          (sql) =>
+            /^(CREATE (?:OR REPLACE )?(?:MATERIALIZED )?\w+ \w+|DROP \w+ \w+|ALTER TABLE \w+ \w+ \w+(?: \w+)?)/.exec(
+              sql,
+            )?.[0] ?? sql,
+        ),
+      );
+    const fails = <A>(run: Effect.Effect<A, unknown, any>) =>
+      Effect.map(Effect.flip<unknown, unknown, any>(run), (error) =>
+        String((error as Error).message),
+      );
+    return { fs, root, write, schema, check, plan, fails };
+  });
+  const reading = (name: string, table: string, column = "name") =>
+    dictionary(name, `CLICKHOUSE(TABLE '${table}')`, `${column} String`);
+  const o = "CREATE TABLE o (id UInt64, x String) ENGINE=MergeTree ORDER BY id";
+  const using = (name: string, table = "t") =>
+    `CREATE TABLE ${table} (id UInt64, x String DEFAULT dictGet('${name}', 'name', id)) ENGINE=MergeTree ORDER BY id`;
+
+  it.effect("generates dictionaries and what uses them from schema/", () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const root = join(yield* fs.makeTempDirectoryScoped(), "migrations");
-      const write = Effect.fnUntraced(function* (path: string, sql: string) {
-        const file = join(dirname(root), path);
-        yield* fs.makeDirectory(dirname(file), { recursive: true });
-        yield* fs.writeFileString(file, sql);
-      });
-      yield* write(
-        "migrations/.clickbox.json",
-        JSON.stringify({ id: "11111111-1111-4111-8111-111111111111" }),
-      );
-      yield* write(
-        "migrations/20260101000000_a/migration.sql",
-        `${src};\n${d};`,
-      );
-      yield* write("schema/src.sql", src);
-      expect(yield* checkDesired(root, yield* load(root))).toBe(true);
-      const same = yield* generate(root, "same", {});
-      expect(same).toMatchObject({ sql: [], path: null });
-      expect(same.risks).toEqual([
-        "Clickbox does not generate changes to dictionaries yet, and leaves these from your migrations as they are: d.",
+      const empty = "CREATE TABLE z (id UInt64) ENGINE=MergeTree ORDER BY id";
+      // The names sort in the wrong order.
+      const files = {
+        z: empty,
+        a: using("d"),
+        b: plainView,
+        c: "CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('d', 'name', id) AS x FROM src",
+        d,
+        e: o,
+        f: src,
+      };
+      const p = yield* saved([empty], files);
+      expect(yield* p.plan()).toEqual([
+        "CREATE TABLE o",
+        "CREATE TABLE src",
+        "CREATE DICTIONARY d",
+        "CREATE TABLE t",
+        "CREATE VIEW v",
+        "CREATE MATERIALIZED VIEW mv",
       ]);
-
-      const indexed = src.replace(
-        "e UInt8 EPHEMERAL",
-        "e UInt8 EPHEMERAL, INDEX source (lower(name)) TYPE bloom_filter GRANULARITY 1",
+      const { path } = yield* generate(p.root, "all", {});
+      expect(yield* p.fs.readFileString(path!)).toContain(
+        "SOURCE(CLICKHOUSE(TABLE 'src'))",
       );
-      yield* write("schema/src.sql", indexed);
+      expect(yield* p.check).toBe(true);
+      expect(yield* p.plan()).toEqual([]);
+
+      yield* p.schema({ z: empty, a: t, e: o, f: src });
+      expect(yield* p.fails(p.plan())).toMatch(
+        /create the dictionary d, but schema\/ has no file for it\. .*--drop-dictionary d .*\nCREATE DICTIONARY d /s,
+      );
+      expect(yield* p.fails(p.check)).toMatch(/schema\/ has no file for it/);
+      const views = { dropView: ["v", "mv"], destructive: true };
+      expect(yield* p.plan({ dropDictionary: ["d"], ...views })).toEqual([
+        "DROP VIEW mv",
+        "DROP VIEW v",
+        "ALTER TABLE t DROP COLUMN x",
+        "DROP DICTIONARY d",
+      ]);
       expect(
-        (yield* generate(root, "index", { preview: true })).sql.join(),
-      ).toContain("ADD INDEX source");
+        yield* p.fails(p.plan({ dropDictionary: ["d", "other"], ...views })),
+      ).toMatch(/Unused .*dictionary drop hints/);
+    }).pipe(Effect.scoped),
+  );
 
-      yield* write(
-        "schema/src.sql",
-        src.replace("n UInt8", "n UInt8, m UInt8"),
-      );
-      const { path } = yield* generate(root, "add", {});
-      expect(yield* fs.readFileString(path!)).toBe(
-        "ALTER TABLE src ADD COLUMN m UInt8 AFTER n;\n",
-      );
+  it.effect("changes tables around dictionaries", () =>
+    Effect.gen(function* () {
+      const wide = src.replace("n UInt8", "n UInt8, code String");
+      const plain = [
+        "CREATE TABLE a (id UInt64) ENGINE=MergeTree ORDER BY id",
+        src,
+        t,
+      ];
+      const p = yield* saved(plain, {});
+      // The new column, the dictionary that reads it, the default that uses that.
+      yield* p.schema({
+        a: using("d", "a").replace("'name'", "'code'"),
+        d: reading("d", "src", "code"),
+        src: wide,
+        t,
+      });
+      expect(yield* p.plan()).toEqual([
+        "ALTER TABLE src ADD COLUMN code",
+        "CREATE DICTIONARY d",
+        "ALTER TABLE a ADD COLUMN x",
+      ]);
+      // And back.
+      yield* generate(p.root, "there", {});
+      yield* p.schema({ a: plain[0]!, src, t });
+      const drop = { dropDictionary: ["d"], destructive: true };
+      expect(yield* p.plan(drop)).toEqual([
+        "ALTER TABLE a DROP COLUMN x",
+        "DROP DICTIONARY d",
+        "ALTER TABLE src DROP COLUMN code",
+      ]);
+      yield* p.schema({ a: plain[0]!, t });
+      expect(yield* p.plan({ ...drop, dropTable: ["src"] })).toEqual([
+        "ALTER TABLE a DROP COLUMN x",
+        "DROP DICTIONARY d",
+        "DROP TABLE src",
+      ]);
+      // Without a new or a dropped one, the order of the tables stays.
+      yield* p.schema({
+        a: using("d", "a")
+          .replace("'name'", "'code'")
+          .replace("id UInt64,", "id UInt64, m UInt8,"),
+        d: reading("d", "src", "code"),
+        src: wide.replace("n UInt8", "n UInt8, m UInt8"),
+        t: t.replace("id UInt64", "id UInt64, m UInt8"),
+      });
+      expect(yield* p.plan()).toEqual([
+        "ALTER TABLE a ADD COLUMN m",
+        "ALTER TABLE src ADD COLUMN m",
+        "ALTER TABLE t ADD COLUMN m",
+      ]);
+    }).pipe(Effect.scoped),
+  );
 
-      const fails = (reason: string, revert?: string, dropTable?: string[]) =>
+  it.effect("orders changes through several dictionaries", () =>
+    Effect.gen(function* () {
+      const plain = (name: string) => t.replace(" t ", ` ${name} `);
+      const p = yield* saved(
+        [
+          plain("b"),
+          src,
+          o.replace("x String", "name String"),
+          d,
+          using("d", "z"),
+          "CREATE VIEW v AS SELECT dictGet('d', 'name', id) AS x FROM o",
+        ],
+        {},
+      );
+      const files = {
+        b: using("e", "b").replace("'name'", "'code'"),
+        o: o.replace("x String", "name String"),
+        src: src.replace("name String", "code String"),
+        z: using("f", "z").replace("x String", "y String"),
+        v: "CREATE VIEW v AS SELECT id FROM o",
+        e: reading("e", "src", "code"),
+      };
+      const options = {
+        dropDictionary: ["d"],
+        destructive: true,
+        noRename: true,
+      };
+      yield* p.schema({ ...files, f: reading("f", "o") });
+      expect(yield* p.plan(options)).toEqual([
+        "DROP VIEW v",
+        "CREATE DICTIONARY f",
+        "ALTER TABLE z DROP COLUMN x",
+        "ALTER TABLE z ADD COLUMN y",
+        "DROP DICTIONARY d",
+        "ALTER TABLE src DROP COLUMN name",
+        "ALTER TABLE src ADD COLUMN code",
+        "CREATE DICTIONARY e",
+        "ALTER TABLE b ADD COLUMN x",
+        "CREATE VIEW v",
+      ]);
+      // Now z would have to change both before src and after it.
+      yield* p.schema({
+        ...files,
+        z: files.z.replace("'name'", "'code'"),
+        f: reading("f", "src", "code"),
+      });
+      expect(yield* p.fails(p.plan(options))).toMatch(
+        /src.*: Clickbox cannot put these changes in an order that works/,
+      );
+      // No caller of this can drop one that nobody named.
+      const steps = yield* history([src, d]);
+      const replay = yield* openReplay();
+      const before = yield* replay.at(steps);
+      expect(yield* p.fails(changes(before, before.slice(1), {}))).toMatch(
+        /Refusing automatic dictionary deletion/,
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("creates a dictionary after its table is renamed", () =>
+    Effect.gen(function* () {
+      const o2 = o.replace("x String", "name String");
+      const p = yield* saved([src, o2, d, using("d", "z")], {});
+      const files = {
+        dst: src.replace(" src ", " dst "),
+        o: o2,
+        e: reading("e", "dst"),
+      };
+      const options = {
+        renameTable: ["src=dst"],
+        dropDictionary: ["d"],
+        noRename: true,
+        destructive: true,
+      };
+      const z = using("f", "z").replace("x String", "y String");
+      yield* p.schema({
+        ...files,
+        z,
+        a: using("e", "a"),
+        f: reading("f", "o"),
+      });
+      expect(yield* p.plan(options)).toEqual([
+        "CREATE DICTIONARY f",
+        "ALTER TABLE z DROP COLUMN x",
+        "ALTER TABLE z ADD COLUMN y",
+        "DROP DICTIONARY d",
+        "RENAME TABLE src TO dst;",
+        "CREATE DICTIONARY e",
+        "CREATE TABLE a",
+      ]);
+      // d has to go before the rename, and z needs e before that.
+      yield* p.schema({ ...files, z: z.replace("'f'", "'e'") });
+      expect(yield* p.fails(p.plan(options))).toMatch(
+        /Clickbox cannot put these changes in an order that works/,
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("replaces one dictionary by another with a new name", () =>
+    Effect.gen(function* () {
+      const mv2 = mv.replace("SELECT", "SELECT id,");
+      const p = yield* saved([src, o, d, plainView, mv2], {});
+      const e = d.replace(" d ", " e ");
+      const other = (sql: string) => sql.replaceAll("'d'", "'e'");
+      yield* p.schema({ src, o, e, v: other(plainView), mv: other(mv2) });
+      expect(yield* p.plan({ dropDictionary: ["d"], preserve: true })).toEqual([
+        "CREATE DICTIONARY e",
+        "ALTER TABLE mv MODIFY QUERY SELECT",
+        "CREATE OR REPLACE VIEW v",
+        "DROP DICTIONARY d",
+      ]);
+      yield* generate(p.root, "swap", {
+        dropDictionary: ["d"],
+        preserve: true,
+        destructive: true,
+      });
+      expect(yield* p.check).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("refuses what it cannot do with schema/", () =>
+    Effect.gen(function* () {
+      const p = yield* saved([src, d, using("d")], {});
+      const files = { src, d, t: using("d") };
+      const refuses = (
+        files: Record<string, string>,
+        reason: RegExp,
+        options?: Parameters<typeof generate>[2],
+      ) =>
         Effect.gen(function* () {
-          const error = yield* Effect.flip(
-            generate(
-              root,
-              revert ?? "change",
-              { destructive: true, dropTable, preview: true },
-              !!revert,
-            ),
-          );
-          expect(String((error as Error).message)).toContain(reason);
+          yield* p.schema(files);
+          expect(yield* p.fails(p.plan(options))).toMatch(reason);
         });
-      yield* write(
-        "schema/src.sql",
-        src.replace("name String, n", "m UInt8, n"),
+      yield* refuses(
+        { ...files, d: d.replace("HASHED", "FLAT") },
+        /^d: Clickbox cannot change a dictionary yet\./,
       );
-      yield* fails(reads("src.name"));
-      yield* write(
-        "schema/src.sql",
-        "CREATE TABLE other (id UInt8) ENGINE=Memory",
+      expect(yield* p.fails(p.check)).toMatch(/^d: Desired schema differs/);
+      yield* refuses(
+        { src, t: using("d") },
+        /t\.sql: t uses the dictionary d, which schema\/ does not define/,
       );
-      yield* fails(reads("src"), undefined, ["src"]);
-      yield* write("schema/src.sql", `${src};\n${d}`);
-      yield* fails("Clickbox cannot read dictionaries from schema/ yet.");
-      yield* write("schema/src.sql", `${src};\n${plainView}`);
-      yield* fails(
-        "Clickbox cannot read dictGet and dictHas from schema/ yet.",
+      yield* refuses(
+        { d, t: using("d") },
+        /d\.sql: Dictionary d reads src, which schema\/ does not define/,
       );
-      // Without this, generate would propose to drop the view.
-      yield* write(
-        "schema/src.sql",
-        src.replace("n UInt8", "n UInt8, m UInt8"),
+      yield* refuses(
+        { ...files, src: src.replace("name String, ", "") },
+        /reads src\.name|cannot read|not a column/,
       );
-      yield* write("migrations/20260102000000_v/migration.sql", plainView);
-      const reason = "cannot compare your migrations with schema/ yet";
-      yield* fails(reason);
+      yield* refuses(
+        {
+          ...files,
+          d: "CREATE TABLE d (id UInt64) ENGINE=MergeTree ORDER BY id",
+        },
+        /t uses the dictionary d/,
+      );
+      yield* refuses(
+        {
+          ...files,
+          w: plainView.replace(
+            "dictGet('d', 'name', id)",
+            "dictGet('d', 'name', 1)",
+          ),
+        },
+        /already needs the rows of the dictionary d/,
+      );
+      yield* refuses(
+        { ...files, d: `${d};\n${d}` },
+        /Duplicate definition for d/,
+      );
+      yield* p.schema(files);
       expect(
-        String(yield* Effect.flip(checkDesired(root, yield* load(root)))),
-      ).toContain(reason);
-      yield* write("migrations/20260103000000_w/migration.sql", "DROP VIEW v");
-      expect(yield* checkDesired(root, yield* load(root))).toBe(true);
-      // These are only names.
-      const named =
-        "CREATE TABLE dictHas (dictGet UInt8) ENGINE=MergeTree ORDER BY dictGet";
-      yield* write("migrations/20260104000000_n/migration.sql", named);
-      yield* write("schema/named.sql", named);
-      expect(yield* checkDesired(root, yield* load(root))).toBe(true);
-      yield* fails(
-        "Clickbox cannot revert a migration with a dictionary yet.",
-        "20260101000000_a",
-      );
+        yield* p.fails(
+          generate(p.root, "20260101000000_a", { preview: true }, true),
+        ),
+      ).toMatch(/cannot revert a migration with a dictionary yet/);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("never shows the credentials of a file in schema/", () =>
+    Effect.gen(function* () {
+      const p = yield* saved([src], {});
+      for (const secret of [
+        "POSTGRESQL(HOST 'h' PORT 5432 USER 'u' PASSWORD 'TOPSECRET' DB 'x' TABLE 'y')",
+        "CLICKHOUSE(TABLE 'src' PASSWORD 'TOPSECRET')",
+        "HTTP(URL 'https://TOPSECRET@example.com' FORMAT 'CSV')",
+        "MYSQL(NAME c PASSWORD 'TOPSECRET",
+      ]) {
+        yield* p.schema({ src, d: dictionary("d", secret) });
+        for (const run of [p.plan(), p.check]) {
+          const error = yield* Effect.flip<unknown, unknown, any>(run);
+          expect(JSON.stringify(error) + String(error)).not.toContain(
+            "TOPSECRET",
+          );
+          expect(String(error)).toContain("d.sql");
+        }
+      }
     }).pipe(Effect.scoped),
   );
 });

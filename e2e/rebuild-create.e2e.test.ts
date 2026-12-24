@@ -201,15 +201,14 @@ serverTests("Rebuild create", (it) => {
   it.effect("rebuilds twice, and push leaves the old tables alone", () =>
     Effect.gen(function* () {
       const p = yield* project();
-      // schema/ has neither the dictionary nor the old tables.
+      // schema/ has the dictionary, but not the old tables.
       const names =
         "CREATE TABLE names (id UInt64, name String) ENGINE=MergeTree ORDER BY id;\n";
+      const d =
+        "CREATE DICTIONARY d (id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'names')) LAYOUT(HASHED()) LIFETIME(300)";
       yield* p.file("schema/names.sql", names);
-      yield* p.addMigration(
-        "names",
-        names +
-          "CREATE DICTIONARY d (id UInt64, name String) PRIMARY KEY id SOURCE(CLICKHOUSE(TABLE 'names')) LAYOUT(HASHED()) LIFETIME(300)",
-      );
+      yield* p.file("schema/d.sql", d);
+      yield* p.addMigration("names", names + d);
       yield* p.apply;
       const { old } = yield* p.cmd(["rebuild", "create", "events"]);
       yield* p.cmd(["migrate", "apply"], /1 statements applied/);
