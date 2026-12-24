@@ -282,6 +282,25 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
         result as true | string,
       ] as const,
   ),
+  // The order inside one ALTER TABLE does not matter to ClickHouse.
+  ...[
+    [", MODIFY COLUMN n UInt64 DEFAULT 1", "t.n cannot get a default"],
+    ["; ALTER TABLE t MODIFY COLUMN n UInt64 DEFAULT 1", "t.n cannot get a"],
+    [", ADD COLUMN y UInt64 DEFAULT 1", true],
+    [", ADD COLUMN k UInt64 ALIAS 1", "t.k cannot get a default", "k"],
+  ].map(
+    ([then, result, key = "n"]) =>
+      [
+        `a default on the key after the lookup: ${then}`,
+        [
+          src,
+          d,
+          "CREATE TABLE t (id UInt64, n UInt64) ENGINE=MergeTree ORDER BY id",
+          ...(byName.replace("id)", `${key})`) + then).split("; "),
+        ],
+        result as true | string,
+      ] as const,
+  ),
   ...(["ALIAS", "MATERIALIZED"] as const).map(
     (kind) =>
       [

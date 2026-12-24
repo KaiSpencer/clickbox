@@ -771,6 +771,16 @@ const validate = Effect.fn("Migration.validate")(function* (
       )
     );
   };
+  // With a default on its key, ClickHouse can run a lookup in ALTER TABLE.
+  const givesDefault = (name: string, column: string) => {
+    const use = tables
+      .get(name)
+      ?.uses.find((u) => u.dictionaries && u.columns.has(column));
+    return (
+      use &&
+      `${name}.${column} cannot get a default of its own, because the ${use.clause} expression of ${name}.${use.owner} uses it together with a dictionary. ClickHouse could then need the source of the dictionary to change the table.`
+    );
+  };
   // The dictionaries that a statement uses, or why it is refused.
   const lookUp = (
     path: string,
@@ -1143,6 +1153,10 @@ const validate = Effect.fn("Migration.validate")(function* (
                 " already exists at this point" +
                 alike(step.sql)
             );
+        const given =
+          command.col_decl.default_specifier &&
+          givesDefault(step.target, command.col_decl.name);
+        if (given) return given;
         // Some queries stop working once the table has another column.
         for (const [name, view] of activeViews)
           for (const column of types.keys())
@@ -1596,6 +1610,8 @@ const validate = Effect.fn("Migration.validate")(function* (
             .filter((t) => t.text !== ";");
           let value = previous.value;
           if (tokens[7]?.text.toUpperCase() === "DEFAULT") {
+            const given = givesDefault(step.target, step.column);
+            if (given) return given;
             if (!literal(step.dataType, valueTokens))
               return (
                 "DEFAULT for " +
