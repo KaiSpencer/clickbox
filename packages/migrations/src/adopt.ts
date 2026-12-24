@@ -31,7 +31,8 @@ import {
   projectId,
   readSteps,
 } from "./source.ts";
-import { adviseReplicas, checkReplicas } from "./replicas.ts";
+import { adviseReplicas, checkReplicas, refuseExternal } from "./replicas.ts";
+import { plainSteps, refuseReplicatedSteps } from "./replicated.ts";
 import { engines, validateDeployment } from "./validate.ts";
 
 const metadata = Schema.decodeUnknownEffect(
@@ -48,6 +49,7 @@ const metadata = Schema.decodeUnknownEffect(
 // The engines the migration runner accepts, plus views and dictionaries.
 const adoptable: readonly string[] = [
   ...engines,
+  ...engines.map((name) => "Replicated" + name),
   "MaterializedView",
   "View",
   "Dictionary",
@@ -402,7 +404,9 @@ const verifyDefinitions = Effect.fn("Adopt.verifyDefinitions")(function* (
   for (const step of steps)
     if (step.kind === "view" && step.replaces && !tables.has(step.destination))
       return yield* missing(step.target, step.destination);
-  const views = yield* validateDeployment(steps).pipe(
+  // Adoption can describe replicated tables. Only recording them is refused.
+  const views = yield* plainSteps(steps).pipe(
+    Effect.flatMap(validateDeployment),
     Effect.mapError((error) => {
       if (!(error instanceof InvalidMigration)) return error;
       const step = steps.find((s) => s.path === error.path);
@@ -473,6 +477,8 @@ const record = Effect.fn("Adopt.record")(function* (root: string) {
       "Expected a generated baseline and project ID. Run migrate adopt first.",
     );
   const steps = yield* readSteps(root, [first]);
+  yield* refuseReplicatedSteps(steps);
+  yield* refuseExternal(root);
   const names = steps.map((s) => s.target);
   const { objects, live } = yield* inspect(names);
   yield* checkReplaced(objects);
@@ -550,7 +556,7 @@ export const pullExternal = Effect.fn("Schema.pullExternal")(function* (
     snapshots.push({ file, old, sql: obj.sql + "\n" });
   }
   const steps = yield* Effect.scoped(parseChanges(objects.map((o) => o.sql)));
-  yield* validateDeployment(steps);
+  yield* validateDeployment(yield* plainSteps(steps));
   const changed = snapshots.filter((s) => s.old !== s.sql);
   const token = hash(snapshots).slice(0, 20);
   if (changed.some((s) => s.old !== undefined) && confirm !== token)

@@ -2,8 +2,9 @@ import { editorTokens, viewTarget } from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 
 // ClickHouse Cloud stores every MergeTree table as SharedMergeTree with these
-// server-chosen arguments. Any other Keeper path stays visible as drift.
-const shared = /^Shared(\w*MergeTree)$/;
+// server-chosen arguments. Replicated tables get the same ones by default, and
+// keep their name. Any other Keeper path stays visible as drift.
+const inKeeper = /^(?:Shared|(?=Replicated))(\w*MergeTree)$/;
 const keeper = ["'/clickhouse/tables/{uuid}/{shard}'", "'{replica}'"];
 
 // Words that end the list of tables after FROM.
@@ -84,7 +85,7 @@ export const portable = Effect.fn("Adopt.portable")(function* (
       table = false;
       const name = tokens[i + 2],
         args = tokens.slice(i + 3, i + 8);
-      const logical = name?.word && shared.exec(name.text)?.[1];
+      const logical = name?.word && inKeeper.exec(name.text)?.[1];
       if (
         logical &&
         args[0]?.text === "(" &&

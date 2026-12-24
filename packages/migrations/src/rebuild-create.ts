@@ -38,7 +38,7 @@ import {
 } from "./rebuild.ts";
 import { declared } from "./rehearsal.ts";
 import { changedClauses } from "./rejection.ts";
-import { checkReplicas } from "./replicas.ts";
+import { checkReplicas, refuseExternal } from "./replicas.ts";
 import {
   checkOwnership,
   definitions,
@@ -57,6 +57,7 @@ import {
   readSteps,
   type MigrationSteps,
 } from "./source.ts";
+import { isReplicated } from "./replicated.ts";
 import { validateDeployment } from "./validate.ts";
 
 type Table = Snapshot[number];
@@ -263,7 +264,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
     if ([from, to].some((t) => t.engine !== "MergeTree"))
       return yield* fault(
         table,
-        `A rebuild supports only MergeTree tables for now, and this one ${from.engine === to.engine ? `uses ${from.engine}` : `changes from ${from.engine} to ${to.engine}`}.`,
+        `A rebuild supports only MergeTree tables for now, and this one ${from.engine === to.engine ? `uses ${from.engine}` : `changes from ${from.engine} to ${to.engine}`}.${[from, to].some((t) => isReplicated(t.engine)) ? " Create a second table with another name and copy the rows into it instead." : ""}`,
       );
     const change = yield* compare(from, to);
     if (change.others.length)
@@ -434,6 +435,7 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
   r: Rebuild,
 ) {
   return yield* Effect.gen(function* () {
+    yield* refuseExternal(root);
     yield* checkReplicas({ project: true, jobs: true });
     const journal = yield* MigrationJournal.pipe(
       Effect.provide(MigrationJournal.clickhouse(id)),

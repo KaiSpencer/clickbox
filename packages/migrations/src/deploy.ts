@@ -46,6 +46,7 @@ import {
   mayReplace,
 } from "./model.ts";
 import { keepsFailing, partsState } from "./projection-parts.ts";
+import { refuseExternal } from "./replicas.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
   clashes,
@@ -1708,6 +1709,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // and get an approval of their own, but whatever refuses them does so here.
   now: MigrationSteps = pending,
 ) {
+  yield* refuseExternal(root);
   for (const step of pending) {
     if (step.kind !== "view") continue;
     const user = viewDefiner(yield* parseSql(step.sql));

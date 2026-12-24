@@ -14,6 +14,7 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import { externalSteps, readSteps, type MigrationSteps } from "./source.ts";
+import { plainSteps, withReplicated } from "./replicated.ts";
 import { validateReplay } from "./validate.ts";
 import { batchKey, exchange, type ReplacedDictionary } from "./model.ts";
 import { readDictionary, takenAway } from "@clickbox/core/dictionary";
@@ -341,7 +342,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
   root?: string,
   useCache = true,
 ) {
-  const external = root ? yield* externalSteps(root) : [];
+  const contractSteps = root ? yield* externalSteps(root) : [];
+  const external = yield* plainSteps(contractSteps);
   const names = new Set(external.map((s) => s.target));
   const parent = yield* Effect.scope;
   type Engine = {
@@ -375,7 +377,10 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       return {
         version,
         contracts: external.length
-          ? yield* replayed(yield* inspectSchema(), external)
+          ? yield* withReplicated(
+              yield* replayed(yield* inspectSchema(), external),
+              contractSteps,
+            )
           : [],
       };
     }).pipe(
@@ -394,7 +399,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       early: [],
     });
   });
-  const run = Effect.fn("Schema.reconstruct")(function* (
+  const runPlain = Effect.fn("Schema.reconstruct")(function* (
     steps: MigrationSteps,
     // Seeds here also run, because an insert can fail in a view that a later
     // statement drops. Views here must be able to write if they still exist at
@@ -550,6 +555,13 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     if (cache) yield* cache.write(state);
     return state;
   });
+  const run = Effect.fnUntraced(function* (
+    steps: MigrationSteps,
+    ...rest: MigrationSteps[]
+  ) {
+    const state = yield* runPlain(yield* plainSteps(steps), ...rest);
+    return yield* withReplicated(state, steps);
+  });
   const contracts = Effect.gen(function* () {
     if (!external.length) return [];
     return (engine ?? (yield* start())).contracts;
@@ -591,7 +603,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       );
     },
     contracts,
-    external,
+    external: contractSteps,
     /** The first statement that needs the rows of each dictionary. */
     early: Effect.fnUntraced(function* (steps: MigrationSteps) {
       yield* run(steps);

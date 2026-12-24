@@ -35,9 +35,9 @@ beforeAll(async () => {
 });
 afterAll(() => compose("down", "--volumes"));
 
-const send = (server: 0 | 1, query: string) =>
+const send = (server: 0 | 1, query: string, database = "default") =>
   Effect.tryPromise(async () => {
-    const client = createClient({ url: servers[server] });
+    const client = createClient({ url: servers[server], database });
     try {
       await client.command({ query });
     } finally {
@@ -318,6 +318,116 @@ it.effect("names the grant that it needs to count replicas", () =>
     expect(
       (yield* clickboxJson(["migrate", "apply", migrations], url)).applied,
     ).toHaveLength(4);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("describes replicated tables, and does not change them yet", () =>
+  Effect.gen(function* () {
+    const { fs, dir } = yield* project;
+    yield* replica(0, "defined");
+    yield* replica(1, "defined");
+    // A project of its own in a new directory.
+    const start = Effect.fnUntraced(function* (name: string) {
+      const cwd = join(dir, name);
+      yield* fs.makeDirectory(cwd);
+      yield* clickboxJson(["migrate", "init"], undefined, undefined, cwd);
+      return {
+        cwd,
+        at: (server: 0 | 1, args: string, failure?: RegExp) =>
+          clickboxJson(
+            args.split(" "),
+            servers[server] + "/defined",
+            failure,
+            cwd,
+          ),
+      };
+    });
+    const mine = yield* start("mine");
+    yield* fs.makeDirectory(join(mine.cwd, "schema"));
+    const engines = {
+      plain: "ReplicatedMergeTree",
+      replacing: "ReplicatedReplacingMergeTree(ver, gone)",
+      summing: "ReplicatedSummingMergeTree((n))",
+      aggregating: "ReplicatedAggregatingMergeTree",
+      collapsing: "ReplicatedCollapsingMergeTree(sign)",
+      versioned: "ReplicatedVersionedCollapsingMergeTree(sign, ver)",
+    };
+    for (const [name, engine] of Object.entries(engines)) {
+      const n =
+        name === "aggregating"
+          ? "SimpleAggregateFunction(sum, UInt64)"
+          : "UInt64";
+      const [ver, gone, sign] =
+        name === "aggregating"
+          ? ["", "", ""]
+          : [", ver UInt64", ", gone UInt8", ", sign Int8"];
+      yield* fs.writeFileString(
+        join(mine.cwd, "schema", name + ".sql"),
+        `CREATE TABLE ${name} (id UInt64, n ${n}${ver}${gone}${sign}) ENGINE = ${engine} PARTITION BY id % 4 ORDER BY id SETTINGS min_bytes_for_wide_part = 0;`,
+      );
+    }
+    yield* fs.writeFileString(
+      join(mine.cwd, "schema", "to_summing.sql"),
+      "CREATE MATERIALIZED VIEW to_summing TO summing AS SELECT id, sum(n) AS n FROM plain GROUP BY id;",
+    );
+    const { sql } = yield* mine.at(0, "migrate generate initial");
+    expect(sql).toHaveLength(7);
+
+    // It says so before anybody approves the plan, and sends nothing.
+    const refused = /cannot change a database with replicated tables yet/;
+    yield* mine.at(0, "migrate plan", refused);
+    yield* mine.at(0, "migrate apply", refused);
+    // One replica does not make it possible either. Without any migrations,
+    // schema push would create the tables itself.
+    yield* replica(0, "alone");
+    const pushed = yield* start("pushed");
+    yield* fs.copy(join(mine.cwd, "schema"), join(pushed.cwd, "schema"));
+    for (const [args, cwd] of [
+      ["migrate apply", mine.cwd],
+      ["schema push", pushed.cwd],
+    ] as const)
+      yield* clickboxJson(args.split(" "), servers[0] + "/alone", refused, cwd);
+    expect(
+      yield* count(0, "system.tables WHERE database IN ('defined', 'alone')"),
+    ).toBe(0);
+
+    // Something else creates the tables. Both servers then show what Clickbox
+    // expects, and the same definitions come back.
+    for (const statement of sql) yield* send(0, statement, "defined");
+    for (const server of [0, 1] as const) {
+      const found = yield* start("adopted" + server);
+      const { objects } = yield* found.at(server, "migrate adopt");
+      expect(objects).toHaveLength(7);
+      for (const name of Object.keys(engines)) {
+        const text = yield* fs.readFileString(
+          join(found.cwd, "schema", name + ".sql"),
+        );
+        expect(sql).toContain(text.trim());
+      }
+      expect((yield* found.at(server, "migrate check")).replayed).toBe(7);
+      yield* found.at(server, "migrate adopt --apply", refused);
+      yield* found.at(server, "migrate plan", refused);
+    }
+
+    // The source of a view can belong to somebody else.
+    const reader = yield* start("reader");
+    yield* reader.at(0, "schema pull --external --table plain");
+    expect((yield* reader.at(1, "schema diff")).changes).toEqual([]);
+    yield* reader.at(0, "migrate apply", refused);
+    yield* send(0, "ALTER TABLE defined.plain ADD COLUMN late UInt8");
+    yield* reader.at(1, "schema diff", /External schema changed/);
+
+    yield* send(0, "CREATE DATABASE custom");
+    yield* send(
+      0,
+      "CREATE TABLE custom.t (id UInt64) ENGINE = ReplicatedMergeTree('/custom/t', '{replica}') ORDER BY id",
+    );
+    yield* clickboxJson(
+      ["migrate", "adopt"],
+      servers[0] + "/custom",
+      /own path or replica name in Keeper/,
+      (yield* start("custom")).cwd,
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

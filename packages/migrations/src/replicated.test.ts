@@ -1,0 +1,153 @@
+import * as Effect from "effect/Effect";
+import { expect, it } from "@effect/vitest";
+import { adaptLocal } from "./adapt.ts";
+import { parseChanges } from "./generate.ts";
+import { portable } from "./portable.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { plainSteps, withReplicated } from "./replicated.ts";
+import { validateDeployment, validateReplay } from "./validate.ts";
+
+const table = (engine: string, name = "events") =>
+  `CREATE TABLE ${name} (id UInt64, ver UInt64, sign Int8) ENGINE = ${engine} ORDER BY id;`;
+const keeper = "'/clickhouse/tables/{uuid}/{shard}', '{replica}'";
+const parse = (...sql: string[]) =>
+  Effect.scoped(parseChanges(sql)).pipe(Effect.provide(NodeServices.layer));
+const reason = (...sql: string[]) =>
+  parse(...sql).pipe(
+    Effect.flatMap((steps) => Effect.flip(validateReplay(steps))),
+    Effect.map((error) => String((error as { reason?: string }).reason)),
+  );
+
+const engines = [
+  ["ReplicatedMergeTree", ""],
+  ["ReplicatedReplacingMergeTree", "ver"],
+  ["ReplicatedSummingMergeTree", "ver"],
+  ["ReplicatedAggregatingMergeTree", ""],
+  ["ReplicatedCollapsingMergeTree", "sign"],
+  ["ReplicatedVersionedCollapsingMergeTree", "sign, ver"],
+] as const;
+
+it.effect.each(engines)("replays %s(%s) and gives it back", ([name, args]) =>
+  Effect.gen(function* () {
+    const written = args ? `${name}(${args})` : name;
+    const steps = yield* parse(table(written));
+    yield* validateReplay(steps);
+    const [plain] = yield* plainSteps(steps);
+    expect(plain!.sql.trim()).toBe(table(written.replace("Replicated", "")));
+    const snapshot = [
+      {
+        name: "events",
+        engine: name.replace("Replicated", ""),
+        sql: plain!.sql,
+        columns: [],
+      },
+    ];
+    expect(yield* withReplicated(snapshot, steps)).toEqual([
+      { ...snapshot[0], engine: name, sql: steps[0]!.sql },
+    ]);
+    // What a server shows for it is the same definition.
+    const live = table(
+      `${name}(${[keeper, ...(args ? [args] : [])].join(", ")})`,
+      "app.events",
+    ).slice(0, -1);
+    expect(yield* portable(live, "app", name)).toEqual({
+      sql: table(written),
+      engine: name,
+    });
+  }),
+);
+
+it.effect.each([
+  "ReplicatedMergeTree('/t/events', '{replica}')",
+  `ReplicatedMergeTree(${keeper})`,
+  `ReplicatedReplacingMergeTree(${keeper}, ver)`,
+  "ReplicatedMergeTree(concat('/t', '/events'), 'one')",
+])("refuses the Keeper path in %s", (engine) =>
+  Effect.gen(function* () {
+    const name = engine.slice(0, engine.indexOf("("));
+    expect(yield* reason(table(engine))).toMatch(
+      `Table events has its own path or replica name in Keeper. Clickbox supports only the ones that ClickHouse chooses, so write ENGINE = ${name} without them.`,
+    );
+  }),
+);
+
+it.effect("still analyses the Keeper paths of other tools", () =>
+  Effect.gen(function* () {
+    const steps = yield* parse(
+      table("ReplicatedReplacingMergeTree('/t/events', 'one', ver)"),
+    );
+    const { local, adaptations } = yield* adaptLocal(steps);
+    expect(local[0]!.sql.trim()).toBe(table("ReplacingMergeTree(ver)"));
+    expect(adaptations).toEqual([
+      "events: ReplicatedReplacingMergeTree → ReplacingMergeTree (replication unverified)",
+    ]);
+  }),
+);
+
+it.effect("follows the table when it is renamed, dropped and replaced", () =>
+  Effect.gen(function* () {
+    const steps = yield* parse(
+      table("ReplicatedMergeTree"),
+      "RENAME TABLE events TO old;",
+      table("MergeTree"),
+      // Does nothing, because the table exists.
+      table("ReplicatedMergeTree", "IF NOT EXISTS events"),
+      table("ReplicatedMergeTree", "gone"),
+      "DROP TABLE gone;",
+      table("MergeTree", "gone"),
+    );
+    const snapshot = ["events", "gone", "old"].map((name) => ({
+      name,
+      engine: "MergeTree",
+      sql: table("MergeTree", name),
+      columns: [],
+    }));
+    const restored = yield* withReplicated(snapshot, steps);
+    expect(restored.map((t) => [t.name, t.engine])).toEqual([
+      ["events", "MergeTree"],
+      ["gone", "MergeTree"],
+      ["old", "ReplicatedMergeTree"],
+    ]);
+  }),
+);
+
+it.effect("leaves the word alone outside the engine", () =>
+  Effect.gen(function* () {
+    const sql =
+      "CREATE TABLE engine (id UInt64 DEFAULT 1 COMMENT 'ENGINE = ReplicatedMergeTree') ENGINE = MergeTree ORDER BY id /* ReplicatedMergeTree */;";
+    const steps = yield* parse(sql);
+    expect(yield* plainSteps(steps)).toEqual(steps);
+    yield* validateDeployment(steps);
+  }),
+);
+
+it.effect("refuses to swap or replace a replicated table, and says why", () =>
+  Effect.gen(function* () {
+    const next = table("MergeTree", "next");
+    expect(
+      yield* reason(
+        table("ReplicatedMergeTree"),
+        next,
+        "EXCHANGE TABLES next AND events;",
+      ),
+    ).toMatch(/EXCHANGE TABLES for replicated tables, such as events.*RENAME/);
+    expect(
+      yield* reason(
+        table("ReplicatedMergeTree"),
+        next,
+        "CREATE MATERIALIZED VIEW v REFRESH EVERY 1 HOUR TO events AS SELECT id, ver, sign FROM next;",
+      ),
+    ).toMatch(/View v replaces the replicated table events.*APPEND/);
+  }),
+);
+
+it.effect("refuses to deploy a replicated table", () =>
+  Effect.gen(function* () {
+    const steps = yield* parse(table("ReplicatedMergeTree"));
+    expect(yield* Effect.flip(validateDeployment(steps))).toMatchObject({
+      reason: expect.stringMatching(
+        /^Clickbox cannot change a database with replicated tables yet, and events uses ReplicatedMergeTree\./,
+      ),
+    });
+  }),
+);

@@ -14,7 +14,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Dictionaries.** `CREATE DICTIONARY` in a migration or in `schema/`, and `CREATE OR REPLACE DICTIONARY` and `DROP DICTIONARY` in a migration. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
-- **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
+- **Replication.** You can define, generate and check migrations for `ReplicatedMergeTree` and its variants, but Clickbox cannot apply them yet. It refuses distributed DDL such as `ON CLUSTER`. See [replicated tables](#replicated-tables). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
 ### Table clauses
 
@@ -584,7 +584,7 @@ Drop the view first. Clickbox cannot see applications that insert into the table
 
 Migrations, drift checks, adoption and backfills work against ClickHouse Cloud. Write `ENGINE = MergeTree` as usual.
 
-Cloud stores such tables as SharedMergeTree and reports them as `SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')`. Clickbox reads exactly these server-chosen arguments as the logical engine, for example `MergeTree` or `ReplacingMergeTree(ver)`. Adopted schema files and baselines keep the portable form, so one committed baseline works on Cloud and on a self-hosted server. Any other Keeper path or replica name still appears as drift or as an unsupported engine, and migrations that name Shared or Replicated engines directly are rejected.
+Cloud stores such tables as SharedMergeTree and reports them as `SharedMergeTree('/clickhouse/tables/{uuid}/{shard}', '{replica}')`. Clickbox reads exactly these server-chosen arguments as the logical engine, for example `MergeTree` or `ReplacingMergeTree(ver)`. Adopted schema files and baselines keep the portable form, so one committed baseline works on Cloud and on a self-hosted server. Any other Keeper path or replica name still appears as drift or as an unsupported engine, and `migrate plan` and `migrate apply` reject migrations that name Shared or Replicated engines directly.
 
 A Cloud service can route each request to a different replica.
 
@@ -597,7 +597,7 @@ A Cloud service can route each request to a different replica.
 
 This section is about servers that you run yourself. It does not apply to ClickHouse Cloud, or to databases with the `Atomic` engine.
 
-A database with the `Replicated` engine copies table definitions to all of its replicas. It does not copy the rows of a table with a plain engine such as `MergeTree`, and Clickbox does not support `ReplicatedMergeTree` yet. Rows then exist only on the replica that received the insert. The migration history has the same problem, so another replica can report that nothing was applied.
+A database with the `Replicated` engine copies table definitions to all of its replicas. It does not copy the rows of a table with a plain engine such as `MergeTree`, and Clickbox [cannot create replicated tables](#replicated-tables) yet. Rows then exist only on the replica that received the insert. The migration history has the same problem, so another replica can report that nothing was applied.
 
 | Replicas | What Clickbox does |
 | --- | --- |
@@ -634,6 +634,37 @@ If several replicas hold rows, or you cannot be sure, do not remove any of them 
 - Rows that you insert into a table also run its materialized views, so results that you copy as well are counted twice.
 - `SELECT *` leaves out `MATERIALIZED` columns, and ClickHouse computes them again on insert.
 - A [backfill](backfills.md) that is recorded as verified on one replica says nothing about rows that you add later.
+
+## Replicated tables
+
+Clickbox cannot apply migrations with replicated tables yet. It can describe such tables on servers that you run yourself, so you can keep their definitions in `schema/` and review changes to them:
+
+```sql
+CREATE TABLE events (id UInt64, ts DateTime) ENGINE = ReplicatedMergeTree ORDER BY id;
+```
+
+Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggregating`, `Collapsing` and `VersionedCollapsing` variants. Keep arguments such as the version in `ReplicatedReplacingMergeTree(ver)`, and leave out the Keeper path and the replica name. ClickHouse then chooses them, and Clickbox compares only tables that have ClickHouse's default ones, `'/clickhouse/tables/{uuid}/{shard}'` and `'{replica}'`.
+
+| Works | What it does with replicated tables |
+| --- | --- |
+| `migrate generate`, `migrate check`, `ci` and `check` | Replay them in chDB with the plain engine, because chDB has no Keeper. This tests the SQL, not the replication. |
+| [`clickbox dev`](dev.md) | Uses the plain engine, on its single server |
+| `migrate adopt` | Writes the definitions from a server to `schema/` and a baseline. It cannot record the baseline yet. |
+| `schema pull --external`, `schema diff` | Read them as tables that [something else manages](existing-database.md) |
+
+These commands are refused, and change nothing:
+
+- `migrate plan`, `migrate status` and `migrate apply`, if any migration has a replicated table
+- `migrate adopt --apply`, and `schema push`, `accept` and `restore`
+- `backfill create`, `run`, `resume` and `reverify`, and all `rebuild` commands that create or copy a table
+- all commands that write, if a table in `external/` is replicated. A view runs only on the replica that receives an insert, so it could miss rows.
+
+Some definitions and changes are refused earlier, by `migrate generate`:
+
+- **A Keeper path or replica name of your own.** `migrate check` without a `schema/` directory, `check --offline`, `ci` and `dev` still accept them, for projects that another tool deploys.
+- **`EXCHANGE TABLES`.** Stop reads and writes and rename both tables instead.
+- **A view that [replaces its table](#views-that-replace-their-table).** Use `REFRESH` with `APPEND`.
+- **Another sorting key, partition key or column type.** Create a second table, or add a column, and copy the rows into it.
 
 ## What the journal records
 

@@ -4,10 +4,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import { backfillTable, JournalName } from "./journal.ts";
+import { refuseReplicatedSteps } from "./replicated.ts";
+import { externalSteps } from "./source.ts";
 
 // A Replicated database copies table definitions to every replica, but not the
 // rows of a table without a Replicated engine. Clickbox deploys no Replicated
-// engines yet, so its tables and its journal would hold other rows on each.
+// engines yet (see replicated.ts), so its tables and its journal would hold other rows on each.
 const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-databases";
 const alternative =
@@ -146,7 +148,7 @@ const inspect = Effect.fn("Replicas.inspect")(function* ({
     });
   for (const { name, target } of found) {
     let reason =
-      "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox does not support Replicated table engines yet.";
+      "The Replicated engine of this database does not copy the rows of plain tables to other replicas, and Clickbox cannot create replicated tables yet.";
     if (!target) {
       // Someone may have created these tables with a Replicated engine.
       const names = [journal, ...(jobs ? [backfillTable(journal)] : [])];
@@ -231,3 +233,10 @@ export const adviseReplicas = Effect.fn("Replicas.advise")(function* (
           : ""),
     );
 }, unchecked);
+
+/**
+ * For everything that writes. Rows that reach an external table through another
+ * replica would not run a view on this one.
+ */
+export const refuseExternal = (root: string) =>
+  Effect.flatMap(externalSteps(root), refuseReplicatedSteps);

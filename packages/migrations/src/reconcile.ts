@@ -55,7 +55,8 @@ import { MigrationJournal, targetIdentity } from "./journal.ts";
 import { validateReplay } from "./validate.ts";
 import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan } from "./plan.ts";
-import { checkReplicas } from "./replicas.ts";
+import { checkReplicas, refuseExternal } from "./replicas.ts";
+import { refuseReplicated } from "./replicated.ts";
 import {
   asPlanned,
   atomicOnly,
@@ -342,6 +343,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
   const id = yield* projectId(root);
   if (!id)
     return yield* fault(root, "Initialize a project before reconciling.");
+  yield* refuseExternal(root);
   if (confirm) yield* checkReplicas({ project: true });
   const db = yield* Database;
   const journal = yield* MigrationJournal.pipe(
@@ -492,6 +494,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       )
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
+  yield* refuseReplicated(
+    [...desired, ...actual].map((t) => ({ ...t, path: t.name })),
+  );
   if (push) {
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)

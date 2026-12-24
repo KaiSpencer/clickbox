@@ -736,7 +736,9 @@ export const changes = Effect.fn("Schema.changes")(function* (
         )
           return yield* fault(
             name + "." + c,
-            "Type changes require a separate lossless widening or a replacement column and verified backfill.",
+            previous.engine.startsWith("Replicated")
+              ? "Clickbox cannot change the type of a column in a replicated table yet. Add a column with the new type instead."
+              : "Type changes require a separate lossless widening or a replacement column and verified backfill.",
           );
         rewrite = true;
         warnings.push(
