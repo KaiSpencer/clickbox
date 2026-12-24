@@ -20,6 +20,8 @@ The export includes a baseline, which is a migration that describes the schema y
 
 Use the same committed baseline and project ID in every environment, and pause schema changes while you verify a target.
 
+**Not with replicated tables yet.** If the baseline has a `Replicated…MergeTree` table, both commands below refuse it and change nothing. You can still [keep the definitions and review changes to them](migration-reference.md#replicated-tables). To manage only the other objects, export again and name them with `--table`.
+
 | Target | Command | Result |
 | --- | --- | --- |
 | Existing database that matches the baseline | `npx clickbox migrate adopt --apply` | Verifies the recorded objects and records the baseline without running its DDL |
