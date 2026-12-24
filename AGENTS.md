@@ -62,4 +62,5 @@ Several agents often share this machine, and a full E2E run uses about five core
 - Package boundaries: `docs/contributing/architecture.md`
 - Migrations: `docs/contributing/migration-design.md`
 - Backfills: `docs/contributing/backfill-design.md`
+- `clickbox dev`: `docs/contributing/dev-server.md`
 - Releases: `docs/contributing/releasing.md`

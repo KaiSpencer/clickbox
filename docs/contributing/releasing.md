@@ -7,10 +7,10 @@ Use Node 24 and Nub 0.11.4. Start Docker for the ClickHouse tests.
 ```sh
 nub install --frozen-lockfile
 nub run check
-CLICKBOX_ARTIFACTS="$PWD/dist/packages" nub run test
+CLICKBOX_ARTIFACTS="$PWD/dist/packages" nub run test:packaging
 ```
 
-`check` includes `check:packages`, which builds the tools, assembles public manifests, packs both tarballs and runs an isolated smoke test. For just the files, run `nub run pack:packages`. Inspect `dist/packages/inventory.json` for artifact names, sizes and SHA-512 integrity. The workspace manifests stay private. Use only tarballs from the inventory.
+`check` includes `check:packages`, which builds the tools, assembles public manifests, packs both tarballs and runs an isolated smoke test. `test:packaging` installs the same tarballs into separate projects. CI and the release workflow run the other tests. For just the files, run `nub run pack:packages`. Inspect `dist/packages/inventory.json` for artifact names, sizes and SHA-512 integrity. The workspace manifests stay private. Use only tarballs from the inventory.
 
 To try the standalone CLI before publication, run this from the checkout.
 
