@@ -782,13 +782,14 @@ it.effect.each([
     "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS max_threads = 2",
     "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS max_threads = 2",
   ],
-  // It would change the column too.
   [
-    "SELECT 1, enable_global_with_statement = 0 FROM t SETTINGS enable_global_with_statement = 0",
-    undefined,
+    "WITH t AS (SELECT 1 AS x FROM t) SELECT x, enable_global_with_statement = 0 AS y FROM (SELECT x FROM t) SETTINGS join_use_nulls, enable_global_with_statement = -0",
+    "WITH t AS (SELECT 1 AS x FROM t) SELECT x, enable_global_with_statement = 0 AS y FROM (SELECT x FROM t) SETTINGS join_use_nulls, enable_global_with_statement = 1",
   ],
-  // The parser finds this name, and the tokens do not.
-  ["SELECT 1 SETTINGS `enable_global_with_stat\\x65ment` = 0", undefined],
+  [
+    "SELECT 1 SETTINGS `enable_global_with_stat\\x65ment` = 0",
+    "SELECT 1 SETTINGS `enable_global_with_stat\\x65ment` = 1",
+  ],
 ] as const)("only changes the setting in %s", ([query, expected]) =>
   Effect.gen(function* () {
     expect(yield* withGlobalWith(query)).toBe(expected);

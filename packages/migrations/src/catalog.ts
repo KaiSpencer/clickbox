@@ -419,7 +419,7 @@ export const returnedColumns = Effect.fn("Schema.returnedColumns")(function* (
   standIns: readonly string[] = [],
 ) {
   const items = standIns.length ? `WITH ${standIns.join(", ")} ` : "";
-  const query = (yield* withGlobalWith(select)) ?? select;
+  const query = yield* withGlobalWith(select);
   const source = `${items}SELECT * FROM (${query}\n) SETTINGS enable_global_with_statement = 1`;
   const rows = yield* db
     .rows(`DESCRIBE TABLE (${source})`)

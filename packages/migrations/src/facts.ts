@@ -500,8 +500,6 @@ export function settingChanges(value: unknown, name: string): Node[] {
     .filter(isNode)
     .filter((change) => change.name === name);
 }
-export const settingValue = (value: unknown) =>
-  String(isNode(value) ? value.value : value);
 // ClickHouse 21.2 turned enable_global_with_statement on. With an older value
 // for compatibility, some servers turn it off again inside the query, whatever
 // the query around it sets. A value that is not a version counts as older.

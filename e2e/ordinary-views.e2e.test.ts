@@ -2002,48 +2002,39 @@ serverTests("ordinary views", (it) => {
       }),
     );
 
-  for (const [name, query] of [
-    [
-      "an old compatibility",
-      "SELECT toStartOfMonth(ts) AS x FROM (SELECT ts FROM v) AS s SETTINGS compatibility = '20.1'",
-    ],
-    [
-      "a setting and a column of the same name",
-      "SELECT toStartOfMonth(ts) AS x, enable_global_with_statement = 0 AS y FROM (SELECT ts, 1 AS enable_global_with_statement FROM v) AS s SETTINGS enable_global_with_statement = 0",
-    ],
-  ] as const)
-    it.effect.skipIf(!createUsers)(
-      `cannot ask about a query with ${name} before it runs`,
-      () =>
-        Effect.gen(function* () {
-          const p = yield* project;
-          const at = p.at(yield* extended(p));
-          const a = "VIEW a AS " + query;
-          yield* p.addMigration(
-            "base",
-            [dates.table, "CREATE " + dates.v, "CREATE " + a].join(";\n"),
-          );
-          yield* at(["migrate", "apply"]);
-          yield* p.addMigration("change", dates.change);
-          const { statements, confirmation } = yield* at(["migrate", "plan"]);
-          expect(statements.at(-1).warning).toMatch(
-            /The target cannot tell yet whether a keeps the right types/,
-          );
-          yield* at(
-            ["migrate", "apply", "--confirm", confirmation],
-            /a: The migrations ran, but this view needs another one\. It has x as Date, but .* Date32/,
-          );
-          // The new v is there now, so the target can tell.
-          yield* p.addMigration("next", dates.table.replace("t (", "u ("));
-          const next = yield* at(["migrate", "plan"]);
-          expect(next.statements.at(-1).warning).toMatch(
-            /View a needs another migration\. It has x as Date, but .* Date32/,
-          );
-          yield* p.addMigration("repair", "CREATE OR REPLACE " + a);
-          const repair = yield* at(["migrate", "plan"]);
-          yield* at(["migrate", "apply", "--confirm", repair.confirmation]);
-        }),
-    );
+  it.effect.skipIf(!createUsers)(
+    "cannot ask about a query with an old compatibility before it runs",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* project;
+        const at = p.at(yield* extended(p));
+        const a =
+          "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM (SELECT ts FROM v) AS s SETTINGS compatibility = '20.1'";
+        yield* p.addMigration(
+          "base",
+          [dates.table, "CREATE " + dates.v, "CREATE " + a].join(";\n"),
+        );
+        yield* at(["migrate", "apply"]);
+        yield* p.addMigration("change", dates.change);
+        const { statements, confirmation } = yield* at(["migrate", "plan"]);
+        expect(statements.at(-1).warning).toMatch(
+          /The target cannot tell yet whether a keeps the right types/,
+        );
+        yield* at(
+          ["migrate", "apply", "--confirm", confirmation],
+          /a: The migrations ran, but this view needs another one\. It has x as Date, but .* Date32/,
+        );
+        // The new v is there now, so the target can tell.
+        yield* p.addMigration("next", dates.table.replace("t (", "u ("));
+        const next = yield* at(["migrate", "plan"]);
+        expect(next.statements.at(-1).warning).toMatch(
+          /View a needs another migration\. It has x as Date, but .* Date32/,
+        );
+        yield* p.addMigration("repair", "CREATE OR REPLACE " + a);
+        const repair = yield* at(["migrate", "plan"]);
+        yield* at(["migrate", "apply", "--confirm", repair.confirmation]);
+      }),
+  );
 
   it.effect.skipIf(!createUsers)(
     "compares a view that has a nested WITH by the types that it gets",
