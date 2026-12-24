@@ -783,7 +783,7 @@ serverTests("Migration recovery", (suite) => {
               {
                 match: ({ sql }) => {
                   rejected ||= sql.includes("CREATE TABLE times");
-                  return rejected && sql.includes("COLUMNS('^(path|digest");
+                  return rejected && sql.includes("AS events FROM");
                 },
                 fault: memory,
               },

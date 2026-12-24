@@ -218,7 +218,7 @@ serverTests("Rebuild", (it) => {
       // The first statement remembers which columns the journal has.
       const net = yield* faulty(p.url, {
         match: /name IN \('duration_ms','table_ids'\)/,
-        fault: { status: 200, body: "" },
+        fault: { status: 200, body: '{"wrong":[],"names":[]}\n' },
         once,
       });
       yield* p.apply(net.url, once ? /statements applied/ : /Unknown outcome/);
@@ -648,7 +648,7 @@ serverTests("Rebuild", (it) => {
       const p = yield* created();
       // This run reads the jobs before the restart, and the migrations after it.
       const slow = yield* hold(p.url, (sql) =>
-        /^SELECT COLUMNS.*FROM clickbox\.j_\w+(?<!_backfills)\b/.test(sql),
+        /AS events FROM clickbox\.j_\w+(?<!_backfills)\b/.test(sql),
       );
       const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
       yield* slow.waiting;

@@ -4,7 +4,8 @@ import { Database } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import { safeSettings, unfinished } from "./backfill.ts";
+import { unfinished } from "./backfill.ts";
+import { safeSettings } from "./settings.ts";
 import { checkVisible, ExactJournals, jobJournal } from "./journal.ts";
 import { rebuildsIn } from "./model.ts";
 import type { Event } from "./plan.ts";
@@ -235,8 +236,9 @@ it.live("finds a policy that comes while it reads a journal", () =>
               if (sql.startsWith("EXISTS")) return [{ result: 1 }];
               if (sql.includes("total_rows"))
                 return [{ total: "1", result: hidden ? 0 : 1 }];
-              if (sql.startsWith("SELECT COLUMNS")) hidden = policy;
-              return [];
+              if (!sql.includes("AS events FROM")) return [];
+              hidden = policy;
+              return [{ wrong: [], n: "0", events: [] }];
             }),
           command: () => Effect.void,
           append: () => Effect.void,
@@ -247,6 +249,32 @@ it.live("finds a policy that comes while it reads a journal", () =>
     expect(String("reason" in error ? error.reason : error)).toMatch(
       /Cannot verify complete journal visibility/,
     );
+  }),
+);
+
+it.effect("stops if a journal does not return its whole history", () =>
+  Effect.gen(function* () {
+    const read = (answer: unknown[]) =>
+      jobJournal(crypto.randomUUID()).read.pipe(
+        Effect.provideService(Database, {
+          rows: (sql) =>
+            Effect.sync(() => {
+              if (sql.startsWith("EXISTS")) return [{ result: 1 }];
+              if (sql.includes("total_rows"))
+                return [{ total: "2", result: 1 }];
+              return sql.includes("AS events FROM") ? answer : [];
+            }),
+          command: () => Effect.void,
+          append: () => Effect.void,
+        }),
+        Effect.flip,
+        Effect.map((error) => String("reason" in error ? error.reason : error)),
+      );
+    const event = ["a", "d", "1", "started", ""];
+    expect(yield* read([{ wrong: [], n: "2", events: [event] }])).toMatch(
+      /returned only 1 of 2 rows/,
+    );
+    expect(yield* read([])).toMatch(/Set filter = '' for this user/);
   }),
 );
 

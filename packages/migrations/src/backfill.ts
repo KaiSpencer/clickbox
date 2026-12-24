@@ -34,6 +34,7 @@ import {
   rebuildOf,
   rebuildsIn,
 } from "./model.ts";
+import { knownSettings, refuseFilter, safeSettings } from "./settings.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   consistent,
@@ -821,54 +822,15 @@ export const gate = Effect.fn("Backfill.gate")(function* (
   return blocker;
 });
 
-// With other values, ClickHouse can leave out rows, or bring back deleted or old
-// ones, without an error. An insert and its check would then be wrong in the
-// same way. The query cache can answer a check with an older result.
-export const safeSettings: Record<string, string> = {
-  read_overflow_mode: "throw",
-  read_overflow_mode_leaf: "throw",
-  group_by_overflow_mode: "throw",
-  sort_overflow_mode: "throw",
-  result_overflow_mode: "throw",
-  timeout_overflow_mode: "throw",
-  timeout_overflow_mode_leaf: "throw",
-  set_overflow_mode: "throw",
-  join_overflow_mode: "throw",
-  transfer_overflow_mode: "throw",
-  distinct_overflow_mode: "throw",
-  limit: "0",
-  offset: "0",
-  // These also change which rows a plain SELECT returns: only the newest version,
-  // no new parts, one share for each replica, or none that break a constraint
-  // which was added after them.
-  final: "0",
-  ignore_cold_parts_seconds: "0",
-  parallel_replicas_count: "0",
-  optimize_using_constraints: "0",
-  // A count of no rows would give no row instead of 0.
-  empty_result_for_aggregation_by_empty_set: "0",
-  additional_table_filters: "{}",
-  additional_result_filter: "",
-  apply_deleted_mask: "1",
-  apply_patch_parts: "1",
-  skip_unavailable_shards: "0",
-  use_query_cache: "0",
-  // Remembers which rows a filter found, also after their values changed.
-  use_query_condition_cache: "0",
-  // Projections, and grouping by stored order or partition, can use a day that
-  // was computed in an older time zone. See "Stored values" in the design notes.
-  optimize_use_projections: "0",
-  optimize_use_implicit_projections: "0",
-  optimize_aggregation_in_order: "0",
-  allow_aggregate_partitions_independently: "0",
-};
-
 // A connection that uses the safe settings. A server can forbid changing one.
 export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
-  const safe = db.withSettings?.(safeSettings);
-  if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some")
+  const settings = yield* knownSettings(db);
+  const safe = db.withSettings?.(settings);
+  if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some") {
+    yield* refuseFilter(safe, name);
     return safe;
+  }
   // The same settings can cut this answer short. A setting that it does not
   // show counts as wrong.
   const rows = yield* Schema.decodeUnknownEffect(
@@ -876,15 +838,18 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   )(
     yield* db.rows(
       "SELECT name, value FROM system.settings WHERE name IN (" +
-        Object.keys(safeSettings)
+        Object.keys(settings)
           .map((s) => `'${s}'`)
           .join(", ") +
         ")",
     ),
   );
   const values = new Map(rows.map((s) => [s.name, s.value]));
-  const wrong = Object.entries(safeSettings).filter(
-    ([setting, value]) => values.get(setting) !== value,
+  const wrong = Object.entries(settings).filter(
+    ([setting, value]) =>
+      values.get(setting) !== value &&
+      // An older server does not have it.
+      (setting in safeSettings || values.has(setting)),
   );
   if (wrong.length)
     return yield* fault(
@@ -898,6 +863,7 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
           .join(", ") +
         ". Then run the same command again. A job that has started continues where it stopped.",
     );
+  yield* refuseFilter(db, name);
   return db;
 });
 
@@ -1221,7 +1187,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   // The user's own value, read with all other safe settings, or the query cache
   // or a limit could spoil the answer. If the server lets Clickbox change none,
   // the connection is the user's own, and safely has seen that final is off.
-  const { final: _, ...others } = safeSettings;
+  const { final: _, ...others } = yield* knownSettings(db);
   const final =
     safe !== db &&
     (yield* readFinal.pipe(

@@ -530,7 +530,7 @@ serverTests("Rows that ClickHouse skips", (it) => {
   it("the docs have every safe setting in their statements", async () => {
     const read = (path: string) =>
       readFile(new URL("../" + path, import.meta.url), "utf8");
-    const code = await read("packages/migrations/src/backfill.ts");
+    const code = await read("packages/migrations/src/settings.ts");
     const names = [
       .../const safeSettings[^{]*\{([^]*?)\n\};/
         .exec(code)![1]!

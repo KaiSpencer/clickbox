@@ -1,10 +1,11 @@
-import { Database } from "@clickbox/core";
+import { Database, type DatabaseShape } from "@clickbox/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { fault } from "./changes.ts";
 import { Event } from "./plan.ts";
+import { readWhole, wrongSettings } from "./settings.ts";
 
 const decodeExists = Schema.decodeUnknownEffect(
   Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
@@ -16,6 +17,16 @@ const decodeVisibility = Schema.decodeUnknownEffect(
       result: Schema.Literals([0, 1]),
     }),
   ),
+);
+const decodeRows = Schema.decodeUnknownEffect(Schema.Array(Schema.Unknown));
+const decodeHistory = Schema.decodeUnknownEffect(
+  Schema.Struct({
+    n: Schema.String,
+    events: Schema.Array(Schema.Array(Schema.String)),
+  }),
+);
+const decodeNames = Schema.decodeUnknownEffect(
+  Schema.Struct({ names: Schema.Array(Schema.String) }),
 );
 const decodeEvents = Schema.decodeUnknownEffect(Schema.Array(Event));
 
@@ -120,6 +131,13 @@ function persistent(project?: string, jobs = false) {
   );
   // Each persistent journal is scoped to one command and target.
   let layout: Set<string> | undefined;
+  // The first statement must not be sent if the history cannot be read after it.
+  const nothing = Effect.gen(function* () {
+    yield* readWhole(yield* name, (db) =>
+      Effect.flatMap(db.rows("SELECT " + wrongSettings), decodeRows),
+    );
+    return [];
+  });
   const history = Effect.fn("Journal.read")(function* () {
     const db = yield* Database;
     const journal = yield* name;
@@ -127,37 +145,73 @@ function persistent(project?: string, jobs = false) {
       const [database] = yield* decodeExists(
         yield* db.rows("EXISTS DATABASE " + journal.split(".")[0]),
       );
-      if (!database.result) return [];
+      if (!database.result) return yield* nothing;
     }
     const [table] = yield* decodeExists(
       yield* db.rows("EXISTS TABLE " + journal),
     );
-    if (!table.result) return [];
-    yield* checkVisible(journal);
-    // Cloud replicas may lag behind an acknowledged append. Read the latest.
-    const timing =
-      jobs &&
-      (yield* db.rows(
-        "SELECT 1 FROM system.columns WHERE database={db:String} AND table={table:String} AND name='duration_ms'",
-        { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
-      )).length;
+    if (!table.result) return yield* nothing;
+    const scope = project
+      ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
+      : "";
+    let timing = false;
+    let visible: Effect.Effect<
+      void,
+      Effect.Error<ReturnType<typeof checkVisible>>
+    > = Effect.void;
+    const { row, db: whole } = yield* readWhole(
+      journal,
+      Effect.fnUntraced(function* (db: DatabaseShape) {
+        // The settings can also spoil this check. So it only counts if the
+        // history below shows that they were right.
+        visible = Effect.fromResult(
+          yield* Effect.result(
+            checkVisible(journal).pipe(Effect.provideService(Database, db)),
+          ),
+        );
+        timing =
+          jobs &&
+          (yield* db.rows(
+            "SELECT 1 FROM system.columns WHERE database={db:String} AND table={table:String} AND name='duration_ms'",
+            { db: journal.split(".")[0]!, table: journal.split(".").at(-1)! },
+          )).length > 0;
+        // Cloud replicas may lag behind an acknowledged append. Read the latest.
+        // One row with everything, because the settings of a user can cut or
+        // filter the rows of a result without an error.
+        const rows = yield* db.rows(
+          `SELECT ${wrongSettings}, toString(count()) AS n, groupArray(array(path, digest, attempt, phase, ` +
+            (timing ? "ifNull(toString(duration_ms), '0')" : "''") +
+            ", COLUMNS('^table_ids$'))) AS events FROM " +
+            journal +
+            scope +
+            consistent,
+          project ? { id: project } : {},
+        );
+        return yield* decodeRows(rows);
+      }),
+    );
+    yield* visible;
+    const found = yield* decodeHistory(row);
+    if (found.events.length !== Number(found.n))
+      return yield* fault(
+        journal,
+        `ClickHouse returned only ${found.events.length} of ${found.n} rows of this history. Check the settings of your ClickHouse user.`,
+      );
     const events = yield* decodeEvents(
-      yield* db.rows(
-        "SELECT COLUMNS('^(path|digest|attempt|phase|table_ids)$')" +
-          (timing
-            ? ", ifNull(toString(duration_ms), '0') AS duration_ms"
-            : "") +
-          " FROM " +
-          journal +
-          (project
-            ? " WHERE project = {id:UUID} AND database_name = currentDatabase()"
-            : "") +
-          consistent,
-        project ? { id: project } : {},
+      found.events.map(
+        ([path, digest, attempt, phase, duration_ms, table_ids]) => ({
+          path,
+          digest,
+          attempt,
+          phase,
+          ...(timing ? { duration_ms } : {}),
+          ...(table_ids === undefined ? {} : { table_ids }),
+        }),
       ),
     );
     // A policy that hid rows can be gone since, or have come since the first look.
-    if (yield* ExactJournals) yield* checkVisible(journal);
+    if (yield* ExactJournals)
+      yield* checkVisible(journal).pipe(Effect.provideService(Database, whole));
     return events;
   });
 
@@ -196,22 +250,24 @@ function persistent(project?: string, jobs = false) {
         // Keep writing older layouts without requiring ALTER privileges.
         if (duration_ms !== undefined || table_ids) {
           if (!layout || (identified && !layout.has("table_ids"))) {
-            const columns = yield* Schema.decodeUnknownEffect(
-              Schema.Array(Schema.Struct({ name: Schema.String })),
-            )(
-              yield* db.rows(
-                "SELECT name FROM system.columns WHERE database=" +
-                  (journal.includes(".")
-                    ? "{db:String}"
-                    : "currentDatabase()") +
-                  " AND table={table:String} AND name IN ('duration_ms','table_ids')",
-                {
-                  db: journal.split(".")[0]!,
-                  table: journal.split(".").at(-1)!,
-                },
+            // A missing name would leave its value out of the row.
+            const { row: columns } = yield* readWhole(journal, (db) =>
+              Effect.flatMap(
+                db.rows(
+                  `SELECT ${wrongSettings}, groupArray(name) AS names FROM system.columns WHERE database=` +
+                    (journal.includes(".")
+                      ? "{db:String}"
+                      : "currentDatabase()") +
+                    " AND table={table:String} AND name IN ('duration_ms','table_ids')",
+                  {
+                    db: journal.split(".")[0]!,
+                    table: journal.split(".").at(-1)!,
+                  },
+                ),
+                decodeRows,
               ),
             );
-            layout = new Set(columns.map((c) => c.name));
+            layout = new Set((yield* decodeNames(columns)).names);
           }
           if (layout.has("duration_ms") && duration_ms !== undefined)
             row.duration_ms = duration_ms;
