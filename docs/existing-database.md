@@ -85,13 +85,13 @@ Dropping the view drops its internal table too. **Act quickly:** ClickHouse keep
    SELECT database, table, uuid, table_dropped_time FROM system.dropped_tables WHERE table LIKE '.inner_id.%'
    ```
 
-2. Bring it back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop). The rows are then safe, and you can take your time for the rest:
+2. Bring it back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop). ClickHouse then no longer deletes the table. If it has a TTL, that still removes old rows:
 
    ```sql
    UNDROP TABLE `<database>`.`<table>` UUID '<uuid>'
    ```
 
-3. Create the view again with the same definition, without `POPULATE`. It starts empty. Then copy the rows into it, once:
+3. Create the view again with the same definition, without `POPULATE`. If the view exists again already, keep it, but check that it has none of the old rows, for example from `POPULATE` or a backfill. Copying would add them twice. Then copy the rows into it, once:
 
    ```sql
    INSERT INTO counts SELECT * FROM `<database>`.`<table>`
