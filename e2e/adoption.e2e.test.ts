@@ -286,14 +286,31 @@ const shapes: readonly Shape[] = [
     refused: /\bone: .*parameter.* Select only supported objects with --table/,
   },
   {
-    name: "a view with SQL SECURITY",
+    name: "views with SQL SECURITY INVOKER and NONE",
     ddl: [
       tableOf("name String"),
-      "CREATE VIEW secure SQL SECURITY INVOKER AS SELECT name FROM t",
+      "CREATE VIEW mine SQL SECURITY INVOKER AS SELECT name FROM t",
+      "CREATE VIEW open SQL SECURITY NONE AS SELECT name FROM mine",
+    ],
+    seed: seedT,
+  },
+  {
+    name: "an ordinary view with DEFINER",
+    ddl: [
+      tableOf("name String"),
+      "CREATE VIEW secure (name String) DEFINER = CURRENT_USER SQL SECURITY DEFINER COMMENT 'x' AS SELECT name FROM t",
+    ],
+    seed: seedT,
+  },
+  {
+    name: "a view with a user who has no effect",
+    ddl: [
+      tableOf("name String"),
+      "CREATE VIEW secure DEFINER = CURRENT_USER SQL SECURITY NONE AS SELECT name FROM t",
     ],
     seed: seedT,
     refused:
-      /\bsecure: .*SECURITY.* Select only supported objects with --table/,
+      /\bsecure: .*The user has no effect with SQL SECURITY NONE.* Select only supported objects with --table/,
   },
   {
     name: "a view of merge()",
@@ -419,7 +436,7 @@ serverTests("Adopting existing databases", (it) => {
             );
             yield* replay(
               ["migrate", "apply"],
-              /Cannot verify materialized view DEFINER cb_missing_definer/,
+              /Cannot verify materialized view DEFINER cb_missing_definer|The user cb_missing_definer, who has to run secure, does not exist/,
             );
             expect(yield* definitions(target.client, target.name)).toEqual([]);
             yield* fs.writeFileString(file, baseline);

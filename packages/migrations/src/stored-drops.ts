@@ -56,7 +56,7 @@ const oneCopy = Effect.fn("StoredDrop.oneCopy")(function* (
       Effect.orElseSucceed(() => []),
     );
   const byHand =
-    "Look at the rows on every replica, drop the view yourself, then run migrate apply, which records that it is gone.";
+    "If the database has only one replica, look at the rows, drop the view yourself, then run migrate apply, which records that it is gone. With several replicas, migrate apply refuses to run.";
   if (!database)
     return yield* fault(
       path,

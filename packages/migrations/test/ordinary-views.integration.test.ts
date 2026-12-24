@@ -93,11 +93,6 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
     "Not supported: FORMAT.",
   ],
   [
-    "a security clause",
-    ["CREATE VIEW v SQL SECURITY INVOKER AS SELECT id FROM t"],
-    "Not supported: DEFINER and SQL SECURITY on a view.",
-  ],
-  [
     "a filter in a setting",
     [
       "CREATE VIEW v AS SELECT id FROM t SETTINGS additional_table_filters = {'t': 'a = 1'}",

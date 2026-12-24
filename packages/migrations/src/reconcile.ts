@@ -25,6 +25,7 @@ import {
 } from "./schema.ts";
 import {
   declaredViews,
+  invokerViews,
   keepSettings,
   readSettings,
   replacedBy,
@@ -33,6 +34,8 @@ import {
   withoutColumns,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
+import { checkStated, lastViews } from "./view-security.ts";
+import { checkDefiners, checkDeployer } from "./view-rights.ts";
 import {
   additions,
   notReady,
@@ -69,6 +72,7 @@ import { refuseReplicatedLive, refuseReplicatedSteps } from "./replicated.ts";
 import { ActiveCluster, isShared, onCluster, warnStop } from "./cluster.ts";
 import {
   asPlanned,
+  createdUuid,
   atomicOnly,
   checkDictionaryDrop,
   checkReplacing,
@@ -291,6 +295,9 @@ const send = Effect.fn("Schema.send")(function* (
           ),
         ),
       );
+    // Before anything else is sent, look at who runs the view now.
+    if (step.kind === "ordinaryView")
+      yield* createdUuid(target, target, "View", sql);
     if (/^drop(View|Table|Dictionary)$/.test(kind ?? ""))
       approved.delete(target);
     if (kind === "renameTable" && uuid !== undefined) {
@@ -727,7 +734,12 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
           ),
         )
       : [];
+  if (push) {
+    const lost = yield* checkStated(source, [...actual, ...lastViews(steps)]);
+    if (lost) return yield* fault(lost.path, lost.reason);
+  }
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
+  const stated = accept ? new Set<string>() : yield* invokerViews(source);
   // Other targets need these views again, even if their definitions are the same.
   const restated = accept
     ? yield* affectedReaders(current, desired)
@@ -744,6 +756,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
           // The base has no such view, so nothing can change it.
           ...(rebuilt.size && { views: "replace" as const }),
           recreatedViews: recreated,
+          invokerViews: stated,
           restatedViews: restated,
           declaredViews,
         },
@@ -899,6 +912,8 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         yield* cluster.advise(all, [], yield* validateDeployment(all));
       }
       if (accept) return;
+      yield* checkDefiners(parsed);
+      if (confirm) yield* checkDeployer(parsed);
       yield* checkReplacing(parsed.find(mayReplace));
       const { replacedDictionaries } = yield* validateReplay([
         ...base,

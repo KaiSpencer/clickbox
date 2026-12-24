@@ -101,7 +101,13 @@ export const role = Effect.fn("Fixture.role")(function* (
     ),
     () =>
       Effect.promise(() =>
-        admin.command({ query: "DROP USER IF EXISTS " + name }),
+        admin
+          .command({ query: "DROP USER IF EXISTS " + name })
+          .catch((error) => {
+            // After CREATE OR REPLACE VIEW, ClickHouse 26.3 counts its
+            // definer as in use until the server restarts.
+            if (error?.type !== "HAVE_DEPENDENT_OBJECTS") throw error;
+          }),
       ),
   );
   for (const grant of grants)

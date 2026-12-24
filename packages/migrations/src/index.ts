@@ -35,6 +35,7 @@ import {
 import { olderServer } from "./older-server.ts";
 import { hiddenWarnings } from "./hidden.ts";
 import { replacedBy } from "./definition.ts";
+import { checkDeployer } from "./view-rights.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
   createdIdentity,
@@ -700,6 +701,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           : step.kind === "ordinaryView"
             ? "View"
             : "MaterializedView",
+        step.kind === "ordinaryView" ? step.sql : undefined,
       ),
     );
   if (step.kind === "view" && step.replaces) {
@@ -872,6 +874,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     missingJobs,
     now,
   );
+  yield* checkDeployer(now);
   const { token, sensitive } = approved;
   const fs = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;

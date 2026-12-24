@@ -396,12 +396,35 @@ If a view in `schema/` can no longer work, such as one that reads a dropped colu
 
 If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery.md#recover-from-a-lost-view-replacement).
 
+**Who runs the view.** ClickHouse checks the rights of whoever reads the view, unless the view says otherwise. Write it in one of three ways, right after the name and the column list:
+
+```sql
+CREATE VIEW public_users DEFINER = reporting SQL SECURITY DEFINER AS SELECT id FROM users;
+```
+
+| Clause | Whose rights ClickHouse checks on the tables |
+| --- | --- |
+| None, or `SQL SECURITY INVOKER` | Those of whoever reads the view |
+| `DEFINER = reporting SQL SECURITY DEFINER` | Those of the user `reporting`. Everyone who may read the view gets its rows |
+| `SQL SECURITY NONE` | Nobody's. Everyone who may read the view gets its rows |
+
+This decides who can read what, so Clickbox never changes it silently:
+
+- `CREATE OR REPLACE VIEW` without a clause removes the one that the view had, and ClickHouse says nothing. Clickbox refuses that offline, also for a view that an earlier migration dropped. Repeat the clause, or write `SQL SECURITY INVOKER` once to remove it. `migrate generate` and `schema push` stop in the same way if the view in `schema/` has lost its clause.
+- `migrate plan` and `ci` name the old and the new clause, also if you drop the view and create it again. Every change to an existing view needs [approval](migrations.md#confirm-destructive-changes), and so does this one.
+- `schema diff` reports a changed clause, in `--json` as `runs`. The previews of `schema restore`, `push` and `accept` name the change.
+
+Always name the user: Clickbox refuses `CURRENT_USER`, `SQL SECURITY DEFINER` without a name, and a user with a host. Quote a name with other characters in backticks. The name is part of the migration, so every environment needs this user, and so does every replica. Clickbox does not create users or grants, and does not notice if the rights of the user change. The user needs `SELECT` on what the view reads. The plan lists it, but does not check it.
+
+Before the first statement, `apply` checks that the user exists, and that your account may use the clause. That needs `SET DEFINER ON reporting`, or `ALLOW SQL SECURITY NONE ON *.*`. If it cannot read `system.users`, it says so and leaves the check to ClickHouse. It also stops if your account has another value for `default_normal_view_sql_security` than `INVOKER`, unless it can see in `system.server_settings` that the server ignores that. Then write the clause in every view.
+
+To change the clause, replace the view. `ALTER TABLE … MODIFY SQL SECURITY` is not supported. On ClickHouse 26.3, `DROP USER` may then still refuse the former definer as in use, until the server restarts.
+
 **Views that Clickbox does not manage.** `plan` and `apply` stop before a view is dropped or replaced if an unmanaged object reads it, as described in [checks on dependent objects](#checks-on-dependent-objects).
 
 **Not supported.** Clickbox refuses these and names them:
 
 - query parameters, such as `{id:UInt64}`
-- `DEFINER` and `SQL SECURITY`
 - table functions, such as `merge()`, `remote()` or `numbers()`, and functions that read a table by name, such as `joinGet`. A view can [use a dictionary](#dictionaries) that a migration creates
 - names in another database, `WITH RECURSIVE`, and column names without types, as in `CREATE VIEW v (id) AS …`
 - `IN` followed by a table name. Write `IN (SELECT id FROM users)`

@@ -4,10 +4,21 @@ import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { hasBytes, parseExact } from "@clickbox/core/exact";
 import { parseSql, SqlSyntaxError } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
-import { definedViews, misreadView } from "./definition.ts";
+import {
+  definedViews,
+  invoker,
+  misreadView,
+  ordinaryParts,
+} from "./definition.ts";
+import { leavesOut, securityProblem } from "./view-security.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
-import type { ReplacedDictionary, Replacing, Reviewed } from "./model.ts";
+import type {
+  OrdinaryStep,
+  ReplacedDictionary,
+  Replacing,
+  Reviewed,
+} from "./model.ts";
 import { plainSteps, replicatedState } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
 import {
@@ -747,7 +758,9 @@ const validate = Effect.fn("Migration.validate")(function* (
   const absent = new Set<string>();
   const storedDrops = new Set<string>();
   const engineOf = new Map<string, string>();
-  const ordinary = new Map<string, { reads?: Reads; replaces: boolean }>();
+  const ordinary = new Map<string, OrdinaryStep>();
+  // Who runs each ordinary view that any earlier statement created.
+  const runs = new Map<string, string>();
   const replacedDictionaries = new Map<string, ReplacedDictionary>();
   const unseen = new Map<string, Set<string>>();
   const undeletable = new Map<string, boolean>();
@@ -1529,6 +1542,8 @@ const validate = Effect.fn("Migration.validate")(function* (
         if (refused || !ordinaryView(ast) || ast.table !== step.target)
           return refused;
         const { target } = step;
+        const unclear = yield* securityProblem(step.sql, ast);
+        if (unclear) return unclear;
         // ClickHouse would replace either one and delete what it holds.
         if (table || activeViews.has(target))
           return step.replace
@@ -1559,6 +1574,11 @@ const validate = Effect.fn("Migration.validate")(function* (
           return (
             "Name a table instead of the materialized view " + nested + "."
           );
+        const parts = yield* ordinaryParts(step.sql);
+        const [from, to] = [runs.get(target), parts?.runs ?? invoker];
+        if (from !== undefined && from !== invoker && !parts?.securityAt.length)
+          return leavesOut(target, from);
+        runs.set(target, to);
         ordinaryViews.delete(target);
         refreshed(step.path, target);
         // Also after DROP VIEW, if a view still reads it.
@@ -1572,6 +1592,7 @@ const validate = Effect.fn("Migration.validate")(function* (
               )
             : reads,
           replaces,
+          runs: { from, to },
         });
         return true;
       }
