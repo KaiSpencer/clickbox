@@ -705,10 +705,17 @@ serverTests("who runs a materialized view", (it) => {
             );
             const plan = yield* p.exec(push);
             expect(plan.sql).toHaveLength(changes ? 2 : 0);
-            if (changes)
-              expect(plan.risks.join(" ")).toContain(
-                `Who runs mv changes from ${as(p.account.name)} to ${user}.`,
-              );
+            if (!changes) continue;
+            expect(plan.risks.join(" ")).toContain(
+              `Who runs mv changes from ${as(p.account.name)} to ${user}.`,
+            );
+            yield* p.exec([
+              ...push,
+              "--allow-destructive",
+              "--confirm",
+              plan.confirmation,
+            ]);
+            expect((yield* p.exec(push)).sql).toEqual([]);
           }
         }),
     );
