@@ -28,6 +28,7 @@ import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
 import { hiddenWarnings } from "@clickbox/migrations/hidden";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
+import { adviseCluster } from "@clickbox/migrations/cluster";
 import { adviseReplicas } from "@clickbox/migrations/replicas";
 import { adopt, pullExternal } from "@clickbox/migrations/adopt";
 import {
@@ -529,13 +530,15 @@ const execute = Effect.fn("CLI.execute")(function* (
     (/^schema-(accept|restore|push)$/.test(action) && !!values.confirm);
   // A command that writes makes the same check itself, and can refuse.
   const advise = Effect.gen(function* () {
+    const steps = yield* load(root);
+    if (yield* adviseCluster(steps)) return;
     const id = yield* projectId(root);
     // These also read the history of the backfills that migrations wait for.
     const jobs =
       job ||
       !!rebuild ||
       ((action === "plan" || action === "rebase") &&
-        (yield* load(root)).some((step) => step.requires));
+        steps.some((step) => step.requires));
     yield* adviseReplicas({ project: !!id, jobs });
   }).pipe(
     Effect.provide(Database.connection(undefined, "read")),
@@ -886,7 +889,9 @@ function diagnostic(error: unknown) {
       ": Unknown outcome for attempt " +
       error.attempt +
       (reason ? " (" + reason + ")" : "") +
-      ". Inspect the target before retrying."
+      ". " +
+      ((error instanceof ExecutionUncertain && error.reason) ||
+        "Inspect the target before retrying.")
     );
   }
   if (error instanceof DatabaseError && error.operation === "connect")

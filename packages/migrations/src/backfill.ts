@@ -13,6 +13,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
 import { checkReplicas } from "./replicas.ts";
+import { readHistory } from "./cluster.ts";
 import { refuseReplicatedSteps } from "./replicated.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -882,12 +883,12 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const db = yield* Database;
   const journal = jobJournal(id);
   const steps = yield* load(root);
-  if (["run", "resume", "reverify"].includes(action))
-    yield* refuseReplicatedSteps(steps);
+  // The others write to the history too.
+  if (action !== "status") yield* refuseReplicatedSteps(steps);
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const migrationEvents = yield* migrations.read;
+  const migrationEvents = yield* readHistory(steps, migrations.read);
   const pending = yield* Effect.fromResult(plan(steps, migrationEvents));
   const applied = steps.slice(0, steps.length - pending.length);
   const { source, destination, requires } = job.spec;

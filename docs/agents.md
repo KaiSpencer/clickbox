@@ -34,7 +34,7 @@ The third line covers the [journal](migrations.md#project-layout), and works bef
 | Has [backfills](backfills.md) | `clickbox.backfills` as well. Without it, `migrate plan` fails when a migration waits for a backfill. |
 | Sets `journal` in its [configuration](configuration.md#project-configuration) | That table instead of `clickbox.migrations`, and the same name ending in `_backfills` if it has backfills |
 | Uses the older numbered files and has never had a `migrations/.clickbox.json` | `my_database._clickbox_migrations` instead of `clickbox.migrations` |
-| Uses a [`Replicated` database](migration-reference.md#replicated-databases) on your own servers | `system.database_replicas`. Without it, `migrate plan` still works, but warns that it could not count the replicas. |
+| Uses a [`Replicated` database](migration-reference.md#replicated-databases) on your own servers | `system.database_replicas`. Without it, `migrate plan` still works, but warns that it could not count the replicas. With [replicated tables](migration-reference.md#replicated-tables), also `system.clusters` and `system.replicas`. `migrate plan` then warns that this account cannot apply an `ALTER`, which is right: do not give it `system.zookeeper`, because that shows everything in Keeper. |
 | Creates a materialized view with a `DEFINER` | `system.users`, limited to the name column: `GRANT SELECT(name) ON system.users` |
 
 | Command | With this account |
