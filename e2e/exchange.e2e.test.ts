@@ -1720,6 +1720,34 @@ serverTests("EXCHANGE TABLES", (it) => {
     }),
   );
 
+  // A crash can leave the time zone of an insert that was never started.
+  it.effect("lets a swap run before a job that shows only a time zone", () =>
+    Effect.gen(function* () {
+      const p = yield* project(
+        "CREATE TABLE events_new (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.command("TRUNCATE TABLE events_new");
+      yield* backfill(p);
+      yield* p.addMigration("swap", swap);
+      const dir = yield* p.addMigration(
+        "after",
+        "CREATE TABLE after (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      yield* p.file(
+        `migrations/${dir}/requires.json`,
+        JSON.stringify({ backfill: "copy" }),
+      );
+      // This creates the journal of the jobs.
+      yield* p.exec(["backfill", "pause", "copy"]);
+      yield* p.command(
+        `INSERT INTO ${p.backfills} SELECT * REPLACE ('copy/v2/zone/UTC' AS path, 'accepted' AS phase) FROM ${p.backfills}`,
+      );
+      expect((yield* p.exec(["migrate", "plan"])).blocker).toMatchObject({
+        job: "copy",
+      });
+    }),
+  );
+
   it.effect("continues a migration that waited for a backfill", () =>
     Effect.gen(function* () {
       const p = yield* project(

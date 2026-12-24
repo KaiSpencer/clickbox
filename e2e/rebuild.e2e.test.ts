@@ -1014,18 +1014,52 @@ serverTests("Rebuild", (it) => {
         return (args: string[] = [], failure?: RegExp, url = p.url) =>
           p.at(url)(["backfill", "run", name, ...paused, ...args], failure);
       });
+    // A job that also records the time zone of its days.
+    const days = Effect.gen(function* () {
+      const backfill = yield* job("one");
+      const where = "toDate(ts) >= {from:Date} AND toDate(ts) < {to:Date}";
+      for (const [file, text] of [
+        [
+          "backfill.json",
+          JSON.stringify({
+            version: 2,
+            source: "sales",
+            destination: "days",
+            strategy: "range",
+            range: {
+              column: "ts",
+              type: "Date",
+              toDate: true,
+              from: "2026-01-01",
+              to: "2026-01-03",
+            },
+            batchSize: { unit: "day", count: 1 },
+          }),
+        ],
+        [
+          "backfill.sql",
+          `INSERT INTO days SELECT toDate(ts) AS day FROM sales WHERE ${where}`,
+        ],
+        [
+          "verify.sql",
+          `SELECT (SELECT count() FROM days WHERE day >= {from:Date} AND day < {to:Date}) = (SELECT count() FROM sales WHERE ${where}) AS ok`,
+        ],
+      ] as const)
+        yield* p.fs.writeFileString(join(p.dir, "backfills/one", file), text);
+      return backfill;
+    });
     // The tables of the jobs come first, in a migration of their own.
     const rest = join(p.migrations, p.rebuilds);
     const sql = yield* p.fs.readFileString(join(rest, "migration.sql"));
     yield* p.fs.remove(rest, { recursive: true });
     yield* p.addMigration(
       "ids",
-      "CREATE TABLE one_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE two_ids (id UInt32) ENGINE=MergeTree ORDER BY id",
+      "CREATE TABLE one_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE two_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE sales (ts DateTime) ENGINE=MergeTree ORDER BY ts;\nCREATE TABLE days (day Date) ENGINE=MergeTree ORDER BY day",
     );
     yield* p.apply();
     yield* p.addMigration("rebuild", sql.replace(/;\s*$/, ""));
     yield* p.cmd(["migrate", "apply"], waiting);
-    return { p, job };
+    return { p, job, days };
   });
 
   it.effect("does not take a table that is in the way for the copy", () =>
@@ -1077,41 +1111,43 @@ serverTests("Rebuild", (it) => {
       yield* p.finish();
     }),
   );
-  it.effect("keeps a refused backfill waiting while the copy runs", () =>
-    Effect.gen(function* () {
-      const { p, job } = yield* withJobs;
-      const backfill = yield* job("one");
-      const gate = Promise.withResolvers<void>();
-      const arrived = Promise.withResolvers<void>();
-      const slow = yield* faulty(
-        p.url,
-        {
-          match: STARTED,
-          fault: {
-            holdRequest: () => {
-              arrived.resolve();
-              return gate.promise;
+  it.effect.each(["ids", "days"])(
+    "keeps a refused backfill of %s waiting while the copy runs",
+    (kind) =>
+      Effect.gen(function* () {
+        const { p, job, days } = yield* withJobs;
+        const backfill = yield* kind === "days" ? days : job("one");
+        const gate = Promise.withResolvers<void>();
+        const arrived = Promise.withResolvers<void>();
+        const slow = yield* faulty(
+          p.url,
+          {
+            match: STARTED,
+            fault: {
+              holdRequest: () => {
+                arrived.resolve();
+                return gate.promise;
+              },
             },
           },
-        },
-        // Without this answer nothing is sent.
-        { match: /path IN \(\{batch/, fault: "close" },
-      );
-      const args = ["backfill", "run", "one", ...paused];
-      const late = start(p, slow.url, args);
-      yield* Effect.promise(() => arrived.promise);
-      // The copy cannot see it yet, and starts.
-      yield* p.rebuild("run", [...paused, "--batches", "1"]);
-      gate.resolve();
-      expect(yield* Effect.promise(() => late)).toContain("not sent");
-      yield* backfill(
-        [],
-        /The copy of rebuild .* has started and is not verified/,
-      );
-      yield* p.rebuild("run", paused);
-      yield* backfill();
-      yield* p.finish();
-    }),
+          // Without this answer nothing is sent.
+          { match: /path IN \(\{batch/, fault: "close" },
+        );
+        const args = ["backfill", "run", "one", ...paused];
+        const late = start(p, slow.url, args);
+        yield* Effect.promise(() => arrived.promise);
+        // The copy cannot see it yet, and starts.
+        yield* p.rebuild("run", [...paused, "--batches", "1"]);
+        gate.resolve();
+        expect(yield* Effect.promise(() => late)).toContain("not sent");
+        yield* backfill(
+          [],
+          /The copy of rebuild .* has started and is not verified/,
+        );
+        yield* p.rebuild("run", paused);
+        yield* backfill();
+        yield* p.finish();
+      }),
   );
   // A swap and a backfill must never wait for each other.
   it.effect(

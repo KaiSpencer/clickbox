@@ -19,6 +19,7 @@ import {
   openReplay,
   expectedFrom,
   type Snapshot,
+  tablesOnly,
 } from "./schema.ts";
 import {
   declaredViews,
@@ -37,7 +38,7 @@ import {
   unrecorded,
   waiting,
 } from "./leftovers.ts";
-import { isView, outdatedColumns } from "./catalog.ts";
+import { isView, outdatedColumns, withoutDictionaries } from "./catalog.ts";
 import { changedViews, readsOf, affectedReaders } from "./changes.ts";
 import { declarations } from "./facts.ts";
 import { creationOrder, ordered } from "./order.ts";
@@ -310,16 +311,36 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       root,
       "Finish or set aside pending migrations before reconciliation.",
     );
-  const replay = yield* openReplay(root);
+  const complete = yield* openReplay(root);
+  const replay = tablesOnly(complete);
   const observed = yield* drift(
     steps,
     root,
     [],
     events,
-    yield* expectedFrom(replay, steps),
+    yield* expectedFrom(complete, steps),
   );
-  const { expected } = observed;
-  let actual: Snapshot = observed.actual;
+  const dictionaryDrift = differences(
+    observed.expected.filter((t) => t.engine === "Dictionary"),
+    observed.actual.filter(
+      (t) =>
+        t.engine === "Dictionary" ||
+        observed.expected.some(
+          (o) => o.name === t.name && o.engine === "Dictionary",
+        ),
+    ),
+  )[0];
+  if (dictionaryDrift)
+    return yield* fault(
+      dictionaryDrift.name,
+      "Clickbox cannot accept, restore or push changes to dictionaries yet. " +
+        (dictionaryDrift.before
+          ? "To get back the one from your migrations, drop what has this name now if you do not need it, and run this. Then write any change that you want to keep in a new migration.\n" +
+            dictionaryDrift.before
+          : "Find out who created it before you change anything."),
+    );
+  const expected = withoutDictionaries(observed.expected);
+  let actual: Snapshot = withoutDictionaries(observed.actual);
   const accept = action === "schema-accept";
   const refreshed = new Set((yield* replacedIn(actual)).values());
   // Accepting a view that replaces its table also accepts its refreshes.
@@ -411,6 +432,20 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     : steps;
   const desired = push ? yield* replay.at(source) : accept ? actual : expected;
   if (push) {
+    // The statements of a push are checked without the migrations.
+    const read = differences(actual, desired).find(({ name }) =>
+      steps.some(
+        (s) =>
+          s.kind === "dictionary" &&
+          s.source === name &&
+          observed.expected.some((t) => t.name === s.target),
+      ),
+    );
+    if (read)
+      return yield* fault(
+        read.name,
+        "A dictionary reads this table, so schema push cannot change it yet. Write the change in a migration.",
+      );
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)
       if (!actual.some((o) => o.name === t.name))
@@ -923,7 +958,10 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
       .changes.length
   )
     return yield* fault(name, "Reconcile drift first.");
-  const next = yield* replay.at([...rest, ...unpublished], unpublished);
+  const next = yield* tablesOnly(replay).at(
+    [...rest, ...unpublished],
+    unpublished,
+  );
   const desired = yield* replay.at(
     yield* withKept(
       yield* definitions(yield* desiredDirectory(root)),

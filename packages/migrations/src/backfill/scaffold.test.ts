@@ -37,6 +37,10 @@ const source: Table = {
     ["marks", "Tuple(`it's` Float64, `b's` UInt32)"],
     ["kind", "Enum8('Float' = 1, 'it\\'s JSON' = 2)"],
     ["roll", "UInt32"],
+    ["ts", "DateTime"],
+    ["local", "Nullable(DateTime('Asia/Tokyo'))"],
+    ["precise", "DateTime64(3)"],
+    ["far", "Nullable(Date32)"],
   ],
   sql: "CREATE TABLE events (day Date, label String, roll UInt32 ALIAS rand()) ENGINE = MergeTree ORDER BY day",
 };
@@ -68,6 +72,67 @@ const reason = (effect: Effect.Effect<unknown, { reason: string }>) =>
   Effect.map(Effect.flip(effect), (e) => e.reason);
 
 describe("readView", () => {
+  // Names as definitions are read. SQL writes the first one as `t\\xFF`.
+  it.effect("tells days of columns apart whose names look the same", () =>
+    Effect.gen(function* () {
+      const names = ["t\uDCFF", "t\uFFFD"];
+      const twin = {
+        ...source,
+        columns: names.map((n) => [n, "DateTime('UTC')"] as const),
+      };
+      const query = (group: string) =>
+        "SELECT toDate(`t\\xFF`) AS a, toDate(`t\uFFFD`) AS b, count() AS n FROM events GROUP BY toDate(`t\\xFF`), " +
+        group;
+      const { keys } = yield* readView("mv", query("toDate(`t\uFFFD`)"), twin);
+      expect(keys).toEqual([
+        { name: "a", column: names[0], day: true },
+        { name: "b", column: names[1], day: true },
+      ]);
+      const twice = yield* Effect.flip(
+        readView("mv", query("toDate(`t\\xFF`)"), twin),
+      );
+      expect(String(twice)).toContain("every GROUP BY column once");
+    }),
+  );
+
+  it.effect("reads days of a time, by alias or by expression", () =>
+    Effect.gen(function* () {
+      const { keys } = yield* read(
+        "SELECT toDate(ts) AS d, toDate(ts, 'Asia/Tokyo') AS e, toDate(local) AS f, ts, count() AS n FROM events GROUP BY toDate(ts), e, toDate(local), ts",
+      );
+      expect(keys).toEqual([
+        { name: "d", column: "ts", day: true },
+        { name: "e", column: "ts", day: "Asia/Tokyo" },
+        { name: "f", column: "local", day: true },
+        { name: "ts", column: "ts" },
+      ]);
+      const query =
+        "SELECT toDate(ts) AS d, toDate(local) AS f, count() AS n FROM events GROUP BY d, f";
+      yield* check(
+        query,
+        destination({ d: "Date", f: "Nullable(Date)", n: "UInt64" }),
+      );
+      for (const [name, type] of [
+        ["d", "Date32"],
+        ["d", "DateTime"],
+        ["f", "Date"],
+      ])
+        expect(
+          yield* reason(
+            check(
+              query,
+              destination({
+                d: "Date",
+                f: "Nullable(Date)",
+                n: "UInt64",
+                [name!]: type!,
+              }),
+            ),
+          ),
+        ).toMatch(new RegExp(`key ${name} has type .* in the view`));
+    }),
+  );
+
   it.effect("reads keys and aggregates, with aliases in GROUP BY", () =>
     Effect.gen(function* () {
       expect(
@@ -118,7 +183,60 @@ describe("readView", () => {
       "day, count() AS n FROM events GROUP BY day UNION ALL SELECT day, count() AS n FROM events GROUP BY day",
       /only SELECT/,
     ],
-    ["toDate(day) AS d, count() AS n FROM events GROUP BY d", /d uses toDate/],
+    ["toDate(day) AS d, count() AS n FROM events GROUP BY d", /already a Date/],
+    [
+      "toDate(precise) AS d, count() AS n FROM events GROUP BY d",
+      /precise, which has type DateTime64\(3\).*outside the years 1970 to 2149/,
+    ],
+    [
+      "toDate(far) AS d, count() AS n FROM events GROUP BY d",
+      /outside the years/,
+    ],
+    [
+      "toDate(label) AS d, count() AS n FROM events GROUP BY d",
+      /label, which has type String\. Supported is toDate of a DateTime\.$/,
+    ],
+    [
+      "toStartOfMonth(ts) AS m, count() AS n FROM events GROUP BY m",
+      /The key m uses toStartOfMonth\. Supported keys are columns and toDate/,
+    ],
+    [
+      "day, toYYYYMM(ts), count() AS n FROM events GROUP BY day, toYYYYMM(ts)",
+      /The key toYYYYMM\(ts\) uses toYYYYMM/,
+    ],
+    ["toDate(ts), count() AS n FROM events GROUP BY toDate(ts)", /with AS/],
+    ["toDate(ts + 1) AS d, count() AS n FROM events GROUP BY d", /one column/],
+    [
+      "toDate(ts, label) AS d, count() AS n FROM events GROUP BY d",
+      /one column/,
+    ],
+    [
+      "toDate(ts, 'a\\'b') AS d, count() AS n FROM events GROUP BY d",
+      /one column/,
+    ],
+    // The alias can mean the time or its day, depending on a setting.
+    [
+      "toDate(ts) AS ts, count() AS n FROM events GROUP BY ts",
+      /ts is also a column/,
+    ],
+    [
+      "toDate(ts) AS day, count() AS n FROM events GROUP BY day",
+      /day is also a column/,
+    ],
+    [
+      "toDate(ts) AS d, max(label) AS ts FROM events GROUP BY d",
+      /ts is also a key/,
+    ],
+    // These group by more than what they select.
+    ["toDate(ts) AS d, count() AS n FROM events GROUP BY ts", /every GROUP BY/],
+    [
+      "toDate(ts) AS d, count() AS n FROM events GROUP BY toDate(ts, 'UTC')",
+      /every GROUP BY/,
+    ],
+    [
+      "toDate(ts) AS d, toDate(ts) AS e, count() AS n FROM events GROUP BY d, e",
+      /every GROUP BY/,
+    ],
     ["day, sum(DISTINCT amount) AS n FROM events GROUP BY day", /sumDistinct/],
     [
       "day, sum(amount) FILTER (WHERE amount > 1) AS n FROM events GROUP BY day",

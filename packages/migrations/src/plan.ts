@@ -53,6 +53,30 @@ export function rejectedGrant(
     return cause.message.match(/grant ([\w ().,]+)\./)?.[1] ?? target;
 }
 
+// ClickHouse checks this grant before it creates a dictionary. A server can also
+// load the dictionary at once, and then the message can name a collection that
+// something else uses. That proves nothing.
+export function rejectedCollection(
+  error: { readonly reason?: string; readonly cause: unknown },
+  collection: string | undefined,
+) {
+  const { cause } = error;
+  if (
+    error.reason !== "ACCESS_DENIED" ||
+    !(cause instanceof Error) ||
+    !("code" in cause) ||
+    String(cause.code) !== "497"
+  )
+    return undefined;
+  const named =
+    /Not enough privileges\. To execute this query, it's necessary to have the grant NAMED COLLECTION ON (`?)([^`\s]+)\1\.(?:\s|$)/.exec(
+      cause.message,
+    )?.[2];
+  return named !== undefined && named === collection
+    ? "NAMED COLLECTION ON " + named
+    : undefined;
+}
+
 // Proven rejections did not execute. Drop only matching started and failed
 // pairs before comparing history. Resolving an attempt adds the proof after an
 // unknown outcome was recorded. The same proof can be there twice, because the
@@ -72,12 +96,20 @@ const ended = (
     group.every((e) => ["started", proof, ...others].includes(e.phase))
   );
 };
+// The time zone in which an insert of a backfill counted its days. The row has
+// the attempt of that insert and is written just before its start.
+export const zonePrefix = "v2/zone/";
+export const isZone = (e: Event) =>
+  e.path.startsWith(zonePrefix) || e.path.includes("/" + zonePrefix);
 export const withoutRejections = (history: readonly Event[]) =>
   [...Map.groupBy(history, (e) => e.attempt).values()].flatMap((group) => {
-    const first = group[0]!;
+    // Without a start, the insert of a zone was never sent.
+    const rows = group.filter((e) => !isZone(e));
+    const first = rows[0];
     if (
-      group.every((e) => e.path === first.path && e.digest === first.digest) &&
-      ended(group, "failed", ["unknown"])
+      !first ||
+      (rows.every((e) => e.path === first.path && e.digest === first.digest) &&
+        ended(rows, "failed", ["unknown"]))
     )
       return [];
     return group;

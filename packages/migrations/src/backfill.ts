@@ -40,7 +40,13 @@ import {
   jobJournal,
   MigrationJournal,
 } from "./journal.ts";
-import { plan, rejectedGrant, withoutRejections, type Event } from "./plan.ts";
+import {
+  isZone,
+  plan,
+  rejectedGrant,
+  withoutRejections,
+  type Event,
+} from "./plan.ts";
 
 import {
   decodeSpec,
@@ -549,8 +555,10 @@ export const jobsRequiring = Effect.fn("Backfill.requiring")(function* (
 // This reads the same rules as the status of a job, but not its files or tables,
 // because a verified job stays finished when those change.
 export function unfinished(events: readonly Event[]) {
+  // The row of a time zone comes just before the start of its insert. Alone, it
+  // shows no start, and that insert still looks for other work before it is sent.
   const names = events.flatMap((e) =>
-    e.path.includes("/") ? e.path.split("/")[0]! : [],
+    e.path.includes("/") && !isZone(e) ? e.path.split("/")[0]! : [],
   );
   return [...new Set(names)]
     .filter((name) => {
@@ -574,6 +582,8 @@ export function unfinished(events: readonly Event[]) {
             records,
             digest,
             Array.from({ length: total }, () => ({ from: "", to: "" })),
+            // Only a job that follows the server's time zone records one.
+            sent.some(isZone),
           )
         : progress(base, digest, total);
       return state !== "verified";
@@ -736,14 +746,16 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     );
     if (swappedBefore(steps, step, job.spec)) continue;
     const records = eventsFor(events, job.name);
+    // Like in unfinished, a time zone alone shows no start.
+    const started = records.some((e) => !isZone(e));
     const before = pending.slice(0, pending.indexOf(step));
     // Fail before the swap, because the job can never continue after it. An
     // earlier blocker does not stop the swap, so check this for every job.
     const swap = before.find((s) => swaps(s, job.spec));
-    if (swap && records.length)
+    if (swap && started)
       return yield* replacesTable(swap.path, job.name, step.path);
     if (blocker) continue;
-    if (!records.length) {
+    if (!started) {
       blocker = { path: step.path, job: job.name };
       continue;
     }
@@ -769,7 +781,12 @@ export const gate = Effect.fn("Backfill.gate")(function* (
     const digest = yield* fingerprint(prepared, projected);
     const status =
       "batches" in prepared
-        ? reduceBatches(records, digest, prepared.batches)
+        ? reduceBatches(
+            records,
+            digest,
+            prepared.batches,
+            prepared.followsServer,
+          )
         : jobStatus(records, digest, count(prepared));
     if (status.state !== "verified")
       blocker = {
@@ -815,6 +832,8 @@ export const safeSettings: Record<string, string> = {
   ignore_cold_parts_seconds: "0",
   parallel_replicas_count: "0",
   optimize_using_constraints: "0",
+  // A count of no rows would give no row instead of 0.
+  empty_result_for_aggregation_by_empty_set: "0",
   additional_table_filters: "{}",
   additional_result_filter: "",
   apply_deleted_mask: "1",
@@ -1165,7 +1184,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
   )
     return yield* fault(
       name,
-      "Verification failed. Fix the data and resume to verify without reinserting.",
+      "Verification failed. ClickHouse may have skipped rows in single batches, although it finds them in the whole range. See https://clickbox.dev/docs/backfills#if-clickhouse-skips-rows. Otherwise fix the data and resume to verify without reinserting.",
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, destination, expected, applied);

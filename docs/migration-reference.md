@@ -12,6 +12,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
 - **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Dictionaries.** `CREATE DICTIONARY` and `DROP DICTIONARY`, in a hand-written migration. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** Offline replay adapts supported `ReplicatedMergeTree` and `ReplicatedReplacingMergeTree` definitions for chDB, which tests the logical SQL only. Deployment rejects replicated engines and distributed DDL. See [Replicated databases](#replicated-databases). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
 
@@ -192,7 +193,7 @@ It changes no rows, but it can read the whole table and take hours, so it always
 
 Clickbox checks the name of the projection, because ClickHouse accepts a wrong one and does nothing. `IN PARTITION` is not supported, and neither is a table with `deduplicate_merge_projection_mode = 'ignore'`, because queries could then return wrong results. The account needs `SELECT` on `system.mutations` and `system.projections`. `migrate revert` cannot undo the statement, because it changes no definition.
 
-**Deleting the stored data.** `ALTER TABLE events CLEAR PROJECTION by_user` deletes what is stored of a projection and keeps its definition. It needs no approval, but queries may be slower until the projection is built again. Use it to undo `MATERIALIZE PROJECTION`, or to remove [old files](recovery.md#old-files-of-a-projection) of a projection with the same name. Write it before `MATERIALIZE PROJECTION`, because it also deletes what that statement built. `migrate plan` warns if it comes after it. It needs the same grants as `MATERIALIZE PROJECTION`, and cannot have `IN PARTITION` either. Unlike that one, it also works with `deduplicate_merge_projection_mode = 'ignore'`. `migrate revert` leaves it out too.
+**Deleting the stored data.** `ALTER TABLE events CLEAR PROJECTION by_user` deletes what is stored of a projection and keeps its definition. It needs no approval, but queries may be slower until the projection is built again. Use it to undo `MATERIALIZE PROJECTION`, or to remove [old files](recovery.md#old-files-of-a-projection) of a projection with the same name. Write it before `MATERIALIZE PROJECTION`, because it also deletes what that statement built. `migrate plan` warns if it comes after it. It needs `ALTER CLEAR PROJECTION` on the table, which is another privilege than the `ALTER MATERIALIZE PROJECTION` that `MATERIALIZE PROJECTION` needs. Both also need the two `SELECT` grants above. It cannot have `IN PARTITION` either. Unlike `MATERIALIZE PROJECTION`, it also works with `deduplicate_merge_projection_mode = 'ignore'`. `migrate revert` leaves it out too.
 
 **`DELETE FROM`.** By default, ClickHouse refuses `DELETE FROM` on a table with a projection. So adding the first projection to an existing table needs [approval](migrations.md#confirm-destructive-changes). To keep `DELETE FROM` working, set `lightweight_mutation_projection_mode` before you add the projection. Then no approval is needed:
 
@@ -409,6 +410,59 @@ If the connection drops during `CREATE OR REPLACE VIEW`, see [recovery](recovery
 
 `migrate adopt` can [take over existing views](existing-database.md#ordinary-views). If someone changed a view outside your migrations, see [views and drift](drift.md#ordinary-views).
 
+### Dictionaries
+
+A dictionary keeps rows from another place in memory, so that queries can look them up quickly. Write the statement in a migration by hand:
+
+```sql
+CREATE DICTIONARY countries (code String, name String DEFAULT '')
+PRIMARY KEY code
+SOURCE(CLICKHOUSE(TABLE 'country_names' USER 'dictionary_reader'))
+LAYOUT(COMPLEX_KEY_HASHED())
+LIFETIME(MIN 300 MAX 600);
+```
+
+`DROP DICTIONARY` needs [approval](migrations.md#confirm-destructive-changes), because queries that use the dictionary then fail. To change a dictionary, drop it and create it again in the same migration. In between, queries that use it fail.
+
+**Credentials.** Migrations are committed, so they must not hold a password. Clickbox accepts only the options below, refuses every other one, and does not repeat the refused statement in its output. Put addresses and passwords in a [named collection](https://clickhouse.com/docs/operations/named-collections) on each server:
+
+| Source | Options |
+| --- | --- |
+| `CLICKHOUSE`, for a table of this database that a migration creates | `TABLE`, `NAME`, `USER`, `UPDATE_FIELD`, `UPDATE_LAG` |
+| `POSTGRESQL` and `MYSQL`, with a named collection | `NAME`, `DB`, `SCHEMA`, `TABLE`, `WHERE`, `UPDATE_FIELD`, `UPDATE_LAG` |
+| `HTTP`, with a named collection | `NAME`, `FORMAT` |
+
+The account that applies the migration needs a grant for the collection, for example `GRANT NAMED COLLECTION ON crm TO deployer`. Without it, ClickHouse refuses the statement and creates nothing. Clickbox then names the missing grant, and you can apply again.
+
+For example, `SOURCE(POSTGRESQL(NAME crm TABLE 'users'))`. Clickbox cannot recognise a password in a place that is meant for something else, such as a `COMMENT`, the value of `WHERE`, the default of an attribute or an SQL comment outside `SOURCE`. Do not write one there. If a password was in a file that you committed, change the password, because it stays in the Git history.
+
+The database of a target can have a dictionary that Clickbox would refuse, for example one that somebody created with a password. Clickbox shows its name and not its definition, also if the server is set to show passwords.
+
+**The source is not tested.** Creating a dictionary does not contact its source. The first query that uses it does, and fails if the address or the password is wrong. To test it, run `SYSTEM RELOAD DICTIONARY countries` after you apply the migration. Clickbox refuses that statement in a migration, because its result depends on another system.
+
+With `SOURCE(CLICKHOUSE(…))`, the dictionary reads the table as the user in `USER` or in the named collection, and otherwise as `default` without a password. A collection can also name another server. Clickbox cannot see that, and treats `TABLE` as a table of this database.
+
+**The table that it reads.** A dictionary can read a table that Clickbox manages, but not a view, an external table or another dictionary. Clickbox refuses to drop, rename or swap that table, and to drop, rename or change the type of a column that the dictionary has. Drop the dictionary first and create it again afterwards.
+
+**Objects that use it.** `plan` checks this before a dictionary is dropped, and `apply` checks it again right before the statement. Both stop if a default, a view or another table uses the dictionary, or if Clickbox cannot tell. They name that object.
+
+**Other dictionaries.** Clickbox does not check whether a dictionary that no migration created uses the one that you drop, because its query can do that in ways that no definition shows. `plan` lists these dictionaries, also those from a configuration file of the server, and `--confirm` approves that list. If one of them uses the dropped dictionary, it can no longer reload, and returns old values or errors. Check them before you confirm.
+
+If another dictionary appears after the plan, `apply` stops before its first statement, or right before the `DROP DICTIONARY` if it appears later. Review `migrate plan` again.
+
+To see all of them, your account needs `SHOW TABLES` and `SHOW DICTIONARIES` on `*.*` and `SELECT` on `system.dictionaries`. Without these, `plan` says that there can be more. Clickbox also never sees queries in applications or on other servers.
+
+**Not supported yet.** Clickbox refuses these and names them where it can:
+
+- other sources, and the options `HOST`, `PORT`, `USER` with a remote source, `PASSWORD`, `URL`, `HEADERS`, `QUERY` and `INVALIDATE_QUERY`
+- the layouts `CACHE`, `SSD_CACHE`, `DIRECT`, `REGEXP_TREE` and `POLYGON`, also with a `COMPLEX_KEY_` prefix
+- `EXPRESSION` in an attribute, and `SETTINGS`
+- types of several words, such as `DOUBLE PRECISION`. Use the ClickHouse name, such as `Float64`
+- `CREATE OR REPLACE DICTIONARY`, `IF NOT EXISTS`, `RENAME DICTIONARY` and `ON CLUSTER`
+- views, defaults and typed queries that use a dictionary, for example through `dictGet`
+- dictionaries in `schema/`. `migrate generate` leaves the ones from your migrations as they are and says so. `migrate revert` refuses a migration that creates or drops one
+- `migrate adopt`, and `schema accept`, `restore` and `push` for a dictionary that somebody changed. `schema diff` shows the change
+
 ### Older servers
 
 The offline check runs a newer ClickHouse than your server may have. `migrate plan` warns if the server does not know a setting that a migration sets or resets. On servers before 26.8 it also warns if a column has its `COMMENT` after its `CODEC`, or a view has its `COMMENT` after its query. Those servers also ignore `STATISTICS` and `SETTINGS` on an added column without an error. `migrate plan` warns about this, because the schema then shows drift. Other new syntax can still be rejected when you apply. A rejected `CREATE` changes nothing, and neither does `MODIFY SETTING` with a setting that the server does not know. Correct the migration and apply it again, unless an earlier statement in it already ran. See [recovery](recovery.md#recover-from-a-failed-migration).
@@ -427,7 +481,7 @@ Before a statement renames or drops a table, changes, renames or drops one of it
 Before a statement renames or drops a table, or drops or replaces an ordinary view, it also looks for these objects that use it:
 
 - `Alias` tables, and tables made from a table function, such as `CREATE TABLE copy AS remote(…)`
-- dictionaries that read it, including through `merge()` or in a `WHERE`
+- dictionaries outside your migrations that read it, including through `merge()` or in a `WHERE`
 - window views
 - tables with a TTL, constraint, projection or default that reads it, such as `CHECK id IN (SELECT id FROM events)`
 

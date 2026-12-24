@@ -1,4 +1,4 @@
-import { withoutRejections, type Event } from "../plan.ts";
+import { isZone, withoutRejections, zonePrefix, type Event } from "../plan.ts";
 import type { Batch } from "./ranges.ts";
 
 type Phase =
@@ -18,6 +18,8 @@ export type Detail = Batch & {
 };
 export const writePath = (index: number) => "v2/insert/" + index;
 export const checkPath = (index: number) => "v2/check/" + index;
+// The time zone in which a job without one of its own counts its days.
+export const zonePath = (zone: string) => zonePrefix + zone;
 
 // The inserts of a job that nobody has recorded the end of.
 export const openWrites = (records: readonly Event[]) =>
@@ -39,14 +41,17 @@ export function reduceBatches(
   events: Event[],
   digest: string,
   batches: Batch[],
+  followsServer = false,
 ) {
   const details: Detail[] = batches.map((b, index) => ({
     ...b,
     index,
     phase: "pending",
   }));
+  let zone: string | undefined;
   const result = (state: string, reason?: string, resolvable = false) => ({
     state,
+    zone,
     reason,
     resolvable,
     batches: details,
@@ -70,12 +75,33 @@ export function reduceBatches(
       "Changed table identity. Inspect the replacement before planning a new job.",
     );
   const seen = new Map<string, string>();
-  for (const e of events) {
+  for (const e of events.filter((e) => !isZone(e))) {
     if (!e.attempt || (seen.has(e.attempt) && seen.get(e.attempt) !== e.path))
       return blocked();
     seen.set(e.attempt, e.path);
   }
-  const groups = Map.groupBy(base, (e) => e.path);
+  const groups = Map.groupBy(
+    base.filter((e) => !isZone(e)),
+    (e) => e.path,
+  );
+  // Only an insert that counts ties the job to its zone. The row of a rejected
+  // one says nothing about the rows in the destination.
+  const zoned = sent.filter(isZone);
+  if (zoned.some((e) => !seen.get(e.attempt)!.startsWith("v2/insert/")))
+    return blocked();
+  if (followsServer) {
+    // An append with an unknown outcome can be repeated.
+    const zones = new Set(zoned.map((e) => e.path));
+    if (
+      zones.size > 1 ||
+      zoned.some((e) => e.phase !== "accepted") ||
+      (!zones.size && sent.length)
+    )
+      return blocked(
+        "The journal does not show one time zone for this job. Inspect the copied days before retrying.",
+      );
+    zone = zoned[0]?.path.slice(zonePrefix.length);
+  } else if (zoned.length) return blocked();
   for (const b of details) {
     const path = writePath(b.index);
     const writes = groups.get(path) ?? [];
