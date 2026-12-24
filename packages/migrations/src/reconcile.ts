@@ -531,8 +531,14 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
       return [to, from] as const;
     }),
     ...(options.rename ?? []).map((hint) => {
-      const [, table, from, to] = /^([^.]*)\.([^=]*)=(.*)$/.exec(hint) ?? [];
-      return [table + "." + to, from ?? ""] as const;
+      const [, table, from = "", other = ""] =
+        /^([^.]*)\.([^=]*)=(.*)$/.exec(hint) ?? [];
+      // The new name can also have the table in front.
+      const to = other.replace(table + ".", "");
+      // Only accept compares the old definition with what the server has now.
+      return accept
+        ? ([table + "." + from, to] as const)
+        : ([table + "." + to, from] as const);
     }),
   ]);
   const planned = (declared: Snapshot) =>

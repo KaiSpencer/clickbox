@@ -102,6 +102,21 @@ it.effect("matches hidden keys by column and clause", () =>
     expect(yield* withoutKeys(sql(key, added), sql(hidden))).toBe(
       sql(hidden, added),
     );
+    // Whatever the table, the columns and the projections are called.
+    const names = (key: string, more = "") =>
+      `CREATE TABLE ENGINE (\`TTL\` UInt64 DEFAULT ${hash(key)}, ${more}sipHash64Keyed UInt64 TTL toDate(${hash(key)}), PROJECTION sipHash128Keyed (SELECT ${hash(key)} ORDER BY id)) ENGINE = MergeTree ORDER BY id`;
+    for (const table of ["ENGINE", "sipHash64Keyed", "TTL"]) {
+      const named = (sql: string) =>
+        sql.replace("TABLE ENGINE", "TABLE " + table);
+      expect(
+        yield* withoutKeys(named(names(key, added)), named(names(hidden))),
+      ).toBe(named(names(hidden, added)));
+    }
+    const dictionary = (key: string) =>
+      `CREATE DICTIONARY sipHash64Keyed (\`id\` UInt64, \`h\` UInt64 EXPRESSION ${hash(key)}) PRIMARY KEY id`;
+    expect(yield* withoutKeys(dictionary(key), dictionary(hidden))).toBe(
+      dictionary(hidden),
+    );
     // Nor does one that only the server has.
     expect(
       yield* withoutKeys(sql(key), sql(hidden, added.replace(key, hidden))),

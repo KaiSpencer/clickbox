@@ -19,40 +19,50 @@ export const hidesValue = (sql: string) =>
     : Effect.succeed(false);
 
 // The first argument of each call of a function that takes a key there, as byte
-// offsets. ClickHouse hides all of it, whatever it is. `part` is the column and
-// the clause that the call is in, so that a new one elsewhere shifts nothing.
+// offsets. ClickHouse hides all of it, whatever it is. In a table, `part` is the
+// column and the clause that the call is in, so that a new one elsewhere shifts
+// nothing. Pass only what ClickHouse printed: it puts no space after the name of
+// a function, and one after the name of a table or a projection.
 const keysIn = (sql: string, formerly: (column: string) => string) =>
   Effect.map(editorTokens(sql), (tokens) => {
     const found: { part: string; begin: number; end: number }[] = [];
+    const isTable = tokens[1]?.text === "TABLE";
+    // The first parenthesis opens the list of columns, whatever the table is called.
+    const list = isTable ? tokens.findIndex(({ text }) => text === "(") : -1;
     let [depth, column, clause] = [0, "", ""];
-    // The list of columns comes before every clause of a table.
-    let inList = false;
-    for (let i = 0; i < tokens.length; i++) {
+    let inList = isTable;
+    for (let i = Math.max(list, 0); i < tokens.length; i++) {
       const { text } = tokens[i]!;
-      if (/^[([]$/.test(text)) {
-        depth++;
-        if (depth === 1 && !clause) inList = true;
-      }
-      if (/^[)\]]$/.test(text) && --depth === 0 && inList) {
-        inList = false;
-        [column, clause] = ["", "end"];
-      }
+      if (/^[([]$/.test(text)) depth++;
+      if (/^[)\]]$/.test(text) && --depth === 0) [inList, column] = [false, ""];
       if (inList && depth === 1 && /^[(,]$/.test(text)) {
-        const [first, second] = [tokens[i + 1]?.text, tokens[i + 2]?.text];
-        column = /^(INDEX|PROJECTION|CONSTRAINT)$/.test(first ?? "")
+        const [first = "", second = ""] = [1, 2].map(
+          (n) => tokens[i + n]?.text,
+        );
+        const other = /^(INDEX|PROJECTION|CONSTRAINT)$/.test(first);
+        column = other
           ? `${first} ${second}`
-          : formerly((first ?? "").replace(/^`|`$/g, ""));
+          : formerly(first.replace(/^`|`$/g, ""));
         clause = "";
+        // Its name can look like a clause.
+        i += other ? 2 : 1;
+        continue;
       }
       if (
-        depth === (inList ? 1 : 0) &&
+        isTable &&
+        depth === Number(inList) &&
         /^(DEFAULT|MATERIALIZED|ALIAS|EPHEMERAL|TTL|ENGINE|PARTITION|PRIMARY|ORDER|SAMPLE)$/.test(
           text,
         )
       )
         clause = text;
-      if (!/^sipHash(64|128|128Reference)Keyed$/.test(text)) continue;
-      if (tokens[i + 1]?.text !== "(") continue;
+      const open = tokens[i + 1];
+      if (
+        !/^sipHash(64|128|128Reference)Keyed$/.test(text) ||
+        open?.text !== "(" ||
+        open.begin !== tokens[i]!.end
+      )
+        continue;
       const first = i + 2;
       let last = first;
       for (let nested = 0; last < tokens.length; last++) {

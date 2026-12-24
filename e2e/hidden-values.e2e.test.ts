@@ -250,7 +250,10 @@ serverTests("values that ClickHouse hides", (it) => {
       expect(attempt).toBeTruthy();
       yield* p.exec(
         ["migrate", "resolve", attempt],
-        /Cannot prove the intended change is present/,
+        // Some versions show the new key.
+        fault === "loseResponse" && (yield* showsMore(p.rows))
+          ? undefined
+          : /Cannot prove the intended change is present/,
       );
     }),
   );
@@ -390,7 +393,7 @@ serverTests("values that ClickHouse hides", (it) => {
       const hash = (of: string) =>
         `sipHash64Keyed((toUInt64(987), toUInt64(987)), ${of})`;
       const events = (name: string, h = "h", rest = "") =>
-        `CREATE TABLE ${name} (id UInt64, s String, ${h} UInt64 DEFAULT ${hash("s")}${rest}) ENGINE = MergeTree ORDER BY id TTL toDateTime(id) + INTERVAL 1 YEAR DELETE WHERE ${hash("id")} = 1`;
+        `CREATE TABLE ${name} (id UInt64, s String, ${h} UInt64 DEFAULT ${hash("s")} TTL toDateTime(id) + INTERVAL ${hash("id")} % 2 + 9 YEAR${rest}) ENGINE = MergeTree ORDER BY id TTL toDateTime(id) + INTERVAL 1 YEAR DELETE WHERE ${hash("id")} = 1`;
       yield* p.applied(events("events"));
       yield* p.fs.makeDirectory(join(p.dir, "schema"));
       const confirmed = Effect.fnUntraced(function* (...args: string[]) {
@@ -408,10 +411,21 @@ serverTests("values that ClickHouse hides", (it) => {
       ]);
       yield* p.file("schema/events.sql", events("events", "g"));
       expect(
-        yield* confirmed("schema", "push", "--rename", "events.h=g"),
+        yield* confirmed("schema", "push", "--rename", "events.h=events.g"),
       ).toEqual(["ALTER TABLE events RENAME COLUMN h TO g;"]);
-      yield* p.run("ALTER TABLE events RENAME COLUMN g TO h");
-      yield* p.file("schema/events.sql", events("events_v2"));
+      const accept = ["schema", "accept", "--rename", "events.h=g"];
+      if (!(yield* showsMore(p.rows)))
+        expect(
+          JSON.stringify(yield* p.exec([...accept, ...loose])),
+        ).not.toContain("987");
+      expect(yield* confirmed(...accept)).toEqual([
+        "ALTER TABLE events RENAME COLUMN h TO g;",
+      ]);
+      yield* p.run("ALTER TABLE events RENAME COLUMN g TO k");
+      expect(
+        yield* confirmed("schema", "restore", "--rename", "events.k=g"),
+      ).toEqual(["ALTER TABLE events RENAME COLUMN k TO g;"]);
+      yield* p.file("schema/events.sql", events("events_v2", "g"));
       expect(
         yield* confirmed(
           "schema",
