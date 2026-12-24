@@ -341,25 +341,29 @@ const make = (
    * A view runs only on the server that gets an insert, and reads the rows of
    * one server. So each table that it reads must have exactly the replicas of
    * the database. Only the source of a view without REFRESH can be plain: each
-   * server then runs the view for its own rows. `skip` has names that mean
-   * another table, or none, until an earlier statement has run.
+   * server then runs the view for its own rows. `now` has the present name of each
+   * table that an earlier statement renames, and nothing for one that is not
+   * there yet.
    */
   const checkSources = Effect.fn("Cluster.sources")(function* (
     step: Step,
-    skip: ReadonlySet<string> = new Set(),
+    now: ReadonlyMap<string, string | undefined> = new Map(),
   ) {
     const edges = views?.get(step.path);
     // This changes only when the view runs.
     if (!edges || step.kind === "modifyRefresh") return;
-    const names = edges.sources.filter((name) => !skip.has(name));
-    if (!names.length) return;
+    const tables = edges.sources.flatMap((name) => {
+      const live = now.has(name) ? now.get(name) : name;
+      return live === undefined ? [] : [{ name, live }];
+    });
+    if (!tables.length) return;
     const found = yield* rowsOf(sourceRow)(
       yield* (yield* Database).rows(
-        `SELECT t.name AS name, t.engine AS engine, toUInt32(ifNull((SELECT any(total_replicas) FROM system.database_replicas WHERE database=currentDatabase()),0)) AS members, toUInt32(ifNull(r.total,0)) AS total FROM system.tables AS t LEFT JOIN (SELECT table, total_replicas AS total FROM system.replicas WHERE database=currentDatabase()) AS r ON r.table=t.name WHERE t.database=currentDatabase() AND t.name IN (${names.map(literal).join(",")})`,
+        `SELECT t.name AS name, t.engine AS engine, toUInt32(ifNull((SELECT any(total_replicas) FROM system.database_replicas WHERE database=currentDatabase()),0)) AS members, toUInt32(ifNull(r.total,0)) AS total FROM system.tables AS t LEFT JOIN (SELECT table, total_replicas AS total FROM system.replicas WHERE database=currentDatabase()) AS r ON r.table=t.name WHERE t.database=currentDatabase() AND t.name IN (${tables.map((t) => literal(t.live)).join(",")})`,
       ),
     );
-    for (const name of names) {
-      const table = found.find((t) => t.name === name);
+    for (const { name, live } of tables) {
+      const table = found.find((t) => t.name === live);
       if (!table?.members || (isReplicated(table.engine) && !table.total))
         return yield* fault(
           step.path,
@@ -380,12 +384,14 @@ const make = (
     }
   });
   const checkAll = Effect.fnUntraced(function* (pending: MigrationSteps) {
-    const skip = new Set<string>();
+    const now = new Map<string, string | undefined>();
     for (const step of pending) {
-      yield* checkSources(step, skip);
+      yield* checkSources(step, now);
+      const { target } = step;
+      if (step.kind === "renameTable")
+        now.set(step.to, now.has(target) ? now.get(target) : target);
       if (/^(create|dropTable|renameTable)$/.test(step.kind))
-        skip.add(step.target);
-      if (step.kind === "renameTable") skip.add(step.to);
+        now.set(target, undefined);
     }
   });
   /** Warns about views, also those that exist, for `migrate plan`. */

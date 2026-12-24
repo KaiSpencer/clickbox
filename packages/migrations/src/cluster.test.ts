@@ -764,6 +764,17 @@ it.live("finds an outside replica although the migration changes more", () =>
     expect(
       yield* advise(2, "ALTER TABLE t ADD COLUMN extra UInt64;", view("")),
     ).toMatch(/would stop\. View v reads t, which has 3/);
+    // Neither do new names, but a new table with the old name is another one.
+    const renames = [
+      "RENAME TABLE t TO u;",
+      "RENAME TABLE u TO w;",
+      table("t", "ReplicatedMergeTree"),
+    ];
+    const from = (name: string) => view("").replace("FROM t", "FROM " + name);
+    expect(yield* advise(4, ...renames, from("w"))).toMatch(
+      /would stop\. View v reads w, which has 3/,
+    );
+    expect(yield* advise(4, ...renames, from("t"))).toBe("");
     // The view keeps its query.
     const refreshing = view("REFRESH EVERY 1 YEAR APPEND ");
     expect(

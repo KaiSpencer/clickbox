@@ -673,7 +673,7 @@ Each replica loads a dictionary by itself, so its rows can differ between them u
 A materialized view runs only on the server that gets an insert, never for rows that arrive from another replica. Without an error, it would miss the rows that somebody inserts through a server that does not have the view. A view with `REFRESH` and a joined table read the rows of one server only. So before `migrate apply` creates a view or changes its query, it checks every table that the view reads:
 
 - **A replicated table** must have exactly the replicas of the database. Clickbox compares `total_replicas` in `system.replicas` with the number of replicas of the database. A replica that is detached still counts.
-- **A table without a replicated engine** can only be the first table of a view without `REFRESH`, if the database has several replicas. Each server then runs the view for its own rows, and a replicated `TO` table collects them. In a join, in a subquery or with `REFRESH`, Clickbox refuses it.
+- **A table without a replicated engine** can only be the first table of a view without `REFRESH`, if the database has several replicas. Each server then runs the view for its own rows, and a replicated `TO` table collects them. In a join, in a subquery or with `REFRESH`, Clickbox refuses it. It also does if the query uses the name of the table a second time, even for something else, so choose other names in `WITH` and for aliases.
 
 If a view does not pass, `apply` sends nothing. It checks again right before the view, because another replica can join during the run. `migrate plan` warns about both new and existing views.
 
