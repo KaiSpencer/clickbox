@@ -5,7 +5,7 @@ import { journalDdl, journalOrder } from "@clickbox/migrations/journal";
 // and never alters it. This file is the only place historical DDL is written.
 export type JournalLayout = {
   readonly name: string;
-  // Project journals are shared tables keyed by project UUID and database, such
+  // Project journals are shared tables keyed by project ID and database, such
   // as clickbox.migrations. The backfill journal uses the same layout. Legacy
   // projects have no UUID and keep _clickbox_migrations in the target database.
   readonly kind: "project" | "legacy";

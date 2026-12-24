@@ -202,7 +202,7 @@ export const projectId = Effect.fn("MigrationSource.projectId")(function* (
       () =>
         new InvalidMigration({
           path: file,
-          reason: "Restore the committed project UUID from version control.",
+          reason: "Restore the committed project ID from version control.",
         }),
     ),
   );

@@ -942,7 +942,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   if (!id || !/^\d{14}_[a-z0-9_]+$/.test(name))
     return yield* fault(
       root,
-      "Provide the unpublished migration directory name and project UUID.",
+      "Provide the unpublished migration directory name and project ID.",
     );
   const all = yield* load(root);
   const unpublished = all.filter((s) => s.path.startsWith(name + "/"));
