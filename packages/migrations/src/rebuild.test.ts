@@ -238,7 +238,7 @@ it.live("finds a policy that comes while it reads a journal", () =>
                 return [{ total: "1", result: hidden ? 0 : 1 }];
               if (!sql.includes("AS events FROM")) return [];
               hidden = policy;
-              return [{ n: "0", events: [] }];
+              return [{ wrong: [], n: "0", events: [] }];
             }),
           command: () => Effect.void,
           append: () => Effect.void,
@@ -271,10 +271,10 @@ it.effect("stops if a journal does not return its whole history", () =>
         Effect.map((error) => String("reason" in error ? error.reason : error)),
       );
     const event = ["a", "d", "1", "started", ""];
-    expect(yield* read([{ n: "2", events: [event] }])).toMatch(
+    expect(yield* read([{ wrong: [], n: "2", events: [event] }])).toMatch(
       /returned only 1 of 2 rows/,
     );
-    expect(yield* read([])).toMatch(/remove the row/);
+    expect(yield* read([])).toMatch(/Set filter = '' for this user/);
   }),
 );
 

@@ -1,5 +1,7 @@
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
+import { Database } from "@clickbox/core";
+import { JournalName, MigrationJournal } from "@clickbox/migrations/journal";
 import { clickboxJson } from "./fixtures.ts";
 import { proxy } from "./proxy.ts";
 import { connect, createUsers, fixture, role, serverTests } from "./server.ts";
@@ -103,56 +105,133 @@ serverTests("Journals and user settings", (it) => {
       expect(yield* p.history).toEqual(history);
     }));
 
-  const refuses = Effect.fn(function* (settings: string, refusal: RegExp) {
-    const p = yield* seeded;
-    const history = yield* p.history;
-    yield* p.addMigration("a", "ALTER TABLE events ADD COLUMN a String");
-    const net = yield* proxy(yield* p.user(settings));
-    yield* p.run(net.url, ["migrate", "status"], refusal);
-    yield* p.run(net.url, ["migrate", "apply"], refusal);
-    expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
-    expect(yield* p.history).toEqual(history);
-  });
-  test("names a wrong setting that it may not change", () =>
-    refuses(
-      "read_overflow_mode = 'break' READONLY",
-      /Set read_overflow_mode = 'throw' \(now 'break'\) for this user/,
-    ));
-  for (const settings of [
-    "offset = 1",
-    "additional_result_filter = 'phase != \\'verified\\''",
-  ])
-    test(`stops with ${settings}`, () =>
-      refuses(settings, /remove the row.*Set offset, page, filter,/));
-  test("changes a wrong setting for a read-only user", () =>
-    Effect.gen(function* () {
-      const p = yield* seeded;
-      const url = yield* p.user("read_overflow_mode = 'break', readonly = 2");
-      expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
-        pending: 0,
-      });
-    }));
-  // Only newer servers know these.
-  for (const [setting, settings, refusal] of [
-    ["page", "page = 1 READONLY, limit = 2 READONLY"],
-    ["page", "page = 2, limit = 2", /remove the row/],
-    ["filter", "filter = 'blockSize() = 1'"],
-    ["filter", "filter = 'blockSize() = 2'", /remove the row/],
-  ] as const)
-    test(`with ${settings}: ${refusal ? "stops" : "works"}`, () =>
+  const knows = (p: Effect.Success<typeof project>, name: string) =>
+    Effect.map(
+      p.rows(`SELECT 1 FROM system.settings WHERE name = '${name}'`),
+      (rows) => rows.length > 0,
+    );
+  // Hides the last events of every history.
+  const filterTable = (p: Effect.Success<typeof project>) =>
+    `additional_table_filters = '{\\'${p.journal}\\': \\'phase = \\\\\\'started\\\\\\'\\'}'`;
+
+  for (const [name, setting] of [
+    ["read_overflow_mode", "read_overflow_mode = 'break'"],
+    ["offset", "offset = 1"],
+    [
+      "additional_result_filter",
+      "additional_result_filter = 'phase != \\'verified\\''",
+    ],
+    ["page", "limit = 2, page = 2"],
+    ["additional_table_filters", undefined],
+  ] as const) {
+    test(`changes ${name}`, () =>
       Effect.gen(function* () {
         const p = yield* seeded;
-        const known = yield* p.rows(
-          `SELECT 1 FROM system.settings WHERE name = '${setting}'`,
+        if (!(yield* knows(p, name))) return;
+        const url = yield* p.user(
+          (setting ?? filterTable(p)) + ", readonly = 2",
         );
-        if (!known.length) return;
-        if (refusal) return yield* refuses(settings, refusal);
-        const url = yield* p.user(settings);
         expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
           applied: 2,
           pending: 0,
         });
       }));
+    test(`names ${name} if it may not change it`, () =>
+      Effect.gen(function* () {
+        const p = yield* seeded;
+        if (!(yield* knows(p, name))) return;
+        const history = yield* p.history;
+        yield* p.addMigration("a", "ALTER TABLE events ADD COLUMN a String");
+        const net = yield* proxy(
+          yield* p.user((setting ?? filterTable(p)) + " READONLY"),
+        );
+        const refusal = new RegExp(`Set ${name} = '[^,]*for this user`);
+        for (const action of ["status", "apply"])
+          yield* p.run(net.url, ["migrate", action], refusal);
+        expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
+        expect(yield* p.history).toEqual(history);
+      }));
+  }
+
+  test("does not take a missing row for an empty history", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      const url = yield* p.user(
+        "empty_result_for_aggregation_by_empty_set = 1",
+      );
+      yield* p.run(url, ["migrate", "status"]);
+      // Another project has used the journal, and this one has not.
+      yield* p.command(`TRUNCATE TABLE ${p.journal}`);
+      yield* p.command("DROP TABLE events SYNC");
+      expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
+        applied: 0,
+        pending: 2,
+      });
+    }));
+
+  test("does not read an old history from the query cache", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      const url = yield* p.user(
+        "use_query_cache = 1, query_cache_ttl = 600, query_cache_nondeterministic_function_handling = 'save', query_cache_system_table_handling = 'save'",
+      );
+      yield* p.run(url, ["migrate", "status"]);
+      yield* p.addMigration("more", "INSERT INTO events VALUES (2)");
+      yield* p.run(p.url, ["migrate", "apply"]);
+      expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
+        applied: 3,
+        pending: 0,
+      });
+      expect(yield* p.run(url, ["migrate", "apply"])).toEqual({ applied: [] });
+      expect(yield* p.rows("SELECT id FROM events ORDER BY id")).toEqual([
+        { id: 1 },
+        { id: 2 },
+      ]);
+    }));
+
+  // The commands cannot run for such a user, because other queries of theirs
+  // fail with the same error. So this reads only the journal.
+  test("reads the history if the query cache refuses to store it", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      const url = yield* p.user("use_query_cache = 1, query_cache_ttl = 600");
+      const [row] = yield* p.rows(
+        `SELECT any(project) AS id FROM ${p.journal}`,
+      );
+      const { id } = row as { id: string };
+      const read = Effect.flatMap(MigrationJournal, (j) => j.read).pipe(
+        Effect.provide(MigrationJournal.clickhouse(id)),
+        Effect.provideService(JournalName, p.journal),
+        Effect.provide(Database.borrow(yield* connect(url))),
+      );
+      const before = yield* read;
+      expect(before.length).toBeGreaterThan(0);
+      yield* p.addMigration("more", "INSERT INTO events VALUES (2)");
+      yield* p.run(p.url, ["migrate", "apply"]);
+      expect((yield* read).length).toBeGreaterThan(before.length);
+    }));
+
+  test("names a filter for results that hides the history", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      if (!(yield* knows(p, "filter"))) return;
+      const history = yield* p.history;
+      const net = yield* proxy(yield* p.user("filter = 'blockSize() = 2'"));
+      yield* p.run(net.url, ["migrate", "apply"], /Set filter = '' for this/);
+      expect(net.sent(/^\s*(INSERT|CREATE|ALTER|DROP)\b/)).toEqual([]);
+      expect(yield* p.history).toEqual(history);
+    }));
+
+  test("works with a page or a limit that cannot be changed", () =>
+    Effect.gen(function* () {
+      const p = yield* seeded;
+      const page = (yield* knows(p, "page")) ? "page = 1 READONLY, " : "";
+      const url = yield* p.user(page + "limit = 2 READONLY");
+      expect(yield* p.run(url, ["migrate", "status"])).toMatchObject({
+        applied: 2,
+        pending: 0,
+      });
+    }));
 
   test("works for a user who may not change these settings", () =>
     Effect.gen(function* () {

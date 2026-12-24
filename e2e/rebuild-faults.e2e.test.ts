@@ -576,7 +576,7 @@ serverTests("Rebuild", (it) => {
           sql.includes("AS events FROM") &&
           !sql.includes("_backfills") &&
           ++reads > 1,
-        fault: { status: 200, body: '{"n":"0","events":[]}\n' },
+        fault: { status: 200, body: '{"wrong":[],"n":"0","events":[]}\n' },
       });
       expect(yield* p.at(net.url)(["migrate", "apply"])).toEqual({
         applied: [],
@@ -692,7 +692,7 @@ serverTests("Rebuild", (it) => {
       yield* p.command(`${clear} TABLE ${p.journal}`);
       const net = yield* faulty(p.url, {
         match: ({ sql, params }) =>
-          sql.includes("FROM system.columns") &&
+          sql.startsWith("SELECT name FROM system.columns") &&
           [...params.values()].includes(p.journal.split(".").at(-1)!),
         fault: { status: 200, body: "" },
       });

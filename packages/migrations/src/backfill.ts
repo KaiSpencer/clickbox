@@ -34,7 +34,7 @@ import {
   rebuildOf,
   rebuildsIn,
 } from "./model.ts";
-import { safeSettings } from "./settings.ts";
+import { knownSettings, refuseFilter, safeSettings } from "./settings.ts";
 import { projectId, load, type MigrationSteps } from "./source.ts";
 import {
   consistent,
@@ -825,9 +825,12 @@ export const gate = Effect.fn("Backfill.gate")(function* (
 // A connection that uses the safe settings. A server can forbid changing one.
 export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   const db = yield* Database;
-  const safe = db.withSettings?.(safeSettings);
-  if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some")
+  const settings = yield* knownSettings(db);
+  const safe = db.withSettings?.(settings);
+  if (safe && (yield* Effect.option(safe.rows("SELECT 1")))._tag === "Some") {
+    yield* refuseFilter(safe, name);
     return safe;
+  }
   // The same settings can cut this answer short. A setting that it does not
   // show counts as wrong.
   const rows = yield* Schema.decodeUnknownEffect(
@@ -835,15 +838,18 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   )(
     yield* db.rows(
       "SELECT name, value FROM system.settings WHERE name IN (" +
-        Object.keys(safeSettings)
+        Object.keys(settings)
           .map((s) => `'${s}'`)
           .join(", ") +
         ")",
     ),
   );
   const values = new Map(rows.map((s) => [s.name, s.value]));
-  const wrong = Object.entries(safeSettings).filter(
-    ([setting, value]) => values.get(setting) !== value,
+  const wrong = Object.entries(settings).filter(
+    ([setting, value]) =>
+      values.get(setting) !== value &&
+      // An older server does not have it.
+      (setting in safeSettings || values.has(setting)),
   );
   if (wrong.length)
     return yield* fault(
@@ -857,6 +863,7 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
           .join(", ") +
         ". Then run the same command again. A job that has started continues where it stopped.",
     );
+  yield* refuseFilter(db, name);
   return db;
 });
 
@@ -1180,7 +1187,7 @@ export const runJob = Effect.fn("Backfill.run")(function* (
   // The user's own value, read with all other safe settings, or the query cache
   // or a limit could spoil the answer. If the server lets Clickbox change none,
   // the connection is the user's own, and safely has seen that final is off.
-  const { final: _, ...others } = safeSettings;
+  const { final: _, ...others } = yield* knownSettings(db);
   const final =
     safe !== db &&
     (yield* readFinal.pipe(

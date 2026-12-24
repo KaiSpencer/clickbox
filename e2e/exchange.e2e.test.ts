@@ -323,7 +323,7 @@ serverTests("EXCHANGE TABLES", (it) => {
               return started && sql.includes("AS events FROM");
             },
             // No rows.
-            fault: { status: 200, body: '{"n":"0","events":[]}\n' },
+            fault: { status: 200, body: '{"wrong":[],"n":"0","events":[]}\n' },
             once: true,
           },
         ],
