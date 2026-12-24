@@ -388,7 +388,7 @@ const storedView = Schema.is(
 const outsideDatabase = (external: string) =>
   "Migrations cannot reach outside their database: " + external + ".";
 const keepsRows = (view: string) =>
-  `${view} is a materialized view that keeps its own rows. Clickbox can read it and check it for drift, but not change or drop it.`;
+  `${view} is a materialized view that keeps its own rows. Clickbox can read it, check it for drift and drop it with its rows, but not change it.`;
 
 // The same for a view that stores nothing, and ordinaryClauses.
 const ordinaryView = Schema.is(
@@ -745,6 +745,7 @@ const validate = Effect.fn("Migration.validate")(function* (
   const refreshing = new Map<string, boolean>();
   const replacing = new Map<string, Replacing>();
   const absent = new Set<string>();
+  const storedDrops = new Set<string>();
   const engineOf = new Map<string, string>();
   const ordinary = new Map<string, { reads?: Reads; replaces: boolean }>();
   const replacedDictionaries = new Map<string, ReplacedDictionary>();
@@ -769,6 +770,7 @@ const validate = Effect.fn("Migration.validate")(function* (
     replacedDictionaries,
     unseen,
     absent,
+    storedDrops,
     undeletable,
     engines: engineOf,
     notes,
@@ -974,7 +976,11 @@ const validate = Effect.fn("Migration.validate")(function* (
       }
       const named = "to" in step ? [step.target, step.to] : [step.target];
       const kept = named.find((name) => !!name && storedViews.has(name));
-      if (kept && (step.kind !== "renameColumn" || kept === step.target))
+      if (
+        kept &&
+        step.kind !== "dropView" &&
+        (step.kind !== "renameColumn" || kept === step.target)
+      )
         return creates(step)
           ? kept + " already exists at this point."
           : keepsRows(kept);
@@ -1110,6 +1116,14 @@ const validate = Effect.fn("Migration.validate")(function* (
       const table = tables.get(step.target);
       if (table && !table.groups) engineOf.set(step.path, table.engine);
       if (step.kind === "dropView") {
+        if (storedViews.has(step.target)) {
+          // Queries read this one by its name, like a table.
+          for (const [name, reads] of ordinaryViews)
+            if (breaksView(readsOnly(reads), step.target))
+              return yield* readingView(step.path, name);
+          storedViews.delete(step.target);
+          storedDrops.add(step.path);
+        }
         viewLookups.delete(step.target);
         if (step.ifExists && tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";

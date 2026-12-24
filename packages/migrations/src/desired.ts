@@ -3,7 +3,6 @@ import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import { InvalidMigration } from "./changes.ts";
 import { declaredViews, replacedIn, splice } from "./definition.ts";
-import { isView } from "./catalog.ts";
 import {
   declaredColumns,
   declaredParts,
@@ -23,7 +22,7 @@ import {
 import { differences, openReplay, type Snapshot } from "./schema.ts";
 import type { MigrationSteps } from "./source.ts";
 import { groupsRows, validateReplay } from "./validate.ts";
-import { createdBy, creates, destinationOf } from "./objects.ts";
+import { createdBy, creates, destinationOf, objectOf } from "./objects.ts";
 
 type Definition = { readonly path: string; readonly sql: string };
 
@@ -236,7 +235,7 @@ const merges = Effect.fn("Schema.merges")(function* (
     if (typeof keeps !== "object" || !table) continue;
     const ast = yield* parseSql(table.sql);
     if (!keeps.includes(table.engine) || groupsRows(ast))
-      found.push(`${target}: ${why(kind, sql)}`);
+      found.push(`${target}: ${why(kind, yield* shownStatement(sql))}`);
   }
   return found;
 });
@@ -294,8 +293,12 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         // A new query in a view leaves the stored results as they are.
         preserve: true,
         declaredViews: yield* declaredViews(wanted),
-        dropTable: gone.filter((t) => !isView(t.engine)).map((t) => t.name),
-        dropView: gone.filter((t) => isView(t.engine)).map((t) => t.name),
+        dropTable: gone
+          .filter((t) => objectOf(t.engine) === "table")
+          .map((t) => t.name),
+        dropView: gone
+          .filter((t) => objectOf(t.engine).endsWith("view"))
+          .map((t) => t.name),
       },
       (steps, unapplied) => replay.at(steps, unapplied),
       onlyInNew,

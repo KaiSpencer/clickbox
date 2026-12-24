@@ -82,6 +82,7 @@ import {
   load,
   type MigrationSteps,
 } from "./source.ts";
+import { sameStored, type StoredDrop } from "./stored-drops.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 import { creates } from "./objects.ts";
@@ -125,6 +126,8 @@ type Live = {
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
   replacedDictionaries: Reviewed["replacedDictionaries"];
+  // Drops of views that keep their own rows, with what the approval covers.
+  stored: ReadonlyMap<string, StoredDrop>;
   // Attempts in the journal at plan time, and those of this process.
   attempts: Set<string>;
   // A backfill can start between two statements.
@@ -239,8 +242,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
     yield* asPlanned(step, undefined);
   const identified = !!live?.fresh.has(step.path);
   if (identified) yield* recordsTables(step.path);
-  const nothing = live?.absent.has(step.path);
-  if (nothing) yield* provenAbsent(step);
+  const stored = live?.stored.get(step.path);
+  // Somebody dropped it before the plan.
+  const gone = !!stored && !stored.table;
+  const nothing = gone || live?.absent.has(step.path);
+  if (nothing && !gone) yield* provenAbsent(step);
   // `clickbox rebuild run` copies the rows. The check right before the swap
   // decides whether they are all there.
   const copied = !!live && step.kind === "insert" && !!step.copy;
@@ -376,13 +382,34 @@ const execute = Effect.fn("Migrator.execute")(function* (
       ),
     );
   }
+  const last = Effect.gen(function* () {
+    // The last look before this is recorded.
+    if (gone) return yield* sameStored(step.path, stored);
+    if (step.kind === "dropView")
+      return yield* asPlanned(
+        step,
+        approved,
+        live?.ordinary.has(step.path) ? "View" : "MaterializedView",
+        stored,
+      );
+    if (step.kind === "ordinaryView" || step.kind === "dictionary")
+      return yield* asPlanned(
+        step,
+        old,
+        step.kind === "ordinaryView" ? "View" : "Dictionary",
+      );
+    if (step.kind === "dropDictionary")
+      return yield* asPlanned(step, approved, "Dictionary");
+    if ((yield* tableUuid(table)) !== seen.get(table))
+      return yield* replaced(table);
+  });
   // Writing to the journal takes time. So right before Clickbox sends a statement
   // that changes, renames or drops something, or replaces its rows, that must
   // still be what was recorded. A swap is checked above, and an insert before
   // the attempt.
   if (
     live &&
-    !nothing &&
+    (!nothing || gone) &&
     step.kind !== "insert" &&
     step.kind !== "exchangeTables" &&
     (!creates(step) ||
@@ -399,25 +426,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
           ? checkDictionaryDrop(step, live.managed(step), live.others)
           : Effect.void
       ).pipe(
-        Effect.andThen(
-          step.kind === "dropView"
-            ? asPlanned(
-                step,
-                approved,
-                live.ordinary.has(step.path) ? "View" : "MaterializedView",
-              )
-            : step.kind === "ordinaryView" ||
-                step.kind === "dictionary" ||
-                step.kind === "dropDictionary"
-              ? asPlanned(
-                  step,
-                  step.kind === "dropDictionary" ? approved : old,
-                  step.kind === "ordinaryView" ? "View" : "Dictionary",
-                )
-              : Effect.flatMap(tableUuid(table), (uuid) =>
-                  uuid === seen.get(table) ? Effect.void : replaced(table),
-                ),
-        ),
+        Effect.andThen(last),
         Effect.catch((error) =>
           Effect.gen(function* () {
             const recorded = yield* Effect.isSuccess(record("failed"));
@@ -545,7 +554,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     }
     if (
       !unproven &&
-      step.kind === "dropTable" &&
+      (step.kind === "dropTable" || stored) &&
       error.reason === "TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT" &&
       error.cause instanceof Error &&
       "code" in error.cause &&
@@ -554,8 +563,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       yield* record("failed");
       return yield* new InvalidMigration({
         path: step.path,
-        reason:
-          "ClickHouse refused DROP TABLE (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.",
+        reason: `ClickHouse refused DROP ${stored ? "VIEW" : "TABLE"} (TABLE_SIZE_EXCEEDS_MAX_DROP_SIZE_LIMIT). Review the size guard and plan again.`,
       });
     }
     const swapRefused =
@@ -886,6 +894,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         ),
       ),
     others: approved.others,
+    stored: approved.stored ?? new Map<string, StoredDrop>(),
     ordinary: reviewed.ordinary,
     replacedDictionaries: reviewed.replacedDictionaries,
     attempts: new Set(history.map((e) => e.attempt)),
@@ -927,7 +936,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       reason: !token
         ? "No approval required. Remove --confirm and review migrate plan."
         : sensitive
-          ? "Destructive or sensitive changes require current approval. Review migrate plan then use --confirm <token>."
+          ? [...(approved.stored ?? new Map<string, StoredDrop>()).values()]
+              .map(({ note }) => note + " ")
+              .join("") +
+            "Destructive or sensitive changes require current approval. Review migrate plan then use --confirm <token>."
           : "This token is not for the current plan. Review migrate plan again, then use --confirm <token>.",
     });
   // Check all descriptors before dispatch. Earlier DDL can invalidate a
@@ -1146,12 +1158,15 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             warnings: hidden.length ? hidden : undefined,
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const { warnings, backfill } = review(steps[i]!, views);
+              const stored = approved?.stored?.get(path);
               return {
                 path,
                 kind,
                 warning:
                   [
-                    ...warnings,
+                    // What to expect elsewhere does not matter if it is gone here.
+                    ...(stored && !stored.table ? [] : warnings),
+                    stored?.note,
                     reads.get(path),
                     old.get(path),
                     older.get(path),

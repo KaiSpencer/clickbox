@@ -8,6 +8,7 @@ import {
   createRejected,
   exchangeRejected,
   granted,
+  tableExists,
   insertOutcome,
   terminal,
 } from "./attempt.ts";
@@ -25,6 +26,7 @@ import {
   inspectAgainst,
   openReplay,
   expectedFrom,
+  recordedIdentities,
   asShown,
   differences,
   liveDifferences,
@@ -49,6 +51,13 @@ import {
   singleSteps,
   mayReplace,
 } from "./model.ts";
+import {
+  internalTable,
+  sameStored,
+  storedDrop,
+  storedGone,
+  type StoredDrop,
+} from "./stored-drops.ts";
 import { keepsFailing, partsState } from "./projection-parts.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
 import {
@@ -155,17 +164,6 @@ export const provenAbsent = Effect.fn("Migration.provenAbsent")(function* (
         " exists, but no migration created it. This statement did not run. Review ownership before applying.",
     );
 });
-// Also for a view. A row policy can hide either from system.tables, but not from
-// this. ClickHouse refuses it without SHOW TABLES.
-const tableExists = Effect.fn("Migration.tableExists")(function* (
-  name: string,
-) {
-  const db = yield* Database;
-  const [{ result }] = yield* Schema.decodeUnknownEffect(
-    Schema.Tuple([Schema.Struct({ result: Schema.Literals([0, 1]) })]),
-  )(yield* db.rows("EXISTS TABLE " + name));
-  return result === 1;
-});
 // On other engines DDL runs across replicas. createAbsent has the same rule.
 const provesAbsence = Effect.gen(function* () {
   const rows = yield* (yield* Database).rows(
@@ -242,6 +240,8 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
   >,
   expected: string | undefined,
   engine: "View" | "MaterializedView" | "Dictionary" = "View",
+  // The approval to delete the rows of this view with it.
+  stored?: StoredDrop,
 ) {
   const db = yield* Database;
   const { target } = step;
@@ -279,7 +279,9 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
         " Review the change again.",
     );
   if (step.kind === "dropView" && engine === "MaterializedView")
-    yield* writesElsewhere(step.path, target, found[0]!.sql);
+    if (stored && found[0]!.uuid === stored.view)
+      yield* sameStored(step.path, stored);
+    else yield* writesElsewhere(step.path, target, found[0]!.sql);
 });
 // ClickHouse refuses to replace a table or a view with a dictionary.
 const lateEffect = (step: MigrationSteps[number]) =>
@@ -1012,7 +1014,14 @@ const usesTable = Effect.fnUntraced(function* (
   if (alias(ast)) {
     const args = ast.storage.engine.arguments.children.map(text);
     if (!args.length || args.includes(undefined)) return "unclear";
-    // However the server reads the name, no table has a dot in this project.
+    // Only the internal table of a view has a dot in its name.
+    if (
+      args.length === 1
+        ? args[0] === row.local + "." + table
+        : args[0] === row.local && args[1] === table
+    )
+      return true;
+    // However the server reads the name, no other table has one in this project.
     if (args.at(-1)!.split(".").at(-1) !== table) return false;
     // The server splits a single argument at its dot, and stores Alias(db.t) as
     // Alias('db.t'). With two, each is a whole name.
@@ -1392,8 +1401,18 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   managed: readonly { name: string; engine: string; sql?: string }[],
   // The statements that take something away from who uses a dictionary.
   taking: ReadonlySet<string> = new Set(),
+  // Views that keep their own rows and that these steps drop. A query can also
+  // read their internal tables, by name.
+  stored: ReadonlyMap<string, StoredDrop> = new Map(),
 ) {
   const pending = singleSteps(written);
+  const internal = new Map(
+    [...stored.values()].map(({ target, view }) => [
+      internalTable(view),
+      "the internal table of " + target,
+    ]),
+  );
+  const shown = (name: string) => internal.get(name) ?? name;
   yield* checkReplacingViews(pending, managed);
   yield* checkSwaps(pending, managed);
   yield* liveCycles(pending, managed);
@@ -1434,9 +1453,11 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       ].includes(step.kind) ||
       dropped.has(step.target) ||
       ((step.kind === "dropView" || step.kind === "ordinaryView") &&
-        ordinary.has(step.target))
+        ordinary.has(step.target)) ||
+      stored.has(step.path)
     )
       targets.set(step.target, step.path);
+  for (const [path, { view }] of stored) targets.set(internalTable(view), path);
   // Some queries fail once a table has another column, or read that column
   // where they meant something else with the same name.
   const added: { table: string; path: string; columns: readonly string[] }[] =
@@ -1518,7 +1539,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
             "." +
             row.name +
             " reads " +
-            target +
+            shown(target) +
             ". Review and remove dependent objects first.",
         );
   }
@@ -1552,7 +1573,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         "Live dependency from " +
           destinations.get(target) +
           " writes into " +
-          target +
+          shown(target) +
           ".",
       );
   }
@@ -1578,7 +1599,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       return yield* fault(
         targets.get(dep.name) ?? dep.name,
         "Live dependency on " +
-          dep.name +
+          shown(dep.name) +
           ". Review and remove dependent objects first.",
       );
   // The server records only the table that triggers a view. Joined tables and
@@ -1591,23 +1612,25 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
           "Live dependency from " +
             view.name +
             " reads " +
-            target +
+            shown(target) +
             ". Review and remove dependent objects first.",
         );
   // Neither the server nor the checks above find an Alias, a table made from a
   // table function, or a subquery in a constraint, projection or dictionary. They
   // keep working when a column changes, unless they use it, but break without
   // the table. Unlike a swap, stop only for a certain use.
-  const removed = [...targets].filter(([target]) =>
-    pending.some(
-      (s) =>
-        s.target === target &&
-        (s.kind === "renameTable" ||
-          s.kind === "dropTable" ||
-          dropped.has(target) ||
-          // The steps that drop or replace an ordinary view.
-          ordinary.has(target)),
-    ),
+  const removed = [...targets].filter(
+    ([target, path]) =>
+      stored.has(path) ||
+      pending.some(
+        (s) =>
+          s.target === target &&
+          (s.kind === "renameTable" ||
+            s.kind === "dropTable" ||
+            dropped.has(target) ||
+            // The steps that drop or replace an ordinary view.
+            ordinary.has(target)),
+      ),
   );
   if (!removed.length) return;
   const others = yield* Effect.flatMap(
@@ -1629,7 +1652,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
       )
         return yield* fault(
           path,
-          `Live dependency from ${row.db}.${row.name} uses ${target}. Review and remove dependent objects first.`,
+          `Live dependency from ${row.db}.${row.name} uses ${shown(target)}. Review and remove dependent objects first.`,
         );
   }
 });
@@ -1777,6 +1800,19 @@ const explained = Effect.fn("Migration.explained")(function* <
   });
 });
 
+const recordedView = Effect.fnUntraced(function* (
+  step: MigrationSteps[number],
+  recorded: ReadonlyMap<string, string>,
+) {
+  return (
+    recorded.get(step.target) ??
+    (yield* fault(
+      step.path,
+      `Your migrations did not record which view ${step.target} is, so Clickbox does not drop it.`,
+    ))
+  );
+});
+
 export const preflight = Effect.fn("Migration.preflight")(function* (
   root: string,
   steps: MigrationSteps,
@@ -1812,17 +1848,18 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
-  const stored = pending.find((s) => s.kind === "storedView");
-  if (stored)
+  const unsupported = pending.find((s) => s.kind === "storedView");
+  if (unsupported)
     return yield* fault(
-      stored.path,
-      `${stored.target} is a materialized view that keeps its own rows. Clickbox can only adopt one, not create it in another database yet.`,
+      unsupported.path,
+      `${unsupported.target} is a materialized view that keeps its own rows. Clickbox can only adopt one, not create it in another database yet.`,
     );
   const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
     managed: readonly { name: string }[],
     others?: OtherDictionaries,
+    stored?: ReadonlyMap<string, StoredDrop>,
   ) {
     const identities = new Map<string, string>();
     if (!sensitive && !(pin && now.length))
@@ -1844,6 +1881,18 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       ...(sensitive ? [] : ["not sensitive"]),
       ...(missingJobs.length ? [{ missingJobs }] : []),
       ...(others ? [{ others }] : []),
+      // Not the number of rows, because every insert changes that.
+      ...(stored?.size
+        ? [
+            {
+              stored: [...stored.values()].map((drop) => [
+                drop.target,
+                drop.view,
+                drop.table ?? "gone",
+              ]),
+            },
+          ]
+        : []),
     ];
     return {
       token: approval(
@@ -1884,6 +1933,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         proposed: undefined,
         views: undefined,
         others: undefined,
+        stored: undefined,
       };
     // This path has no drift check, and pending statements can use a table that
     // no migration created. The token therefore includes live definitions.
@@ -1905,19 +1955,18 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       proposed: undefined,
       views: undefined,
       others: undefined,
+      stored: undefined,
     };
   }
   // One engine replays the applied history, then continues with the pending
   // statements. It closes before any of them reaches the target.
   const replay = yield* openReplay(root);
   const current = yield* expectedFrom(replay, applied);
-  const { changes: found, expected } = yield* drift(
-    applied,
-    root,
-    [],
-    events,
-    current,
-  );
+  const {
+    changes: found,
+    expected,
+    actual,
+  } = yield* drift(applied, root, [], events, current);
   const repairs = found.length
     ? yield* awaitsRepair(
         applied,
@@ -1927,7 +1976,28 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         new Set(found.map((c) => c.name)),
       )
     : new Set<string>();
-  const changes = found.filter((c) => !repairs.has(c.name));
+  // What a pending statement would drop can be gone already.
+  const drops = pending.filter((s) => reviewed.storedDrops.has(s.path));
+  const recorded = drops.length
+    ? yield* recordedIdentities(applied, events)
+    : new Map<string, string>();
+  const stored = new Map<string, StoredDrop>();
+  const missing = new Set<string>();
+  for (const step of drops) {
+    if (actual.some((t) => t.name === step.target)) continue;
+    stored.set(
+      step.path,
+      yield* storedGone(
+        step.path,
+        step.target,
+        yield* recordedView(step, recorded),
+      ),
+    );
+    missing.add(step.target);
+  }
+  const changes = found.filter(
+    (c) => !repairs.has(c.name) && !missing.has(c.name),
+  );
   if (changes.length) {
     const cause = (yield* explained(changes)).find((c) => c.view);
     return yield* fault(
@@ -1938,6 +2008,16 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
           : ""),
     );
   }
+  for (const step of drops)
+    if (!stored.has(step.path))
+      stored.set(
+        step.path,
+        yield* storedDrop(
+          step.path,
+          step.target,
+          yield* recordedView(step, recorded),
+        ),
+      );
   const names = new Set(expected.map((o) => o.name));
   // It may replace a view that is created in the same run.
   yield* checkReplacing(pending.find(mayReplace));
@@ -2003,7 +2083,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   const proposed = pending.length
     ? yield* expectedFrom(replay, steps, pending)
     : current;
-  const drops = pending.filter(
+  const taking = pending.filter(
     (s) =>
       (s.kind === "dropDictionary" && !reviewed.absent.has(s.path)) ||
       reviewed.replacedDictionaries.get(s.path)?.takes,
@@ -2012,18 +2092,24 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   const dictionaries = dictionariesOf(present);
   yield* checkDictionaryUses(
     // Also of one that this run creates, so that it does not stop halfway.
-    new Map(drops.map((s) => [s.target, s])),
+    new Map(taking.map((s) => [s.target, s])),
     dictionaries,
     // An earlier statement can still remove the use.
     new Set(present.map((t) => t.name)),
   );
-  const others = drops.length
+  const others = taking.length
     ? yield* otherDictionaries(dictionaries)
     : undefined;
   yield* liveDependencies(
-    pending.filter((s) => !reviewed.absent.has(s.path)),
+    pending.filter(
+      (s) =>
+        !reviewed.absent.has(s.path) &&
+        // Nothing is sent for one that is gone.
+        (!stored.has(s.path) || stored.get(s.path)!.table),
+    ),
     expected,
-    new Set(drops.map((s) => s.path)),
+    new Set(taking.map((s) => s.path)),
+    new Map([...stored].filter(([, drop]) => drop.table)),
   );
   yield* checkReplacedTables(pending, expected);
   const views = yield* checkKeptViews(
@@ -2036,10 +2122,11 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     now.length,
   );
   return {
-    ...(yield* approve(expected, others)),
+    ...(yield* approve(expected, others, stored)),
     proposed,
     views,
     others,
+    stored,
   };
 }, Effect.scoped);
 
@@ -2212,7 +2299,8 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  const { rewrites, absent, idle } = yield* validateDeployment(steps);
+  const { rewrites, absent, idle, storedDrops } =
+    yield* validateDeployment(steps);
   const cluster = yield* ActiveCluster;
   if (cluster) yield* cluster.check(path);
   // `migrate apply` never sends the copy of a rebuild either.
@@ -2475,6 +2563,17 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     return yield* fault(
       path,
       "Another command ended this attempt first. Nothing more was recorded. Check migrate status.",
+    );
+  // The rows are in its internal table, which can outlive the view.
+  // This is the last look before the drop is recorded.
+  if (storedDrops.has(path))
+    yield* storedGone(
+      path,
+      step.target,
+      yield* recordedView(
+        step,
+        yield* recordedIdentities(steps.slice(0, index), events),
+      ),
     );
   yield* journal.append(
     {

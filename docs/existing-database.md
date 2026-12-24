@@ -60,12 +60,13 @@ What you can do with an adopted one:
 - Read it in queries and in ordinary views. It then works like a table, but `clickbox explain` does not support it.
 - Check it for drift with `schema diff`. This includes changes that someone made to the internal table, such as another TTL, but not a comment on that table.
 - Change its source table, as long as the view does not use the changed column.
+- [Drop it with its rows](#drop-a-view-that-keeps-its-own-rows), after you approve that.
 
 What Clickbox refuses:
 
 - Creating it in another database. `migrate plan` and `apply` stop there if your baseline has such a view. `clickbox dev` can create it in its own local database.
-- Changing, renaming or dropping the view, and inserting into it.
-- Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself. If someone dropped the view and created it again with the same definition, `schema accept` works: it records the new UUID, as for [a replaced table](drift.md#replaced-tables). The new view starts without the old rows. [Get them back first](#if-the-view-was-dropped), because ClickHouse keeps them for a few minutes only.
+- Changing or renaming the view, and inserting into it.
+- Repairing a changed view with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself. If someone dropped the view and created it again with the same definition, `schema accept` works: it records the new UUID, as for [a replaced table](drift.md#replaced-tables). The new view starts without the old rows. [Get them back first](#if-the-view-was-dropped), because ClickHouse keeps them for a few minutes only.
 - Dropping or renaming its source table, or changing a column that it reads.
 - Using it in a dictionary, another materialized view or a [backfill](backfills.md).
 - Adopting one with `REFRESH`, in a database with the `Ordinary` engine, or with a `Replicated…MergeTree` engine.
@@ -73,13 +74,38 @@ What Clickbox refuses:
 
 **A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. Adoption stops and names such a view if it is among the objects that you adopt. It does not look at views in other databases, or at those that you leave out with `--table`.
 
-To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
-
-**Keep the old view for now, and do not drop it on the server.** Clickbox cannot record yet that it is gone. The next pending migration would stop with drift until you create the view again and [accept its new identity](drift.md#replaced-tables). If someone dropped it already, [get its rows back](#if-the-view-was-dropped) at once.
+To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table. When nothing needs the old view any more, [drop it](#drop-a-view-that-keeps-its-own-rows).
 
 To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
 
+### Drop a view that keeps its own rows
+
+**`DROP VIEW` deletes the internal table with all its rows.** ClickHouse keeps that table for a few minutes only, so copy what you still need first.
+
+1. Remove the view from `schema/`, and generate a migration that names it:
+
+   ```sh
+   npx clickbox migrate generate drop_counts --drop-view counts --allow-destructive
+   ```
+
+2. Run `npx clickbox migrate plan` on the target. For each such view, it says how many rows and bytes the internal table has, and that they are deleted. The number of rows is the one at that moment. Rows that arrive later are deleted too, and need no new approval.
+3. Apply it with the `--confirm <token>` from the plan.
+
+The approval is for this view and this internal table. Clickbox compares the UUIDs of both again right before it sends the statement, and stops if either was replaced. ClickHouse cannot make that check part of the statement, so do not replace them by hand during a deployment. Clickbox also stops if another object reads the view or its internal table by name. It finds only objects that the account can see, so use one with `SHOW TABLES` on every database that could read them. It cannot see queries in applications.
+
+Clickbox does not drop such a view in a [`Replicated` database](migration-reference.md#replicated-databases), except on ClickHouse Cloud, because every other replica can hold rows that the plan does not show. Look at each replica, drop the view yourself, then run `migrate apply`, which records that it is gone.
+
+If the response is lost, Clickbox never sends the statement again. Run `npx clickbox migrate resolve <attempt-id>`. It records the drop when both the view and its internal table are gone.
+
+**If the view is gone already**, use the same steps. The plan then says that there is nothing to drop, and `apply` records the statement without running it. You can also use `npx clickbox schema accept --drop-view counts --allow-destructive`, which writes the migration too. Then remove the view from `schema/`. Both work only if the view and its internal table are both gone. If one of them still exists or is detached, or if the view was renamed, Clickbox stops, because the rows can still be there. Save the rows that you need, drop what is left yourself, and run the command again. For this check, the account also needs `SHOW TABLES` on the database and `SELECT` on `system.detached_tables`, without a row policy on `system.tables` or `system.detached_tables`. Two cases it cannot see: an internal table that someone gave another name, and a view or internal table that someone moved to a database where the account has no `SHOW TABLES`. Clickbox deletes nothing then, but it records the drop, so look for such a table first if you need the rows.
+
+"Gone" means gone when Clickbox last looks, right before it records the drop. If someone brings the internal table back after that, for example with `UNDROP`, Clickbox no longer manages it and never touches it. Copy the rows that you need into another table, then drop the recovered one yourself. ClickHouse no longer deletes it on its own.
+
+`schema push` and `schema restore` never drop such a view.
+
 ### If the view was dropped
+
+If you no longer need the view or its rows, [record that it is gone](#drop-a-view-that-keeps-its-own-rows). Otherwise, get the rows back.
 
 Dropping the view drops its internal table too. **Act quickly:** ClickHouse keeps a dropped table for a few minutes, 8 by default. It cannot bring back the view, but it can bring back the internal table with the rows. Run these steps on the target, with the name of your view instead of `counts`.
 
@@ -89,7 +115,7 @@ Dropping the view drops its internal table too. **Act quickly:** ClickHouse keep
    SELECT database, table, uuid, table_dropped_time FROM system.dropped_tables WHERE table LIKE '.inner_id.%'
    ```
 
-   If it lists several and you are not sure which one you need, bring them all back in the next step. Their columns and rows show which view each one belongs to.
+   If it lists several and you are not sure which one you need, bring them all back in the next step, and find out before you copy anything.
 
 2. Bring it back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop). ClickHouse then no longer deletes the table. If it has a TTL, that still removes old rows:
 
@@ -97,7 +123,16 @@ Dropping the view drops its internal table too. **Act quickly:** ClickHouse keep
    UNDROP TABLE `<database>`.`<table>` UUID '<uuid>'
    ```
 
-3. Create the view again with the same definition, without `POPULATE`. If the view exists again already, keep it, but check that it has none of the old rows, for example from `POPULATE` or a backfill. Copying would add them twice. Then copy the rows into it, once:
+3. If several views were dropped, make sure that you have the right table. Views can have the same columns and similar rows, so compare the UUID in its name with the one that Clickbox recorded for the view. The last row has the latest one:
+
+   ```sql
+   SELECT recorded_at, arrayFirst(t -> t.1 = 'counts', JSONExtract(table_ids, 'Array(Tuple(String, String))')).2 AS view_uuid
+   FROM clickbox.migrations
+   WHERE database_name = '<database>' AND view_uuid != ''
+   ORDER BY recorded_at
+   ```
+
+4. Create the view again with the same definition, without `POPULATE`. If the view exists again already, keep it, but check that it has none of the old rows, for example from `POPULATE` or a backfill. Copying would add them twice. Then copy the rows into it, once:
 
    ```sql
    INSERT INTO counts SELECT * FROM `<database>`.`<table>`
@@ -105,7 +140,7 @@ Dropping the view drops its internal table too. **Act quickly:** ClickHouse keep
 
    Rows that arrived in the source while there was no view are in neither table.
 
-4. Check the rows, then [accept the new identity](drift.md#replaced-tables) of the view. After that, you can drop the recovered table.
+5. Check the rows, then [accept the new identity](drift.md#replaced-tables) of the view. After that, you can drop the recovered table.
 
 If the table is not in the list, look for the rows in a backup.
 

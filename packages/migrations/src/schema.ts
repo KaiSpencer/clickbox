@@ -694,7 +694,11 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
         if (uuid && step.kind === "renameTable") ids.set(step.to, uuid);
       }
       if (step.kind === "exchangeTables") exchange(ids, step.target, step.to);
-      if (step.kind === "dropView") replaced.delete(step.target);
+      if (step.kind === "dropView") {
+        replaced.delete(step.target);
+        // Only a view that keeps its own rows has one.
+        ids.delete(step.target);
+      }
       if (step.kind === "view" && step.replaces) {
         replaced.set(step.target, step.destination);
         ids.delete(step.destination);

@@ -4,6 +4,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it, layer } from "@effect/vitest";
 import { Effect, FileSystem } from "effect";
 import { join } from "node:path";
+import { classify } from "../src/model.ts";
+import { review } from "../src/review.ts";
 import { openReplay } from "../src/schema.ts";
 import { adoptedOnly, load } from "../src/source.ts";
 import { validateDeployment } from "../src/validate.ts";
@@ -25,7 +27,7 @@ const u = "CREATE TABLE u (id UInt32) ENGINE = MergeTree ORDER BY id";
 const m =
   "CREATE MATERIALIZED VIEW m (id UInt32, n UInt64) ENGINE = SummingMergeTree ORDER BY id AS SELECT id, sum(a) AS n FROM t GROUP BY id";
 const kept = "m is a materialized view that keeps its own rows.";
-const reads = /^m reads this .*Clickbox can read it .*Leave what it reads/;
+const reads = /^m reads this .*Clickbox can read it, .*Leave what it reads/;
 
 it.live.each<readonly [string, readonly string[], true | string | RegExp]>([
   ["the view", [], true],
@@ -42,7 +44,19 @@ it.live.each<readonly [string, readonly string[], true | string | RegExp]>([
     ["ALTER TABLE t ADD COLUMN b UInt8"],
     true,
   ],
-  ["DROP VIEW", ["DROP VIEW m"], kept],
+  ["DROP VIEW", ["DROP VIEW m"], true],
+  ["DROP VIEW IF EXISTS", ["DROP VIEW IF EXISTS m"], true],
+  ["its source after DROP VIEW", ["DROP VIEW m", "DROP TABLE t"], true],
+  [
+    "DROP VIEW after the view that reads it",
+    ["CREATE VIEW v AS SELECT n FROM m", "DROP VIEW v", "DROP VIEW m"],
+    true,
+  ],
+  [
+    "DROP VIEW while a view reads it",
+    ["CREATE VIEW v AS SELECT n FROM m", "DROP VIEW m"],
+    "View v reads this",
+  ],
   ["DROP TABLE", ["DROP TABLE m"], kept],
   ["RENAME", ["RENAME TABLE m TO w"], kept],
   ["RENAME onto it", [u, "RENAME TABLE u TO m"], kept],
@@ -108,6 +122,40 @@ it.live.each<readonly [string, readonly string[], true | string | RegExp]>([
     };
     if (typeof expected === "string") expect(reason).toContain(expected);
     else expect(reason).toMatch(expected);
+  }).pipe(Effect.scoped, Effect.provide(platform)),
+);
+
+it.live("only this drop of a view loses rows", () =>
+  Effect.gen(function* () {
+    const steps = yield* history([
+      t,
+      m,
+      u,
+      "CREATE MATERIALIZED VIEW w TO u AS SELECT id FROM t",
+      "DROP VIEW w",
+      "DROP VIEW m",
+    ]);
+    const reviewed = yield* validateDeployment(steps);
+    expect(
+      steps.slice(-2).map((step) => ({
+        impact: classify(step, reviewed).dataImpact,
+        approval: classify(step, reviewed).approval,
+        warnings: review(step, reviewed).warnings,
+      })),
+    ).toEqual([
+      {
+        impact: "none",
+        approval: true,
+        warnings: [expect.stringContaining("Pause ingestion")],
+      },
+      {
+        impact: "destructive",
+        approval: true,
+        warnings: [
+          "The view keeps its own rows, and ClickHouse deletes them with it.",
+        ],
+      },
+    ]);
   }).pipe(Effect.scoped, Effect.provide(platform)),
 );
 

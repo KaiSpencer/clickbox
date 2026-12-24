@@ -53,6 +53,10 @@ The definition of the view does not follow an `ALTER` of the internal table, so 
 
 Only the first migration may have the statement, and only if `migrate adopt` wrote it. `preflight` refuses to create it, so the baseline cannot be applied to another database yet.
 
+`DROP VIEW` counts as destructive for such a view (`storedDrops`). The approval token has the UUIDs of the view and of its internal table, but not the number of rows, because every insert changes that. `stored-drops.ts` reads both again between the `started` event and the request. The journal records only the UUID of the view. The one of the table comes from the definition of the view, and is gone with it.
+
+A view that is gone can be recorded as dropped only if `storedGone` finds neither the view nor its internal table, also not detached. A lost response, `schema accept --drop-view` and a statement that has nothing left to drop all use that proof. It cannot find an internal table that was renamed before the view was dropped, because nothing recorded its UUID. Clickbox deletes nothing in that case.
+
 ## Schema comparison and replay
 
 Keep four inputs separate. Generate compares the desired schema with all committed migrations replayed in order. Drift detection compares live managed objects with the successfully applied prefix on that target. The journal alone cannot establish either comparison. Resolve interrupted attempts before treating a partial migration as drift.

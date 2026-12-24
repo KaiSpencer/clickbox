@@ -261,6 +261,75 @@ it.effect("stops writing once a database has a second replica", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// Each replica of such a view has a table of its own, with other rows.
+it.effect("never drops a view with its own rows on other replicas", () =>
+  Effect.gen(function* () {
+    const { migrations, dir, fs } = yield* project;
+    yield* fs.remove(migrations, { recursive: true });
+    yield* replica(0, "kept");
+    yield* send(
+      0,
+      "CREATE TABLE t (id UInt64) ENGINE = MergeTree ORDER BY id",
+      "kept",
+    );
+    yield* send(
+      0,
+      "CREATE MATERIALIZED VIEW counts (id UInt64, n UInt64) ENGINE = SummingMergeTree ORDER BY id AS SELECT id, count() AS n FROM t GROUP BY id",
+      "kept",
+    );
+    yield* send(0, "INSERT INTO t VALUES (1)", "kept");
+    const at = (command: string, failure?: RegExp, user = "default") =>
+      clickboxJson(
+        [...command.split(" "), migrations],
+        servers[0]!.replace("default", user) + "/kept",
+        failure,
+      );
+    yield* at("migrate adopt");
+    yield* at("migrate adopt --apply");
+    yield* fs.remove(join(dir, "schema/counts.sql"));
+    yield* at("migrate generate drop --drop-view counts --allow-destructive");
+    const refused =
+      /does not drop counts in a database with the Replicated engine\. Other replicas can hold rows.*drop the view yourself, then run migrate apply/;
+    for (const command of ["migrate plan", "migrate apply"])
+      yield* at(command, refused);
+
+    // An account that cannot tell whether this is Cloud, and one that cannot
+    // even see the engine of the database.
+    for (const [user, table, reason] of [
+      [
+        "guesser",
+        "table_engines",
+        /If this is ClickHouse Cloud.*table_engines/,
+      ],
+      [
+        "blind",
+        "databases",
+        /[Cc]annot see the engine of (this|the target) database/,
+      ],
+    ] as const) {
+      yield* send(0, `CREATE USER ${user} IDENTIFIED BY 'clickbox'`);
+      yield* send(0, `GRANT CURRENT GRANTS(ALL ON *.*) TO ${user}`);
+      yield* send(
+        0,
+        `CREATE ROW POLICY ${user} ON system.${table} USING name NOT IN ('MergeTree', 'kept') TO ${user}`,
+      );
+      yield* send(
+        0,
+        `CREATE ROW POLICY others_${user} ON system.${table} USING 1 TO ALL EXCEPT ${user}`,
+      );
+      for (const command of ["migrate plan", "migrate apply"])
+        yield* at(command, reason, user);
+    }
+    expect(yield* count(0, "kept.counts")).toBe(1);
+
+    yield* send(0, "DROP VIEW counts SYNC", "kept");
+    const { confirmation } = yield* at("migrate plan");
+    const { applied } = yield* at("migrate apply --confirm " + confirmation);
+    expect(applied).toHaveLength(1);
+    expect((yield* at("schema diff")).changes).toEqual([]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("refuses a history that is split when the target is not", () =>
   Effect.gen(function* () {
     const { migrations, dir, fs } = yield* project;

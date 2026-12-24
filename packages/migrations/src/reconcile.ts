@@ -20,6 +20,7 @@ import {
   inspectSchema,
   openReplay,
   expectedFrom,
+  recordedIdentities,
   type Snapshot,
 } from "./schema.ts";
 import {
@@ -84,7 +85,8 @@ import {
   type Options,
   withKept,
 } from "./generate.ts";
-import { creates, objectOf, shownEngine } from "./objects.ts";
+import { creates, objectOf, shownEngine, storedView } from "./objects.ts";
+import { storedGone } from "./stored-drops.ts";
 
 // Local replay cannot run some live settings, such as a storage policy or one
 // from a newer server. Take those that the recorded definition lacks out of the
@@ -587,6 +589,28 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
             }),
           ),
         );
+  // Only a migration may delete the rows of such a view.
+  for (const { name, engine } of accept ? [] : actual)
+    if (engine === storedView && !desired.some((t) => t.name === name))
+      return yield* fault(
+        name,
+        `This materialized view keeps its own rows, so ${action.replace("-", " ")} does not drop it. Use migrate generate --drop-view ${name}.`,
+      );
+  // Accepting that one is gone records that its rows are, too.
+  const recorded = accept
+    ? yield* recordedIdentities(steps, events)
+    : new Map<string, string>();
+  const stillGone = Effect.gen(function* () {
+    for (const { name, engine } of accept ? expected : []) {
+      if (engine !== storedView || actual.some((t) => t.name === name))
+        continue;
+      const view = recorded.get(name);
+      if (!view)
+        return yield* fault(name, "Your migrations did not record this view.");
+      yield* storedGone(name, name, view);
+    }
+  });
+  yield* stillGone;
   // A replaced view is dropped before any edits. Verify from the state
   // immediately after that drop, without executing the old query locally.
   const rebuilt = new Set(
@@ -932,6 +956,16 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     yield* journal.prepare;
     yield* sameDictionaries(
       `Nothing was recorded. Delete ${path} and preview again.`,
+    );
+    yield* stillGone.pipe(
+      Effect.mapError((error) =>
+        error._tag === "InvalidMigration"
+          ? fault(
+              error.path,
+              `${error.reason} Nothing was recorded. Delete ${path} and preview again.`,
+            )
+          : error,
+      ),
     );
     yield* journal.append({
       ...(ids !== "[]" && { table_ids: ids }),
