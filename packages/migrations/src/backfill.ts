@@ -581,6 +581,8 @@ export function unfinished(events: readonly Event[]) {
       // show that nothing writes any more.
       if (rebuildOf(name) && sent.some((e) => e.path === "closed"))
         return openWrites(sent).length > 0;
+      // A job can be verified for the first time after its schema changed.
+      const again = records.find((e) => e.path.startsWith("reverified/"));
       const digest = sent[0]?.digest ?? "";
       const indexes = sent.flatMap(
         (e) => /^(?:v2\/(?:insert|check)\/)?(\d+)$/.exec(e.path)?.[1] ?? [],
@@ -589,7 +591,7 @@ export function unfinished(events: readonly Event[]) {
       const { state } = sent.some((e) => e.path.startsWith("v2/"))
         ? reduceBatches(
             records,
-            digest,
+            again?.digest ?? digest,
             Array.from({ length: total }, () => ({ from: "", to: "" })),
             // Only a job that follows the server's time zone records one.
             sent.some(isZone),
@@ -1076,7 +1078,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
           job.checked,
           expected,
           applied,
-          status.completed > 0,
+          status.completed > 0 ? "resume" : "start",
         )
       : undefined;
   if (
@@ -1197,7 +1199,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, destination, expected, applied);
-  yield* checkMigrationsAfterRun(id, name, action, migrationEvents);
+  yield* checkMigrationsAfterRun(id, name, migrationEvents);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     crypto.randomUUID(),

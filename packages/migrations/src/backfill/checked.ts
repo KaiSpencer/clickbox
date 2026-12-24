@@ -77,7 +77,7 @@ const admit = Effect.fn("Backfill.admitDefinitions")(function* (
   return { steps, view: steps[2]!.target };
 });
 
-const replay = Effect.fn("Backfill.replayDefinitions")(function* (
+export const replay = Effect.fn("Backfill.replayDefinitions")(function* (
   name: string,
   tables: Tables,
   definitions: readonly Checked[],
@@ -115,12 +115,14 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
     checked: Checked,
     expected: Snapshot,
     applied: MigrationSteps,
-    // The journal's fingerprint covers the tables after the first batch.
-    started: boolean,
+    // The journal's fingerprint covers the tables after the first batch. A first
+    // reverify compares the source itself.
+    when: "start" | "resume" | "reverify",
   ) {
+    const started = when !== "start";
     const { source, destination, requires } = tables;
     const advice = started
-      ? `The job has already copied rows. Restore the definition that the job was created for and resume, or inspect ${destination} and start over with an empty table and a new job.`
+      ? `The job has already copied rows. Restore the definition that the job was created for and ${when === "reverify" ? "check backfill status" : "resume"}, or inspect ${destination} and start over with an empty table and a new job.`
       : `Delete backfills/${name} and create the job again. If you wrote or edited the job, compare it with the current definitions yourself and then remove "checked" from backfill.json.`;
     const unclear = (reason: string) =>
       fault(
@@ -135,9 +137,8 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
     );
     if (
       same &&
-      (started ||
-        (now(source) === checked.source &&
-          now(destination) === checked.destination))
+      (when !== "start" || now(source) === checked.source) &&
+      (when === "resume" || now(destination) === checked.destination)
     ) {
       const defined = (yield* definedViews(applied)).findLast(
         (s) => s.target === same.name,
@@ -153,7 +154,11 @@ export const compareDefinitions = Effect.fn("Backfill.compareDefinitions")(
     const { view } = yield* admit(name, tables, checked).pipe(
       Effect.mapError((e) => unclear(`${e.path}: ${e.reason}`)),
     );
-    const names = started ? [view] : [source, destination, view];
+    const names = {
+      start: [source, destination, view],
+      resume: [view],
+      reverify: [destination, view],
+    }[when];
     const pick = (snapshot: Snapshot) =>
       snapshot.filter((t) => names.includes(t.name));
     const stored = [
@@ -236,7 +241,7 @@ export const checkViewAfterRun = Effect.fn("Backfill.checkViewAfterRun")(
     )
       return yield* fault(
         name,
-        `${view} changed while the job was running, so new rows and copied rows can follow different queries. Every batch is written, but the job is not recorded as verified. Restore the definition that the job was created for and resume, or inspect ${destination} and start over with an empty table and a new job.`,
+        `${view} changed while the job was running, so new rows and copied rows can follow different queries. Every batch is written, but the job is not recorded as verified. Restore the definition that the job was created for and run the same command again, or inspect ${destination} and start over with an empty table and a new job.`,
       );
   },
 );
