@@ -40,9 +40,15 @@ This is about [replicated tables](migration-reference.md#replicated-tables) on y
 | A replica failed to run it | The attempt stays open | Read the error in the message. Repair the replica, then resolve again. |
 | The server that received it can still run it | The attempt stays open | Resolve again later. After a crash, this can take half a minute. |
 | ClickHouse did not run it, and never will | Recorded as failed | Correct the cause and run `migrate apply` again. |
-| Nothing | The attempt stays blocked if the change is missing | See below. |
+| Nothing | The attempt stays blocked, also if the change is there, because somebody else can have made it | See below. |
 
-A log without an entry does not prove that the request never arrived. It can still be on its way, or ClickHouse has removed the entry, because it keeps only the latest ones (`logs_to_keep`, 1,000 by default). First rule out that the request can still arrive, with the first three steps for [a lost table swap](#recover-from-a-lost-table-swap). Then check the schema. If the change is missing, run the statement yourself once, and resolve the attempt again. If you cannot rule it out, leave the attempt blocked.
+A log without an entry does not prove that the request never arrived. It can still be on its way, or ClickHouse has removed the entry, because it keeps only the latest ones (`logs_to_keep`, 1,000 by default). First rule out that the request can still arrive, with the first three steps for [a lost table swap](#recover-from-a-lost-table-swap). Then run the exact statement from the migration yourself once, with the attempt ID as its query ID, so that the log shows it, and resolve the attempt again:
+
+```sh
+clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABLE events ADD COLUMN note String'
+```
+
+If the change is already there, put the old definition back first. If you cannot rule out that the request still arrives, leave the attempt blocked.
 
 If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
 

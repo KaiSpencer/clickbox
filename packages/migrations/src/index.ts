@@ -415,6 +415,18 @@ const execute = Effect.fn("Migrator.execute")(function* (
         ),
       )
     );
+  // A replica can have come since the start was recorded. Nothing can be added to
+  // the history then, so the attempt stays open.
+  if (cluster)
+    yield* cluster
+      .check(step.path)
+      .pipe(
+        Effect.mapError((error) =>
+          unsent(
+            `${error._tag === "InvalidMigration" ? error.reason : "Clickbox cannot check the replicas."} Attempt ${attempt} stays open. See https://clickbox.dev/docs/recovery#replicated-tables.`,
+          ),
+        ),
+      );
   // A durable started event blocks replay after interruption on the server.
   const sent = yield* Effect.result(
     nothing || copied
@@ -602,7 +614,16 @@ const execute = Effect.fn("Migrator.execute")(function* (
       });
   const uncertain = Effect.mapError(
     (cause: unknown) =>
-      new ExecutionUncertain({ path: step.path, attempt, cause }),
+      new ExecutionUncertain({
+        path: step.path,
+        attempt,
+        cause,
+        ...(cluster && cause instanceof InvalidMigration
+          ? {
+              reason: `The statement ran, but Clickbox could not record that. ${cause.reason} Then run migrate resolve.`,
+            }
+          : {}),
+      }),
   );
   if (released) settled = yield* tableIdentity(released).pipe(uncertain);
   if (live && step.kind === "create")
@@ -779,7 +800,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
         reason:
           "This migration waits for a backfill, and Clickbox cannot run backfills with replicated tables yet.",
       });
-    yield* cluster.check(pending[0]!.path);
+    yield* cluster.start(pending);
     const missing = yield* cluster.missingGrant(pending);
     if (missing) return yield* new InvalidMigration(missing);
   }

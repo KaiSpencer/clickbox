@@ -2031,25 +2031,24 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
   step: MigrationSteps[number],
   attempt: string,
 ) {
-  const now = Date.now();
-  const found = yield* cluster.follow(step, attempt, false, 0).pipe(
-    // Somebody can have run it by hand. The live schema shows that below.
-    Effect.flatMap((entry) =>
-      entry.is === "missing"
-        ? Effect.map(cluster.arrived(step, now), (state) =>
-            state.is === "open" ? state : entry,
-          )
-        : Effect.succeed(entry),
-    ),
-    Effect.mapError((error) =>
-      error instanceof InvalidMigration
-        ? error
-        : fault(
-            step.path,
-            "Cannot read the DDL log in Keeper, which shows what became of this statement. Run GRANT SELECT ON system.zookeeper TO this account. No history was recorded.",
-          ),
-    ),
-  );
+  const found = yield* cluster
+    .follow(step, attempt, false, 0)
+    .pipe(
+      Effect.mapError((error) =>
+        error instanceof InvalidMigration
+          ? error
+          : fault(
+              step.path,
+              "Cannot read the DDL log in Keeper, which shows what became of this statement. Run GRANT SELECT ON system.zookeeper TO this account. No history was recorded.",
+            ),
+      ),
+    );
+  // Somebody else can have made the same change while this request is on its way.
+  if (found.is === "missing")
+    return yield* fault(
+      step.path,
+      `The DDL log of the database has no entry for this attempt. The request may still arrive, or ClickHouse has removed the entry, because it keeps only the latest ones. Rule out the first, then run the statement yourself with the query ID ${attempt} and resolve again. See https://clickbox.dev/docs/recovery#replicated-tables. No history was recorded.`,
+    );
   if (found.is === "open")
     return yield* fault(step.path, found.reason + " No history was recorded.");
   return found.is;
@@ -2181,23 +2180,16 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   }
   const event = { attempt, path, digest: step.digest };
   const resolved = { ...event, phase: "verified" } as const;
-  let unlogged = "";
-  if (cluster) {
-    const rejected = yield* sharedOutcome(cluster, step, attempt);
-    if (rejected === "refused") {
-      const failed = { ...event, phase: "failed" } as const;
-      yield* Effect.fromResult(plan(steps, [...events, failed]));
-      yield* journal.append(failed);
-      return {
-        path,
-        attempt,
-        rejected: true,
-        pinned: pinned(events, step.digest),
-      };
-    }
-    if (rejected === "missing")
-      unlogged =
-        " The DDL log of the database has no entry for this attempt. The request may still arrive, or ClickHouse has removed the entry, because it keeps only the latest ones. Once you have ruled out the first, as the recovery guide says, run the statement yourself if the change is missing, then resolve again.";
+  if (cluster && (yield* sharedOutcome(cluster, step, attempt)) === "refused") {
+    const failed = { ...event, phase: "failed" } as const;
+    yield* Effect.fromResult(plan(steps, [...events, failed]));
+    yield* journal.append(failed);
+    return {
+      path,
+      attempt,
+      rejected: true,
+      pinned: pinned(events, step.digest),
+    };
   }
   if (step.kind === "exchangeTables") {
     const [a, b] = attempt.split(":").slice(1);
@@ -2372,11 +2364,10 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
           ? ` The request may still arrive and would then ${lateEffect(step)}. See the recovery guide before you run it yourself.`
           : "") +
         (created && !old
-          ? unlogged ||
-            " A rejected CREATE can be cleared once " +
-              step.target +
-              " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."
-          : unlogged) +
+          ? " A rejected CREATE can be cleared once " +
+            step.target +
+            " is absent and system.query_log on the executing server holds its exception. This needs SHOW TABLES and access to system.query_log and system.processes, and is not possible on ClickHouse Cloud or a Replicated database."
+          : "") +
         " No history was recorded.",
     );
   // The definition changes first, and the files go later.

@@ -14,7 +14,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. Adoption can also take over [one without](existing-database.md#materialized-views-without-a-to-table). See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
 - **Dictionaries.** `CREATE DICTIONARY` in a migration or in `schema/`, and `CREATE OR REPLACE DICTIONARY` and `DROP DICTIONARY` in a migration. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
-- **Replication.** You can define, generate and check migrations for `ReplicatedMergeTree` and its variants, but Clickbox cannot apply them yet. It refuses distributed DDL such as `ON CLUSTER`. See [replicated tables](#replicated-tables). [ClickHouse Cloud](#clickhouse-cloud) is supported because it manages replication for you.
+- **Replication.** `ReplicatedMergeTree` and its variants, in a `Replicated` database on servers that you run yourself. Clickbox refuses distributed DDL such as `ON CLUSTER`. See [replicated tables](#replicated-tables). On [ClickHouse Cloud](#clickhouse-cloud), write the plain engines.
 
 ### Table clauses
 
@@ -189,7 +189,7 @@ ALTER TABLE events MATERIALIZE PROJECTION by_user;
 
 It changes no rows, but it can read the whole table and take hours, so it always needs [approval](migrations.md#confirm-destructive-changes). It also needs free disk space for the projection, and for up to twice its size while ClickHouse builds it. `migrate plan` shows how many rows the table has before the run, and how large it is. It leaves this out if the same run creates, renames or swaps the table, inserts rows, creates or changes a materialized view, or waits for a backfill.
 
-`migrate apply` waits until ClickHouse has finished. **On a replicated table, that means finished on the replica that Clickbox is connected to.** The others can still be working. See [projections of stored rows](recovery.md#projections-of-stored-rows) for how to check them, and for what happens if the connection drops, or if the statement fails or is stopped.
+`migrate apply` waits until ClickHouse has finished. Clickbox does not run these two statements on [replicated tables](#replicated-tables) yet. See [projections of stored rows](recovery.md#projections-of-stored-rows) for how to check them, and for what happens if the connection drops, or if the statement fails or is stopped.
 
 Clickbox checks the name of the projection, because ClickHouse accepts a wrong one and does nothing. `IN PARTITION` is not supported, and neither is a table with `deduplicate_merge_projection_mode = 'ignore'`, because queries could then return wrong results. The account needs `SELECT` on `system.mutations` and `system.projections`. `migrate revert` cannot undo the statement, because it changes no definition.
 

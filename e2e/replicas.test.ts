@@ -830,8 +830,15 @@ it.live("stops until every server has a change, and sends it once", () =>
 it.live("finds out what became of a statement without an answer", () =>
   Effect.gen(function* () {
     const { at, migration, apply } = yield* shared("unanswered", events);
-    // The DDL log shows that these ran.
-    expect(yield* apply(20_000, "lost")).toHaveLength(1);
+    // Clickbox still has to compare what a CREATE created, and the next run does.
+    expect(yield* Effect.flip(apply(20_000, "lost"))).toMatchObject({
+      reason: expect.stringMatching(
+        /ran this statement, but its answer was lost/,
+      ),
+    });
+    expect((yield* at(1, "migrate apply")).applied).toEqual([]);
+    expect(yield* sentTimes("unanswered", "CREATE TABLE")).toBe(1);
+    // The DDL log is enough for this one.
     yield* migration(
       "20261202000000_note",
       "ALTER TABLE events ADD COLUMN note String;\n",
@@ -850,24 +857,59 @@ it.live("finds out what became of a statement without an answer", () =>
     const nothing = /DDL log of the database has no entry for this attempt/;
     yield* at(1, "migrate resolve " + attempt, nothing);
     yield* at(0, "migrate apply", nothing);
-    const id = `&query_id=${attempt}`;
-    const under = (query: string) =>
-      Effect.tryPromise(() =>
-        fetch(
-          servers[0]!.replace("default:clickbox@", "") +
-            "/?database=unanswered&user=default&password=clickbox" +
-            id,
-          { method: "POST", body: query },
-        ).then((r) => r.text()),
+    // Runs with an ID of its own, or with the one of an attempt.
+    const under = (query: string, id: string) =>
+      Effect.tryPromise(async () => {
+        const client = createClient({
+          url: servers[0]!,
+          database: "unanswered",
+        });
+        try {
+          await client.command({ query, query_id: id });
+        } finally {
+          await client.close();
+        }
+      });
+    // Somebody else makes the same change. The request could still arrive.
+    const view = "CREATE VIEW notes AS SELECT note FROM events";
+    yield* under(view, crypto.randomUUID());
+    yield* at(1, "migrate resolve " + attempt, nothing);
+    yield* at(0, "migrate apply", nothing);
+    yield* send(0, "DROP VIEW unanswered.notes");
+    yield* under(view, attempt);
+    yield* at(1, "migrate resolve " + attempt);
+    expect((yield* at(0, "migrate status")).pending).toBe(0);
+
+    // Another statement with the same ID proves nothing, nor does another view.
+    for (const [name, other, failure] of [
+      [
+        "first",
+        "CREATE VIEW other AS SELECT 1 AS x",
+        /another statement with the ID/,
+      ],
+      [
+        "second",
+        "CREATE VIEW second AS SELECT 2 AS x",
+        /Cannot prove the intended change/,
+      ],
+    ] as const) {
+      yield* migration(
+        `2026120${name === "first" ? 4 : 5}000000_${name}`,
+        `CREATE VIEW ${name} AS SELECT 1 AS x;\n`,
       );
-    // Another statement with the same ID proves nothing about this one.
-    yield* under("CREATE VIEW other AS SELECT 1 AS x");
-    yield* at(
-      1,
-      "migrate resolve " + attempt,
-      /another statement with the ID of this attempt/,
-    );
-    yield* send(0, "DROP VIEW unanswered.other");
+      yield* Effect.flip(apply(1000, "never sent"));
+      const open = (yield* at(0, "migrate status")).attempt;
+      yield* under(other, open);
+      yield* at(0, "migrate resolve " + open, failure);
+      if (name === "second") continue;
+      // Leave the history as if this one had never been there.
+      yield* send(0, "DROP VIEW unanswered.other");
+      yield* send(
+        0,
+        `ALTER TABLE shared.migrations DELETE WHERE attempt = '${open}' SETTINGS mutations_sync = 2`,
+      );
+      yield* at(0, "migrate apply");
+    }
     expect(yield* count(0, "shared.migrations WHERE phase = 'failed'")).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

@@ -76,7 +76,8 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
     /\\(.)/g,
     (_, c: string) => ({ n: "\n", t: "\t", r: "\r" })[c] ?? c,
   );
-  // The server adds a UUID after the name of what it creates, and the columns.
+  // The server adds a UUID after the name of what it creates, and changes the
+  // rest. So `outcome` does not call this done, and resolve compares the object.
   const same = createdBy(step.kind)
     ? sql.startsWith(logged.split(" UUID '")[0]! + " ")
     : logged === sql;
@@ -96,7 +97,12 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
     found = yield* keeper([path, path + "/finished"]);
     if (has("try")) return { is: "running" } as const;
   }
-  if (!has("committed")) return { is: "refused" } as const;
+  if (!has("committed"))
+    // ClickHouse removes these nodes of an old entry before the entry itself, and
+    // `committed` with them. So without them, it can have run.
+    return {
+      is: has("active") && has("synced") ? "refused" : "removed",
+    } as const;
   return {
     is: "committed",
     finished: new Map(
@@ -164,7 +170,7 @@ const replicasOf = Effect.fn("Cluster.replicas")(function* (
 /** The database has the replicas and the history that replicated tables need. */
 const inspect = Effect.fn("Cluster.inspect")(function* (
   path: string,
-  plain: ReadonlySet<string>,
+  plain: string | undefined,
 ) {
   const db = yield* Database;
   const journal = yield* JournalName;
@@ -210,10 +216,10 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
       `All replicas must share the migration history, and ${tables.length ? journal : `the database ${home}`} is not replicated. Clickbox never converts a journal. Create a database for a new one on every server, with the shard and replica names that ${target.name} uses: ${create(home + "_replicated")}. Then set journal to "${home}_replicated.${name}" in clickbox.config.ts. ${guide}`,
     );
   const members = yield* replicasOf(target.name, path);
-  if (members.length > 1 && plain.size)
+  if (members.length > 1 && plain !== undefined)
     return yield* fault(
       path,
-      `${[...plain][0]} has no replicated engine, and ${target.name} has ${members.length} replicas, so each would hold other rows. Give it an engine such as ReplicatedMergeTree. ${guide}`,
+      `${plain} has no replicated engine, and ${target.name} has ${members.length} replicas, so each would hold other rows. Give it an engine such as ReplicatedMergeTree. ${guide}`,
     );
   const keepers =
     home === target.name ? members : yield* replicasOf(home, path);
@@ -256,16 +262,21 @@ type Outcome =
   // It ran or can still run. Nothing may send it again.
   | { readonly is: "open"; readonly reason: string };
 
-const make = (
-  steps: MigrationSteps,
-  { plain, alters }: Effect.Success<ReturnType<typeof replicatedState>>,
-  quorum: { count: number },
-) => {
+const make = ({
+  plain,
+  alters,
+  local,
+}: Effect.Success<ReturnType<typeof replicatedState>>) => {
   let first: string | undefined;
-  /** Call this before every write. Then the history has all confirmations it needs. */
+  // Also one that a later statement drops again.
+  let temporary: string | undefined;
+  /**
+   * Call this before every write. Gives the number of servers that must confirm a
+   * row of the history.
+   */
   const check = Effect.fn("Cluster.check")(
     function* (path: string) {
-      const found = yield* inspect(path, plain);
+      const found = yield* inspect(path, temporary ?? [...plain][0]);
       const now = JSON.stringify(found);
       if (first !== undefined && first !== now)
         return yield* fault(
@@ -274,7 +285,7 @@ const make = (
         );
       if (first === undefined) yield* (yield* Database).rows("SELECT 1");
       first = now;
-      quorum.count = found.journal.length;
+      return found.journal.length;
     },
     (effect, path) =>
       Effect.catchIf(
@@ -290,6 +301,12 @@ const make = (
           ),
       ),
   );
+  /** What to check before the first statement. */
+  const start = Effect.fn("Cluster.start")(function* (pending: MigrationSteps) {
+    const step = pending.find((s) => local.has(s.path));
+    temporary = step && local.get(step.path);
+    yield* check(pending[0]!.path);
+  });
   /** The grant that the proof of these statements needs, if it is missing. */
   const missingGrant = Effect.fn("Cluster.missingGrant")(function* (
     pending: MigrationSteps,
@@ -405,8 +422,9 @@ const make = (
     if (answered) return yield* arrived(step, until);
     for (;;) {
       const entry = yield* inLog(step, attempt);
-      if (entry.is === "missing" || entry.is === "refused")
-        return { is: entry.is };
+      if (entry.is === "refused") return { is: "refused" };
+      if (entry.is === "missing" || entry.is === "removed")
+        return { is: "missing" };
       let left = ["the server that received it can still run it"];
       if (entry.is === "committed") {
         const members = first
@@ -464,6 +482,10 @@ const make = (
         ),
       ),
     );
+    if (error && found.is === "done" && createdBy(step.kind))
+      return open(
+        "ClickHouse ran this statement, but its answer was lost, so Clickbox still has to compare what it created.",
+      );
     if (found.is !== "missing" || !error || !refusal(error)) return found;
     const logged = yield* Effect.result(inLog(step, attempt));
     return logged._tag === "Success" &&
@@ -473,7 +495,7 @@ const make = (
       ? ({ is: "refused" } as const)
       : found;
   });
-  return { check, missingGrant, follow, arrived, position, outcome };
+  return { check, start, missingGrant, follow, arrived, position, outcome };
 };
 export type Cluster = ReturnType<typeof make>;
 
@@ -505,12 +527,12 @@ export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
       ".clickbox.json",
       "Replicated tables need a project ID, because the history is shared. Run clickbox migrate init.",
     );
-  const quorum = { count: 0 };
+  const cluster = make(state);
   const db = yield* Database;
   return yield* command.pipe(
     Effect.provideService(Database, db.withSettings!(settings)),
-    Effect.provideService(JournalReplicas, quorum),
-    Effect.provideService(ActiveCluster, make(steps, state, quorum)),
+    Effect.provideService(JournalReplicas, cluster.check),
+    Effect.provideService(ActiveCluster, cluster),
   );
 });
 
@@ -520,7 +542,7 @@ export const adviseCluster = Effect.fn("Cluster.advise")(function* (
 ) {
   const state = yield* replicatedState(steps);
   if (!state.ever) return false;
-  yield* make(steps, state, { count: 0 })
+  yield* make(state)
     .check(steps[0]!.path)
     .pipe(
       Effect.timeout("8 seconds"),

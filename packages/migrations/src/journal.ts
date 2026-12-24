@@ -3,7 +3,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
-import { fault } from "./changes.ts";
+import { fault, type InvalidMigration } from "./changes.ts";
 import { Event } from "./plan.ts";
 import { filterColumn, refuseFilter, unfiltered } from "./settings.ts";
 
@@ -83,12 +83,14 @@ export const ExactJournals = Context.Reference<boolean>(
   "clickbox/ExactJournals",
   { defaultValue: () => false },
 );
-// How many servers must confirm each row of a history that they share. Then the
-// next command reads it on any of them. cluster.ts sets it before every write.
-export const JournalReplicas = Context.Reference<{ count: number } | undefined>(
-  "clickbox/JournalReplicas",
-  { defaultValue: () => undefined },
-);
+// Checks the servers that share a history, and gives how many must confirm the
+// next row. Then the next command reads it on any of them. See cluster.ts.
+export const JournalReplicas = Context.Reference<
+  | ((
+      path: string,
+    ) => Effect.Effect<number, InvalidMigration | Schema.SchemaError, Database>)
+  | undefined
+>("clickbox/JournalReplicas", { defaultValue: () => undefined });
 // A row policy can hide rows of a journal without an error.
 export const checkVisible = Effect.fn("Journal.checkVisible")(function* (
   journal: string,
@@ -224,10 +226,13 @@ function persistent(project?: string, jobs = false) {
       const journal = yield* name;
       const database = journal.split(".")[0]!;
       // cluster.ts has checked its database, which only a person can create.
-      if (yield* JournalReplicas)
+      const check = yield* JournalReplicas;
+      if (check) {
+        yield* check(journal);
         return yield* db.command(
           journalDdl(journal, "project", "ReplicatedMergeTree"),
         );
+      }
       if (project && database === "clickbox")
         yield* db.command("CREATE DATABASE IF NOT EXISTS clickbox");
       else if (project) {
@@ -283,12 +288,12 @@ function persistent(project?: string, jobs = false) {
               "Missing table_ids column. Check the migration journal layout.",
             );
         }
-        const replicas = yield* JournalReplicas;
-        if (!replicas) return yield* db.append(journal, row);
+        const check = yield* JournalReplicas;
+        if (!check) return yield* db.append(journal, row);
         // Without every confirmation, the row can still be there. So its outcome
         // is unknown, and nothing may write it again.
         return yield* db.withSettings!({
-          insert_quorum: String(replicas.count),
+          insert_quorum: String(yield* check(event.path)),
           // Less than a connection that only reads waits for an answer.
           insert_quorum_timeout: "20000",
         }).append(journal, row);

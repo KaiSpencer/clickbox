@@ -159,8 +159,10 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
   const tables = new Map<string, string>();
   const plain = new Set<string>();
   const alters = new Set<string>();
+  // The statements that put a plain table or its rows on one server only.
+  const local = new Map<string, string>();
   // Whether there ever was one.
-  const state = { tables, plain, alters, ever: false };
+  const state = { tables, plain, alters, local, ever: false };
   if (!hasReplicated(steps)) return state;
   for (const step of effective(steps)) {
     const engine = tables.get(step.target);
@@ -169,7 +171,10 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
       if (table) {
         tables.set(step.target, table.engine);
         state.ever = true;
-      } else plain.add(step.target);
+      } else {
+        plain.add(step.target);
+        local.set(step.path, step.target);
+      }
     }
     if (step.kind === "dropTable") {
       tables.delete(step.target);
@@ -180,6 +185,8 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
       if (engine) tables.set(step.to, engine);
       if (plain.delete(step.target)) plain.add(step.to);
     }
+    if (step.kind === "insert" && plain.has(step.target))
+      local.set(step.path, step.target);
     if (engine && altersTable(step.kind)) alters.add(step.path);
     if (engine && rewrites) {
       const reason =

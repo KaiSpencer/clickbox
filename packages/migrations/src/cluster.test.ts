@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ActiveCluster, onCluster, refusal } from "./cluster.ts";
 import { parseChanges } from "./generate.ts";
+import { JournalReplicas, MigrationJournal } from "./journal.ts";
 
 const root = "/clickhouse/tables/1";
 const log = "/db/log";
@@ -179,9 +180,17 @@ it.live.each<readonly [string, DatabaseError, State, State, string]>([
   [
     "its entry was never committed",
     server("DUPLICATE_COLUMN"),
-    { ...none, entry: { value: value() } },
-    { ...none, entry: { value: value() } },
+    { ...none, entry: { value: value(), active: "", synced: "" } },
+    { ...none, entry: { value: value(), active: "", synced: "" } },
     "refused",
+  ],
+  [
+    // ClickHouse removes the nodes of an old entry first, also `committed`.
+    "its entry is being removed",
+    server("DUPLICATE_COLUMN"),
+    { ...none, entry: { value: value() } },
+    { ...none, entry: { value: value() } },
+    "missing",
   ],
 ])(
   "a refusal is certain only if nothing can have run: %s",
@@ -251,3 +260,113 @@ it("does not read an error without a code as an answer", () => {
     refusal(new DatabaseError({ operation: "command", cause: "504" })),
   ).toBe(false);
 });
+
+const table = (name: string, engine: string) =>
+  `CREATE TABLE ${name} (id UInt64) ENGINE = ${engine} ORDER BY id;`;
+// A healthy database and journal, with replicas that a test can change.
+const healthy = (replicas: string[]) => {
+  const sent: { quorum: unknown; phase: string | undefined }[] = [];
+  const using = (settings: Record<string, string>) =>
+    ({
+      rows: (sql: string) =>
+        Effect.sync((): unknown[] => {
+          if (sql.includes("FROM system.databases"))
+            return [
+              { name: "app", engine: "Replicated", target: 1 },
+              { name: "clickbox", engine: "Replicated", target: 0 },
+            ];
+          if (sql.includes("FROM system.table_engines"))
+            return [{ shared: 0, local: 1, version: "26.8.1" }];
+          if (sql.includes("FROM system.clusters"))
+            return replicas.map((replica) => ({
+              shard: "1",
+              replica,
+              active: 1,
+              lag: 0,
+            }));
+          return sql.includes("AS n FROM system.database_replicas")
+            ? [{ n: replicas.length }]
+            : [];
+        }),
+      withSettings: (more: Record<string, string>) =>
+        using({ ...settings, ...more }),
+      append: (_: string, row: Record<string, string>) =>
+        Effect.sync(() => {
+          sent.push({ quorum: settings.insert_quorum, phase: row.phase });
+        }),
+    }) as unknown as DatabaseShape;
+  return { sent, db: using({}) };
+};
+const parse = (...sql: string[]) =>
+  parseChanges(sql).pipe(Effect.scoped, Effect.provide(NodeServices.layer));
+
+it.live("writes no history once a replica was added", () =>
+  Effect.gen(function* () {
+    const replicas = ["a", "b"];
+    const { db, sent } = healthy(replicas);
+    const steps = yield* parse(table("events", "ReplicatedMergeTree"));
+    const event = { path: "p", digest: "d", attempt: "x" };
+    yield* onCluster(
+      steps,
+      "id",
+      Effect.gen(function* () {
+        expect(yield* JournalReplicas).toBeDefined();
+        const journal = yield* MigrationJournal;
+        yield* journal.append({ ...event, phase: "started" });
+        replicas.push("c");
+        expect(
+          yield* Effect.flip(journal.append({ ...event, phase: "succeeded" })),
+        ).toMatchObject({
+          reason: expect.stringMatching(
+            /^The replicas changed during this run/,
+          ),
+        });
+      }),
+    ).pipe(
+      Effect.provide(MigrationJournal.clickhouse("id")),
+      Effect.provideService(Database, db),
+    );
+    expect(sent).toEqual([{ quorum: "2", phase: "started" }]);
+  }),
+);
+
+it.live.each<readonly [string, readonly string[], boolean]>([
+  [
+    "one that a later statement drops",
+    [
+      table("plain", "MergeTree"),
+      "INSERT INTO plain VALUES (1);",
+      "DROP TABLE plain;",
+      "DROP TABLE old;",
+    ],
+    true,
+  ],
+  ["dropping one from before", ["DROP TABLE old;"], false],
+  [
+    "rows for one from before",
+    ["INSERT INTO old VALUES (1);", "DROP TABLE old;"],
+    true,
+  ],
+])("creates and fills no plain table: %s", ([, pending, refused]) =>
+  Effect.gen(function* () {
+    const { db } = healthy(["a", "b"]);
+    const steps = yield* parse(
+      table("events", "ReplicatedMergeTree"),
+      table("old", "MergeTree"),
+      ...pending,
+    );
+    const start = onCluster(
+      steps,
+      "id",
+      Effect.flatMap(ActiveCluster, (c) => c!.start(steps.slice(2))),
+    ).pipe(Effect.provideService(Database, db));
+    const result = yield* Effect.result(start);
+    expect(result._tag).toBe(refused ? "Failure" : "Success");
+    if (result._tag === "Failure")
+      expect(result.failure).toMatchObject({
+        reason: expect.stringMatching(
+          /has no replicated engine, and app has 2/,
+        ),
+      });
+  }),
+);
