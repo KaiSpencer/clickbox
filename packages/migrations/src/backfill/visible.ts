@@ -6,7 +6,7 @@ import { limitOf, stoppedBy } from "../attempt.ts";
 import { fault } from "../changes.ts";
 import { consistent } from "../journal.ts";
 import type { Planned } from "./planner.ts";
-import { params, predicate } from "./ranges.ts";
+import { filtered, params, predicate } from "./ranges.ts";
 
 // Whether the user's own connection applies FINAL to every table. Jobs turn it
 // off, so they stop first: someone may rely on it.
@@ -138,21 +138,25 @@ type Rows = {
   readonly source: string;
   readonly destination: string;
   readonly column: string;
+  // Every column of the WHERE, if there are more than that one.
+  readonly columns?: readonly string[];
   // Why its rows may depend on more than its range.
   readonly unclear: string | undefined;
   readonly where: (column: string) => string;
   readonly bounds: Record<string, string>;
 };
 export const rowsOf = ({
-  spec: { source, destination, range },
+  spec: { source, destination, range, filter },
   unclear,
+  columns,
   full,
 }: Planned): Rows => ({
   source,
   destination,
   column: range.column,
+  columns,
   unclear,
-  where: (column) => predicate({ ...range, column }),
+  where: (column) => filtered(predicate({ ...range, column }), filter),
   bounds: params(range.type, full),
 });
 
@@ -196,7 +200,15 @@ const unfinished = (error: Parameters<typeof limitOf>[0], next: Next) => {
 // between would look skipped.
 export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
   name: string,
-  { source, destination, column, unclear, where: filter, bounds }: Rows,
+  {
+    source,
+    destination,
+    column,
+    columns = [column],
+    unclear,
+    where: filter,
+    bounds,
+  }: Rows,
   // How the job continues if this stops it. Before "start", nothing is copied.
   next: Next,
 ) {
@@ -230,7 +242,7 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
     Effect.mapError((error) =>
       fault(
         name,
-        `${state} Could not read ${source}.${column} to check that ClickHouse finds every row of the range.` +
+        `${state} Could not read ${columns.map((c) => source + "." + c).join(", ")} to check that ClickHouse finds every row of ${columns.length > 1 ? "the job" : "the range"}.` +
           unfinished(error, next),
       ),
     ),
@@ -264,6 +276,6 @@ export const checkFindsAll = Effect.fn("Backfill.checkFindsAll")(function* (
   }[next];
   return yield* fault(
     name,
-    `${state} ClickHouse skips some rows of ${source} when it filters by ${column}. ${advice}`,
+    `${state} ClickHouse skips some rows of ${source} when it filters by ${columns.join(", ")}. ${advice}`,
   );
 });

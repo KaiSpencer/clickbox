@@ -72,6 +72,7 @@ export {
   verified,
 } from "./backfill/planner.ts";
 export { params } from "./backfill/ranges.ts";
+import { checkFilter, unchecked } from "./backfill/scaffold.ts";
 export { scaffoldJob } from "./backfill/scaffold.ts";
 const identifier = Schema.String.check(Schema.isPattern(/^[A-Za-z_]\w*$/));
 const config = Schema.Struct({
@@ -169,7 +170,10 @@ export const readJob = Effect.fn("Backfill.read")(function* (
   const raw = yield* read("backfill.json");
   const envelope = yield* Schema.decodeUnknownEffect(
     Schema.fromJsonString(
-      Schema.Struct({ version: Schema.optional(Schema.Unknown) }),
+      Schema.Struct({
+        version: Schema.optional(Schema.Unknown),
+        filter: Schema.optional(Schema.Unknown),
+      }),
     ),
   )(raw).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
   // Without its definitions, a job keeps the revision it has without the field.
@@ -181,8 +185,11 @@ export const readJob = Effect.fn("Backfill.read")(function* (
       (yield* read("backfill.sql")).trim(),
       (yield* read("verify.sql")).trim(),
     );
+    yield* checkFilter(name, spec, checked, definition.sql, definition.verify);
     return { ...definition, checked };
   }
+  // This format ignores fields that it does not know, and would copy every row.
+  if (envelope.filter !== undefined) return yield* unchecked(name);
   const { checked, ...spec } = yield* Schema.decodeUnknownEffect(
     Schema.fromJsonString(config),
   )(raw).pipe(Effect.mapError(() => fault(name, "Invalid backfill.json")));
@@ -225,6 +232,7 @@ export const readJob = Effect.fn("Backfill.read")(function* (
         Effect.mapError(() => fault(name, "Invalid verification SQL.")),
       )
     : undefined;
+  yield* checkFilter(name, spec, checked, sql, verify);
   const key = boundedKey(ast, source, destination);
   if (
     key === undefined ||
