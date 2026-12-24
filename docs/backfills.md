@@ -159,7 +159,7 @@ A view can turn a `DateTime` into days.
 CREATE TABLE daily_orders (day Date, orders UInt64) ENGINE = SummingMergeTree ORDER BY day;
 
 CREATE MATERIALIZED VIEW daily_orders_mv TO daily_orders AS
-SELECT toDate(ts) AS day, count() AS orders FROM orders GROUP BY day;
+SELECT toDate(ts) AS day, count() AS orders FROM purchases GROUP BY day;
 ```
 
 ```sh

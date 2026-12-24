@@ -42,7 +42,7 @@ node_modules/.bin/vitest run --project e2e e2e/migrations.e2e.test.ts e2e/backfi
 
 E2E files share one ClickHouse server and run in up to four forks by default. Each live test creates its own database. Keep dependent CLI steps in the same test. To diagnose concurrency issues, run `CLICKBOX_TEST_WORKERS=1 nub run test:e2e`. The same variable controls integration workers.
 
-Setup prints the server version it found and fails if it is not the release this run names, so a reused container cannot stand in for another version. The reference job covers the whole suite. The nightly and release jobs for other versions run the same files against `CLICKBOX_E2E_IMAGE`, except `bench.e2e.test.ts` and `compatibility.e2e.test.ts`, which always use the pinned reference image. `clickbox/testing` also provisions the reference image by default, whatever that variable says, so its pipeline tests take the suite's server from `testServer` and one separate test covers provisioning.
+Setup prints the server version it found and fails if it is not the release this run names, so a reused container cannot stand in for another version. The reference job covers the whole suite. The nightly and release jobs for other versions run the same files against `CLICKBOX_E2E_IMAGE`, except `bench.e2e.test.ts`, `compatibility.e2e.test.ts` and the tests of `clickbox dev` in `e2e/dev*.e2e.test.ts`, which always use the pinned reference image. The nightly job for the reference version runs the tests of `clickbox dev` too. `clickbox/testing` also provisions the reference image by default, whatever that variable says, so its pipeline tests take the suite's server from `testServer` and one separate test covers provisioning.
 
 ### In-process and subprocess commands
 

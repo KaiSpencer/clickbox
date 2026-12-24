@@ -7,6 +7,7 @@ import type { MigrationSteps } from "@clickbox/migrations/source";
 import { resultType, typeOf, type Fields } from "clickbox/sql";
 import { analyze, describeView, InvalidQuery } from "./index.ts";
 import { diagnostic } from "./diagnostics.ts";
+import { creates, objectOf } from "@clickbox/migrations/objects";
 
 function fields(values: Fields, output = false) {
   return Object.entries(values).map(([name, sql]) => ({
@@ -73,9 +74,12 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
 ) {
   const views: View[] = [];
   const limitations: Limitation[] = [];
-  for (const table of tables.filter((t) => t.engine === "MaterializedView")) {
+  for (const table of tables.filter(
+    (t) => objectOf(t.engine) === "materialized view",
+  )) {
     const step = steps.findLast((s) => s.target === table.name);
-    const sql = step?.kind === "view" ? step.sql : table.sql;
+    const sql =
+      step && creates(step, "materialized view") ? step.sql : table.sql;
     const parts = yield* viewParts(sql);
     const info = parts
       ? yield* Effect.option(

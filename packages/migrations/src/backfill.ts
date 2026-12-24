@@ -5,8 +5,8 @@ import {
   insertOutcome,
   isBound,
   running,
+  sendBatch,
   startAttempt,
-  stoppedBy,
 } from "./attempt.ts";
 import { Database, refusedSetting } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
@@ -43,13 +43,7 @@ import {
   jobJournal,
   MigrationJournal,
 } from "./journal.ts";
-import {
-  isZone,
-  plan,
-  rejectedGrant,
-  withoutRejections,
-  type Event,
-} from "./plan.ts";
+import { isZone, plan, withoutRejections, type Event } from "./plan.ts";
 
 import {
   decodeSpec,
@@ -1130,17 +1124,10 @@ const runAction = Effect.fn("Backfill.action")(function* (
     yield* checkOtherRuns(id, name, journal, event);
     if (completed === status.completed)
       yield* checkMigrations(id, migrationEvents, journal, event);
-    const grant = yield* db.command(job.sql, attempt, params).pipe(
-      Effect.as(undefined),
-      // Only a recognised rejection proves that the batch wrote nothing.
-      Effect.catch((error) => {
-        const grant = rejectedGrant(error, destination, true);
-        return grant === undefined ? Effect.fail(error) : Effect.succeed(grant);
-      }),
-      Effect.tap((grant) =>
-        save(String(completed), attempt, grant ? "failed" : "succeeded"),
-      ),
-      Effect.mapError((error) =>
+    const grant = yield* sendBatch(
+      { sql: job.sql, attempt, target: destination, params },
+      (phase) => save(String(completed), attempt, phase),
+      (stopped) =>
         fault(
           name,
           "Unknown outcome for batch " +
@@ -1148,9 +1135,8 @@ const runAction = Effect.fn("Backfill.action")(function* (
             " (" +
             attempt +
             "). Automatic retry blocked." +
-            stoppedBy(error),
+            stopped,
         ),
-      ),
     );
     if (grant)
       return yield* fault(

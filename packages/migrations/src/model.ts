@@ -1,6 +1,7 @@
 import { editorTokens, type EditorToken } from "@clickbox/core/lexer";
 import { storageSettings } from "./definition.ts";
 import type { Reads } from "./facts.ts";
+import { creates } from "./objects.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // A DEFAULT that is the same for every row.
@@ -39,6 +40,19 @@ export const singleSteps = (steps: MigrationSteps): SingleStep[] =>
       ...(requires && { requires }),
     }));
   });
+
+/**
+ * Every name that an object has had in this history. Without the journal, nobody
+ * knows if a target has run a later drop or rename, so a name stays in the list.
+ */
+export const namesGiven = (steps: MigrationSteps) =>
+  steps.flatMap((step) =>
+    step.kind === "renameTable"
+      ? [step.to]
+      : creates(step)
+        ? [step.target]
+        : [],
+  );
 
 // Statements with the same key are applied together. A generated migration has
 // no directory yet, only a number for each statement.

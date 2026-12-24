@@ -65,7 +65,7 @@
 
 ### Patch Changes
 
-- f7d526e: A backfill is no longer recorded as verified if a migration ran in the meantime. For example, a column that was dropped and added again looks the same, but the copied rows can have other values. The error names the migration. If it has nothing to do with the job, `resume` repeats only the checks and inserts nothing again.
+- f7d526e: A backfill is no longer recorded as verified if a migration ran in the meantime. For example, a column that was dropped and added again looks the same, but the copied rows can have other values. The error names the migration. If it has nothing to do with the job, check `backfill status`. Then run `reverify` if it says "needs verification", and `resume` if not. Both repeat only the checks and insert nothing again.
 - 5c4d097: You can upgrade in the middle of a rebuild. A copy that Clickbox 0.9.0 has started, paused or verified continues where it was.
 
   In rare cases `rebuild status` asks you to run `rebuild restart` instead. The table keeps all its rows. This can happen if:
@@ -82,7 +82,7 @@
 
   Before, with `limit` set for the user or its settings profile and a history with more rows than that, `migrate apply` could send a statement again that was already applied. An `INSERT` then stored its rows twice. `migrate resolve` could record an attempt as verified that the server had refused. `migrate plan` could also miss a view that a change breaks. The default settings of ClickHouse are not affected.
 
-  Clickbox now sends the default of these settings with everything it reads. Your migration statements keep the settings of your user, and a `SETTINGS` clause in a query still wins.
+  Clickbox now sends the default of these settings with everything it reads, except in `clickbox insights`. Your migration statements keep the settings of your user.
 
   **Accounts with a locked setting:** if the server does not let the account change one of these settings and it has another value than the default, such as `limit = 1000`, commands that read from the server now stop. The error names the setting and the value to set for the account or in its settings profile. A setting that is locked at its default is fine.
 

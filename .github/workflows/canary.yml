@@ -88,7 +88,8 @@ jobs:
           [[ "$TAG" == head || "$TAG" == latest || "$version" == "$TAG" || "$version" == "$TAG".* ]]
           [[ -z "$EXPECTED" || "$EXPECTED" == "$version" ]]
       - id: suite
-        run: nub run test:server --reporter=default --reporter=json --outputFile.json=vitest.json
+        # `clickbox dev` always starts the reference server, whatever CLICKBOX_E2E_IMAGE says.
+        run: nub run ${{ matrix.tag == needs.discover.outputs.reference && 'test:reference' || 'test:server' }} --reporter=default --reporter=json --outputFile.json=vitest.json
       - if: always()
         env:
           STATUS: ${{ steps.suite.outcome }}
@@ -173,7 +174,7 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git switch -c "$branch"
-          git add compatibility.json README.md packages/{cli,clickbox}/README.md docs/getting-started.md e2e/compose.yaml .changeset/server-compatibility.md
+          git add compatibility.json README.md packages/{cli,clickbox}/README.md docs/getting-started.md e2e/compose.yaml packages/clickbox/src/testing/docker.ts .changeset/server-compatibility.md
           git commit -m "Refresh verified ClickHouse builds"
           git push origin "$branch"
           gh pr create --draft --base main --title "Refresh verified ClickHouse builds" --body "Scheduled compatibility run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID. Review the pins and rerun the compatibility suite before merging."

@@ -1,6 +1,6 @@
 # Migration design
 
-[Project spec](project-spec.md) · [Architecture](architecture.md) · [POC 1](poc-1.md) · [User guide](../migrations.md)
+[Project spec](project-spec.md) · [Architecture](architecture.md) · [User guide](../migrations.md)
 
 These notes describe the intended product, including work beyond the current CLI. The [migration guide](../migrations.md) documents what ships today.
 
@@ -116,6 +116,8 @@ Keep migration decisions in the workspace's migrations package. The CLI supplies
 
 Use Effect Schema for journal records and tagged outcomes. Provide filesystem and ClickHouse implementations through Layers. The pure planner must be testable with in-memory values. Keep schema snapshots separate from the journal. A clean history does not prove the live schema has no drift.
 
+What a kind of statement creates is decided once, in `objects.ts`. Ask `creates` or `createdBy` instead of listing kinds, and `objectOf` for the engine name in a snapshot. A list that misses a new kind compiles, and the check then skips it without saying so.
+
 ## Plan before writing
 
 1. Load the entire source and journal. A missing journal on a new target means empty history. Permission or connection failures must never be interpreted as empty history.
@@ -139,11 +141,11 @@ Use a configurable append-only journal defaulting to `clickbox.migrations`. Scop
 | Succeeded with matching history | Skip that statement |
 | Conflicting events or changed digests | Block execution |
 
-A failed journal write before dispatch means no SQL is sent. A failed journal write after dispatch leaves the attempt unresolved. Never infer that an INSERT was harmless from a transport failure or a query ID. Disable automatic write retries. Initially restrict execution to tested synchronous operations. Defer asynchronous mutations and distributed DDL.
+A failed journal write before dispatch means no SQL is sent. A failed journal write after dispatch leaves the attempt unresolved. Never infer that an INSERT was harmless from a transport failure or a query ID. Never retry a write automatically. Clickbox waits for each statement to end before it sends the next one.
 
 `MATERIALIZE PROJECTION` and `CLEAR PROJECTION` change no definition, so comparing schemas proves nothing. `MATERIALIZE` waits by `mutations_sync` and `CLEAR` by `alter_sync`. Clickbox always sends `1`, and refuses `2`, so the mutation on the connected server is the only thing to follow. The attempt ID holds the number of the last mutation of the table before the statement. A finished mutation with the same command and a higher number is the proof, or a `QueryFinish` record in the query log. The query log is read before `system.mutations`, so a mutation that ends in between is not missed. A failed or killed mutation is recorded as failed only when no unfinished one is left, so the next explicit `apply` sends a new attempt. Both statements are safe to run twice.
 
-**Recovery example.** The table creation succeeded, then the connection dropped during the seed INSERT. The next plan reports the table as complete and the INSERT as unresolved. It prints the attempt and query IDs. An operator must inspect the target before deciding whether the data landed. POC 1 stops here. Reconciliation commands, their evidence requirements and auditing need a separate design. Recreate a disposable fixture database for a clean test run.
+The [recovery guide](../recovery.md) shows how to settle an unresolved attempt.
 
 Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
 
@@ -168,7 +170,7 @@ Take any insert and any swap that is sent, and compare the insert's `started` ro
 
 With several workers, step 3 runs for every batch until one has passed it. A batch that skips it therefore started its insert after a row of the job was there with no swap in sight. A later swap finds that row and the first two cases apply.
 
-Two runs of one job with the same job files cannot both insert a batch either. Both append `started` before they read, so the later one sees the earlier one, unless that one is `failed` and sent nothing. Both can stop. The next run then continues, because neither attempt counts. Workers of one process never share a batch, so they do not stop each other.
+Two runs of one job with the same job files cannot both insert a batch either. Both append `started` before they read, so the later one sees the earlier one, unless that one is `failed` and wrote nothing. Both can stop. The next run then continues, because neither attempt counts. Workers of one process never share a batch, so they do not stop each other.
 
 This compares batches by their path. If somebody deletes the job and creates it again with other ranges while an old run is stalled, the old run can write the same rows under the path of another batch. The job is then `blocked`, because its rows have two digests, but the rows are there twice. End every run of a job before you delete its files.
 

@@ -20,6 +20,7 @@ import { appendingView, definedViews, exactly } from "./definition.ts";
 import type { MigrationSteps } from "./source.ts";
 import { batchKey, type Reviewed } from "./model.ts";
 import type { ViewEdges } from "./validate.ts";
+import { creates } from "./objects.ts";
 
 const queries = Schema.Array(Schema.Struct({ query: DefinitionText }));
 const tables = Schema.Array(Schema.Struct({ name: Schema.String }));
@@ -59,7 +60,7 @@ export const checkViewWrites = Effect.fn("Schema.checkViewWrites")(function* (
   const db = yield* Database;
   const views = new Map(
     (yield* definedViews(steps)).flatMap((s) =>
-      s.kind === "view" ? [[s.target, s] as const] : [],
+      creates(s, "materialized view") ? [[s.target, s] as const] : [],
     ),
   );
   let unwritable: ReturnType<typeof fault> | undefined;
@@ -337,7 +338,8 @@ export const checkNewQuery = Effect.fn("Schema.checkNewQuery")(function* <
   edges: ReadonlyMap<string, ViewEdges> | undefined,
   change: Effect.Effect<A, E, R>,
 ) {
-  if (view?.kind !== "view" || !edges) return void (yield* change);
+  if (!view || !creates(view, "materialized view") || !edges)
+    return void (yield* change);
   const db = yield* Database;
   const used = new Set(
     (yield* db
@@ -384,7 +386,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   const swapped = [step.target, step.to];
   const views = new Map<string, MigrationSteps[number]>();
   for (const s of before) {
-    if (s.kind === "view" || s.kind === "ordinaryView") views.set(s.target, s);
+    if (creates(s, "view", "materialized view")) views.set(s.target, s);
     if (s.kind === "dropView") views.delete(s.target);
   }
   const using = [...views.values()].filter((view) => {

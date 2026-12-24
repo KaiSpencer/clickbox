@@ -19,8 +19,8 @@ import {
   isBound,
   running,
   serverException,
+  sendBatch,
   startAttempt,
-  stoppedBy,
 } from "./attempt.ts";
 import { eventsFor, safely, unfinished, withFiles } from "./backfill.ts";
 import { verified } from "./backfill/planner.ts";
@@ -60,7 +60,6 @@ import {
   DivergentHistory,
   newAttempts,
   plan,
-  rejectedGrant,
   withoutRejections,
   type Event,
 } from "./plan.ts";
@@ -1432,23 +1431,14 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
       yield* checkOtherRuns(id, job, journal, event);
       // Every later batch relies on this one. See the design notes.
       if (!sent++) yield* checkMigrations(id, events, journal, event);
-      const grant = yield* db.command(sql, attempt).pipe(
-        Effect.as(undefined),
-        Effect.catch((error) => {
-          const grant = rejectedGrant(error, r.fresh, true);
-          return grant === undefined
-            ? Effect.fail(error)
-            : Effect.succeed(grant);
-        }),
-        Effect.tap((grant) =>
-          append(path, grant ? "failed" : "succeeded", attempt, started),
-        ),
-        Effect.mapError((error) =>
+      const grant = yield* sendBatch(
+        { sql, attempt, target: r.fresh },
+        (phase) => append(path, phase, attempt, started),
+        (stopped) =>
           fault(
             table,
-            `Unknown outcome for batch ${b.index} (${attempt}).${stoppedBy(error)} It is not sent again. When the insert has ended, run clickbox rebuild resolve ${table}. ${keepPaused(r)}`,
+            `Unknown outcome for batch ${b.index} (${attempt}).${stopped} It is not sent again. When the insert has ended, run clickbox rebuild resolve ${table}. ${keepPaused(r)}`,
           ),
-        ),
       );
       if (grant)
         return yield* fault(
