@@ -13,6 +13,7 @@ import {
   storedColumns,
 } from "./facts.ts";
 import { verifiedChanges } from "./generate.ts";
+import { hiddenReason, hidingValues, shownStatement } from "./hidden.ts";
 import {
   activeTables,
   classify,
@@ -42,6 +43,7 @@ const refused = (error: InvalidMigration) =>
   });
 const onlyNew = (view: string) =>
   view + ": only rows inserted from now on reach it.";
+const onlyInNew = "A change to it runs only in a new database.";
 const replaces = (view: string, table: string) =>
   `${view}: each refresh deletes all rows in ${table}, and the next one may now come sooner.`;
 
@@ -193,7 +195,7 @@ const modified = Effect.fn("Schema.modified")(function* (
   const found: { table: string; column: string; type: string }[] = [];
   for (const { kind, sql } of single(statements)) {
     if (kind !== "modifyColumn") continue;
-    const [step] = yield* parsed([{ path: firstLine(sql), sql }]);
+    const [step] = yield* parsed([{ path: yield* shownStatement(sql), sql }]);
     if (step?.kind !== "modifyColumn" || !step.dataType) continue;
     const { target: table, column } = step;
     const type = from
@@ -265,6 +267,21 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
             `${name}: ${before ? (after ? "this change to" : "removing") : "creating"} a dictionary runs only in a new database`,
         ),
       };
+    // Both could have another key and still look the same.
+    const written = (list: MigrationSteps, name: string) =>
+      Effect.forEach(
+        list.filter((step) => step.target === name),
+        (step) => signature(step.sql),
+      ).pipe(Effect.map((all) => all.join("\n")));
+    for (const { name } of yield* hidingValues(to))
+      if (
+        from.some((t) => t.name === name) &&
+        (yield* written(history, name)) !== (yield* written(wanted, name))
+      )
+        return {
+          safe: false as const,
+          reasons: [`${name}: ${hiddenReason(onlyInNew)}`],
+        };
     const gone = from.filter((t) => !to.some((next) => next.name === t.name));
     const result = yield* verifiedChanges(
       history,
@@ -281,6 +298,17 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
         dropView: gone.filter((t) => isView(t.engine)).map((t) => t.name),
       },
       (steps, unapplied) => replay.at(steps, unapplied),
+      onlyInNew,
+      undefined,
+      // A migration makes a new view wait for its schedule. Here it runs at
+      // once, as it does when the whole database is created.
+      (step) => {
+        if (!creates(step, "materialized view")) return undefined;
+        const last = wanted.findLast((s) => s.target === step.target);
+        return last && creates(last, "materialized view")
+          ? last.sql
+          : undefined;
+      },
     );
     const ordinary = new Set(
       [...from, ...to].filter((t) => t.engine === "View").map((t) => t.name),
@@ -298,19 +326,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
     const created = result.changes.filter(
       (change) => createdBy(change.kind) === "materialized view",
     );
-    const statements = yield* createOnly(
-      result.changes.map((change) => {
-        const last = wanted.findLast((step) => step.target === change.target);
-        // A migration makes a new view wait for its schedule. Here it runs at
-        // once, as it does when the whole database is created.
-        return createdBy(change.kind) === "materialized view" &&
-          last &&
-          creates(last, "materialized view")
-          ? { ...change, sql: last.sql }
-          : change;
-      }),
-      from,
-    );
+    const statements = yield* createOnly(result.changes, from);
     return {
       safe: true as const,
       adds: yield* additions(result.changes, from, to),
@@ -440,14 +456,13 @@ const riskyKind = (step: MigrationSteps[number], reviewed: Reviewed) => {
 };
 /** A file with several statements numbers them after a #. */
 const file = (path: string) => path.split("#")[0]!.replace("../", "");
-const firstLine = (sql: string) => sql.trim().split("\n")[0]!;
 /** A kind as in SQL: `modifyColumnTTL` is MODIFY COLUMN TTL. */
 const label = (kind: string) =>
   kind
     .replace(/^d(?=ictionary)/, "createD")
     .replace(/([a-z])([A-Z])/g, "$1 $2")
     .toUpperCase();
-const why = (kind: string, sql: string) =>
+const why = (kind: string, shown: string) =>
   `this ${label(kind)} ${
     kind === "dropView"
       ? "removes a view"
@@ -460,7 +475,7 @@ const why = (kind: string, sql: string) =>
             : /^(add|materialize|clear)|^remove|^dropProjection/.test(kind)
               ? "can change what local rows return after a merge"
               : "can delete, move or rewrite local rows"
-  }: ${firstLine(sql)}`;
+  }: ${shown}`;
 
 /** Equal for two statements that differ only in comments, space or a `;`. */
 const signature = (sql: string) =>
@@ -471,7 +486,7 @@ const signature = (sql: string) =>
       return JSON.stringify(texts);
     }),
     Effect.mapError(
-      () => new InvalidMigration({ path: firstLine(sql), reason: "Not SQL." }),
+      () => new InvalidMigration({ path: "a statement", reason: "Not SQL." }),
     ),
   );
 
@@ -564,7 +579,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       return {
         safe: false as const,
         reasons: [
-          `${file(partly.copy.path)}: this rebuild already created ${partly.fresh} here, and the rest runs only in a new database: ${firstLine(partly.copy.sql)}`,
+          `${file(partly.copy.path)}: this rebuild already created ${partly.fresh} here, and the rest runs only in a new database: ${yield* shownStatement(partly.copy.sql)}`,
         ],
       };
     const places = yield* placed(steps, ran);
@@ -572,9 +587,19 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     const fresh = steps
       .map((step, i) => ({ ...step, at: places[i]!.path }))
       .slice(ran);
+    const texts = new Map(
+      yield* Effect.forEach(fresh, (step) =>
+        Effect.map(
+          shownStatement(step.sql),
+          (text) => [step.at, text] as const,
+        ),
+      ),
+    );
     const risks = fresh.flatMap((step) => {
       const kind = riskyKind({ ...step, path: step.at }, reviewed);
-      return kind ? [`${file(step.path)}: ${why(kind, step.sql)}`] : [];
+      return kind
+        ? [`${file(step.path)}: ${why(kind, texts.get(step.at)!)}`]
+        : [];
     });
     if (risks.length) return { safe: false as const, reasons: risks };
     const replay = yield* openReplay();
@@ -586,7 +611,7 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
     const notes = fresh.flatMap((step) => {
       if (needless(step))
         return [
-          `${file(step.path)}: not run, because ${step.kind.startsWith("drop") ? "no migration before it creates this" : "it changes nothing"}: ${firstLine(step.sql)}`,
+          `${file(step.path)}: not run, because ${step.kind.startsWith("drop") ? "no migration before it creates this" : "it changes nothing"}: ${texts.get(step.at)}`,
         ];
       if (
         creates(step, "materialized view") &&

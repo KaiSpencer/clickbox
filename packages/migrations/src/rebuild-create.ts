@@ -11,6 +11,7 @@ import { readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
 import { withKept } from "./generate.ts";
+import { byHand, hiddenReason, hidesValue } from "./hidden.ts";
 import {
   ExactJournals,
   jobJournal,
@@ -326,6 +327,14 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
       `RENAME TABLE ${fresh} TO ${old};`,
     ];
     const contents = sql.join("\n\n") + "\n";
+    if (yield* hidesValue(contents))
+      return yield* fault(
+        table,
+        hiddenReason(
+          byHand +
+            " A rebuild has four statements: see https://clickbox.dev/docs/rebuilds#1-create-the-migration",
+        ),
+      );
     const added = yield* named(parseRebuild(migration, contents));
     const steps = [...history, ...added];
     const [rebuild] = rebuildsIn(added);

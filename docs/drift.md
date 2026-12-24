@@ -70,6 +70,14 @@ Definitions are compared by meaning, not by text. The order of table settings, t
 
 If a view migration declares no column list, its live column types may differ from local replay as long as the server infers them from the same query. This also holds for an ordinary view that is older than a column of its table. A declared list must match.
 
+### Keys and passwords
+
+`schema diff` prints definitions from the server, so treat its output like your schema. ClickHouse replaces the passwords of engines, sources and table functions, and the keys of functions such as `encrypt` and `HMAC`, with `[HIDDEN]`. It does not hide a literal in any other expression or in a comment. If the server has `display_secrets_in_show_and_select` on, the account has the `displaySecretsInShowAndSelect` grant and its profile sets `format_display_secrets_in_show_and_select`, nothing is hidden. Do not use such an account for Clickbox.
+
+**`schema diff` cannot see a changed key.** The old and the new definition look the same. `migrate generate` and `migrate check` cannot see it either, so write a migration by hand when you change one.
+
+Clickbox does not know the value behind `[HIDDEN]`, so it never writes or sends a definition that has it. `accept`, `restore`, `push`, `pull` and `migrate adopt` stop and name the object. Objects that do not change are not affected. If an earlier release already used that text as a key, see [a key that became hidden](recovery.md#a-key-that-became-hidden).
+
 ### Replaced tables
 
 A `replaced` difference shows the recorded and live UUIDs of a managed table, even when the definitions match. Check the replacement's data before confirming `schema accept`. This records the new identity on this target only. It creates no migration and restores no data. Run `schema diff` again to review any remaining definition changes.

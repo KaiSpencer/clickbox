@@ -641,6 +641,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           declaredViews,
         },
         replay.at,
+        accept
+          ? "Clickbox cannot accept this change. Undo it on the target yourself."
+          : `Change this object on the target yourself, with the SQL from your ${push ? "schema/" : "migrations"}.`,
         replaced,
       ),
     );
