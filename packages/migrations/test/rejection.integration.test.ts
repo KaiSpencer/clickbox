@@ -78,10 +78,6 @@ it.effect.each<readonly [string, string]>([
     table("", "ENGINE=MergeTree ORDER BY id UNIQUE KEY id"),
     "Not supported: UNIQUE KEY.",
   ],
-  [
-    table("", "ENGINE=ReplicatedSummingMergeTree('/a', 'r') ORDER BY id"),
-    "Not supported: ENGINE ReplicatedSummingMergeTree.",
-  ],
   // Engine arguments can hold credentials. Name the engine only.
   [
     table("", "ENGINE=URL('https://user:secret@example.invalid', CSV)"),

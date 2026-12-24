@@ -92,6 +92,25 @@ live("generate stops before it writes a hidden value", () =>
   }),
 );
 
+// Replay runs these with another engine and then puts the name back.
+live("a replicated table with a hidden value stops only its own change", () =>
+  Effect.gen(function* () {
+    const replicated = (columns?: string) =>
+      table(columns).replace("= MergeTree", "= ReplicatedMergeTree");
+    const p = yield* project([replicated()], [replicated(keyed())]);
+    const files = yield* p.files;
+    yield* refusal(generate(p.root, "next", {}));
+    expect(yield* p.files).toEqual(files);
+    const kept = yield* project(
+      [replicated(keyed())],
+      [replicated(keyed() + ", city String")],
+    );
+    expect((yield* generate(kept.root, "next", {})).sql).toEqual([
+      "ALTER TABLE t ADD COLUMN city String;",
+    ]);
+  }),
+);
+
 live("a migration written by hand is the way out of generate", () =>
   Effect.gen(function* () {
     const p = yield* project(

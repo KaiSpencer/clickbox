@@ -8,6 +8,7 @@ import { definedViews, misreadView } from "./definition.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type { ReplacedDictionary, Replacing, Reviewed } from "./model.ts";
+import { plainSteps, refuseReplicatedSteps } from "./replicated.ts";
 import type { MigrationSteps } from "./source.ts";
 import {
   defaultExpressions,
@@ -1944,6 +1945,9 @@ const validate = Effect.fn("Migration.validate")(function* (
   return views;
 });
 export const validateReplay = (steps: MigrationSteps) =>
-  validate(steps, "local").pipe(Effect.withSpan("Replay.validate"));
+  plainSteps(steps).pipe(
+    Effect.flatMap((plain) => validate(plain, "local")),
+    Effect.withSpan("Replay.validate"),
+  );
 export const validateDeployment = (steps: MigrationSteps) =>
-  validate(steps, "live");
+  Effect.andThen(refuseReplicatedSteps(steps), validate(steps, "live"));

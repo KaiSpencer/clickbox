@@ -95,6 +95,8 @@ Within a command, one chDB session replays the history once and continues when t
 
 Preserve original engine arguments, cluster clauses and settings for comparison and deployment. A separate embedded adapter may map supported replicated engines to local equivalents or substitute fixture sources. Allow typed engine overrides that inherit columns and expressions. Report adaptations and unverified behavior. If the original semantics cannot be reconstructed, require an explicitly isolated compatible server for verification or block the affected diff. Never derive production changes solely from adapted DDL.
 
+`replicated.ts` holds what is special about replicated tables. `openReplay` runs them in chDB without the `Replicated` prefix, and `withReplicated` gives the engine its name back in the snapshot, so generated SQL and comparisons with a server have the real one. `portable.ts` removes the default Keeper arguments that a server shows. The replay refuses other arguments, because no server would show the same definition. `adaptLocal` is only for offline analysis and still accepts them. `validateDeployment` refuses every replicated table, and `openReplay` refuses one in `external/`.
+
 ### Hidden values
 
 A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` where the user wrote a key or a password. Comparing two such definitions is fine, but nothing made from one may be written or sent. `hidden.ts` finds the text, and these places stop:

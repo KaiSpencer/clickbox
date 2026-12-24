@@ -134,8 +134,8 @@ it.effect.each([
     "SharedMergeTree",
   ],
   [
-    "a user-authored Replicated engine",
-    `CREATE TABLE default.events (\`id\` UInt32) ENGINE = ReplicatedMergeTree(${keeper})${tail}`,
+    "a Replicated engine with its own Keeper path",
+    `CREATE TABLE default.events (\`id\` UInt32) ENGINE = ReplicatedMergeTree('/clickhouse/tables/custom/{shard}', '{replica}')${tail}`,
     "ReplicatedMergeTree",
   ],
   [
