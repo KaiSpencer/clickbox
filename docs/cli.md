@@ -338,7 +338,7 @@ clickbox schema pull --external --table <name>
 | `push` | Apply desired SQL directly to a disposable target, bypassing history |
 | `pull --external` | Save a read-only definition of a table you do not manage |
 
-`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and with `--allow-destructive` if the command asks for it. When a change is ambiguous, such as a column that may have been renamed, they stop and name the option to add, as `migrate generate` does. Some changes need a generated migration instead: `accept` and `restore` cannot handle a renamed table, and `restore` and `push` refuse a type change that rewrites data. See [fix schema drift](drift.md).
+`accept`, `restore` and `push` preview first. Repeat with `--confirm <token>`, and with `--allow-destructive` if the command asks for it. When a change is ambiguous, such as a column that may have been renamed, they stop and name the option to add. Some changes need a generated migration instead: `accept` and `restore` cannot handle a renamed table, and `restore` and `push` refuse a type change that rewrites data. See [fix schema drift](drift.md).
 
 `pull` writes a new definition at once. To replace one that has changed, repeat the command with the `--confirm <token>` that it prints.
 
