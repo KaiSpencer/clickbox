@@ -2183,7 +2183,7 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
         ? Effect.succeed(entry)
         : Effect.flatMap(terminal(attempt, step.sql, waitedForAll), (ended) =>
             ended === "finished"
-              ? cluster.arrived(step, Date.now())
+              ? cluster.arrived(step, Date.now(), attempt)
               : Effect.succeed(entry),
           ),
     ),
@@ -2271,6 +2271,8 @@ const exchangeEnded = Effect.fn("Migration.exchangeEnded")(function* (
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   root: string,
   attempt: string,
+  // A person says that every replica has the change.
+  repaired = false,
 ) {
   const steps = yield* load(root);
   const id = yield* projectId(root);
@@ -2278,7 +2280,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   return yield* onCluster(
     { steps, external },
     id,
-    settleAttempt(root, steps, id, attempt),
+    settleAttempt(root, steps, id, attempt, repaired),
   );
 });
 const settleAttempt = Effect.fn("Migration.settle")(function* (
@@ -2286,6 +2288,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   steps: MigrationSteps,
   id: string | undefined,
   attempt: string,
+  repaired: boolean,
 ) {
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
@@ -2322,6 +2325,24 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     yield* validateDeployment(steps);
   const cluster = yield* ActiveCluster;
   if (cluster) yield* cluster.check(path);
+  if (repaired) {
+    if (!cluster)
+      return yield* fault(
+        path,
+        "--repaired is only for projects with replicated tables. No history was recorded.",
+      );
+    yield* recordsTables(path);
+    // Before the rest, which looks at whatever has this name now.
+    if (
+      cluster.changes(step) &&
+      !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
+    )
+      return yield* fault(
+        path,
+        `--repaired does not fit this attempt, because ${step.target} is not the table that the statement changed. No history was recorded.`,
+      );
+    yield* cluster.repaired(step, attempt);
+  }
   // `migrate apply` never sends the copy of a rebuild either.
   const copied = step.kind === "insert" && !!step.copy;
   if (absent.has(path) || copied) {
@@ -2339,7 +2360,11 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   }
   const event = { attempt, path, digest: step.digest };
   const resolved = { ...event, phase: "verified" } as const;
-  if (cluster && (yield* sharedOutcome(cluster, step, attempt)) === "refused") {
+  if (
+    cluster &&
+    !repaired &&
+    (yield* sharedOutcome(cluster, step, attempt)) === "refused"
+  ) {
     const failed = { ...event, phase: "failed" } as const;
     yield* Effect.fromResult(plan(steps, [...events, failed]));
     yield* journal.append(failed);
@@ -2393,7 +2418,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   if (
     step.kind !== "renameTable" &&
     step.kind !== "exchangeTables" &&
-    altersInPlace(step.kind) &&
+    (altersInPlace(step.kind) || cluster?.changes(step)) &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
   )
     return yield* fault(
@@ -2598,6 +2623,15 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     {
       ...resolved,
       ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
+      // See statedBy. The same UUID as before, so older versions read it too. It
+      // comes from the attempt, because somebody can replace the table by now.
+      ...(repaired
+        ? {
+            table_ids: tableIds([
+              { name: step.target, uuid: attempt.split(":").at(-1)! },
+            ]),
+          }
+        : {}),
       ...(id && step.kind === "exchangeTables"
         ? {
             table_ids: tableIds([
@@ -2607,7 +2641,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
           }
         : {}),
     },
-    identified,
+    identified || repaired,
   );
-  return { path, attempt };
+  return { path, attempt, repaired: repaired || undefined };
 }, Effect.scoped);

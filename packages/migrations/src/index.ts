@@ -72,6 +72,7 @@ import {
   plan,
   rejectedCollection,
   rejectedGrant,
+  statedBy,
   UnresolvedAttempt,
   newAttempts,
 } from "./plan.ts";
@@ -253,7 +254,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const copied = !!live && step.kind === "insert" && !!step.copy;
   // Keep the pre-DDL UUID with the durable attempt, even on older journals.
   const identity =
-    live && altersInPlace(step.kind)
+    live && (altersInPlace(step.kind) || cluster?.changes(step))
       ? yield* provenIdentity(step.target, seen.get(step.target))
       : undefined;
   // The two tables of a swap, in the order of their names before it.
@@ -298,8 +299,22 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const parts = !!live && !nothing && changesParts(step.kind);
   const before = parts ? yield* mutationsBefore(step) : undefined;
   if (before?.refused !== undefined) return yield* unsent(before.refused);
+  const version = yield* (
+    cluster?.versionBefore(step) ?? Effect.succeed(undefined)
+  ).pipe(
+    Effect.mapError((error) =>
+      unsent(`Clickbox cannot read this table in Keeper. ${error.message}`),
+    ),
+  );
   // The table comes last, because that is how `migrate resolve` finds it.
-  const attempt = [crypto.randomUUID(), before?.mark, identity, other, old]
+  const attempt = [
+    crypto.randomUUID(),
+    before?.mark,
+    version,
+    identity,
+    other,
+    old,
+  ]
     .filter(Boolean)
     .join(":");
   const start = performance.now();
@@ -1082,6 +1097,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           const rejected = new Set(
             history.filter((e) => e.phase === "failed").map((e) => e.path),
           );
+          const stated = statedBy(history);
           if (preview) yield* checkBaseline(pending);
           const copyStop = preview
             ? yield* waitingRebuild(root, id, steps, pending, history, false)
@@ -1190,6 +1206,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     : path === blocked?.path
                       ? "blocked"
                       : "pending",
+                ...(!preview && stated.has(path) ? { repaired: true } : {}),
                 rejected:
                   !preview && i >= applied && rejected.has(path)
                     ? true

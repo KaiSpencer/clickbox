@@ -5,6 +5,7 @@ import {
   pinned,
   plan,
   rejectedCollection,
+  statedBy,
   UnresolvedAttempt,
   type Event,
 } from "./plan.ts";
@@ -259,3 +260,26 @@ test.each([
     expect(rejectedCollection(error, name)).toBe(grant);
   },
 );
+
+test("only --repaired leaves the UUID with an attempt that has a version", () => {
+  const table_ids = '[["events","00000000-0000-4000-8000-000000000001"]]';
+  const verified = (attempt: string, ids?: string): Event => ({
+    ...start,
+    attempt,
+    phase: "verified",
+    ...(ids && { table_ids: ids }),
+  });
+  const stated = (event: Event) => statedBy([event]).size;
+  expect(stated(verified("a:v4:b", table_ids))).toBe(1);
+  expect(stated(verified("a:v4:b"))).toBe(0);
+  expect(stated(verified("a:b", table_ids))).toBe(0);
+  // The plan reads the row like any other.
+  const events = (["started", "unknown"] as const).map((phase) => ({
+    ...start,
+    attempt: "a:v4:b",
+    phase,
+  }));
+  expect(
+    Result.getOrThrow(plan([step], [...events, verified("a:v4:b", table_ids)])),
+  ).toEqual([]);
+});

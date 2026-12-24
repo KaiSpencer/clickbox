@@ -9,12 +9,17 @@ import { parseChanges } from "./generate.ts";
 import { JournalReplicas, MigrationJournal, SharedJournal } from "./journal.ts";
 import { validateDeployment } from "./validate.ts";
 
+// The table had version 4 before the statement.
+const mine = "mine:v4";
 const root = "/clickhouse/tables/1";
 const log = "/db/log";
 type State = {
   // What Keeper has for the table and its two replicas.
   readonly version: number;
+  // With the version of its ALTER, such as 0000000001@5.
   readonly mutations?: readonly string[];
+  // What the log of the table says about each ALTER that it still has.
+  readonly alters?: Readonly<Record<string, "0" | "1">>;
   readonly replicas: readonly { version: number; pointer?: string }[];
   readonly entry?: Record<string, string>;
   // Nodes of the entry, and mutations, that a row policy hides.
@@ -43,6 +48,11 @@ const keeper = (states: readonly State[]) => {
       reads++;
       return [{ server, position: String(position) }];
     }
+    if (sql.includes("have_mutation"))
+      return Object.entries(now().alters ?? {}).map(([altered, mutates]) => ({
+        altered,
+        mutates,
+      }));
     if (sql.includes("AS root")) return [{ root, members: 2 }];
     const state = now();
     const all = [
@@ -54,7 +64,14 @@ const keeper = (states: readonly State[]) => {
         "0",
         String((state.mutations ?? []).length + (state.hidden ?? 0)),
       ),
-      ...(state.mutations ?? []).map((m) => node(root + "/mutations", m)),
+      ...(state.mutations ?? []).map((m) => {
+        const [name, version = "-1"] = m.split("@");
+        return node(
+          root + "/mutations",
+          name!,
+          `commands: x\nalter version: ${version}\n`,
+        );
+      }),
       node(
         root,
         "replicas",
@@ -159,6 +176,151 @@ it.live.each<readonly [string, readonly State[], RegExp | undefined]>([
   }).pipe(Effect.provide(keeper(states))),
 );
 
+const at = (...pointers: string[]) =>
+  pointers.map((pointer) => ({ version: 5, pointer }));
+const drop = "ALTER TABLE events DROP COLUMN old;";
+it.live.each<
+  readonly [string, string, readonly State[], RegExp | undefined, string?]
+>([
+  [
+    "both reached it, and one is behind a later one",
+    drop,
+    [
+      {
+        version: 5,
+        mutations: ["0000000001@5", "0000000002"],
+        replicas: at("0000000002", "0000000001"),
+      },
+    ],
+    undefined,
+  ],
+  [
+    "one has not reached it",
+    drop,
+    [
+      {
+        version: 5,
+        mutations: ["0000000001@5"],
+        replicas: at("0000000001", ""),
+      },
+    ],
+    /replica2 is still changing the stored parts/,
+  ],
+  [
+    "it is gone, and both reached a later one",
+    drop,
+    [
+      {
+        version: 5,
+        alters: { 5: "1" },
+        mutations: ["0000000002"],
+        replicas: at("0000000002", "0000000002"),
+      },
+    ],
+    /Keeper no longer has the mutation.*KILL MUTATION.*#a-stopped-change/,
+  ],
+  [
+    "it is gone, and a later one has a version that starts with the same digit",
+    drop,
+    [
+      {
+        version: 10,
+        alters: {
+          1: "1",
+          ...Object.fromEntries([2, 3, 4, 5, 6, 7, 8, 9].map((v) => [v, "0"])),
+          10: "1",
+        },
+        mutations: ["0000000002@10"],
+        replicas: [
+          { version: 10, pointer: "0000000002" },
+          { version: 10, pointer: "0000000002" },
+        ],
+      },
+    ],
+    /Keeper no longer has the mutation/,
+    "mine:v0",
+  ],
+  [
+    "it is gone, and one is behind",
+    drop,
+    [{ version: 5, alters: { 5: "1" }, replicas: at("0000000001", "") }],
+    /Keeper no longer has the mutation.*Look at replica2 first/,
+  ],
+  [
+    "somebody kills it after the last look at the replicas",
+    drop,
+    [
+      {
+        version: 5,
+        mutations: ["0000000001@5"],
+        replicas: at("0000000001", "0000000001"),
+      },
+      { version: 5, replicas: at("0000000001", "0000000001") },
+    ],
+    /Keeper no longer has the mutation/,
+  ],
+  [
+    "the log says that there was none",
+    drop,
+    [{ version: 5, alters: { 5: "0" }, replicas: at("", "") }],
+    undefined,
+  ],
+  [
+    "nothing shows whether there was one",
+    drop,
+    [{ version: 5, replicas: at("", "") }],
+    /Keeper no longer has the mutation/,
+  ],
+  [
+    "nothing shows it, for a change that never has one",
+    "ALTER TABLE events ADD COLUMN note String;",
+    [{ version: 5, replicas: at("", "") }],
+    undefined,
+  ],
+  [
+    "somebody else changed the table in between, and theirs is gone",
+    drop,
+    [
+      {
+        version: 6,
+        alters: { 5: "1", 6: "1" },
+        mutations: ["0000000001@5"],
+        replicas: [
+          { version: 6, pointer: "0000000001" },
+          { version: 6, pointer: "0000000001" },
+        ],
+      },
+    ],
+    /Keeper no longer has the mutation/,
+  ],
+  [
+    "the attempt does not have the version",
+    drop,
+    [{ version: 5, alters: { 5: "0" }, replicas: at("", "") }],
+    /older version of Clickbox started this attempt/,
+    "mine",
+  ],
+])("follows its own mutation: %s", ([, sql, states, reason, attempt = mine]) =>
+  Effect.gen(function* () {
+    const steps = yield* parseChanges([
+      "CREATE TABLE events (id UInt64, old String) ENGINE = ReplicatedMergeTree ORDER BY id;",
+      sql,
+    ]);
+    const active = yield* onCluster(
+      { steps, external: [] },
+      "id",
+      ActiveCluster,
+    );
+    const found = yield* active!.arrived(steps[1]!, Date.now(), attempt);
+    if (reason)
+      expect(found).toEqual({
+        is: "open",
+        reason: expect.stringMatching(reason),
+      });
+    else expect(found).toEqual({ is: "done" });
+  }).pipe(Effect.scoped, Effect.provide([keeper(states), NodeServices.layer])),
+);
+
 const server = (reason: string, message = "Refused.") =>
   new DatabaseError({
     operation: "command",
@@ -167,10 +329,105 @@ const server = (reason: string, message = "Refused.") =>
   });
 const none = { version: 1, replicas: two(1, 1) };
 const value = (sql = alter) =>
-  `version: 5\\nquery: ${sql}\\ninitiator: a\\ninitial_query_id: mine\\n`.replaceAll(
+  `version: 5\\nquery: ${sql}\\ninitiator: a\\ninitial_query_id: ${mine}\\n`.replaceAll(
     "\\n",
     "\n",
   );
+// With an entry that shows success, this is tested on two servers.
+const gone: State = {
+  version: 5,
+  alters: { 5: "1" },
+  replicas: at("0000000001", ""),
+};
+const logged = (...nodes: string[]) => ({
+  value: value("ALTER TABLE events (DROP COLUMN old)"),
+  ...Object.fromEntries(nodes.map((name) => [name, ""])),
+});
+it.live.each<readonly [string, State, RegExp | undefined, string?, string?]>([
+  ["the entry is gone", gone, undefined],
+  ["the nodes of the entry are gone", { ...gone, entry: logged() }, undefined],
+  [
+    "a server can still run it",
+    { ...gone, entry: logged("active", "synced", "try") },
+    /can still run this statement/,
+  ],
+  [
+    "it never ran",
+    { ...gone, entry: logged("active", "synced") },
+    /did not run this statement/,
+  ],
+  [
+    "no replica has finished it",
+    { ...gone, entry: logged("active", "synced", "committed") },
+    /does not show that every replica ran the statement/,
+  ],
+  [
+    "a replica has the old definition",
+    { ...gone, replicas: two(5, 4) },
+    /replica2 still has an older definition/,
+  ],
+  [
+    "another mutation is unfinished",
+    {
+      ...gone,
+      mutations: ["0000000002"],
+      replicas: at("0000000002", "0000000001"),
+    },
+    /replica2 is still changing the stored parts/,
+  ],
+  [
+    "its mutation is still there",
+    {
+      ...gone,
+      mutations: ["0000000001@5"],
+      replicas: at("0000000001", "0000000001"),
+    },
+    /still shows what happened to its mutation/,
+  ],
+  [
+    "the table never got a new version",
+    { ...gone, version: 4, replicas: two(4, 4) },
+    /still shows what happened to its mutation/,
+  ],
+  ["the attempt has no version", gone, /did not record which version/, "mine"],
+  [
+    "the change has no mutation",
+    gone,
+    /only for a change of a replicated table/,
+    mine,
+    "ALTER TABLE events ADD COLUMN note String;",
+  ],
+  [
+    "it is not a change of a table",
+    gone,
+    /only for a change of a replicated table/,
+    mine,
+    "DROP TABLE events;",
+  ],
+])(
+  "--repaired checks everything else: %s",
+  ([, state, reason, attempt = mine, sql = drop]) =>
+    Effect.gen(function* () {
+      const steps = yield* parseChanges([
+        "CREATE TABLE events (id UInt64, old String) ENGINE = ReplicatedMergeTree ORDER BY id;",
+        sql,
+      ]);
+      const active = yield* onCluster(
+        { steps, external: [] },
+        "id",
+        ActiveCluster,
+      );
+      const step = { ...steps[1]! };
+      if (sql === drop) step.sql = "ALTER TABLE events (DROP COLUMN old)";
+      const run = active!.repaired(step, attempt);
+      if (reason) expect((yield* Effect.flip(run)).message).toMatch(reason);
+      else yield* run;
+    }).pipe(
+      Effect.scoped,
+      Effect.provide([keeper([state]), NodeServices.layer]),
+    ),
+);
+
 it.live.each<readonly [string, DatabaseError, State, State, string]>([
   ["the server refused it", server("DUPLICATE_COLUMN"), none, none, "refused"],
   [
@@ -235,7 +492,7 @@ it.live.each<readonly [string, DatabaseError, State, State, string]>([
     Effect.gen(function* () {
       const { active, step } = yield* cluster;
       const position = yield* active.position;
-      const found = yield* active.outcome(step, "mine", error, position);
+      const found = yield* active.outcome(step, mine, error, position);
       expect(found.is).toBe(is);
     }).pipe(Effect.provide(keeper([before, after]))),
 );
@@ -259,7 +516,7 @@ it.live.each<readonly [string, string, boolean, State, string]>([
       const db = yield* Database;
       const position = yield* active.position;
       const found = yield* active
-        .outcome(step, "mine", server("UNKNOWN_IDENTIFIER"), position)
+        .outcome(step, mine, server("UNKNOWN_IDENTIFIER"), position)
         .pipe(
           Effect.provideService(Database, {
             ...db,
@@ -279,7 +536,7 @@ it.live("looks again if it saw neither state of an entry", () =>
     const { active, step } = yield* cluster;
     let looks = 0;
     const db = yield* Database;
-    const found = yield* active.follow(step, "mine", false, 0).pipe(
+    const found = yield* active.follow(step, mine, false, 0).pipe(
       Effect.provideService(Database, {
         ...db,
         // The entry changed from try to committed during the first look.
@@ -302,7 +559,7 @@ it.live("looks again if it saw neither state of an entry", () =>
 it.live("does not call a change done if mutations are hidden", () =>
   Effect.gen(function* () {
     const { active, step } = yield* cluster;
-    expect(yield* active.outcome(step, "mine", undefined, "")).toMatchObject({
+    expect(yield* active.outcome(step, mine, undefined, "")).toMatchObject({
       is: "open",
       reason: expect.stringMatching(/cannot see everything that Keeper has/),
     });
@@ -312,7 +569,7 @@ it.live("does not call a change done if mutations are hidden", () =>
 it.live("does not take another statement for this one", () =>
   Effect.gen(function* () {
     const { active, step } = yield* cluster;
-    const look = active.follow(step, "mine", false, 0);
+    const look = active.follow(step, mine, false, 0);
     expect(yield* Effect.flip(look)).toMatchObject({
       reason: expect.stringMatching(/another statement with the ID/),
     });
@@ -326,7 +583,7 @@ it.live("does not take another statement for this one", () =>
 it.live("waits while a server can still run it", () =>
   Effect.gen(function* () {
     const { active, step } = yield* cluster;
-    expect(yield* active.follow(step, "mine", false, 0)).toMatchObject({
+    expect(yield* active.follow(step, mine, false, 0)).toMatchObject({
       is: "open",
       reason: expect.stringMatching(/can still run it/),
     });
@@ -371,7 +628,7 @@ it.live.each<readonly [string, string, boolean]>([
   Effect.gen(function* () {
     const { active, step } = yield* cluster;
     const found = yield* Effect.result(
-      active.follow({ ...step, sql }, "mine", false, 0),
+      active.follow({ ...step, sql }, mine, false, 0),
     ).pipe(
       Effect.provide(
         keeper([
