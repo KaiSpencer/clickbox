@@ -987,7 +987,8 @@ serverTests("Rebuild", (it) => {
     }),
   );
 
-  const withJobs = Effect.gen(function* () {
+  // `begin` applies the rebuild up to its copy.
+  const beforeRebuild = Effect.gen(function* () {
     const p = yield* project();
     const job = (name: string, destination = name + "_ids") =>
       Effect.gen(function* () {
@@ -1057,10 +1058,13 @@ serverTests("Rebuild", (it) => {
       "CREATE TABLE one_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE two_ids (id UInt32) ENGINE=MergeTree ORDER BY id;\nCREATE TABLE sales (ts DateTime) ENGINE=MergeTree ORDER BY ts;\nCREATE TABLE days (day Date) ENGINE=MergeTree ORDER BY day",
     );
     yield* p.apply();
-    yield* p.addMigration("rebuild", sql.replace(/;\s*$/, ""));
-    yield* p.cmd(["migrate", "apply"], waiting);
-    return { p, job, days };
+    const begin = Effect.gen(function* () {
+      yield* p.addMigration("rebuild", sql.replace(/;\s*$/, ""));
+      yield* p.cmd(["migrate", "apply"], waiting);
+    });
+    return { p, job, days, begin };
   });
+  const withJobs = Effect.tap(beforeRebuild, ({ begin }) => begin);
 
   it.effect("does not take a table that is in the way for the copy", () =>
     Effect.gen(function* () {
@@ -1073,6 +1077,41 @@ serverTests("Rebuild", (it) => {
       expect(String(answer)).not.toMatch(/rebuild restart/);
       expect(yield* p.count("events_new")).toBe(4);
     }),
+  );
+  it.effect.each(["run", "resume", "reverify"])(
+    "finishes with a backfill whose %s it interrupts",
+    (action) =>
+      Effect.gen(function* () {
+        const { p, job, begin } = yield* beforeRebuild;
+        const backfill = yield* job("one");
+        if (action === "resume") yield* backfill(["--batches", "1"]);
+        if (action === "reverify") {
+          yield* backfill();
+          yield* p.addMigration(
+            "more",
+            "ALTER TABLE one_ids ADD COLUMN n UInt8",
+          );
+          yield* p.apply();
+        }
+        let checked = false;
+        const slow = yield* hold(p.url, (sql) => {
+          checked ||= /^SELECT[^]*\sAS ok\s*$/.test(sql);
+          return checked && sql.includes(` FROM ${p.journal} WHERE project`);
+        });
+        const command = (name: string) => ["backfill", name, "one", ...paused];
+        const done = start(p, slow.url, command(action));
+        yield* slow.waiting;
+        yield* begin;
+        slow.release();
+        expect(yield* Effect.promise(() => done)).toContain(
+          "A migration ran in the meantime",
+        );
+        const next = action === "reverify" ? action : "resume";
+        expect(yield* p.cmd(command(next))).toMatchObject({
+          state: "verified",
+        });
+        yield* p.finish();
+      }),
   );
   it.effect("lets two jobs finish that were both refused at first", () =>
     Effect.gen(function* () {
