@@ -26,6 +26,7 @@ import { createRebuild } from "@clickbox/migrations/rebuild-create";
 import { afterRebuild, jobLabel, rebuildsIn } from "@clickbox/migrations/model";
 import { runJob, scaffoldJob } from "@clickbox/migrations/backfill";
 import { checkDesired, generate } from "@clickbox/migrations/generate";
+import { hiddenWarnings } from "@clickbox/migrations/hidden";
 import { compareLive, resolveAttempt } from "@clickbox/migrations/deploy";
 import { adviseCluster } from "@clickbox/migrations/cluster";
 import { adviseReplicas } from "@clickbox/migrations/replicas";
@@ -80,6 +81,9 @@ clickbox rebuild resolve <table> [--batch INDEX] [--confirm TOKEN]
 clickbox rebuild restart <table> [--confirm TOKEN]
 
 Live commands require CLICKBOX_URL. Only run one writer per target.`;
+
+const warningLine = ({ path, reason }: { path: string; reason: string }) =>
+  `Warning: ${path}: ${reason}`;
 
 const live = Effect.fn("CLI.migrate")(function* (
   action: string,
@@ -189,7 +193,10 @@ const live = Effect.fn("CLI.migrate")(function* (
     lines.push("To apply only this plan, pass --confirm " + report.token);
   return {
     data: { ...report, statements },
-    text: lines.length ? [summary, ...lines].join("\n\n") : "Up to date",
+    text: [
+      lines.length ? [summary, ...lines].join("\n\n") : "Up to date",
+      ...(report.warnings ?? []).map(warningLine),
+    ].join("\n"),
   };
 });
 
@@ -461,9 +468,12 @@ const execute = Effect.fn("CLI.execute")(function* (
     const steps = [...external, ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
     // Finds a lookup that would need the source of its dictionary.
-    const warnings = history.some((s) => s.kind === "dictionary")
-      ? yield* earlyLookups(local.slice(external.length), root)
-      : [];
+    const warnings = [
+      ...(history.some((s) => s.kind === "dictionary")
+        ? yield* earlyLookups(local.slice(external.length), root)
+        : []),
+      ...(yield* hiddenWarnings(history)),
+    ];
     if (!checked || adaptations.length)
       yield* AnalysisEngine.pipe(
         Effect.provide(
@@ -476,9 +486,7 @@ const execute = Effect.fn("CLI.execute")(function* (
         steps.length +
         " statements in chDB" +
         adaptations.map((a) => "\n" + a).join("") +
-        warnings
-          .map(({ path, reason }) => `\nWarning: ${path}: ${reason}`)
-          .join(""),
+        warnings.map((warning) => "\n" + warningLine(warning)).join(""),
       data: {
         replayed: steps.length,
         ...(adaptations.length ? { adaptations } : {}),

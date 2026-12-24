@@ -92,11 +92,19 @@ export const sameColumns = (
         view,
         "The columns of this materialized view differ from those of its internal table. Compare and repair them on the target, then try again: https://clickbox.dev/docs/existing-database#if-the-view-and-its-internal-table-have-different-columns",
       );
+const fullDefinitions = Schema.Array(Schema.Struct({ sql: DefinitionText }));
+/** The table that a view keeps its rows in, from its definition with UUIDs. */
+export const innerUuid = (sql: string) =>
+  // A quoted name can have the same text. The query comes after the clause.
+  /TO INNER UUID '([0-9a-f-]{36})'/.exec(
+    sql.replace(/`(?:\\[^]|[^`\\])*`/g, ""),
+  )?.[1];
 /**
  * A materialized view without a TO table as it really is, or nothing for any
  * other object. Its own definition misses changes to the hidden table.
  */
 export const storedDefinition = Effect.fn("Schema.storedDefinition")(function* (
+  db: Pick<DatabaseShape, "rows">,
   view: Row,
   rows: readonly Row[],
 ) {
@@ -108,6 +116,19 @@ export const storedDefinition = Effect.fn("Schema.storedDefinition")(function* (
     return yield* fault(
       view.name,
       `Cannot see the table that holds the rows of ${view.name}. Grant SHOW TABLES and SHOW COLUMNS on this database. If this account has both, the table is gone and the view cannot be read.`,
+    );
+  // The view knows its table by UUID. Another one with that name breaks the view.
+  const [full] = yield* Schema.decodeUnknownEffect(fullDefinitions)(
+    yield* db.rows(
+      `SELECT ${definitionText("create_table_query")} AS sql FROM system.tables WHERE database = currentDatabase() AND name = {name:String} SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1`,
+      { name: view.name },
+    ),
+  );
+  const kept = full && innerUuid(full.sql);
+  if (kept && kept !== hidden.uuid)
+    return yield* fault(
+      view.name,
+      "Something replaced the internal table of this materialized view, so reads of the view and inserts into its source fail. Put the original table back on the target, then try again: https://clickbox.dev/docs/existing-database#if-the-internal-table-was-replaced",
     );
   return yield* withStorage(
     sql,
@@ -175,7 +196,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
         row.name,
         "Missing definition. Verify metadata privileges.",
       );
-    const stored = yield* storedDefinition(row, rows);
+    const stored = yield* storedDefinition(db, row, rows);
     if (stored)
       yield* sameColumns(
         row.name,

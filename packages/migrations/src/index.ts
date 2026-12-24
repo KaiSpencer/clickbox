@@ -33,6 +33,7 @@ import {
   readsStored,
 } from "./projection-parts.ts";
 import { olderServer } from "./older-server.ts";
+import { hiddenWarnings } from "./hidden.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
@@ -1073,6 +1074,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 yield* clearedLater(pending, views.absent, views.idle),
               )
             : new Map<string, string>();
+          const hidden = preview ? yield* hiddenWarnings(steps) : [];
           const reads = preview
             ? yield* readsStored(pending)
             : new Map<string, string>();
@@ -1095,6 +1097,8 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             pending: pending.length,
             jobsWithoutFiles: missingJobs.length ? missingJobs : undefined,
             changes: pending.map((s) => classify(s, views)),
+            // About applied ones too: their objects compute with that text now.
+            warnings: hidden.length ? hidden : undefined,
             statements: steps.map(({ path, kind, target, sql }, i) => {
               const { warnings, backfill } = review(steps[i]!, views);
               return {

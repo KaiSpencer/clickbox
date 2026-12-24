@@ -12,6 +12,7 @@ import { kindOf } from "./changes.ts";
 import { withoutColumns } from "./definition.ts";
 import { drift, hash, openReplay, tableIds } from "./schema.ts";
 import { nameFaults, parseChanges } from "./generate.ts";
+import { hiddenReason, hidingValues } from "./hidden.ts";
 import {
   DefinitionName,
   DefinitionText,
@@ -171,7 +172,7 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         row.create_table_query
     )
       return yield* hidden;
-    const stored = yield* storedDefinition(row, described);
+    const stored = yield* storedDefinition(db, row, described);
     const hiddenRow = hiddenOf(row, described);
     if (row.engine === "MaterializedView" && !stored && hiddenRow)
       return yield* reject(
@@ -220,6 +221,13 @@ const inspect = Effect.fn("Adopt.inspect")(function* (
         (selected.length
           ? "Remove these names from the selected objects."
           : "Select supported objects with --table."),
+    );
+  // Everything that adopt and pull write comes from these definitions.
+  const hiding = yield* hidingValues(objects);
+  if (hiding.length)
+    return yield* reject(
+      hiding.map((o) => o.name).join(", "),
+      hiddenReason("Select other objects with --table."),
     );
   if (!objects.length)
     return yield* reject(

@@ -38,6 +38,7 @@ The runner applies the committed migration SQL, not the files in `schema/`. Afte
 - Adoption covers one database and the [supported SQL](migration-reference.md#supported-sql). If it finds an object it cannot adopt, it names the object and the reason. Use `--table` to select the others.
 - For a materialized view with a `TO` table, include that table. For every materialized view, either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
 - A table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) can only be adopted together with that view, because each refresh gives the table a new identity. This needs a database with the `Atomic` engine. If the view is in another database, use `--table` to select other objects.
+- An object with a key that ClickHouse [hides](drift.md#keys-and-passwords), such as a view with `HMAC`, cannot be adopted or pulled, because Clickbox does not know the key.
 - Full adoption skips internal tables of ClickHouse that belong to no view, and lists them. A running refresh uses one named `.tmp.inner_id.<uuid>`. Others, such as `.inner_id.<uuid>`, can be left over from a crash and can still hold rows. Clickbox never drops them.
 - Database qualifiers are removed, so the target database can have a different name in each environment.
 - Verification compares server-rendered definitions conservatively. A formatting or version difference can need review even when the schemas are equivalent.
@@ -64,17 +65,91 @@ What Clickbox refuses:
 
 - Creating it in another database. `migrate plan` and `apply` stop there if your baseline has such a view. `clickbox dev` can create it in its own local database.
 - Changing, renaming or dropping the view, and inserting into it.
-- Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself.
+- Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself. If someone dropped the view and created it again with the same definition, `schema accept` works: it records the new UUID, as for [a replaced table](drift.md#replaced-tables). The new view starts without the old rows. [Get them back first](#if-the-view-was-dropped), because ClickHouse keeps them for a few minutes only.
 - Dropping or renaming its source table, or changing a column that it reads.
 - Using it in a dictionary, another materialized view or a [backfill](backfills.md).
 - Adopting one with `REFRESH`, in a database with the `Ordinary` engine, or with a `Replicated…MergeTree` engine.
 - Recording the baseline in a [`Replicated` database](migration-reference.md#replicated-databases) with several replicas, because each replica would keep other rows for the view.
 
-**A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. If your database has one, adoption stops and names it.
+**A materialized view whose source is such a view never runs.** The source is the first table in its `FROM`. ClickHouse creates the view without an error, but does not run it when rows arrive. A view with `REFRESH` is not affected, because it runs on a schedule. Adoption stops and names such a view if it is among the objects that you adopt. It does not look at views in other databases, or at those that you leave out with `--table`.
 
 To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
 
+**Keep the old view for now, and do not drop it on the server.** Clickbox cannot record yet that it is gone. The next pending migration would stop with drift until you create the view again and [accept its new identity](drift.md#replaced-tables). If someone dropped it already, [get its rows back](#if-the-view-was-dropped) at once.
+
 To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
+
+### If the view was dropped
+
+Dropping the view drops its internal table too. **Act quickly:** ClickHouse keeps a dropped table for a few minutes, 8 by default. It cannot bring back the view, but it can bring back the internal table with the rows. Run these steps on the target, with the name of your view instead of `counts`.
+
+1. Find the internal table. Its name has the UUID of the dropped view:
+
+   ```sql
+   SELECT database, table, uuid, table_dropped_time FROM system.dropped_tables WHERE table LIKE '.inner_id.%'
+   ```
+
+   If it lists several and you are not sure which one you need, bring them all back in the next step. Their columns and rows show which view each one belongs to.
+
+2. Bring it back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop). ClickHouse then no longer deletes the table. If it has a TTL, that still removes old rows:
+
+   ```sql
+   UNDROP TABLE `<database>`.`<table>` UUID '<uuid>'
+   ```
+
+3. Create the view again with the same definition, without `POPULATE`. If the view exists again already, keep it, but check that it has none of the old rows, for example from `POPULATE` or a backfill. Copying would add them twice. Then copy the rows into it, once:
+
+   ```sql
+   INSERT INTO counts SELECT * FROM `<database>`.`<table>`
+   ```
+
+   Rows that arrived in the source while there was no view are in neither table.
+
+4. Check the rows, then [accept the new identity](drift.md#replaced-tables) of the view. After that, you can drop the recovered table.
+
+If the table is not in the list, look for the rows in a backup.
+
+### If the internal table was replaced
+
+The view knows its internal table by UUID. If someone swapped that table with another one, or dropped it and created one with the same name, reads of the view and inserts into its source fail. Adoption and commands such as `schema diff` then stop and name the view. Run these steps on the target, with the name of your view instead of `counts`.
+
+1. Get the UUID that the view expects. It is the one after `TO INNER UUID`:
+
+   ```sql
+   SHOW CREATE TABLE counts SETTINGS show_table_uuid_in_table_create_query_if_not_nil = 1
+   ```
+
+2. Look for the original table with that UUID:
+
+   ```sql
+   SELECT database, name FROM system.tables WHERE uuid = '<uuid>'
+   ```
+
+   If it is not there, someone may have dropped or detached it. **Act quickly**, because ClickHouse keeps a dropped table for a few minutes only, 8 by default:
+
+   ```sql
+   SELECT database, table FROM system.dropped_tables WHERE uuid = '<uuid>'
+   ```
+
+   Look for the same UUID in this list too. It has no `WHERE`, because ClickHouse 26.3 fails with one:
+
+   ```sql
+   SELECT database, table, uuid FROM system.detached_tables
+   ```
+
+   Bring a dropped one back with [`UNDROP`](https://clickhouse.com/docs/sql-reference/statements/undrop), and a detached one with `ATTACH`. If its name is taken, rename the table that has it first.
+
+   ```sql
+   UNDROP TABLE `<database>`.`<table>` UUID '<uuid>'
+   ```
+
+   ```sql
+   ATTACH TABLE `<database>`.`<table>`
+   ```
+
+3. If the table now has another name than `.inner_id.<uuid of the view>`, swap it back with `EXCHANGE TABLES`, or rename it if no table has that name.
+
+If it is in none of the lists, first check that your account may see all tables. Then look for the rows in a backup before you create the view again, because a new view starts empty.
 
 ### If the view and its internal table have different columns
 

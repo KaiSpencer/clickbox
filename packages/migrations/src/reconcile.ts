@@ -641,6 +641,9 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           declaredViews,
         },
         replay.at,
+        accept
+          ? "Clickbox cannot accept this change. Undo it on the target yourself."
+          : `Change this object on the target yourself, with the SQL from your ${push ? "schema/" : "migrations"}.`,
         replaced,
       ),
     );
@@ -950,7 +953,7 @@ export const rebase = Effect.fn("Migration.rebase")(function* (
   if (!id || !/^\d{14}_[a-z0-9_]+$/.test(name))
     return yield* fault(
       root,
-      "Provide the unpublished migration directory name and project UUID.",
+      "Provide the unpublished migration directory name and project ID.",
     );
   const all = yield* load(root);
   const unpublished = all.filter((s) => s.path.startsWith(name + "/"));

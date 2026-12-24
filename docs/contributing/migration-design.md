@@ -28,7 +28,7 @@ db/
       verify.sql
 ```
 
-`init` or `adopt` creates a stable project UUID in the committed `migrations/.clickbox.json`. One ordered history covers related databases. Support native `CREATE DATABASE`, qualified references and the configured default database for unqualified names. Share optional typed `clickbox.config.ts` settings across the CLI, mapper and editor.
+`init` or `adopt` creates a stable project ID in the committed `migrations/.clickbox.json`. One ordered history covers related databases. Support native `CREATE DATABASE`, qualified references and the configured default database for unqualified names. Share optional typed `clickbox.config.ts` settings across the CLI, mapper and editor.
 
 Developers can write migrations directly or maintain a desired schema in native SQL. Discover schema files recursively and order objects by dependency. File moves alone produce no DDL. Migration order, by contrast, is explicit. Use UTC timestamp directories and either a single `migration.sql` by default or numbered SQL files. Reject mixed layouts, duplicate prefixes and malformed entries before dispatch.
 
@@ -106,6 +106,18 @@ Preserve original engine arguments, cluster clauses and settings for comparison 
 - **Every journal write needs all replicas** (`insert_quorum`). A later read on any server then shows it. The number comes from the journal's database right before each write, together with the check of all replicas. After an error, the row can still exist, so nothing is written again.
 - **`apply` finishes only attempts with the phase `unknown`.** One that is only `started` can belong to a run that still works on it.
 
+### Hidden values
+
+A definition that comes from ClickHouse, live or embedded, can have `[HIDDEN]` where the user wrote a key or a password. Comparing two such definitions is fine, but nothing made from one may be written, or sent as a change. The checks of types may still `DESCRIBE` such a query on the server: that stores nothing. The text could change a type only where a constant expression chooses the type by such a value, such as `toFixedString(s, if(HMAC('md5', 'x', 'a') = HMAC('md5', 'x', 'b'), 16, 32))`. Replay has the same problem there. `hidden.ts` finds the text, and these places stop:
+
+- `verifiedChanges`, for every planned statement of generate, revert, accept, push, restore and a change in place in `clickbox dev`
+- `createMigration`, for every generated migration. This is the second line for a new command.
+- `inspect` in `adopt.ts`, because adopt and pull write their files themselves
+
+SQL from the user's files is never checked, only named in a warning, because the text can be theirs. `backfill.json` can hold it too. Those definitions are only compared and never run.
+
+`clickbox dev` runs a new materialized view as the user wrote it, so it has the real key. `shownStatement` prints a statement without its literals, numbers and comments. The error texts of ClickHouse need nothing, because it hides keys there itself. Use it for every message there that names one.
+
 ## CLI behavior
 
 | Operation | Contract |
@@ -148,7 +160,7 @@ Reject invalid source and dependency cycles before writing. At a runtime failure
 
 ## Execution and recovery
 
-Use a configurable append-only journal defaulting to `clickbox.migrations`. Scope reads and writes by project UUID. Each event includes format version, migration and statement identity, digests, attempt ID, ClickHouse query ID, phase and timestamp. Record duration and a sanitized error code when available. Resolve attempts by identity and explicit transitions. Do not rely on timestamp order or background table merges for uniqueness.
+Use a configurable append-only journal defaulting to `clickbox.migrations`. Scope reads and writes by project ID. Each event includes format version, migration and statement identity, digests, attempt ID, ClickHouse query ID, phase and timestamp. Record duration and a sanitized error code when available. Resolve attempts by identity and explicit transitions. Do not rely on timestamp order or background table merges for uniqueness.
 
 | Observed state | Runner action |
 | --- | --- |

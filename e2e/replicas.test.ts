@@ -537,6 +537,21 @@ it.effect("describes replicated tables, and names what does not work yet", () =>
     );
     yield* live("schema accept", refused);
 
+    // The server hides the key in this definition.
+    yield* replica(0, "keyed");
+    yield* send(
+      0,
+      "CREATE TABLE keyed.t (id UInt64, s String, h String DEFAULT hex(HMAC('sha256', s, 'a-secret-key'))) ENGINE = ReplicatedMergeTree ORDER BY id",
+    );
+    const keyed = yield* start("keyed");
+    yield* clickboxJson(
+      ["migrate", "adopt"],
+      servers[0] + "/keyed",
+      /^(?!.*a-secret-key).*t: ClickHouse returns \[HIDDEN\] instead of a value/s,
+      keyed.cwd,
+    );
+    expect(yield* fs.exists(join(keyed.cwd, "schema"))).toBe(false);
+
     yield* send(0, "CREATE DATABASE custom");
     yield* send(
       0,

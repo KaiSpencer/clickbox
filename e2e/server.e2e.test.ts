@@ -231,7 +231,7 @@ serverTests("ClickHouse Server", (it) => {
         yield* fs.remove(identity);
         yield* rejected(/Missing project ID/);
         yield* fs.writeFileString(identity, "{}");
-        yield* rejected(/Restore the committed project UUID/);
+        yield* rejected(/Restore the committed project ID/);
         yield* fs.writeFileString(identity, JSON.stringify({ id }));
         expect(yield* cli("status")).toMatchObject({ applied: 7, pending: 0 });
         expect(yield* cli("apply")).toEqual({ applied: [] });
