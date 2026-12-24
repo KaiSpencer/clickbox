@@ -300,4 +300,6 @@ ClickHouse queues the rows and writes them with other queued requests that use t
 - **A failure does not mean nothing was written.** The rows can still arrive after a timeout, a cancellation or a lost connection. ClickHouse reports its own wait timeout as `DatabaseRejected`. Clickbox does not send them again.
 - **Equal rows are kept.** Each call carries its own deduplication token, so ClickHouse does not mistake it for a repeat. This also means that sending a call again can store its rows twice.
 
-[Single-row inserts](#insert-one-row) have no such option, because ClickHouse does not queue `INSERT … SELECT`.
+[Single-row inserts](#insert-one-row) have no such option.
+
+**A table can queue inserts by itself.** With the table setting `async_insert = 1`, ClickHouse can queue every small insert into it, also a plain `insert()`, a writer's batch and, since ClickHouse 26.10, `INSERT … SELECT`. Clickbox waits for these too, so success still means that the rows were written, and the notes on grouped failures and timeouts above apply to them.

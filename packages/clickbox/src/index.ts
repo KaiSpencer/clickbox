@@ -104,7 +104,12 @@ export function command(
           query: sql,
           query_params,
           abort_signal,
-          clickhouse_settings: { wait_end_of_query: 1, async_insert: 0 },
+          clickhouse_settings: {
+            wait_end_of_query: 1,
+            async_insert: 0,
+            // The table can still queue the rows.
+            wait_for_async_insert: 1,
+          },
         })
         .catch((cause) => driverError(cause, abort_signal));
     },

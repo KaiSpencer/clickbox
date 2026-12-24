@@ -871,12 +871,21 @@ function diagnostic(error: unknown) {
       "Cannot use CLICKBOX_URL. " +
       (connectionHint(error.cause) ?? "Check its format and parameters.")
     );
-  if (error instanceof DatabaseError)
+  if (error instanceof DatabaseError) {
+    // The message can hold more than the name, such as values.
+    const setting =
+      /^(?:SETTING_CONSTRAINT_VIOLATION|READONLY)$/.test(error.reason ?? "") &&
+      error.cause instanceof Error
+        ? /\b[Ss]etting '?(\w+)|'(\w+)' setting/.exec(error.cause.message)
+        : undefined;
     return (
       "ClickHouse request failed" +
       (error.reason ? " (" + error.reason + ")" : "") +
-      ". Check the target and credentials."
+      (setting
+        ? `. The server does not let this account change the setting ${setting[1] ?? setting[2]}, which Clickbox needs. Allow it, or use another account.`
+        : ". Check the target and credentials.")
     );
+  }
   if (error instanceof Error && !("_tag" in error)) return error.message;
   return "Cannot read or write migrations. Check the directory, journal and permissions.";
 }

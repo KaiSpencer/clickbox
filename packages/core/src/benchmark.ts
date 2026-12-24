@@ -83,7 +83,10 @@ export const database = E.gen(function* () {
   ) =>
     withFile(file, (values) =>
       E.tryPromise((abort_signal) =>
-        sendRows(client, table, values, format, abort_signal, { database }),
+        sendRows(client, table, values, format, abort_signal, {
+          database,
+          wait_for_async_insert: 1,
+        }),
       ),
     );
   return { cmd, rows, execute, insert };

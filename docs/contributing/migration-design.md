@@ -164,7 +164,7 @@ The other rows of a job do not insert anything:
 
 The argument relies on three things:
 
-- **An acknowledged append is visible to every later read.** On one server this holds, because the journals are `MergeTree` tables and appends use `async_insert = 0`. Journal reads set `select_sequential_consistency = 1`. That is enough on ClickHouse Cloud, where swaps are not supported anyway. A `ReplicatedMergeTree` journal needs quorum inserts for the same guarantee, and Clickbox does not use them, so every process must connect to the same server.
+- **An acknowledged append is visible to every later read.** On one server this holds, because the journals are `MergeTree` tables and ClickHouse never queues an append. `async_insert = 0` is not enough for that, because a table or the `merge_tree` section of the server can turn queueing on. So every write also sends `async_insert_max_data_size = 0`, and ClickHouse writes more data than that at once. A queued row would also get its `database_name` from another session, and no command would find it. `wait_for_async_insert = 1` is there in case a later version queues it anyway. Journal reads set `select_sequential_consistency = 1`. That is enough on ClickHouse Cloud, where swaps are not supported anyway. A `ReplicatedMergeTree` journal needs quorum inserts for the same guarantee, and Clickbox does not use them, so every process must connect to the same server.
 - **Every process has these checks.** An older version does not look for the others.
 - **The journal shows the job.** A project with another ID has rows of its own that nobody else reads. A job without files in the checkout is left to the approval, so the user must know that it is not running.
 
