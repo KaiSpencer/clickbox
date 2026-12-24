@@ -54,7 +54,7 @@ export const devServer = Effect.fn(function* (
       return response.end(
         objects
           .filter((o) => named.includes(o.name) || sql.includes(`'${o.name}'`))
-          .map((o) => JSON.stringify(o) + "\n")
+          .map((o) => JSON.stringify({ ...o, sql: live.sql }) + "\n")
           .join(""),
       );
     }

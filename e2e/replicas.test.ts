@@ -14,6 +14,7 @@ import range from "../compatibility.json" with { type: "json" };
 import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
 import { cli, clickbox, clickboxJson, root } from "./fixtures.ts";
+import { held } from "./proxy.ts";
 
 // Two servers that share one Keeper. Only `nub run test:replicas` runs this.
 const image =
@@ -597,8 +598,12 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
         failure,
         dir,
       ),
-    text: (server: 0 | 1, args: string, user?: string) =>
-      clickbox([...args.split(" "), migrations], url(server, user), dir),
+    text: (server: 0 | 1 | string, args: string, user?: string) =>
+      clickbox(
+        [...args.split(" "), migrations],
+        typeof server === "string" ? server : url(server, user),
+        dir,
+      ),
     // Applies in this process, where a test can lose an answer.
     apply: (
       wait: number,
@@ -883,6 +888,48 @@ it.live("stops until every server has a change, and sends it once", () =>
 );
 
 // In this process, so it needs a real clock.
+it.live("sends nothing to a table that somebody replaced", () =>
+  Effect.gen(function* () {
+    const { at, migration, url, text } = yield* shared("another", events);
+    yield* at(0, "migrate apply");
+    yield* migration(
+      "20261202000000_drop",
+      "ALTER TABLE events DROP COLUMN old;\n",
+    );
+    const { confirmation } = yield* at(0, "migrate plan");
+    // After the last journal entry before the statement.
+    yield* held(
+      url(0),
+      [
+        [
+          /_drop[^]*"phase":"started"/,
+          Effect.forEach(
+            [
+              "DROP TABLE another.events SYNC",
+              events.replace("events", "another.events"),
+              "INSERT INTO another.events VALUES (1, 'a')",
+            ],
+            (sql) => send(0, sql),
+          ),
+        ],
+      ],
+      (slow) =>
+        text(slow, "migrate apply --confirm " + confirmation).pipe(
+          Effect.map(({ stdout, stderr }) =>
+            expect(stdout + stderr).toMatch(
+              /events was replaced after approval.* This statement was not sent/,
+            ),
+          ),
+        ),
+    );
+    expect(yield* sentTimes("another", "DROP COLUMN")).toBe(0);
+    const status = yield* at(1, "migrate status");
+    expect(status.blocked).toBeUndefined();
+    expect(status.pending).toBe(1);
+    expect(yield* columnsOf(1, "another.events")).toBe("id,old");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("finds out what became of a statement without an answer", () =>
   Effect.gen(function* () {
     const { at, migration, apply } = yield* shared(
@@ -1029,7 +1076,12 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
       "CREATE VIEW after AS SELECT 1 AS x;\n",
     );
     yield* at(1, "migrate apply", /reused/);
-    expect(yield* count(0, "shared.migrations WHERE phase = 'failed'")).toBe(0);
+    expect(
+      yield* count(
+        0,
+        "shared.migrations WHERE phase = 'failed' AND database_name = 'unanswered'",
+      ),
+    ).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
