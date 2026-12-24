@@ -418,7 +418,7 @@ export const ordinaryParts = Effect.fn("Definition.ordinaryParts")(function* (
 });
 
 // A query without its own values for enable_global_with_statement. Tokens cannot
-// tell a setting from a column of that name. So this tries each place alone, and
+// tell a setting from a column of that name. So this tries each value alone, and
 // keeps the change if the parser says that only the setting is different.
 export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
   select: string,
@@ -435,11 +435,9 @@ export const withGlobalWith = Effect.fn("Definition.withGlobalWith")(function* (
   const expected = others(parsed.value);
   const tokens = yield* editorTokens(select);
   let query = select;
-  // SETTINGS a = 1, b = -1
-  for (let i = tokens.length - 1; i > 1; i--) {
-    if (tokens[i]!.text !== "=") continue;
-    if (tokens[i - 2]!.text !== "," && upper(tokens[i - 2]) !== "SETTINGS")
-      continue;
+  // SETTINGS a = 1, b == -1
+  for (let i = tokens.length - 1; i > 0; i--) {
+    if (!/^==?$/.test(tokens[i]!.text)) continue;
     const first = tokens[i + 1];
     const last = /^[-+]$/.test(first?.text ?? "") ? tokens[i + 2] : first;
     if (!first || !last) continue;

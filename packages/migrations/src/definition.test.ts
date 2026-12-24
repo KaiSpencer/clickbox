@@ -775,6 +775,14 @@ it.effect.each([
     "SELECT 1 SETTINGS additional_table_filters = {'t': 'x, y = 1'}, enable_global_with_statement = 1",
   ],
   [
+    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement == 0",
+    "SELECT 1 SETTINGS join_use_nulls, enable_global_with_statement == 1",
+  ],
+  [
+    "SELECT 1 SETTINGS/* a */enable_global_with_statement/* b */=/* c */'0', max_threads = 2",
+    "SELECT 1 SETTINGS/* a */enable_global_with_statement/* b */=/* c */1, max_threads = 2",
+  ],
+  [
     "SELECT 1 SETTINGS enable_global_with_statement, max_threads = 2",
     "SELECT 1 SETTINGS enable_global_with_statement, max_threads = 2",
   ],
