@@ -959,12 +959,15 @@ it.live(
         ],
       });
       // A refused CREATE changed nothing, because none can also copy rows.
-      expect(
-        yield* changes(
-          [table],
-          [table, "CREATE TABLE c ENGINE = Memory AS SELECT id FROM events"],
-        ),
-      ).toMatchObject({ safe: false });
+      for (const copies of [
+        "CREATE TABLE c ENGINE = Memory AS SELECT id FROM events",
+        view.replace(" AS ", " POPULATE AS "),
+        view.replace("TO totals", "ENGINE = Memory POPULATE"),
+      ])
+        expect(
+          yield* changes([table, totals], [table, totals, copies]),
+          copies,
+        ).toMatchObject({ safe: false });
       // The same with schema/, where a new view is sent as written.
       const at = (...list: string[]) =>
         list.map((sql, i) => ({ path: `../schema/${i}.sql`, sql }));
