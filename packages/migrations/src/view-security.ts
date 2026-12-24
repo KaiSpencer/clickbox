@@ -118,14 +118,12 @@ export const driftNote = (
 ) => `Who runs ${view} changed from ${from} to ${to}.`;
 
 /** The last definition of every ordinary view, also of one that was dropped. */
-export const lastViews = Effect.fn("ViewSecurity.lastViews")(function* (
-  steps: MigrationSteps,
-) {
+export const lastViews = (steps: MigrationSteps) => {
   const last = new Map<string, string>();
   for (const step of steps)
     if (step.kind === "ordinaryView") last.set(step.target, step.sql);
   return [...last].map(([name, sql]) => ({ name, sql }));
-});
+};
 
 const notStated = Effect.fn("ViewSecurity.notStated")(function* (
   step: MigrationSteps[number],

@@ -256,7 +256,7 @@ serverTests("who runs an ordinary view", (it) => {
         const p = yield* project;
         yield* p.addMigration(
           "view",
-          view("") + ";\nCREATE VIEW later AS SELECT 1 AS x",
+          view("") + ";\nCREATE VIEW x_later AS SELECT 1 AS x",
         );
         const rules: Rule[] = [
           {
@@ -269,7 +269,18 @@ serverTests("who runs an ordinary view", (it) => {
           server.url,
           /ClickHouse created v with SQL SECURITY NONE instead of SQL SECURITY INVOKER.* No later statement was sent/,
         );
-        expect(yield* p.rows("EXISTS VIEW later")).toEqual([{ result: 0 }]);
+        expect(yield* p.rows("EXISTS VIEW x_later")).toEqual([{ result: 0 }]);
+        // Restore creates both again, and stops in the same way.
+        yield* p.command(replace(""));
+        yield* p.apply();
+        yield* p.command("DROP VIEW v");
+        yield* p.command("DROP VIEW x_later");
+        const { confirmation } = yield* p.exec(["schema", "restore"]);
+        yield* p.at(server.url)(
+          ["schema", "restore", "--confirm", confirmation],
+          /ClickHouse created v with SQL SECURITY NONE instead of SQL SECURITY INVOKER/,
+        );
+        expect(yield* p.rows("EXISTS VIEW x_later")).toEqual([{ result: 0 }]);
       }),
   );
 
@@ -286,7 +297,7 @@ serverTests("who runs an ordinary view", (it) => {
         yield* drift;
         yield* p.exec(
           ["schema", "diff"],
-          RegExp(`"runs":\{"from":"${clause}","to":"${invoker}"\}`),
+          RegExp(`"runs":{"from":"${clause}","to":"${invoker}"}`),
         );
         yield* p.addMigration("other", "CREATE VIEW other AS SELECT 1 AS x");
         yield* p.exec(

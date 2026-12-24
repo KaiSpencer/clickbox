@@ -298,3 +298,17 @@ it.live("asks for the clause when a dropped view comes back", () =>
     expect((yield* p.next([t, view(invoker)])).sql).toEqual([view(invoker)]);
   }).pipe(Effect.provide(platform)),
 );
+
+it.effect.each([none, "SQL SECURITY", "DEFINER = a", "DEFINER"])(
+  "refuses a view that ends after %s",
+  (clause) =>
+    Effect.gen(function* () {
+      const steps = yield* history([
+        [view(none).replace(" FROM t", ""), drop, "CREATE VIEW v " + clause],
+      ]);
+      // Not a defect, whichever check comes first.
+      yield* adaptLocal(steps).pipe(Effect.ignore);
+      const error = yield* Effect.flip(validateDeployment(steps));
+      expect(error.message).toContain("0/migration.sql#2");
+    }),
+);

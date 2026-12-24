@@ -72,6 +72,7 @@ import { refuseReplicatedLive, refuseReplicatedSteps } from "./replicated.ts";
 import { ActiveCluster, isShared, onCluster, warnStop } from "./cluster.ts";
 import {
   asPlanned,
+  createdUuid,
   atomicOnly,
   checkDictionaryDrop,
   checkReplacing,
@@ -294,6 +295,9 @@ const send = Effect.fn("Schema.send")(function* (
           ),
         ),
       );
+    // Before anything else is sent, look at who runs the view now.
+    if (step.kind === "ordinaryView")
+      yield* createdUuid(target, target, "View", sql);
     if (/^drop(View|Table|Dictionary)$/.test(kind ?? ""))
       approved.delete(target);
     if (kind === "renameTable" && uuid !== undefined) {
@@ -731,10 +735,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         )
       : [];
   if (push) {
-    const lost = yield* checkStated(source, [
-      ...actual,
-      ...(yield* lastViews(steps)),
-    ]);
+    const lost = yield* checkStated(source, [...actual, ...lastViews(steps)]);
     if (lost) return yield* fault(lost.path, lost.reason);
   }
   const declared = accept ? new Set<string>() : yield* declaredViews(source);

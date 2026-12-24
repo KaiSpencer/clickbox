@@ -556,7 +556,9 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
           : undefined,
     // In bytes, like clausesAt.
     securityAt: spans.map(
-      ([from, to]) => [tokens[from]!.begin, tokens[to]!.begin] as const,
+      ([from, to]) =>
+        // A statement without its query can end here.
+        [tokens[from]!.begin, tokens[to]?.begin ?? tokens.at(-1)!.end] as const,
     ),
     clausesAt: tokens[end]!.begin,
   };
