@@ -213,11 +213,11 @@ serverTests("Days of a backfill", (it) => {
     yield* zone("UTC");
     return { ...f, zone };
   });
-  const changedTo = (zone: string) =>
+  const changedFrom = (from: string, to: string) =>
     RegExp(
-      `daily (?:already has rows of this job, but they are not verified|was not changed)\\. The time zone of sales\\.ts was UTC when this job started and is now ${zone}.*set it back and re(sume|verify)\\. Otherwise create a new job with a new destination table`,
+      `daily (?:already has rows of this job, but they are not verified|was not changed)\\. The time zone of sales\\.ts was ${from} when this job started and is now ${to}.*set it back and re(sume|verify)\\. Otherwise create a new job with a new destination table`,
     );
-  const changed = changedTo("Asia/Tokyo");
+  const changed = changedFrom("UTC", "Asia/Tokyo");
   const days = [
     { day: "2025-01-01", n: 1 },
     { day: "2025-01-02", n: 1 },
@@ -429,26 +429,29 @@ serverTests("Days of a backfill", (it) => {
         ...plain,
         column: "DateTime, INDEX x toDate(ts) TYPE minmax GRANULARITY 1",
       });
-      yield* reload(url, "sales", "UTC");
-      // One granule each for the first and the last day. The index will hold them
-      // one day too early. Only 26.9 compares `ts` with the start of a day, and
-      // then keeps one more day at the end of the range. It would find rows that
-      // are stored one day too late, but it also skips these.
+      // The clocks of these two differ by 25 hours, so the index can hold rows of
+      // 3 January under 5 January. One day would not hide them on 26.9: only it
+      // compares `ts` with the start of a day, and then the index keeps one more
+      // day at the end of the range. It still skips rows stored under an earlier
+      // day. No query of the job may find these rows, or the test shows less.
+      const zone = "Pacific/Pago_Pago";
+      const other = "Pacific/Kiritimati";
+      yield* reload(url, "sales", zone);
       yield* command(
-        "INSERT INTO sales SELECT toDateTime('2025-01-01 01:00:00', 'UTC') + if(number < 8192, 0, 172800), number, 1 FROM numbers(16384)",
+        "INSERT INTO sales SELECT toDateTime('2025-01-03 23:30:00', 'Pacific/Pago_Pago'), number, 1 FROM numbers(1000)",
       );
       yield* command("TRUNCATE TABLE daily");
       yield* job("run", undefined, undefined, "--batches 2");
       // The server runs in another time zone for a while, and merges.
-      yield* reload(url, "sales", "America/New_York");
-      yield* job("resume", undefined, changedTo("America/New_York"));
+      yield* reload(url, "sales", other);
+      yield* job("resume", undefined, changedFrom(zone, other));
       yield* command("OPTIMIZE TABLE sales FINAL");
-      yield* reload(url, "sales", "UTC");
+      yield* reload(url, "sales", zone);
       const skips =
         /daily already has rows of this job, but they are not verified\. ClickHouse skips some rows of sales .*An index of sales holds wrong values.*, then resume/;
       yield* job("resume", undefined, skips);
       yield* job("resume", undefined, skips);
-      expect(yield* stored).toEqual([{ day: "2025-01-01", n: 8192 }]);
+      expect(yield* stored).toEqual([]);
       expect((yield* journaled).map((e) => e.path)).not.toContain(
         "job/verified",
       );
