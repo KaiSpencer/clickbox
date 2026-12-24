@@ -452,10 +452,9 @@ const execute = Effect.fn("CLI.execute")(function* (
     const steps = [...external, ...history];
     const { local, adaptations } = yield* adaptLocal(steps);
     // Finds a lookup that would need the source of its dictionary.
-    const warnings =
-      !checked && history.some((s) => s.kind === "dictionary")
-        ? yield* earlyLookups(local.slice(external.length), root)
-        : [];
+    const warnings = history.some((s) => s.kind === "dictionary")
+      ? yield* earlyLookups(local.slice(external.length), root)
+      : [];
     if (!checked || adaptations.length)
       yield* AnalysisEngine.pipe(
         Effect.provide(

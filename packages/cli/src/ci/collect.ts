@@ -864,7 +864,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       });
     else if (check)
       for (const { path, reason } of JSON.parse(check.stdout).warnings ?? [])
-        notes.set(path, reason);
+        notes.set(path, [notes.get(path) ?? [], reason].flat().join(" "));
   }
 
   // A schema can be compared without its queries.

@@ -459,7 +459,7 @@ Clickbox supports `dictGet`, `dictGetOrDefault`, `dictGetOrNull`, `dictHas` and 
 
 Clickbox finds such a key when it replays your migrations in embedded ClickHouse. `migrate plan` and `migrate apply` refuse it in a statement that is not applied yet. `migrate check` cannot know what is applied, so it only warns, and `clickbox ci` shows that warning for new migrations. `clickbox check` and `clickbox dev` do not report it.
 
-An applied statement is never refused for this, because a newer version of Clickbox can find a key that an older one did not. ClickHouse then needs the rows again for every later change to that table. So once an applied statement needs the rows of a dictionary, Clickbox no longer checks later statements for that dictionary.
+An applied statement is never refused for this, because a newer version of Clickbox can find a key that an older one did not. The same is true for the rest of a migration that is partly applied, because you can no longer edit it. ClickHouse then needs the rows again for every later change to that table. So once an applied statement needs the rows of a dictionary, Clickbox no longer checks later statements for that dictionary, until you drop it and create it again.
 
 If your server treats a key as constant and the embedded version does not, the statement needs the source when you apply it, and fails if the source is down. If a value then gives a column another type than in the replay, `apply` stops with an error after its last statement.
 

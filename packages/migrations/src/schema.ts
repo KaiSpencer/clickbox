@@ -300,8 +300,10 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     sources: SourceColumns;
     // The definition of each dictionary, by name.
     dictionaries: Map<string, string>;
-    // The first statement that already needed the rows of each dictionary.
-    early: Map<string, string>;
+    // The dictionaries whose rows an applied statement already needed.
+    exempt: Set<string>;
+    // The first statement that did, for each of them.
+    early: { dictionary: string; path: string }[];
     state?: Snapshot;
   };
   let engine: Engine | undefined;
@@ -335,7 +337,8 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
       done: [],
       sources: new Map(),
       dictionaries: new Map(),
-      early: new Map(),
+      exempt: new Set(),
+      early: [],
     });
   });
   const run = Effect.fn("Schema.reconstruct")(function* (
@@ -366,7 +369,15 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     const probe =
       replay.length === ddl.length &&
       steps.some((s) => s.kind === "dictionary");
-    const refused = new Set(probe ? fresh.map((s) => s.path) : []);
+    // Nobody can edit the rest of a file once a part of it is applied.
+    const file = (s: { path: string }) => s.path.replace(/#\d+$/, "");
+    const pending = new Set(fresh.map((s) => s.path));
+    const begun = new Set(steps.filter((s) => !pending.has(s.path)).map(file));
+    const refused = new Set(
+      (probe ? fresh : [])
+        .filter((s) => !begun.has(file(s)))
+        .map((s) => s.path),
+    );
     let current: Engine = engine ?? (yield* start());
     const frozen = viewChecks(steps, [...created, ...unapplied]);
     const queries = new Set(
@@ -449,15 +460,18 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
               ? (dictionary) => {
                   // Each later ALTER of a table loads it again, also one that
                   // has nothing to do with the lookup.
-                  if (current.early.has(dictionary)) return Effect.void;
+                  if (current.exempt.has(dictionary)) return Effect.void;
                   if (refused.has(step.path))
                     return Effect.fail(fault(step.path, needsRows(dictionary)));
-                  current.early.set(dictionary, step.path);
+                  current.exempt.add(dictionary);
+                  current.early.push({ dictionary, path: step.path });
                   return Effect.void;
                 }
               : undefined,
           ),
         );
+        // No default uses it any more, or ClickHouse would refuse the drop.
+        if (step.kind === "dropDictionary") current.exempt.delete(step.target);
         yield* recordSources(step, edges, current.sources);
         if (frozen.has(step.path)) yield* outdated(step.path);
       }
@@ -520,10 +534,10 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
     },
     contracts,
     external,
-    /** The statements that need the rows of a dictionary, by dictionary. */
+    /** The first statement that needs the rows of each dictionary. */
     early: Effect.fnUntraced(function* (steps: MigrationSteps) {
       yield* run(steps);
-      return new Map(engine?.early);
+      return engine?.early ?? [];
     }),
   };
 });
@@ -544,7 +558,7 @@ export const earlyLookups = Effect.fn("Schema.earlyLookups")(function* (
 ) {
   // A cached schema does not have them.
   const replay = yield* openReplay(root, false);
-  return [...(yield* replay.early(steps))].map(([dictionary, path]) => ({
+  return (yield* replay.early(steps)).map(({ dictionary, path }) => ({
     path,
     reason: `${needsRows(dictionary)} migrate plan refuses this statement if it is not applied yet.`,
   }));

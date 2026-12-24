@@ -431,9 +431,9 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
         });
       const plain = yield* cases(sql);
       yield* refuses(plain, replay.at(plain, plain));
-      expect(yield* replay.early(plain)).toEqual(
-        new Map([["d", plain.at(-1)!.path]]),
-      );
+      expect(yield* replay.early(plain)).toEqual([
+        { dictionary: "d", path: plain.at(-1)!.path },
+      ]);
       const seeded = yield* cases(seed, sql, seed);
       yield* refuses(seeded, replay.checked(seeded, seeded));
       yield* refuses(seeded, replay.checked(seeded, seeded.slice(-2)));
@@ -491,6 +491,43 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
       expect(
         (yield* earlyLookups(steps, root)).map(({ path }) => path),
       ).toEqual([steps[4]!.path, steps[7]!.path]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("accepts the rest of a migration that is partly applied", () =>
+    Effect.gen(function* () {
+      const steps = (yield* cases(
+        "ALTER TABLE t ADD COLUMN y UInt8",
+        "ALTER TABLE t ADD COLUMN x String DEFAULT dictGet('d', 'name', 1)",
+      )).map((s, i) => ({
+        ...s,
+        path: i < 3 ? s.path : `last/migration.sql#${i - 2}`,
+      }));
+      const replay = yield* openReplay();
+      const error: any = yield* Effect.flip(
+        replay.checked(steps, steps.slice(3)),
+      );
+      expect(error.path).toBe("last/migration.sql#2");
+      yield* replay.checked(steps, steps.slice(4));
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("checks a dictionary again that was dropped and created", () =>
+    Effect.gen(function* () {
+      const view =
+        "CREATE VIEW v AS SELECT dictGet('d', 'name', 1) AS x FROM t";
+      const steps = yield* cases(view, "DROP VIEW v", drop, d, view);
+      const replay = yield* openReplay();
+      yield* replay.checked(steps.slice(0, -1), []);
+      const error: any = yield* Effect.flip(
+        replay.checked(steps, steps.slice(-1)),
+      );
+      expect(error.path).toBe(steps.at(-1)!.path);
+      expect(error.reason).toMatch(refusal);
+      expect((yield* replay.early(steps)).map(({ path }) => path)).toEqual([
+        steps[3]!.path,
+        steps.at(-1)!.path,
+      ]);
     }).pipe(Effect.scoped),
   );
 
