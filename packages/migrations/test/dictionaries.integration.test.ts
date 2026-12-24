@@ -1277,12 +1277,133 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
         { ...files, d: `${d};\n${d}` },
         /Duplicate definition for d/,
       );
-      yield* p.schema(files);
-      expect(
-        yield* p.fails(
-          generate(p.root, "20260101000000_a", { preview: true }, true),
+    }).pipe(Effect.scoped),
+  );
+
+  // Reverts the migration with this number.
+  const undoing = Effect.fnUntraced(function* (migrations: readonly string[]) {
+    const p = yield* saved([migrations[0]!], {});
+    for (const [i, sql] of migrations.slice(1).entries())
+      yield* p.write(`migrations/2026010${i + 2}000000_m/migration.sql`, sql);
+    return {
+      ...p,
+      undo: (n: number, options: Parameters<typeof generate>[2] = {}) =>
+        Effect.map(
+          generate(
+            p.root,
+            `2026010${n}000000_${n === 1 ? "a" : "m"}`,
+            { preview: true, ...options },
+            true,
+          ),
+          (r) => r.sql,
         ),
-      ).toMatch(/cannot revert a migration with a dictionary yet/);
+    };
+  });
+  it.effect("reverts one statement for a dictionary", () =>
+    Effect.gen(function* () {
+      const was = expect.stringMatching(
+        /^CREATE OR REPLACE DICTIONARY d .*TABLE 'src'.*LIFETIME\(MIN 0 MAX 300\)/s,
+      );
+      const created = yield* undoing([src, d]);
+      expect(yield* created.fails(created.undo(2))).toMatch(
+        /^d: Refusing automatic dictionary deletion\. Specify --drop-dictionary/,
+      );
+      const drop = { dropDictionary: ["d"] };
+      expect(yield* created.undo(2, drop)).toEqual(["DROP DICTIONARY d;"]);
+      const replaced = yield* undoing([
+        `${src};\n${d}`,
+        replace(d).replace("300", "400"),
+      ]);
+      expect(yield* replaced.undo(2)).toEqual([was]);
+      const dropped = yield* undoing([`${src};\n${d}`, "DROP DICTIONARY d"]);
+      expect(yield* dropped.undo(2)).toEqual([
+        expect.stringMatching(/^CREATE DICTIONARY d .*TABLE 'src'/s),
+      ]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("does not revert what a later migration needs", () =>
+    Effect.gen(function* () {
+      const coded = replace(d).replace("name String", "name String, n UInt8");
+      const later =
+        "CREATE TABLE t (id UInt64, x UInt8 DEFAULT dictGet('d', 'n', id)) ENGINE=MergeTree ORDER BY id";
+      const added = yield* undoing([`${src};\n${d}`, coded, later]);
+      expect(yield* added.fails(added.undo(2))).toMatch(
+        /^20260103000000_m\S*: Cannot revert 20260102000000_m, because this later statement for t needs it\. Dictionary d has no attribute n\./,
+      );
+      const created = yield* undoing([src, d, using("d")]);
+      expect(
+        yield* created.fails(created.undo(2, { dropDictionary: ["d"] })),
+      ).toMatch(/later statement for t needs it\. No dictionary d exists/);
+      // The old definition has the attribute too, with another type.
+      const retyped = yield* undoing([
+        `${src};\n${d.replace("name String", "n String")}`,
+        coded.replace("name String, ", ""),
+        later.replace("x UInt8", "x String"),
+      ]);
+      expect(yield* retyped.fails(retyped.undo(2))).toMatch(
+        /Dictionary d is used by .*t\.x, and its attribute n changes from UInt8 to String/,
+      );
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("reverts tables, views and dictionaries together", () =>
+    Effect.gen(function* () {
+      const coded = (sql: string) => sql.replace("'name'", "'code'");
+      const more = replace(d).replace(
+        "name String",
+        "name String, code String",
+      );
+      const short = (sql: readonly string[]) =>
+        sql.map((s) => /^[A-Z ]+ \w+/.exec(s)![0]);
+      const views = `${coded(plainView)};
+CREATE MATERIALIZED VIEW mv TO o AS SELECT id, dictGet('e', 'x', id) AS x FROM src`;
+      const e = dictionary("e", "CLICKHOUSE(TABLE 'o')", "x String");
+      const tables = yield* undoing([
+        `${src};\n${o};\n${d}`,
+        `ALTER TABLE src ADD COLUMN code String;
+${more};
+${coded(using("d"))};
+${e.replace("'o'", "'t'")};
+${views}`,
+      ]);
+      const options = {
+        dropView: ["v", "mv"],
+        dropDictionary: ["e"],
+        destructive: true,
+      };
+      expect(
+        short(yield* tables.undo(2, { ...options, dropTable: ["t"] })),
+      ).toEqual([
+        "DROP VIEW mv",
+        "DROP VIEW v",
+        "DROP DICTIONARY e",
+        "DROP TABLE t",
+        "CREATE OR REPLACE DICTIONARY d",
+        "ALTER TABLE src",
+      ]);
+
+      // Without a dropped table or column, a revert can be reverted too.
+      const p = yield* undoing([
+        `${src.replace("name String", "name String, code String")};\n${o};\n${d}`,
+        `${more};\n${e};\n${views}`,
+      ]);
+      expect(short(yield* p.undo(2, { ...options, preview: false }))).toEqual([
+        "DROP VIEW mv",
+        "DROP VIEW v",
+        "DROP DICTIONARY e",
+        "CREATE OR REPLACE DICTIONARY d",
+      ]);
+      const names = yield* p.fs.readDirectory(p.root);
+      const revert = names.find((name) => name.includes("_revert_"))!;
+      const { sql } = yield* generate(p.root, revert, { preview: true }, true);
+      expect(short(sql)).toEqual([
+        "CREATE OR REPLACE DICTIONARY d",
+        "CREATE DICTIONARY e",
+        "CREATE VIEW v",
+        "CREATE MATERIALIZED VIEW mv",
+      ]);
+      expect(sql[0]).toContain("`code` String");
     }).pipe(Effect.scoped),
   );
 

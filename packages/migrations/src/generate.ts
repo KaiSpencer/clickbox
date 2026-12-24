@@ -246,18 +246,6 @@ export const generate = Effect.fn("Schema.generate")(function* (
       name,
       "Cannot recover dropped values. Restore data explicitly and create a forward migration.",
     );
-  if (
-    revert &&
-    history.some(
-      (s) =>
-        s.path.startsWith(name + "/") &&
-        (s.kind === "dictionary" || s.kind === "dropDictionary"),
-    )
-  )
-    return yield* fault(
-      name,
-      "Clickbox cannot revert a migration with a dictionary yet. Write a new migration with DROP DICTIONARY or CREATE DICTIONARY.",
-    );
   // Both tables can have new rows since, and equal definitions show no change.
   if (
     revert &&
@@ -289,6 +277,18 @@ export const generate = Effect.fn("Schema.generate")(function* (
   if (!revert) yield* checkSources(root, desired).pipe(namesView(desired));
   const after = yield* reconstructChecked(desired, root).pipe(
     namesView(desired),
+    Effect.mapError((error) => {
+      const later =
+        revert &&
+        error instanceof InvalidMigration &&
+        desired.find((s) => s.path === error.path);
+      return later
+        ? fault(
+            later.path,
+            `Cannot revert ${name}, because this later statement for ${later.target} needs it. ${error.reason.replace(/^Unsupported embedded replay\. /, "")}`,
+          )
+        : error;
+    }),
   );
   // Published migrations may still have this, so nothing else refuses it.
   if (!revert)

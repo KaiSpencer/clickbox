@@ -436,10 +436,14 @@ serverTests("Dictionaries", (it) => {
         yield* p.add("before", createUsers ? yield* loadable(p) : before);
         yield* p.apply();
       }
-      yield* p.add("change", sql);
-      const slow = yield* meanwhile(p, reason, changes);
+      const path = yield* p.add("change", sql);
+      const started = DROP.test(sql);
+      const slow = yield* meanwhile(p, reason, changes, { started });
       expect(slow.sent(CREATE)).toHaveLength(0);
       expect(slow.sent(DROP)).toHaveLength(0);
+      expect(yield* p.phases(path)).toEqual(
+        started ? ["failed", "started"] : [],
+      );
     }),
   );
 
@@ -459,9 +463,12 @@ serverTests("Dictionaries", (it) => {
           "TABLE other (id UInt64) ENGINE=Merge(currentDatabase(), '^d$')",
           "TABLE other (id UInt64, CONSTRAINT c CHECK id IN (SELECT id FROM d)) ENGINE=MergeTree ORDER BY id",
         ]) {
-          const slow = yield* meanwhile(p, /Live dependency .*other/, [
-            "CREATE " + sql,
-          ]);
+          const slow = yield* meanwhile(
+            p,
+            /Live dependency .*other/,
+            ["CREATE " + sql],
+            { started: true },
+          );
           expect(slow.sent(DROP), sql).toHaveLength(0);
           yield* p.command("DROP TABLE other SYNC");
         }
@@ -483,7 +490,7 @@ serverTests("Dictionaries", (it) => {
       );
       expect(slow.sent(CREATE)).toHaveLength(1);
       expect(slow.sent(DROP)).toHaveLength(0);
-      expect(yield* p.phases(path)).toEqual([]);
+      expect(yield* p.phases(path)).toEqual(["failed", "started"]);
     }),
   );
 
@@ -508,6 +515,27 @@ serverTests("Dictionaries", (it) => {
         ]);
         expect(yield* p.rows("EXISTS DICTIONARY d")).toEqual([{ result: 0 }]);
       }),
+  );
+
+  it.effect("reverts a migration with a dictionary", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.fs.remove(p.dir + "/schema", { recursive: true });
+      yield* p.add("d", d);
+      const view =
+        "CREATE VIEW v AS SELECT id, dictGet('d', 'n', id) AS n FROM src";
+      const path = yield* p.add(
+        "more",
+        `${replace(d).replace("name String", "name String, n UInt8")};\n${view}`,
+      );
+      yield* p.apply();
+      const undo = ["migrate", "revert", dirname(path)];
+      yield* p.run(undo, /v: Refusing automatic view deletion/);
+      const { sql } = yield* p.run([...undo, "--drop-view", "v"]);
+      expect(sql).toEqual(["DROP VIEW v;", expect.stringMatching(REPLACE)]);
+      yield* p.apply();
+      yield* p.clean;
+    }),
   );
 
   it.effect("accepts an index and a projection with the name source", () =>

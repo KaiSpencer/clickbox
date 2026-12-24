@@ -313,8 +313,8 @@ clickbox migrate <command> [directory] [--json]
 | `--no-rename` | `generate` | Treat it as a drop and an add |
 | `--rename-table old=new` | `generate` | Rename a table |
 | `--drop-table name` | `generate` | Drop a table. Needs `--allow-destructive`. |
-| `--drop-view name` | `generate` | Drop a materialized view that is no longer defined. Needs `--allow-destructive`. |
-| `--drop-dictionary name` | `generate` | Drop a dictionary that is no longer defined |
+| `--drop-view name` | `generate`, `revert` | Drop a materialized view that is no longer defined. Needs `--allow-destructive`. |
+| `--drop-dictionary name` | `generate`, `revert` | Drop a dictionary that is no longer defined |
 | `--allow-rewrite` | `generate` | Permit a change that rewrites stored data, such as widening an integer |
 | `--allow-destructive` | `generate`, `revert`, schema writes | Permit a change that loses stored data |
 | `--preserve-history` | `generate` | Accept that existing results stay as they are when an incremental view changes |

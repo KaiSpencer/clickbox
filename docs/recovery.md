@@ -188,7 +188,7 @@ To look first, run `CHECK TABLE t SETTINGS check_query_single_value_result = 0`.
 
 Two more commands produce forward corrections.
 
-- `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows. It refuses a migration with `EXCHANGE TABLES`. To undo a migration that creates a view, pass `--drop-view` with its name. A view that it restores lists the columns that it had, even if `schema/` does not.
+- `npx clickbox migrate revert <migration-directory-name>` generates a new migration that undoes a supported change. Update `schema/` to match. Reverting a schema cannot recover deleted rows. It refuses a migration with `EXCHANGE TABLES`. To undo a migration that creates a view, pass `--drop-view` with its name. For a [dictionary](migration-reference.md#revert-a-dictionary), pass `--drop-dictionary`. A view that it restores lists the columns that it had, even if `schema/` does not.
 - `npx clickbox migrate rebase <migration-directory-name>` reorders an unpublished migration from your branch against a trusted target. Preview it, confirm the migration is unpublished everywhere, then repeat with the confirmation token.
 
 The preview also lists `jobs` whose `backfill.json` names the migration. Set `requires` in those files to the new directory name after the rebase. Until then, the jobs refuse to run. It lists backfills that have started but are not verified, or whose history shows overlapping runs, under `unfinished`, or `null` if it cannot read their history. Finish them before you apply the migration, because a schema change to their tables would stop them from resuming.
