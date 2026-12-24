@@ -121,6 +121,22 @@ live("refuses a table that a dictionary reads, until it is dropped", () =>
     expect(old).toMatch(/^events_old_/);
   }),
 );
+live("leaves a changed dictionary to migrate generate", () =>
+  Effect.gen(function* () {
+    const d = dictionary("d", "names");
+    const p = yield* project([EVENTS, names, d].join(";\n"), {
+      events: change(byTenant),
+      names,
+      d: d.replace("300", "400"),
+    });
+    expect((yield* p.create()).notes).toEqual([
+      "schema/ has other changes that are not in this migration: d. Run clickbox migrate generate for them.",
+    ]);
+    expect(yield* p.rest()).toEqual([
+      expect.stringMatching(/^CREATE OR REPLACE DICTIONARY d .*LIFETIME/s),
+    ]);
+  }),
+);
 live("goes by what a dictionary reads now, not by an earlier one", () =>
   Effect.gen(function* () {
     const p = yield* project(

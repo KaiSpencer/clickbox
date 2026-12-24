@@ -132,6 +132,7 @@ Generation never guesses when a change could lose data or has more than one mean
 | Change a table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) | Pass `--allow-destructive`. Clickbox drops the view, changes the table and creates the view again. The new definition fills at the next refresh. |
 | Change an ordinary view, or a table that it reads | No flag. Clickbox also replaces the views that read it, where needed. See [ordinary views](migration-reference.md#ordinary-views). Confirm the deployment. |
 | Remove an ordinary view | Pass `--drop-view active_users`. Confirm the deployment. |
+| Change a dictionary | No flag. Clickbox [replaces it](migration-reference.md#replace-a-dictionary). Confirm the deployment. |
 | Remove a dictionary | Pass `--drop-dictionary countries`. Confirm the deployment. See [dictionaries](migration-reference.md#dictionaries-in-schema). |
 | Remove an incremental view | Pass `--drop-view country_counts --allow-destructive`. New source rows stop reaching its destination. Rows already there stay. |
 

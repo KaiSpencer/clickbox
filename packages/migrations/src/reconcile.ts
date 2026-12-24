@@ -438,7 +438,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     if (dictionary)
       return yield* fault(
         dictionary.name,
-        "Clickbox cannot create, change or drop a dictionary with schema push yet. Use clickbox migrate generate to create or drop one. To change one, write a migration with DROP DICTIONARY and CREATE DICTIONARY by hand.",
+        "Clickbox cannot create, change or drop a dictionary with schema push yet. Write a migration with clickbox migrate generate.",
       );
     const live = yield* inspectSchema(new Set(desired.map((t) => t.name)));
     for (const t of live)

@@ -75,7 +75,20 @@ export type ColumnUse = {
   // wildcard covers, but it refuses to rename any.
   readonly star?: boolean;
   // The dictionaries that a default looks something up in.
-  readonly dictionaries?: ReadonlySet<string>;
+  readonly dictionaries?: DictionaryUses;
+};
+/** The attributes that something looks up, by dictionary. */
+export type DictionaryUses = ReadonlyMap<string, ReadonlySet<string>>;
+export const dictionaryUses = (value: unknown): DictionaryUses => {
+  const uses = new Map<string, Set<string>>();
+  for (const use of lookups(value)) {
+    // Validation refuses a lookup whose names are not known.
+    if (typeof use === "string") continue;
+    const names = uses.get(use.dictionary) ?? new Set();
+    for (const name of use.attributes) names.add(name);
+    uses.set(use.dictionary, names);
+  }
+  return uses;
 };
 const plainColumns = (value: unknown): boolean => {
   const current = node(value);
@@ -97,11 +110,7 @@ export function columnUses(ast: unknown): readonly ColumnUse[] {
   const uses: ColumnUse[] = [];
   const add = (clause: string, value: unknown, owner?: string) => {
     const columns = identifiers(value);
-    const dictionaries = new Set(
-      lookups(value).flatMap((use) =>
-        typeof use === "string" ? [] : [use.dictionary],
-      ),
-    );
+    const dictionaries = dictionaryUses(value);
     // A key such as rand64() uses no column.
     if (!columns.size && !dictionaries.size) return;
     uses.push({

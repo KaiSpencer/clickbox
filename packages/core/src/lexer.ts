@@ -498,6 +498,8 @@ function dictionaryStatement(all: readonly Token[], tokens: readonly Token[]) {
     target: found.name,
     columns: found.columns,
     attributes: found.attributes,
+    key: found.key,
+    ...(found.replace && { replace: true as const }),
     ...(found.table !== undefined && { source: found.table }),
     ...(found.collection !== undefined && { collection: found.collection }),
   } as const;

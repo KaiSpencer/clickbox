@@ -1,3 +1,4 @@
+import { takenAway } from "@clickbox/core/dictionary";
 import { lookups } from "@clickbox/core/functions";
 import { waitSettings, type EditorToken } from "@clickbox/core/lexer";
 import { hasBytes, parseExact } from "@clickbox/core/exact";
@@ -6,7 +7,7 @@ import * as Effect from "effect/Effect";
 import { definedViews, misreadView } from "./definition.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
-import type { Replacing, Reviewed } from "./model.ts";
+import type { ReplacedDictionary, Replacing, Reviewed } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
 import {
   defaultExpressions,
@@ -51,6 +52,8 @@ import {
   type ColumnUse,
   type Reads,
   type ViewFacts,
+  dictionaryUses,
+  type DictionaryUses,
 } from "./facts.ts";
 import {
   alterClauses,
@@ -693,6 +696,7 @@ const validate = Effect.fn("Migration.validate")(function* (
   const absent = new Set<string>();
   const engineOf = new Map<string, string>();
   const ordinary = new Map<string, { reads?: Reads; replaces: boolean }>();
+  const replacedDictionaries = new Map<string, ReplacedDictionary>();
   const unseen = new Map<string, Set<string>>();
   const undeletable = new Map<string, boolean>();
   const notes = new Map<string, string[]>();
@@ -711,6 +715,7 @@ const validate = Effect.fn("Migration.validate")(function* (
     refreshing,
     replacing,
     ordinary,
+    replacedDictionaries,
     unseen,
     absent,
     undeletable,
@@ -739,19 +744,25 @@ const validate = Effect.fn("Migration.validate")(function* (
     {
       source: string | undefined;
       columns: readonly string[];
-      attributes: readonly string[];
+      attributes: ReadonlyMap<string, string>;
+      key: string;
     }
   >();
   // The dictionaries that each view looks something up in.
-  const viewLookups = new Map<string, ReadonlySet<string>>();
-  const usesDictionary = (dictionary: string) => {
+  const viewLookups = new Map<string, DictionaryUses>();
+  const usersOf = (dictionary: string) => {
+    const users: { by: string; attributes: ReadonlySet<string> }[] = [];
+    const add = (by: string, attributes?: ReadonlySet<string>) =>
+      attributes && users.push({ by, attributes });
     for (const [name, { uses }] of tables)
       for (const use of uses)
-        if (use.dictionaries?.has(dictionary))
-          return `the ${use.clause} expression of ${name}.${use.owner}`;
+        add(
+          `the ${use.clause} expression of ${name}.${use.owner}`,
+          use.dictionaries?.get(dictionary),
+        );
     for (const [name, used] of viewLookups)
-      if (used.has(dictionary)) return `the view ${name}`;
-    return undefined;
+      add(`the view ${name}`, used.get(dictionary));
+    return users;
   };
   const readsDictionary = (names: Iterable<string>) => {
     const found = [...names].find((name) => dictionaries.has(name));
@@ -772,29 +783,30 @@ const validate = Effect.fn("Migration.validate")(function* (
     return (
       source === table ||
       (tables.get(source)?.uses ?? []).some((use) =>
-        [...(use.dictionaries ?? [])].some((d) => readsFrom(d, table, seen)),
+        [...(use.dictionaries?.keys() ?? [])].some((d) =>
+          readsFrom(d, table, seen),
+        ),
       )
     );
   };
   // The dictionaries that a statement uses, or why it is refused.
   const lookUp = (path: string, name: string, kind: string, ast: unknown) => {
-    const used = new Set<string>();
     for (const use of lookups(ast)) {
       if (typeof use === "string") return use;
       const known = dictionaries.get(use.dictionary)?.attributes;
       if (!known)
         return `No dictionary ${use.dictionary} exists at this point. Clickbox supports dictGet and dictHas only for a dictionary that an earlier migration creates.`;
-      const missing = use.attributes.find((a) => !known.includes(a));
+      const missing = use.attributes.find((a) => !known.has(a));
       if (missing !== undefined)
         return `Dictionary ${use.dictionary} has no attribute ${missing}.`;
       if (kind === "addColumn" && readsFrom(use.dictionary, name))
         return `Dictionary ${use.dictionary} needs the rows of ${name}, so no default of ${name} can use it. ClickHouse refuses such a cycle.`;
-      used.add(use.dictionary);
     }
+    const used = dictionaryUses(ast);
     if (used.size)
       note(
         path,
-        `${name} uses the dictionary ${[...used].join(", ")}. While ClickHouse cannot load it, for example because its source is down, the inserts and queries that need it fail.` +
+        `${name} uses the dictionary ${[...used.keys()].join(", ")}. While ClickHouse cannot load it, for example because its source is down, the inserts and queries that need it fail.` +
           (kind === "addColumn"
             ? " For older rows, ClickHouse looks the value up each time it reads them, until a merge stores it. So the value can still change."
             : ""),
@@ -894,7 +906,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         reason: "Expected a local table name",
       });
     let external: string | undefined;
-    let created: ReadonlySet<string> = new Set();
+    let created: DictionaryUses = new Map();
     const whole = together.get(step.path);
     const separate = (what: string) =>
       what + " must be in a statement of its own.";
@@ -930,19 +942,19 @@ const validate = Effect.fn("Migration.validate")(function* (
       if (
         dictionary &&
         step.kind !== "dropDictionary" &&
+        !(step.kind === "dictionary" && step.replace) &&
         (step.kind !== "renameColumn" || dictionary === step.target)
       )
         return /^(create|view|ordinaryView|dictionary)$/.test(step.kind)
           ? dictionary + " already exists at this point, as a dictionary."
           : dictionary +
-              " is a dictionary. Clickbox supports only CREATE DICTIONARY and DROP DICTIONARY for it.";
+              " is a dictionary. Clickbox supports only CREATE, CREATE OR REPLACE and DROP DICTIONARY for it.";
       const breaking = breaksDictionary(step);
       if (breaking) return breaking;
       if (step.kind === "dropDictionary") {
-        const user =
-          dictionaries.has(step.target) && usesDictionary(step.target);
+        const user = dictionaries.has(step.target) && usersOf(step.target)[0];
         if (user)
-          return `Dictionary ${step.target} is used by ${user}. Without the dictionary, inserts or queries there would fail. Remove that first.`;
+          return `Dictionary ${step.target} is used by ${user.by}. Without the dictionary, inserts or queries there would fail. Remove that first.`;
         if (dictionaries.delete(step.target)) return true;
         if (tables.has(step.target))
           return step.target + " is a table. Use DROP TABLE.";
@@ -954,7 +966,7 @@ const validate = Effect.fn("Migration.validate")(function* (
         return true;
       }
       if (step.kind === "dictionary") {
-        const { target, source, columns, attributes } = step;
+        const { target, source, columns, attributes, key } = step;
         if (tables.has(target) || activeViews.has(target))
           return target + " already exists at this point.";
         const table = source === undefined ? undefined : tables.get(source);
@@ -966,7 +978,25 @@ const validate = Effect.fn("Migration.validate")(function* (
         });
         if (table && missing)
           return `The dictionary reads ${source}.${missing}, which is not a column that ClickHouse can read.`;
-        dictionaries.set(target, { source, columns, attributes });
+        const before = dictionaries.get(target);
+        dictionaries.set(target, { source, columns, attributes, key });
+        // Only a replacement can close a cycle, because nothing uses a new one.
+        const cycle =
+          source !== undefined &&
+          (table?.uses ?? []).some((use) =>
+            [...(use.dictionaries?.keys() ?? [])].some((d) =>
+              readsFrom(d, source),
+            ),
+          );
+        if (cycle)
+          return `A default of ${source} uses the dictionary ${target}, directly or through another table, so the dictionary cannot read ${source}. ClickHouse refuses such a cycle.`;
+        if (before) {
+          const taken = takenAway(before, step);
+          replacedDictionaries.set(step.path, {
+            users: usersOf(target),
+            takes: taken.key || taken.attributes.size > 0,
+          });
+        }
         return true;
       }
       // A refresh copies the definition when it starts, and swaps in a table with
