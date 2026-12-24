@@ -202,6 +202,7 @@ The last part of the digest describes what the old table stores: the highest blo
 1. Append `closed` to the job, then `started` for this restart (`<job>/restart`).
 2. Read both journals. Stop if another restart of this rebuild has no end, if a migration ran or started since this command began, if the swap is not pending, or if an insert of the job is open that is not bound to its table (see below).
 3. Check that `t_new` still has the UUID in the job name and holds what the user approved. Rename it to `t_new_drop_<random>`, check the UUID again under that name, then drop it.
+   If an earlier restart stopped between the rename and the drop, `t_new` must not exist. Another table with that name is not from Clickbox, and `restart` refuses. After the drop nobody can tell whether the earlier restart created `t_new`. Then `restart` uses it if it is empty and has exactly the definition from the migration.
 4. Create the table again and record its UUID as an `identity` row of the `CREATE TABLE`.
 5. Append `succeeded` for this restart. If it stopped earlier and every statement had an answer from the server, append `failed`.
 
@@ -215,7 +216,7 @@ So `restart` does not need to know how a bound insert ended. It says that the ou
 
 Version 0.10.0 and older sent inserts without the condition. For these the journal must prove it, as follows. `checkOtherRuns` also looks for `closed`. Take any insert of the old job and compare its `started` row with the read in step 2. If the row was there, the insert was either acknowledged, so it had ended, or it was open, and `restart` stopped before the drop. If the row came later, `closed` was there before it, so the insert was not sent. `rebuild resolve` settles an open insert only with proof from the query log that it has ended. The ID of an attempt holds a hash of its statement, so neither the success nor the error of another query with that ID proves anything. For a closed copy an error is proof enough, and it records `failed`. The table can then have a part of that batch, which does not matter, because nobody uses it again. A copy that is not closed cannot continue after such an error.
 
-A run that has just checked everything can be overtaken by a restart. So it reads the journal once more after it has recorded `verified`, and reports an error if the copy is closed.
+A run that has just checked everything can be overtaken by a restart. So each command reads the journal once more before it says that a copy is verified, and reports an error if the copy is closed.
 
 The digest of a copy leaves out the condition and all settings that came after 0.9.0. So a copy that 0.9.0 has started can continue.
 

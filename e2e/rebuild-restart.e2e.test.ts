@@ -5,6 +5,7 @@ import { hold, start } from "./hold.ts";
 import {
   CLOSED,
   COPY,
+  DROP,
   asOldVersion,
   created,
   faulty,
@@ -160,6 +161,53 @@ serverTests("Rebuild", (it) => {
       expect(output).toMatch(/restart events has given up this copy/);
       expect(output).not.toContain("migrate apply to swap");
       expect(yield* p.count("events_new")).toBe(0);
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("does not call a copy verified from an old look at it", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      yield* p.rebuild("run", paused);
+      // It has read the journal and found both tables, but not their parts.
+      const slow = yield* hold(p.url, (sql) => /max_block_number/.test(sql));
+      const run = start(p, slow.url, ["rebuild", "run", "events", ...paused]);
+      yield* slow.waiting;
+      yield* p.restart();
+      slow.release();
+      const output = yield* Effect.promise(() => run);
+      expect(output).toMatch(/restart events has given up this copy/);
+      expect(output).not.toContain("migrate apply to swap");
+      yield* p.finish();
+    }),
+  );
+
+  it.effect("does not take the table of somebody else for the new copy", () =>
+    Effect.gen(function* () {
+      const p = yield* created();
+      const net = yield* faulty(p.url, { match: DROP, fault: "close" });
+      const old = yield* p.uuid("events_new");
+      const [{ sql }] = (yield* p.rows(
+        "SELECT create_table_query AS sql FROM system.tables WHERE database=currentDatabase() AND name='events_new'",
+      )) as [{ sql: string }];
+      expect(sql).toContain("events_new");
+      yield* p.restart(net.url, /./);
+      yield* p.settle;
+      yield* p.command(sql);
+      const other = yield* p.uuid("events_new");
+      yield* p.rebuild(
+        "restart",
+        [],
+        /Something other than Clickbox created this table.*events_new_drop_.*Nothing was dropped/,
+      );
+      expect(yield* p.uuid("events_new")).toBe(other);
+      expect(
+        yield* p.rows(
+          `SELECT toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND name LIKE 'events_new_drop_%'`,
+        ),
+      ).toEqual([{ uuid: old }]);
+      yield* p.command("DROP TABLE events_new SYNC");
+      yield* p.rebuild("restart");
       yield* p.finish();
     }),
   );

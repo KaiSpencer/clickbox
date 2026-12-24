@@ -1297,6 +1297,16 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     return yield* resolve(id, picked, history, options.batch, options.confirm);
   const state = yield* copyState(r, history);
   const job = state.job;
+  // Read the journal only now, so that no restart can come between the checks of
+  // the copy and this. Do it before anything says that the copy is verified.
+  const notGivenUp = Effect.gen(function* () {
+    if ((yield* journal.read).some((e) => e.path === job + "/closed"))
+      return yield* fault(
+        r.fresh,
+        `clickbox rebuild restart ${table} has given up this copy, so it does not count. Run clickbox rebuild status ${table}.`,
+      );
+  });
+  if (state.state === "verified") yield* notGivenUp;
   const result = (
     now: Partial<ReturnType<typeof summarize>> = {},
     next?: string,
@@ -1502,12 +1512,7 @@ const rebuildAction = Effect.fn("Rebuild.action")(function* (
     "verified",
     crypto.randomUUID() + ":" + target.digest,
   );
-  // Read only now, so that no restart can come between this and the row above.
-  if ((yield* journal.read).some((e) => e.path === job + "/closed"))
-    return yield* fault(
-      r.fresh,
-      `clickbox rebuild restart ${table} has given up this copy, so it does not count. Run clickbox rebuild status ${table}.`,
-    );
+  yield* notGivenUp;
   return result({ state: "verified", completed }, swap);
 });
 
@@ -1678,6 +1683,12 @@ const restart = Effect.fn("Rebuild.restart")(function* (
       aside
         ? `A restart that came late has renamed this table to ${aside}. Nothing was dropped. If ${r.fresh} does not exist, rename it back: RENAME TABLE ${aside} TO ${r.fresh}.`
         : "Something other than Clickbox dropped or replaced this table. Nothing was dropped. Review schema diff.",
+    );
+  // A restart creates the new table only after it has dropped the old copy.
+  if (live !== undefined && live !== tracked.uuid && aside)
+    return yield* fault(
+      r.fresh,
+      `Something other than Clickbox created this table. The copy that was given up is now called ${aside}. Nothing was dropped. Rename or drop ${r.fresh}, then run this command again.`,
     );
   const done = (state: string, next: string, confirmation?: string) => ({
     table: r.table,
