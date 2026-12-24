@@ -46,6 +46,8 @@ If a table was renamed outside Clickbox, restore the original name before genera
 
 `schema restore` and `schema push` replace a changed dictionary in one step, so its name always exists. It then has to load again, and the next query or insert that uses it fails if the source is down. If the new definition lacks something that the live one has, such as an attribute, both commands look for uses outside your migrations and list other dictionaries, as [`migrate plan` does](migration-reference.md#dictionaries). They look again right before the statement.
 
+That last look skips the tables and views from your migrations. If someone changes one of these while the command runs, so that it needs what the dictionary loses, Clickbox still replaces the dictionary. It then [reports the change at the end](migration-reference.md#replace-a-dictionary), with "Target verification failed".
+
 Some definitions need your decision first:
 
 - **Inline credentials, or something else that Clickbox does not support.** No command shows, records or replaces this dictionary, because the only copy of a password could be lost. To keep it, put its address and credentials in a [named collection](https://clickhouse.com/docs/operations/named-collections), create it again with that collection and run `schema accept`. Otherwise replace it yourself with the statement in the message.
