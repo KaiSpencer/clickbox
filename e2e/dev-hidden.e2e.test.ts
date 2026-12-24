@@ -34,11 +34,11 @@ test("the local database computes with the key from schema/, or dev stops", asyn
   // A new view runs with its key, and the message does not show it.
   await writeFile(
     join(project.root, "schema/n.sql"),
-    `CREATE MATERIALIZED VIEW n TO d AS SELECT id, concat(${hmac("first-key")}, toString(sipHash64Keyed((toUInt64(98765), toUInt64(98765)), s))) AS h FROM t;\n`,
+    `CREATE MATERIALIZED VIEW n TO d AS SELECT id, concat(${hmac("first-key")}, toString(sipHash64Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), s))) AS h FROM t;\n`,
   );
   const added = await dev(project, ...sql("SELECT 1"));
   expect(added.stderr).toContain("CREATE MATERIALIZED VIEW n TO d AS SELECT");
-  expect(added.stderr).not.toMatch(/first-key|98765/);
+  expect(added.stderr).not.toMatch(/first-key|1987654321098765/);
 
   await writeFile(
     join(project.root, "schema/t.sql"),
