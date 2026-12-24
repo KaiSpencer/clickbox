@@ -31,7 +31,7 @@ The editor uses an in-memory journal scoped to a disposable database. The direct
 
 ## Measuring migration commands on large schemas
 
-Run `nub run bench:migrations small`, `medium` or `large`. [schema-gen.ts](../../tests/perf/schema-gen.ts) writes a seeded, byte-identical project for the tier. It contains MergeTree and Memory tables with a mix of column types, a materialized view on about a tenth of the tables, a migration history and a matching `schema/` directory. The history creates and seeds every table, then adds, widens, renames and drops columns. Rows stay tiny: three per table. Two further shapes isolate width and history length. `wide` is one table with 2,000 columns, and `add-columns` is one table followed by 5,000 `ADD COLUMN` statements.
+Run `nub run bench:migrations small`, `medium` or `large`. [schema-gen.ts](../../tests/perf/schema-gen.ts) writes a seeded, byte-identical project for the tier. It contains MergeTree and Memory tables with a mix of column types, a materialized view on about a tenth of the tables, a migration history and a matching `schema/` directory. The history creates every table and seeds the base tables, then adds, widens, renames and drops columns. Rows stay tiny: three per base table. The destinations of the views start empty. Two further shapes isolate width and history length. `wide` is one table with 2,000 columns, and `add-columns` is one table followed by 5,000 `ADD COLUMN` statements.
 
 | Tier   | Tables (views) | Columns | Statements | DDL replayed | Backfill batches |
 | ------ | -------------- | ------- | ---------- | ------------ | ---------------- |

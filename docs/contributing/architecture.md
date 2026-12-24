@@ -24,7 +24,9 @@ const rows = await getStats.run(client, { workspaceId: 42n })
 
 The application owns credentials, connection settings and shutdown. Clickbox never closes a borrowed client. The CLI closes connections it creates. Start with the official Node client running under Node. Keep transport details behind a narrow adapter for binding, execution, response metadata and cancellation. Add a second adapter before committing to a public driver interface.
 
-## Workspace packages
+## Packages
+
+These are the packages under `packages/`. The workspace also contains `e2e`, the site and the VS Code extension in `editors/vscode`.
 
 Prefer official ClickHouse packages for SQL parsing, tokenization, type parsing, transport and binary encoding or decoding. Keep Clickbox-specific rules here, including which statements are safe to analyze, how types map to TypeScript and which parameter values are valid. Document any gaps before implementing a replacement.
 
@@ -37,7 +39,7 @@ Prefer official ClickHouse packages for SQL parsing, tokenization, type parsing,
 | `mapper` | TypeScript protocol, virtual modules and separate Node loader entry points | core, analyzer, clickbox |
 | `lsp` | The SQL language server: diagnostics, completion, hover and formatting | core, analyzer, clickbox |
 | `migrations` | Migration sources, planner, journal and execution | core |
-| `cli` | Configuration, commands and `clickbox dev`. | core, analyzer, migrations, mapper, lsp, clickbox |
+| `cli` | Configuration, commands and `clickbox dev`. | core, analyzer, migrations, mapper, lsp |
 | `dev` | `nub run stages`, which publishes staged releases. Not part of a published package and not related to `clickbox dev`. | None |
 
 Publish `clickbox` and `clickbox-cli`. The CLI bundles the mapper and uses Effect 4 internally. The runtime declares Effect as an optional peer for `clickbox/effect`. Keep the root and SQL entry points and their declarations free of Effect. Tooling imports shared primitives through `clickbox/sql`. The reverse dependency is forbidden. Keep the Node preload and loader free of Effect too, since they can run inside unbundled applications. Migration execution must work independently of the analyzer and mapper.

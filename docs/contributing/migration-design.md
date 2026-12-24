@@ -168,7 +168,7 @@ Take any insert and any swap that is sent, and compare the insert's `started` ro
 
 With several workers, step 3 runs for every batch until one has passed it. A batch that skips it therefore started its insert after a row of the job was there with no swap in sight. A later swap finds that row and the first two cases apply.
 
-Two runs of one job with the same job files cannot both insert a batch either. Both append `started` before they read, so the later one sees the earlier one, unless that one is `failed` and sent nothing. Both can stop. The next run then continues, because neither attempt counts. Workers of one process never share a batch, so they do not stop each other.
+Two runs of one job with the same job files cannot both insert a batch either. Both append `started` before they read, so the later one sees the earlier one, unless that one is `failed` and wrote nothing. Both can stop. The next run then continues, because neither attempt counts. Workers of one process never share a batch, so they do not stop each other.
 
 This compares batches by their path. If somebody deletes the job and creates it again with other ranges while an old run is stalled, the old run can write the same rows under the path of another batch. The job is then `blocked`, because its rows have two digests, but the rows are there twice. End every run of a job before you delete its files.
 
