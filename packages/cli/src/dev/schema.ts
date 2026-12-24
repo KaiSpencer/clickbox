@@ -304,7 +304,8 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
   found.push(
     ...(yield* (yield* Database)
       .rows(
-        `SELECT table, name, type FROM system.columns WHERE database = '${database}'`,
+        // ClickHouse lists no columns for a view with parameters.
+        `SELECT table, name, type FROM system.columns WHERE database = '${database}' UNION ALL SELECT name AS table, '' AS name, '' AS type FROM system.tables WHERE database = '${database}'`,
       )
       .pipe(Effect.flatMap(decode(Column)))),
   );
@@ -760,7 +761,7 @@ const taken = (
   own: ReadonlyMap<string, string>,
 ) =>
   [...views].flatMap(([name, { engine, uuid }]) =>
-    adds.some(({ table }) => table === name)
+    adds.some(({ table, column }) => table === name && !column)
       ? []
       : engine !== "View"
         ? [

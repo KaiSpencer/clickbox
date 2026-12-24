@@ -829,6 +829,37 @@ it.live(
         if (fresh.length > 1) expect(objects).toEqual([others]);
         expect(history.at(-1)!.phase).toBe("applied");
       }
+      // A new index in a table that takes the name later hides nothing.
+      for (const [found, reason] of [
+        [mine, /^o: .*not an ordinary view/],
+        [others, /^o: somebody replaced this view/],
+      ] as const) {
+        const { run, objects, writes } = yield* begin(
+          insert,
+          drop,
+          totals.replace("totals", "o"),
+          "ALTER TABLE o ADD INDEX i id TYPE minmax",
+        );
+        objects.splice(0, 1, found);
+        expect(yield* run).toMatchObject({
+          is: "risky",
+          reasons: [expect.stringMatching(reason)],
+        });
+        expect(writes).toEqual([]);
+      }
+      // A reset keeps the UUID of the view that it creates.
+      const fresh = yield* begin();
+      yield* apply(
+        fresh.server,
+        { statements: views(events, old), notes: [], tables: [] },
+        "reset",
+        () => true,
+      ).pipe(connected(fresh.server));
+      expect(fresh.objects[0]!.uuid).not.toBe("ours");
+      expect(JSON.parse(fresh.history.at(-1)!.statements)).toMatchObject([
+        {},
+        { view: "o", uuid: fresh.objects[0]!.uuid },
+      ]);
       // The user's own view has the name of a new one, even of a short-lived one.
       for (const create of [
         "CREATE VIEW n AS SELECT 1 AS x",
@@ -838,7 +869,8 @@ it.live(
         for (const fresh of [[create], [create, "DROP VIEW n"]]) {
           const { run, columns, objects, writes } = yield* begin(...fresh);
           objects.push({ ...others, name: "n" });
-          columns.push({ table: "n", name: "x", type: "UInt8" });
+          // Only its name is listed, as for a view with parameters.
+          columns.push({ table: "n", name: "", type: "" });
           expect(yield* run, fresh.join()).toMatchObject({
             is: "risky",
             reasons: [expect.stringMatching(/^n: this already exists here/)],

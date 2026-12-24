@@ -293,7 +293,8 @@ ALTER TABLE extra ADD COLUMN note String;
   await run(all, ...sql(rows, projections));
 
   // The user's view must survive, even if a migration drops its own one again.
-  await run("", ...sql("CREATE VIEW own AS SELECT 7 AS id"));
+  // ClickHouse lists no columns for one with parameters.
+  await run("", ...sql("CREATE VIEW own AS SELECT {x:UInt64} AS id"));
   await migration(
     4,
     "CREATE VIEW IF NOT EXISTS own AS SELECT 1 AS id;\nDROP VIEW own;\n",
@@ -304,7 +305,7 @@ ALTER TABLE extra ADD COLUMN note String;
   await rm(join(project.root, "migrations/20260104000000_m4"), {
     recursive: true,
   });
-  await run("7\n", ...sql("SELECT id FROM own", "DROP VIEW own"));
+  await run("7\n", ...sql("SELECT id FROM own(x=7)", "DROP VIEW own"));
 
   // The same goes for one that took the place of a view from a migration.
   const names = "CREATE OR REPLACE VIEW names AS SELECT 7 AS id";
