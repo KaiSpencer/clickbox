@@ -463,6 +463,87 @@ serverTests("Dictionaries that somebody changed", (it) => {
       }),
   );
 
+  // The columns of v are older than what it reads, and the migration repairs it.
+  const outdated = Effect.gen(function* () {
+    const w = "CREATE VIEW w AS SELECT id, n FROM src";
+    const v = "CREATE VIEW v AS SELECT dictGet('d', 'name', id) AS x, n FROM w";
+    const p = yield* project(
+      table("src", wide + ", n UInt32"),
+      dictionary(both),
+      w,
+      v,
+    );
+    const apply = Effect.gen(function* () {
+      const { confirmation } = yield* p.run(["migrate", "plan"]);
+      yield* p.run(["migrate", "apply", "--confirm", confirmation]);
+    });
+    yield* p.addMigration("again", replace(w) + " WHERE n > 0");
+    yield* apply;
+    yield* p.command(replace(v).replace("v AS", "v (x String, n UInt8) AS"));
+    return { ...p, apply, repair: replace(v) };
+  });
+  it.effect("replaces one before it repairs an outdated view", () =>
+    Effect.gen(function* () {
+      const p = yield* outdated;
+      yield* p.addMigration("next", [replace(d), p.repair].join(";\n"));
+      yield* p.apply;
+      yield* p.clean;
+    }),
+  );
+  it.effect("stops if a view changes after the same run repaired it", () =>
+    Effect.gen(function* () {
+      const p = yield* outdated;
+      yield* p.addMigration("next", [p.repair, replace(d)].join(";\n"));
+      const { confirmation } = yield* p.run(["migrate", "plan"]);
+      const other = "CREATE OR REPLACE VIEW v AS SELECT more FROM d";
+      const slow = yield* during(p, /\(\?i\)dict/, 2, [other], (url) =>
+        p.run(["migrate", "apply", "--confirm", confirmation], REFUSED, url),
+      );
+      expect(slow.sent(/^CREATE OR REPLACE VIEW v/)).toHaveLength(1);
+      expect(slow.sent(REPLACE)).toEqual([]);
+    }),
+  );
+
+  it.effect.each(["apply", "restore", "push"] as const)(
+    "%s replaces one after it changes what uses it",
+    (action) =>
+      Effect.gen(function* () {
+        const next = [
+          t.replace(") ENGINE", ", y String) ENGINE"),
+          lookup("dictGet('d', 'name', id)"),
+        ] as const;
+        const old = [t, lookup("dictGet('d', 'more', id)")] as const;
+        const p = yield* action === "restore"
+          ? project(src, d, ...next)
+          : project(src, dictionary(both), ...old);
+        const statements = [
+          "ALTER TABLE t ADD COLUMN y String",
+          replace(next[1]),
+          replace(d),
+        ];
+        if (action === "apply") {
+          yield* p.addMigration("next", statements.join(";\n"));
+          const { confirmation } = yield* p.run(["migrate", "plan"]);
+          yield* p.run(["migrate", "apply", "--confirm", confirmation]);
+          yield* p.clean;
+          return;
+        }
+        if (action === "restore") {
+          yield* p.command(replace(dictionary(both)));
+          yield* p.command("ALTER TABLE t DROP COLUMN y");
+          yield* p.command(replace(old[1]));
+        } else {
+          yield* p.fs.makeDirectory(p.dir + "/schema");
+          for (const [i, sql] of [src, d, ...next].entries())
+            yield* p.file(`schema/${i}.sql`, sql);
+        }
+        const { sql } = yield* p.schema([action]);
+        expect(sql[0]).toMatch(/^DROP VIEW v|^ALTER TABLE t ADD COLUMN y/);
+        expect(sql.at(-1)).toMatch(REPLACE);
+        expect(yield* p.run(["schema", action])).toMatchObject({ sql: [] });
+      }),
+  );
+
   it.effect("does not drop one that a changed view reads as a table", () =>
     Effect.gen(function* () {
       const p = yield* project(src, d, "CREATE VIEW v AS SELECT id FROM src");

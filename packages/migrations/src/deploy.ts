@@ -1970,10 +1970,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       before.set(step.path, {
         steps: earlier,
         // Only the whole migration has to leave every view right.
-        expected: (i ? yield* replay.at(earlier) : expected).filter(
-          // A pending statement repairs these.
-          (t) => !repairs.has(t.name),
-        ),
+        expected: i ? yield* replay.at(earlier) : expected,
       });
     }
   const proposed = pending.length
