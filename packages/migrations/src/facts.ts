@@ -488,6 +488,22 @@ export function hasScalarSubquery(value: unknown): boolean {
   }
   return Object.values(value).some(hasScalarSubquery);
 }
+// ClickHouse 21.2 turned enable_global_with_statement on. With an older value
+// for compatibility, some servers turn it off again inside the query, whatever
+// the query around it sets. A value that is not a version counts as older.
+export function hidesOuterWith(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hidesOuterWith);
+  if (!isNode(value)) return false;
+  if (value.type !== "SetQuery")
+    return Object.values(value).some(hidesOuterWith);
+  return [value.changes].flat().some((change) => {
+    if (!isNode(change) || change.name !== "compatibility") return false;
+    const version = isNode(change.value) ? text(change.value.value) : "";
+    const [, major, minor] = /^(\d+)\.(\d+)(\.\d+)*$/.exec(version) ?? [];
+    if (!major) return true;
+    return +major < 21 || (+major === 21 && Number(minor) < 2);
+  });
+}
 export function queryReads(query: unknown): Reads {
   const aliased = new Set(aliases(query));
   const tables = new Set<string>();
