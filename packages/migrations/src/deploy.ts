@@ -31,7 +31,9 @@ import {
   differences,
   liveDifferences,
 } from "./schema.ts";
-import { definedViews, replacedBy } from "./definition.ts";
+import { definedViews, ordinaryParts, replacedBy } from "./definition.ts";
+import { driftNote } from "./view-security.ts";
+import { checkDefiners } from "./view-rights.ts";
 import {
   checkReplacingViews,
   checkReplacedTables,
@@ -344,6 +346,8 @@ export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
   path: string,
   name: string,
   engine: "View" | "MaterializedView" | "Dictionary",
+  // The statement, if it decides who runs an ordinary view.
+  sql?: string,
 ) {
   const [found] = yield* namedNow(name);
   if (found?.engine !== engine)
@@ -351,6 +355,16 @@ export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
       path,
       `${name} is not ${{ View: "an ordinary view", MaterializedView: "a materialized view", Dictionary: "a dictionary" }[engine]} after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
     );
+  if (sql !== undefined) {
+    const [wanted, runs] = yield* Effect.forEach([sql, found.sql], (text) =>
+      Effect.map(ordinaryParts(text), (parts) => parts?.runs),
+    );
+    if (wanted !== runs)
+      return yield* fault(
+        path,
+        `ClickHouse created ${name} with ${runs ?? "a definition in which Clickbox cannot read who runs it"} instead of ${wanted}. A setting of the server or somebody else did that. No later statement was sent. Inspect schema diff.`,
+      );
+  }
   return found.uuid;
 });
 export const tableIdentity = (name: string) =>
@@ -1847,6 +1861,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     )
       return yield* missing;
   }
+  yield* checkDefiners(pending);
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
   const unsupported = pending.find((s) => s.kind === "storedView");
@@ -2001,12 +2016,16 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   );
   if (changes.length) {
     const cause = (yield* explained(changes)).find((c) => c.view);
+    const security = changes.flatMap((c) =>
+      "runs" in c && c.runs ? [" " + driftNote(c.name, c.runs)] : [],
+    );
     return yield* fault(
       [...new Set(changes.map((c) => c.name))].join(", "),
       "Managed schema drift. Run clickbox schema diff before deploying." +
         (cause
           ? ` View ${cause.view} replaces ${cause.name} on every refresh. Drop that view, then review schema accept.`
-          : ""),
+          : "") +
+        security.join(""),
     );
   }
   for (const step of drops)
@@ -2165,7 +2184,7 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
         ? Effect.succeed(entry)
         : Effect.flatMap(terminal(attempt, step.sql, waitedForAll), (ended) =>
             ended === "finished"
-              ? cluster.arrived(step, Date.now())
+              ? cluster.arrived(step, Date.now(), attempt)
               : Effect.succeed(entry),
           ),
     ),
@@ -2187,7 +2206,7 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
   if (found.is === "open")
     return yield* fault(
       step.path,
-      found.reason + lookAgain + " No history was recorded.",
+      found.reason + (found.next ?? lookAgain) + " No history was recorded.",
     );
   return found.is;
 });
@@ -2256,6 +2275,8 @@ const exchangeEnded = Effect.fn("Migration.exchangeEnded")(function* (
 export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   root: string,
   attempt: string,
+  // A person says that every replica has the change.
+  repaired = false,
 ) {
   const steps = yield* load(root);
   const id = yield* projectId(root);
@@ -2263,7 +2284,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   return yield* onCluster(
     { steps, external },
     id,
-    settleAttempt(root, steps, id, attempt),
+    settleAttempt(root, steps, id, attempt, repaired),
   );
 });
 const settleAttempt = Effect.fn("Migration.settle")(function* (
@@ -2271,6 +2292,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   steps: MigrationSteps,
   id: string | undefined,
   attempt: string,
+  repaired: boolean,
 ) {
   const journal = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
@@ -2307,6 +2329,24 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     yield* validateDeployment(steps);
   const cluster = yield* ActiveCluster;
   if (cluster) yield* cluster.check(path);
+  if (repaired) {
+    if (!cluster)
+      return yield* fault(
+        path,
+        "--repaired is only for projects with replicated tables. No history was recorded.",
+      );
+    yield* recordsTables(path);
+    // Before the rest, which looks at whatever has this name now.
+    if (
+      cluster.changes(step) &&
+      !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
+    )
+      return yield* fault(
+        path,
+        `--repaired does not fit this attempt, because ${step.target} is not the table that the statement changed. No history was recorded.`,
+      );
+    yield* cluster.repaired(step, attempt);
+  }
   // `migrate apply` never sends the copy of a rebuild either.
   const copied = step.kind === "insert" && !!step.copy;
   if (absent.has(path) || copied) {
@@ -2324,7 +2364,11 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   }
   const event = { attempt, path, digest: step.digest };
   const resolved = { ...event, phase: "verified" } as const;
-  if (cluster && (yield* sharedOutcome(cluster, step, attempt)) === "refused") {
+  if (
+    cluster &&
+    !repaired &&
+    (yield* sharedOutcome(cluster, step, attempt)) === "refused"
+  ) {
     const failed = { ...event, phase: "failed" } as const;
     yield* Effect.fromResult(plan(steps, [...events, failed]));
     yield* journal.append(failed);
@@ -2378,7 +2422,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   if (
     step.kind !== "renameTable" &&
     step.kind !== "exchangeTables" &&
-    altersInPlace(step.kind) &&
+    (altersInPlace(step.kind) || cluster?.changes(step)) &&
     !attempt.endsWith(":" + (yield* tableIdentity(step.target)))
   )
     return yield* fault(
@@ -2583,6 +2627,15 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     {
       ...resolved,
       ...(uuid ? { table_ids: tableIds([{ name: kept, uuid }]) } : {}),
+      // See statedBy. The same UUID as before, so older versions read it too. It
+      // comes from the attempt, because somebody can replace the table by now.
+      ...(repaired
+        ? {
+            table_ids: tableIds([
+              { name: step.target, uuid: attempt.split(":").at(-1)! },
+            ]),
+          }
+        : {}),
       ...(id && step.kind === "exchangeTables"
         ? {
             table_ids: tableIds([
@@ -2592,7 +2645,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
           }
         : {}),
     },
-    identified,
+    identified || repaired,
   );
-  return { path, attempt };
+  return { path, attempt, repaired: repaired || undefined };
 }, Effect.scoped);

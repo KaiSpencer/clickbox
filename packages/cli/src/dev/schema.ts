@@ -179,13 +179,16 @@ export const desired = Effect.fn("Dev.desired")(function* (
     // The history keeps the source of a dictionary, so that an edit is noticed.
     if (step.kind === "dictionary") sql = step.sql;
     // Replay also removes the schedule of a view, which a real server can run.
-    if (creates(step, "materialized view")) {
+    if (creates(step, "view", "materialized view")) {
       sql = step.sql;
-      if ((yield* securityOf(sql))?.securityAt.length) {
+      const clauses = yield* securityOf(sql);
+      if (clauses?.securityAt.length) {
         sql = yield* withSecurity(sql, "");
-        notes.push(
-          step.target + ": runs without its DEFINER or SQL SECURITY clause",
-        );
+        // Everybody has the same rights here, so INVOKER changes nothing.
+        if (clauses.type !== "INVOKER")
+          notes.push(
+            step.target + ": runs without its DEFINER or SQL SECURITY clause",
+          );
       }
     }
     // A migration starts with a comment that names it. Messages show the first

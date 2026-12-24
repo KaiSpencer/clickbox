@@ -1138,6 +1138,21 @@ it.live("reviews a branch together with tables and IDs that main has now", () =>
       problems: [],
       unchecked: [{ part: "Deployment", failed: false }],
     });
+    // The copy without replication still says who runs a view.
+    const seen = (clause: string) =>
+      `CREATE OR REPLACE VIEW seen ${clause} AS SELECT day FROM events;`;
+    const secured = yield* repository({
+      [first]: replicated(events) + "\n" + seen("SQL SECURITY INVOKER"),
+    });
+    yield* secured.commit({ [second]: seen("SQL SECURITY NONE") });
+    expect((yield* secured.report(0)).reviews).toMatchObject([
+      {
+        subject: "seen",
+        message: expect.stringContaining(
+          "Who runs seen changes from SQL SECURITY INVOKER to SQL SECURITY NONE.",
+        ),
+      },
+    ]);
     // Main can deploy its view and the change to it, but not this new table.
     const view =
       "CREATE MATERIALIZED VIEW daily TO totals AS SELECT day, count() AS n FROM events GROUP BY day;";

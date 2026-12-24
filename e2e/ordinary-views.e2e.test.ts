@@ -1220,7 +1220,8 @@ serverTests("ordinary views", (it) => {
   const dates = {
     table: "CREATE TABLE t (ts DateTime64(3)) ENGINE=MergeTree ORDER BY ts",
     v: "VIEW v AS SELECT toDate(ts) AS ts FROM t",
-    a: "VIEW a AS SELECT toStartOfMonth(ts) AS x FROM v",
+    // The same as without a clause, but the server shows it.
+    a: "VIEW a SQL SECURITY INVOKER AS SELECT toStartOfMonth(ts) AS x FROM v",
     b: "VIEW b AS SELECT x FROM a",
     change: "CREATE OR REPLACE VIEW v AS SELECT ts FROM t",
   };

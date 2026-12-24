@@ -319,6 +319,7 @@ clickbox migrate <command> [directory] [--json]
 | `--allow-destructive` | `generate`, `revert` | Permit a change that loses stored data |
 | `--preserve-history` | `generate`, `revert` | Accept that existing results stay as they are when an incremental view changes |
 | `--table name` | `adopt`, `schema pull` | Select an object. Repeat for several. |
+| `--repaired` | `resolve` | Record a [stopped change of a replicated table](recovery.md#a-stopped-change-of-a-replicated-table) after you have repaired every replica. Clickbox cannot prove the repair. |
 | `--confirm <token>` | `apply`, `rebase` | Approve the plan you reviewed. `apply` refuses if the plan has changed. |
 
 See [migrations](migrations.md) for the workflows.

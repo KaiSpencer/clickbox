@@ -26,6 +26,7 @@ import {
 } from "./schema.ts";
 import {
   declaredViews,
+  invokerViews,
   keepSettings,
   readSettings,
   replacedBy,
@@ -34,6 +35,8 @@ import {
   withoutColumns,
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
+import { checkStated, lastViews } from "./view-security.ts";
+import { checkDefiners, checkDeployer } from "./view-rights.ts";
 import {
   additions,
   notReady,
@@ -67,9 +70,16 @@ import { jobRequires, jobsRequiring, unfinishedJobs } from "./backfill.ts";
 import { plan, type Event } from "./plan.ts";
 import { adviseReplicas, checkReplicas } from "./replicas.ts";
 import { refuseReplicatedLive } from "./replicated.ts";
-import { ActiveCluster, isShared, onCluster, warnStop } from "./cluster.ts";
+import {
+  ActiveCluster,
+  isShared,
+  onCluster,
+  repair,
+  warnStop,
+} from "./cluster.ts";
 import {
   asPlanned,
+  createdUuid,
   atomicOnly,
   checkDictionaryDrop,
   checkReplacing,
@@ -220,6 +230,7 @@ const send = Effect.fn("Schema.send")(function* (
       );
     const uuid = approved.get(target);
     const engine = actual.find((t) => t.name === target)?.engine;
+    let version: string | undefined;
     const sender = yield* Effect.gen(function* () {
       if (cluster) {
         yield* cluster.check(action);
@@ -230,6 +241,7 @@ const send = Effect.fn("Schema.send")(function* (
             target,
             "Not every replica has the earlier changes of this table yet.",
           );
+        version = yield* cluster.versionBefore(statement);
       }
       if (step.kind === "ordinaryView") {
         yield* asPlanned(step, undefined);
@@ -298,7 +310,8 @@ const send = Effect.fn("Schema.send")(function* (
         ),
       ),
     );
-    const id = crypto.randomUUID();
+    // With the version, `outcome` finds the mutation of this statement.
+    const id = [crypto.randomUUID(), version].filter(Boolean).join(":");
     const position = cluster && (yield* cluster.position);
     const sent = yield* Effect.result(sender.command(sql, id));
     const error = sent._tag === "Failure" ? sent.failure : undefined;
@@ -308,6 +321,11 @@ const send = Effect.fn("Schema.send")(function* (
       if (found.is === "refused")
         return yield* stopped(
           `ClickHouse refused this statement${error?.reason ? ` (${error.reason})` : ""}, and no server ran it: ${sql} Correct the cause, then preview ${command} again.`,
+        );
+      // Its mutation is gone. No attempt exists that somebody could resolve.
+      if (found.is === "open" && found.next)
+        return yield* stopped(
+          `${found.reason} So this change is not proven, although schema diff can show no difference: ${sql} Do not send it again. ${repair} says what to check on each replica.`,
         );
       if (found.is === "open")
         return yield* stopped(
@@ -323,6 +341,9 @@ const send = Effect.fn("Schema.send")(function* (
           ? `ClickHouse answered with an error (${error.reason}): ${sql} Part of the statement can have run. See what the target has with schema diff before you preview ${command} again.`
           : `The response was lost, so this statement may have run, or may still run later: ${sql} Clickbox does not send it again. Do not run it or ${command} until you know that it has ended. Its query ID is ${id}. Look for it in system.processes, and then in system.query_log on the server that ran it. If neither has it, the request may still arrive.${late(step)} Then see what the target has with schema diff.`,
       );
+    // Before anything else is sent, look at who runs the view now.
+    if (step.kind === "ordinaryView")
+      yield* createdUuid(target, target, "View", sql);
     if (/^drop(View|Table|Dictionary)$/.test(kind ?? ""))
       approved.delete(target);
     if (kind === "renameTable" && uuid !== undefined) {
@@ -771,7 +792,12 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
           ),
         )
       : [];
+  if (push) {
+    const lost = yield* checkStated(source, [...actual, ...lastViews(steps)]);
+    if (lost) return yield* fault(lost.path, lost.reason);
+  }
   const declared = accept ? new Set<string>() : yield* declaredViews(source);
+  const stated = accept ? new Set<string>() : yield* invokerViews(source);
   // Other targets need these views again, even if their definitions are the same.
   const restated = accept
     ? yield* affectedReaders(current, desired)
@@ -788,6 +814,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
           // The base has no such view, so nothing can change it.
           ...(rebuilt.size && { views: "replace" as const }),
           recreatedViews: recreated,
+          invokerViews: stated,
           restatedViews: restated,
           declaredViews,
         },
@@ -958,6 +985,8 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         }
       }
       if (accept) return;
+      yield* checkDefiners(parsed);
+      if (confirm) yield* checkDeployer(parsed);
       yield* checkReplacing(parsed.find(mayReplace));
       const { replacedDictionaries } = yield* validateReplay([
         ...base,

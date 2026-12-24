@@ -26,6 +26,7 @@ import {
   definedViews,
   namesStateVersion,
   ordinaryParts,
+  plainInvoker,
   sameDefinition,
   sameType,
   sameViewQuery,
@@ -276,7 +277,7 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
     ),
   );
 });
-// The security clause of each view that declares one, which a local replay
+// The security clause of each view that declares one, except INVOKER, which a local replay
 // leaves out. ClickHouse also records who creates a view with REFRESH. Without a
 // declaration that is no part of its definition, so the clause is empty.
 const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
@@ -284,9 +285,9 @@ const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
 ) {
   const clauses = new Map<string, string>();
   for (const step of steps) {
-    if (creates(step, "materialized view") || step.kind === "dropView")
+    if (creates(step, "view", "materialized view") || step.kind === "dropView")
       clauses.delete(step.target);
-    if (!creates(step, "materialized view")) continue;
+    if (!creates(step, "view", "materialized view")) continue;
     const declared = (yield* securityOf(step.sql))?.security;
     if (declared || ("refresh" in step && step.refresh))
       clauses.set(step.target, declared ?? "");
@@ -382,9 +383,11 @@ export const align = Effect.fn("Schema.align")(function* (
       // the migration declares one. Then both sides need the same quotes.
       const shown = declares === "" && live !== "SQL SECURITY NONE" ? "" : live;
       const table =
-        shown === undefined
-          ? found
-          : { ...found, sql: yield* withSecurity(found.sql, shown) };
+        found.engine === "View"
+          ? { ...found, sql: yield* plainInvoker(found.sql) }
+          : shown === undefined
+            ? found
+            : { ...found, sql: yield* withSecurity(found.sql, shown) };
       const rendering: Rendering = {
         replayed,
         versions: declared.has(table.name) ? "declared" : "inferred",

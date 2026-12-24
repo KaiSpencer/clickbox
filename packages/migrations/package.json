@@ -28,6 +28,7 @@
     "./model": "./src/model.ts",
     "./objects": "./src/objects.ts",
     "./review": "./src/review.ts",
+    "./view-security": "./src/view-security.ts",
     "./state-type": "./src/state-type.ts"
   },
   "dependencies": {

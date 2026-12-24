@@ -11,7 +11,12 @@ import {
   type Snapshot,
 } from "./catalog.ts";
 import { fault, readsOf } from "./changes.ts";
-import { definedViews, ordinaryParts, sameViewQuery } from "./definition.ts";
+import {
+  definedViews,
+  ordinaryParts,
+  plainInvoker,
+  sameViewQuery,
+} from "./definition.ts";
 import { declarations, hasScalarSubquery, hidesOuterWith } from "./facts.ts";
 import { batchKey, rebuildsIn, waits } from "./model.ts";
 import { inspectSchema, type Replay } from "./schema.ts";
@@ -325,9 +330,11 @@ const outdatedNow = Effect.fn("Schema.outdatedNow")(function* (
   )) {
     const view = proposed.find((t) => t.name === name);
     const wanted = view && (yield* ordinaryParts(view.sql));
-    const live = yield* ordinaryParts(sql);
+    const live = yield* ordinaryParts(yield* plainInvoker(sql));
     // The target can hide a key that the query needs.
-    const [shown] = view ? yield* asShown([view], [{ ...view, sql }]) : [];
+    const [shown] = view
+      ? yield* asShown([view], [{ ...view, sql: yield* plainInvoker(sql) }])
+      : [];
     const same = shown && (yield* ordinaryParts(shown.sql));
     // Only describe SQL that was replayed. Another query is drift, and so are
     // other columns.

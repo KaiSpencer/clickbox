@@ -558,6 +558,11 @@ it.live(
         join(root, "schema/events.sql"),
         "CREATE TABLE events (id UInt64) ENGINE=ReplicatedMergeTree('/private-path','{replica}') ORDER BY id",
       );
+      // The local copy of a view has no DEFINER, but the comparison still sees it.
+      yield* fs.writeFileString(
+        join(root, "schema/seen.sql"),
+        "CREATE VIEW seen SQL SECURITY NONE AS SELECT id FROM events",
+      );
       const result = yield* run(root, [
         "--source",
         "desired",

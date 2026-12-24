@@ -1,6 +1,7 @@
 import { replayBatches } from "./replay.ts";
 import { byRevision, type Event } from "./plan.ts";
 import { fault, type InvalidMigration } from "./changes.ts";
+import { securityDrift } from "./view-security.ts";
 import { Database } from "@clickbox/core";
 import { DefinitionText, definitionText } from "@clickbox/core/exact";
 import { createHash } from "node:crypto";
@@ -260,7 +261,7 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
         yield* localView(step.sql),
         ...("refresh" in step && step.refresh ? ["SYSTEM STOP VIEWS"] : []),
       ]
-    : [step.sql];
+    : [creates(step, "view") ? yield* localView(step.sql) : step.sql];
   for (const sql of statements)
     yield* db
       .command(sql)
@@ -792,7 +793,17 @@ export const drift = Effect.fn("Schema.drift")(function* (
     expected,
     actual,
     replacements,
-    changes: [...(yield* liveDifferences(expected, actual)), ...replacements],
+    changes: [
+      ...(yield* Effect.forEach(
+        yield* liveDifferences(expected, actual),
+        (change) =>
+          Effect.map(securityDrift(change), (security) => ({
+            ...change,
+            ...security,
+          })),
+      )),
+      ...replacements,
+    ],
     // The UUIDs of the tables and dictionaries, from the read of their definitions.
     identities: live,
   };

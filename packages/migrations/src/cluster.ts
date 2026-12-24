@@ -17,7 +17,12 @@ import type { ViewEdges } from "./validate.ts";
 // of them can answer. The reasons are in docs/contributing/migration-design.md.
 
 type Step = MigrationSteps[number];
-type Sent = Pick<Step, "path" | "target" | "sql">;
+// A reset of `schema push` has no kind.
+type Sent = Pick<Step, "path" | "target" | "sql"> & {
+  readonly kind?: Step["kind"] | undefined;
+};
+const kindsOf = (step: Sent) =>
+  step.kind === undefined ? [] : singleSteps([step as Step]).map((s) => s.kind);
 const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-tables";
 const keeperGrant = "SELECT ON system.zookeeper";
@@ -27,8 +32,10 @@ const keeperGrant = "SELECT ON system.zookeeper";
  * DDL log, and each server marks there that it has run it. "log" needs only that:
  * the server then has the new definition. "table" are those that a server can call
  * done while its replication queue still holds the change. They move the version
- * or the mutations of the table in Keeper, and every replica must reach both.
- * Without a proof, Clickbox does not send the statement. Two-server tests check
+ * of the table in Keeper, and every replica must reach it. "mutation" also change
+ * the stored parts, and every replica must have finished that mutation. If you are
+ * not sure about a new kind, use "mutation": a change then stays open if nothing
+ * shows whether there was one. Without a proof, Clickbox does not send the statement. Two-server tests check
  * this list on each ClickHouse version.
  */
 export const proofs = {
@@ -48,26 +55,31 @@ export const proofs = {
   modifyComment: "log",
   commentColumn: "log",
   addColumn: "table",
-  dropColumn: "table",
+  dropColumn: "mutation",
   modifyColumn: "table",
-  renameColumn: "table",
+  renameColumn: "mutation",
   modifyCodec: "table",
-  modifyColumnTTL: "table",
+  modifyColumnTTL: "mutation",
   removeColumnTTL: "table",
-  modifyTTL: "table",
+  modifyTTL: "mutation",
   removeTTL: "table",
   addIndex: "table",
-  dropIndex: "table",
+  dropIndex: "mutation",
   addProjection: "table",
-  dropProjection: "table",
+  dropProjection: "mutation",
   // The DDL log proves nothing about these, also not for a plain table.
   insert: undefined,
   exchangeTables: undefined,
   materializeProjection: undefined,
   clearProjection: undefined,
 } as const satisfies {
-  readonly [K in SingleStep["kind"]]: "log" | "table" | undefined;
+  readonly [K in SingleStep["kind"]]: "log" | "table" | "mutation" | undefined;
 };
+const unnamed =
+  " Do not send the statement again, and leave the attempt as it is. No released version of Clickbox can have made it.";
+/** What to check after somebody stopped a mutation. */
+export const repair =
+  "https://clickbox.dev/docs/recovery#a-stopped-change-of-a-replicated-table";
 
 /** How long to wait for all replicas to have a change. Then the attempt stays open. */
 export const ReplicaWait = Context.Reference<number>("clickbox/ReplicaWait", {
@@ -336,7 +348,12 @@ type Outcome =
   // "missing" has no entry in the DDL log. "unclear" has one that proves nothing.
   | { readonly is: "done" | "refused" | "missing" | "unclear" }
   // It ran or can still run. Nothing may send it again.
-  | { readonly is: "open"; readonly reason: string };
+  | {
+      readonly is: "open";
+      readonly reason: string;
+      // What to do. Without it, look again later.
+      readonly next?: string;
+    };
 
 /** What decides how the commands treat a project. */
 export type Project = {
@@ -526,7 +543,10 @@ const make = (
    * change is done somewhere: a replica that has reached them has it, whatever
    * else somebody changes at the same time.
    */
-  const lacking = Effect.fn("Cluster.lacking")(function* (table: string) {
+  const lacking = Effect.fn("Cluster.lacking")(function* (
+    table: string,
+    own?: { readonly since: number; readonly step: Sent },
+  ) {
     const [found] = yield* rowsOf(
       Schema.Struct({ root: Schema.String, members: Schema.Number }),
     )(
@@ -556,9 +576,37 @@ const make = (
         `This account cannot see everything that Keeper has for ${table}. Check that no row policy hides rows of system.zookeeper.`,
       );
     const version = Number(metadata.version);
-    const mutation = all
-      .filter((n) => n.path !== root)
-      .reduce((last, n) => (n.name > last ? n.name : last), "");
+    const known = all.filter((n) => n.path !== root);
+    const by = (n: { readonly value: string }) =>
+      Number(/^alter version: (-?\d+)$/m.exec(n.value)?.[1]);
+    const needed = own
+      ? known.filter((n) => by(n) > own.since && by(n) <= version)
+      : known;
+    const mutation = needed.reduce(
+      (last, n) => (n.name > last ? n.name : last),
+      "",
+    );
+    // Later mutations prove nothing about one that is gone.
+    let gone = false;
+    let late: readonly string[] = [];
+    if (own) {
+      const entries = yield* rowsOf(
+        Schema.Struct({ altered: Schema.String, mutates: Schema.String }),
+      )(
+        yield* (yield* Database).rows(
+          `SELECT extract(value,'\\nalter\\nalter_version\\n(\\d+)\\n') AS altered, extract(value,'\\nalter\\nalter_version\\n\\d+\\nhave_mutation\\n(\\d+)\\n') AS mutates FROM system.zookeeper WHERE path=${literal(root + "/log")} AND altered!=''`,
+        ),
+      );
+      const kinds = kindsOf(own.step);
+      const quiet =
+        kinds.length > 0 &&
+        kinds.every((k) => proofs[k] === "log" || proofs[k] === "table");
+      for (let v = own.since + 1; v <= version; v++) {
+        if (needed.some((n) => by(n) === v)) continue;
+        const entry = entries.find((e) => e.altered === String(v));
+        if (entry ? entry.mutates !== "0" : !quiet) gone = true;
+      }
+    }
     const left = Effect.gen(function* () {
       const nodes = yield* keeper([root, root + "/replicas"]);
       const paths = nodes
@@ -567,6 +615,17 @@ const make = (
       // As above, a row policy cannot hide any from this number.
       const total = nodes.find((n) => n.path === root && n.name === "replicas");
       const values = yield* keeper(paths);
+      const pointer = (path: string) =>
+        values.find((n) => n.path === path && n.name === "mutation_pointer")
+          ?.value ?? "";
+      if (gone) {
+        // The ones that others are ahead of. Without any, nothing shows it.
+        const last = paths.map(pointer).toSorted().at(-1) ?? "";
+        late = paths
+          .filter((path) => pointer(path) < last)
+          .map((path) => path.slice(path.lastIndexOf("/") + 1));
+        return [];
+      }
       const missing = paths.flatMap((path) => {
         const value = (name: string) =>
           values.find((n) => n.path === path && n.name === name)?.value;
@@ -574,7 +633,7 @@ const make = (
         const replica = path.slice(path.lastIndexOf("/") + 1);
         return !(own >= version)
           ? [`${replica} still has an older definition of ${table}`]
-          : (value("mutation_pointer") ?? "") < mutation
+          : pointer(path) < mutation
             ? [`${replica} is still changing the stored parts of ${table}`]
             : [];
       });
@@ -582,12 +641,37 @@ const make = (
         missing.push(
           `list of ${table} in Keeper is hidden from this account or changing`,
         );
-      return paths.length < members
-        ? [...missing, `not every replica has ${table}`]
-        : missing;
+      if (paths.length < members)
+        missing.push(`not every replica has ${table}`);
+      if (own && needed.length) {
+        // After the pointers. So if they are all still there, nobody had stopped
+        // one of them before a replica reached it.
+        const now = yield* keeper([root + "/mutations"]);
+        gone = needed.some((n) => !now.some((m) => m.name === n.name));
+        if (gone) {
+          late = paths
+            .filter((path) => pointer(path) < mutation)
+            .map((path) => path.slice(path.lastIndexOf("/") + 1));
+          return [];
+        }
+      }
+      return missing;
     });
     // Both numbers only grow, so with the same ones nothing has changed.
-    return { left, mark: [root, version, mutation] };
+    return {
+      left,
+      gone: () => gone && { late },
+      mark: [root, version, mutation],
+    };
+  });
+  /**
+   * Goes into the attempt of an ALTER before it is sent: the version of the
+   * table. The statement gives it a later one, and its mutation has the same.
+   */
+  const versionBefore = Effect.fn("Cluster.version")(function* (step: Sent) {
+    return state.alters.has(step.path)
+      ? "v" + (yield* lacking(step.target)).mark[1]
+      : undefined;
   });
 
   /**
@@ -670,23 +754,102 @@ const make = (
       yield* Effect.sleep("250 millis");
     }
   });
-  const open = (reason: string): Outcome => ({
+  const open = (reason: string, next?: string): Outcome => ({
     is: "open",
     reason,
+    ...(next ? { next } : {}),
   });
 
-  /** Whether all replicas have what this ALTER changed. */
+  /**
+   * Whether all replicas have what this ALTER changed. Without an attempt, whether
+   * they have all earlier changes of its table.
+   */
   const arrived = Effect.fn("Cluster.arrived")(function* (
     step: Sent,
     until: number,
+    attempt?: string,
   ): Effect.fn.Return<Outcome, Unread, Database> {
     if (!state.alters.has(step.path)) return { is: "done" };
-    const left = yield* wait((yield* lacking(step.target)).left, until);
+    const since = attempt?.split(":").find((part) => /^v\d+$/.test(part));
+    if (attempt !== undefined && !since)
+      return open(
+        `An older version of Clickbox started this attempt and did not record which version ${step.target} had, so nothing shows whether every replica has finished the change.`,
+        unnamed,
+      );
+    const found = yield* lacking(
+      step.target,
+      since ? { since: Number(since.slice(1)), step } : undefined,
+    );
+    const left = yield* wait(found.left, until);
+    const gone = found.gone();
+    if (gone)
+      return open(
+        `ClickHouse accepted this statement, but Keeper no longer has the mutation that changes the stored parts of ${step.target}. Somebody can have stopped it with KILL MUTATION, and then a replica can still have the old parts.` +
+          (gone.late.length
+            ? ` Look at ${gone.late.join(", ")} first, because other replicas are ahead of it.`
+            : ""),
+        ` Do not send the statement again. No later statement was sent. ${repair} says what to check on each replica.`,
+      );
     return left === undefined
       ? { is: "done" }
       : open(
           `ClickHouse accepted this statement, but not every replica has the change. Replica ${left}. Check its log and system.replication_queue there.`,
         );
+  });
+
+  /**
+   * Whether an attempt can be recorded because a person says that every replica is
+   * repaired. This checks everything else, and says what does not hold.
+   */
+  const repaired = Effect.fn("Cluster.repaired")(function* (
+    step: Step,
+    attempt: string,
+  ) {
+    const refuse = (reason: string) =>
+      fault(
+        step.path,
+        `--repaired does not fit this attempt. ${reason} No history was recorded.`,
+      );
+    const kinds = kindsOf(step);
+    if (
+      !state.alters.has(step.path) ||
+      kinds.some((kind) => !proofs[kind]) ||
+      !kinds.some((kind) => proofs[kind] === "mutation")
+    )
+      return yield* refuse(
+        "It is only for a change of a replicated table that also changes the stored parts, such as DROP COLUMN.",
+      );
+    const since = attempt.split(":").find((part) => /^v\d+$/.test(part));
+    if (!since)
+      return yield* refuse(
+        "An older version of Clickbox started it and did not record which version the table had.",
+      );
+    // Without an entry, the new definition has to show that it ran.
+    const entry = yield* inLog(step, attempt);
+    if (entry.is === "running")
+      return yield* refuse("ClickHouse can still run this statement.");
+    if (entry.is === "refused")
+      return yield* refuse("ClickHouse did not run this statement.");
+    if (entry.is === "committed") {
+      const members = replicas() || [];
+      const failed = members.filter((name) => entry.finished.get(name) !== "0");
+      if (!members.length || failed.length)
+        return yield* refuse(
+          `The DDL log does not show that every replica ran the statement. Look at ${failed.map((name) => name.split("|").at(-1)).join(", ") || "the replicas"}.`,
+        );
+    }
+    const behind = yield* (yield* lacking(step.target)).left;
+    if (behind.length)
+      return yield* refuse(`Replica ${behind.join(", and ")}.`);
+    const found = yield* lacking(step.target, {
+      since: Number(since.slice(1)),
+      step,
+    });
+    yield* found.left;
+    if (!found.gone())
+      return yield* refuse(
+        "Keeper still shows what happened to its mutation, so run migrate resolve without --repaired.",
+      );
   });
 
   /**
@@ -700,7 +863,7 @@ const make = (
     limit: number,
   ): Effect.fn.Return<Outcome, Unread, Database> {
     const until = Date.now() + limit;
-    if (answered) return yield* arrived(step, until);
+    if (answered) return yield* arrived(step, until, attempt);
     for (;;) {
       const entry = yield* inLog(step, attempt);
       if (entry.is === "refused") return { is: "refused" };
@@ -720,7 +883,8 @@ const make = (
                     : ` failed to run it (${status.slice(0, 200)})`),
               ];
         });
-        if (members.length && !left.length) return yield* arrived(step, until);
+        if (members.length && !left.length)
+          return yield* arrived(step, until, attempt);
       }
       if (Date.now() >= until)
         return open(
@@ -794,6 +958,10 @@ const make = (
     follow,
     arrived,
     position,
+    versionBefore,
+    /** Whether a step changes the definition of a replicated table. */
+    changes: (step: Step) => state.alters.has(step.path),
+    repaired,
     outcome,
   };
 };

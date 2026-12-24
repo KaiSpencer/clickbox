@@ -721,20 +721,20 @@ function writers(steps: MigrationSteps, views: ReadonlyMap<string, ViewEdges>) {
 
 // Offline analysis accepts some SQL that Clickbox does not deploy, such as
 // replicated engines. It can still be reviewed. Views keep their own SQL,
-// because replay changes when they refresh.
+// because replay changes when they refresh and who runs them.
 const analyse = Effect.fn("CI.analyse")(function* (steps: MigrationSteps) {
   const deployable = yield* Effect.result(validateDeployment(steps));
   if (deployable._tag === "Success")
     return { views: deployable.success, refused: undefined };
   const reviewed = yield* Effect.result(
     adaptLocal(steps).pipe(
-      Effect.flatMap(({ local }) =>
-        validateDeployment(
-          steps.map((s, i) =>
-            creates(s, "materialized view") ? s : local[i]!,
-          ),
-        ).pipe(Effect.catch(() => validateReplay(local))),
-      ),
+      Effect.flatMap(({ local }) => {
+        const own = (...kinds: ("view" | "materialized view")[]) =>
+          steps.map((s, i) => (creates(s, ...kinds) ? s : local[i]!));
+        return validateDeployment(own("view", "materialized view")).pipe(
+          Effect.catch(() => validateReplay(own("view"))),
+        );
+      }),
     ),
   );
   return {
