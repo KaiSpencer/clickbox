@@ -42,7 +42,7 @@ const mentioned = (tree: unknown) => {
   const names = new Set<string>();
   let pattern = false;
   JSON.stringify(tree, (key, value) => {
-    if (key === "type" && /Asterisk|^Columns/.test(String(value)))
+    if (key === "type" && /Asterisk|Columns/.test(String(value)))
       pattern = true;
     if (typeof value === "string") names.add(value);
     return value;
@@ -89,9 +89,21 @@ export const checkFirstReverify = Effect.fn("Backfill.checkFirstReverify")(
     );
     const compare = Effect.fnUntraced(function* (from: string, to: string) {
       const [before, after] = yield* Effect.all([read(from), read(to)]);
-      const used = [
-        ...new Set([...before.columns.keys(), ...after.columns.keys()]),
-      ].filter((c) => uses.pattern || uses.names.has(c));
+      const all = new Set([...before.columns.keys(), ...after.columns.keys()]);
+      const names = [...uses.names];
+      // A nested column can follow its table, as in `sales.n.b`.
+      const used = new Set(
+        [...all].filter(
+          (c) =>
+            uses.pattern || names.some((n) => n === c || n.endsWith("." + c)),
+        ),
+      );
+      // A default or an alias reads other columns. The set grows meanwhile.
+      for (const column of used)
+        for (const { columns } of [before, after])
+          for (const n of mentioned(columns.get(column)?.default_expression)
+            .names)
+            if (all.has(n)) used.add(n);
       for (const column of used) {
         const a = before.columns.get(column);
         const b = after.columns.get(column);
@@ -137,7 +149,7 @@ export const checkFirstReverify = Effect.fn("Backfill.checkFirstReverify")(
     const problem = "This job can't be verified with the changed schema.";
     yield* checkStored(
       name,
-      used,
+      [...used],
       table,
       yield* originalColumns(applied, source),
       problem,

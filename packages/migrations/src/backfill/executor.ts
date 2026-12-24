@@ -517,7 +517,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,
-      "Full-range verification failed. ClickHouse may have skipped rows in single batches, although it finds them in the whole range. See https://clickbox.dev/docs/backfills#if-clickhouse-skips-rows. Otherwise fix the data and resume without reinserting.",
+      `Full-range verification failed. ClickHouse may have skipped rows in single batches, although it finds them in the whole range. See https://clickbox.dev/docs/backfills#if-clickhouse-skips-rows. Otherwise fix the data and ${action === "reverify" ? "reverify" : "resume"} without reinserting.`,
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, spec.destination, expected, applied);

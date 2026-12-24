@@ -41,7 +41,7 @@ serverTests("First verification after a schema change", (it) => {
       );
     });
     yield* migrate("sales", [
-      "CREATE TABLE sales (id UInt32, amount UInt32, seen DateTime('UTC') DEFAULT now()) ENGINE = MergeTree ORDER BY id",
+      "CREATE TABLE sales (id UInt32, raw UInt32, amount UInt32 DEFAULT raw, seen DateTime('UTC') DEFAULT now()) ENGINE = MergeTree ORDER BY id",
       "CREATE TABLE totals (id UInt32, n SimpleAggregateFunction(sum, UInt64), total SimpleAggregateFunction(sum, UInt64), last SimpleAggregateFunction(max, DateTime('UTC')) DEFAULT now()) ENGINE = AggregatingMergeTree ORDER BY id",
     ]);
     yield* f.command(
@@ -147,6 +147,15 @@ serverTests("First verification after a schema change", (it) => {
       /Column total of sales, which this job uses, is new/,
     ],
     [
+      "the type of a column that the default of a used column reads",
+      without(
+        "ALTER TABLE sales DROP COLUMN amount",
+        "ALTER TABLE sales MODIFY COLUMN raw UInt64",
+        "ALTER TABLE sales ADD COLUMN amount UInt32 DEFAULT raw AFTER raw",
+      ),
+      /Column raw of sales, which this job uses, has another type now/,
+    ],
+    [
       "an index of the source",
       ["ALTER TABLE sales ADD INDEX i amount TYPE minmax"],
       /More than the columns of sales changed/,
@@ -182,7 +191,7 @@ serverTests("First verification after a schema change", (it) => {
     ],
     [
       "the values of a column that was added again",
-      again("amount", "UInt32 AFTER id"),
+      again("amount", "UInt32 DEFAULT raw AFTER raw"),
       /Full-range verification failed/,
     ],
   ] as const)("does not verify a job after a change to %s", ([, sql, reason]) =>
@@ -203,9 +212,12 @@ serverTests("First verification after a schema change", (it) => {
     "verifies a job if a column that was added again has its values",
     () =>
       Effect.gen(function* () {
-        const p = yield* changed(again("amount", "UInt32 AFTER id"), {
-          amount: 0,
-        });
+        const p = yield* changed(
+          again("amount", "UInt32 DEFAULT raw AFTER raw"),
+          {
+            amount: 0,
+          },
+        );
         expect(yield* p.job("reverify")).toMatchObject({ state: "verified" });
       }),
   );

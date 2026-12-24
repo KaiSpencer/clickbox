@@ -348,7 +348,7 @@ npx clickbox migrate apply
 If the job as a whole was never verified before the change, `reverify` is stricter. It stops and names the reason if:
 
 - the view or the destination changed,
-- a source column that the job uses is gone or has another type, default or TTL, or a new column has a name that the job uses,
+- a source column that the job uses, also through a default or an alias, is gone or has another type, default or TTL, or a new column has a name that the job uses,
 - anything else in the source changed, such as an index or a setting,
 - a column that the job uses was added again with a default that can give other values each time, such as `now()`,
 - the job has no [`checked` definitions](#if-a-definition-changes).
@@ -366,8 +366,8 @@ For a job that was verified before, `reverify` proves that the destination still
 | When | What is compared |
 | --- | --- |
 | Before the first batch | The source, the destination and the view |
-| After the first batch, until the job is verified | The view. A change to a table already blocks the job if it can affect the copied rows. |
-| `reverify` of a job that was never verified | The view, the destination and [everything in the source except columns that the job doesn't use](#verify-a-job-after-its-schema-changed) |
+| After the first batch, until the job is verified | The view. A change to a table that can affect the copied rows already stops the job. |
+| `reverify` of a job that was never verified | The view, the destination and [the source, except columns that the job doesn't use](#verify-a-job-after-its-schema-changed). For a used column, its type, default and TTL count, but not its codec or comment. |
 | Just before the job is recorded as verified | The view, in case it changed during a long run. Clickbox also looks for [migrations that ran in the meantime](#after-a-schema-change). |
 
 Otherwise any change counts, even a comment or a new column that the job doesn't use.
