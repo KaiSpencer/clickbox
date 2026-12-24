@@ -1,6 +1,6 @@
 import { expect, it } from "@effect/vitest";
 import { Effect } from "effect";
-import { readDictionary } from "./dictionary.ts";
+import { readDictionary, takenAway } from "./dictionary.ts";
 import {
   classifyMigration,
   editorTokens,
@@ -167,7 +167,7 @@ it.effect.each<readonly [string, string, RegExp]>([
   [
     "OR REPLACE",
     inline.replace("CREATE", "CREATE OR REPLACE"),
-    /^CREATE OR REPLACE DICTIONARY is not supported yet/,
+    /^SOURCE\(MYSQL\(…\)\) cannot have PASSWORD\. /,
   ],
   [
     "IF NOT EXISTS",
@@ -328,5 +328,49 @@ it.effect("reads what a server returns, and nothing with a hidden value", () =>
     ])
       expect(yield* read(live(source))).toHaveProperty("refused");
     expect(yield* read(`${local}; ${password}`)).toHaveProperty("refused");
+  }),
+);
+
+it.effect("knows what a new definition takes away", () =>
+  Effect.gen(function* () {
+    const read = (columns: string, key: string, layout: string, rest = "") =>
+      Effect.map(
+        editorTokens(
+          `CREATE OR REPLACE DICTIONARY d (${columns}) PRIMARY KEY ${key} SOURCE(MYSQL(NAME c TABLE 't')) LAYOUT(${layout}) ${rest} LIFETIME(1)`,
+        ),
+        (tokens) => {
+          const found = readDictionary(tokens);
+          if ("refused" in found) throw Error(found.refused);
+          return found;
+        },
+      );
+    const columns = "id UInt64, a String DEFAULT 'x', b Decimal(10, 2)";
+    const before = yield* read(columns, "id", "FLAT()");
+    const compare = (after: typeof before) => {
+      const { key, attributes } = takenAway(before, after);
+      return [key, ...attributes.keys()];
+    };
+    // Another default, order, comment or layout with the same key.
+    for (const [columns, layout] of [
+      ["b Decimal(10,2), id UInt64, a String, c UInt8", "HASHED()"],
+      ["id UInt64, a String HIERARCHICAL, b Decimal(10, 2)", "HASHED_ARRAY()"],
+    ] as const)
+      expect(compare(yield* read(columns, "id", layout))).toEqual([false]);
+    expect(
+      compare(yield* read("id UInt64, b Decimal(10, 3)", "id", "FLAT()")),
+    ).toEqual([false, "a", "b"]);
+    for (const after of [
+      yield* read(columns, "id", "COMPLEX_KEY_HASHED()"),
+      yield* read(columns.replace("UInt64", "UInt32"), "id", "FLAT()"),
+      yield* read(`${columns}, c String`, "(id, c)", "FLAT()"),
+      yield* read(
+        `${columns}, c Date`,
+        "id",
+        "RANGE_HASHED()",
+        "RANGE(MIN c MAX c)",
+      ),
+      yield* read(columns, "id", "IP_TRIE()"),
+    ])
+      expect(compare(after)).toEqual([true]);
   }),
 );

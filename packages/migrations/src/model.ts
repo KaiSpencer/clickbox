@@ -507,6 +507,13 @@ export type Replacing =
   | { readonly does: "create"; readonly deletes: boolean }
   // An append view can take the place of one that replaced its table.
   | { readonly does: "change" | "drop" | "append" };
+export type ReplacedDictionary = {
+  readonly users: readonly {
+    readonly by: string;
+    readonly attributes: ReadonlySet<string>;
+  }[];
+  readonly takes: boolean;
+};
 // What validation learns about the steps, by path.
 export type Reviewed = {
   // Type changes that rewrite stored values.
@@ -524,6 +531,9 @@ export type Reviewed = {
     string,
     { readonly reads?: Reads; readonly replaces: boolean }
   >;
+  // Statements that replace a dictionary, with what uses it at that point, and
+  // whether the new definition takes something away from who uses the old one.
+  replacedDictionaries: ReadonlyMap<string, ReplacedDictionary>;
   // Views that select * and so do not show the columns that a statement adds.
   unseen: ReadonlyMap<string, ReadonlySet<string>>;
   // Statements that are never sent: DROP … IF EXISTS of something that the
@@ -584,6 +594,7 @@ function classifySingle(
     refreshing,
     replacing,
     ordinary,
+    replacedDictionaries,
     undeletable,
     absent,
   }: Partial<Reviewed>,
@@ -593,8 +604,10 @@ function classifySingle(
   const drops = !absent?.has(step.path);
   const created = replacing?.get(step.path);
   const requery =
-    step.kind === "ordinaryView" &&
-    (ordinary?.get(step.path)?.replaces ?? !!step.replace);
+    (step.kind === "ordinaryView" &&
+      (ordinary?.get(step.path)?.replaces ?? !!step.replace)) ||
+    (step.kind === "dictionary" &&
+      (replacedDictionaries?.has(step.path) ?? !!step.replace));
   const destructive =
     (drops && (kind === "dropTable" || kind === "dropColumn")) ||
     // ClickHouse deletes what has expired as soon as the TTL changes.
@@ -652,6 +665,12 @@ function classifySingle(
       !!expiring?.get(step.path),
   };
 }
+
+/** CREATE OR REPLACE, which gives the name to another object. */
+export const mayReplace = (step: { kind: string }) =>
+  /^(ordinaryView|dictionary)$/.test(step.kind) &&
+  "replace" in step &&
+  !!step.replace;
 
 // These change the files of a projection and no definition.
 export const changesParts = (kind: string) =>

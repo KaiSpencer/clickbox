@@ -43,6 +43,7 @@ import {
   rebuildsIn,
   type Reviewed,
   singleSteps,
+  mayReplace,
 } from "./model.ts";
 import { keepsFailing, partsState } from "./projection-parts.ts";
 import { validateDeployment, viewDefiner } from "./validate.ts";
@@ -219,8 +220,8 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
       (none
         ? target + " exists, but no migration created it"
         : `${target} is not the ${engine === "Dictionary" ? "dictionary" : "view"} that was planned`) +
-        (step.kind === "ordinaryView" && step.replace
-          ? ", and CREATE OR REPLACE VIEW would delete it."
+        (mayReplace(step)
+          ? `, and CREATE OR REPLACE ${engine === "Dictionary" ? "DICTIONARY" : "VIEW"} would delete it.`
           : ".") +
         " Review the change again.",
     );
@@ -1079,8 +1080,8 @@ const dictionariesOf = (managed: readonly { name: string; engine: string }[]) =>
 // uses it. A view that uses it makes every later insert fail.
 const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
   function* (
-    // The path of the migration by the name of the dictionary.
-    dropped: ReadonlyMap<string, string>,
+    // By the name of the dictionary.
+    dropped: ReadonlyMap<string, MigrationSteps[number]>,
     own: ReadonlySet<string>,
     // Objects whose use of it was already checked in the migrations.
     checked: ReadonlySet<string> = new Set(),
@@ -1093,7 +1094,7 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
     for (const row of rows) {
       if (row.db === row.local && checked.has(row.name)) continue;
       const ast = yield* Effect.option(parseExact(row.sql));
-      for (const [target, path] of dropped) {
+      for (const [target, step] of dropped) {
         if (row.db === row.local && row.name === target) continue;
         const use =
           ast._tag === "None"
@@ -1101,11 +1102,13 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
             : callsDictionary(ast.value, row.local, target);
         if (use)
           return yield* fault(
-            path,
+            step.path,
             (use === "unclear"
               ? `Cannot tell whether ${row.db}.${row.name} (${row.engine}) uses ${target}`
               : `${row.db}.${row.name} uses ${target}`) +
-              ". Without the dictionary, inserts or queries there would fail. Review and remove dependent objects first.",
+              (step.kind === "dictionary"
+                ? ". The new definition removes or changes an attribute or the key, so inserts or queries there could fail. Review and remove dependent objects first."
+                : ". Without the dictionary, inserts or queries there would fail. Review and remove dependent objects first."),
           );
       }
     }
@@ -1200,8 +1203,9 @@ export const sameDictionaries = Effect.fn("Migration.sameDictionaries")(
   },
 );
 /**
- * Everything that the plan checked before a dictionary is dropped. Call this
- * right before the statement: an object can use it since then.
+ * Everything that the plan checked before a dictionary is dropped, or replaced by
+ * one that takes something away. Call this right before the statement: an object
+ * can use it since then.
  */
 export const checkDictionaryDrop = Effect.fn("Migration.checkDictionaryDrop")(
   function* (
@@ -1211,8 +1215,14 @@ export const checkDictionaryDrop = Effect.fn("Migration.checkDictionaryDrop")(
     approved: OtherDictionaries | undefined,
   ) {
     const own = dictionariesOf(managed);
-    yield* checkDictionaryUses(new Map([[step.target, step.path]]), own);
-    yield* liveDependencies([step], managed);
+    yield* checkDictionaryUses(
+      new Map([[step.target, step]]),
+      own,
+      // Validation knows which attributes these use. Nothing may use a dropped
+      // one.
+      new Set(step.kind === "dictionary" ? managed.map((t) => t.name) : []),
+    );
+    yield* liveDependencies([step], managed, new Set([step.path]));
     yield* sameDictionaries(step.path, own, approved);
   },
 );
@@ -1289,6 +1299,8 @@ const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
 export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   written: MigrationSteps,
   managed: readonly { name: string; engine: string; sql?: string }[],
+  // The statements that take something away from who uses a dictionary.
+  taking: ReadonlySet<string> = new Set(),
 ) {
   const pending = singleSteps(written);
   yield* checkReplacingViews(pending, managed);
@@ -1310,7 +1322,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   const dropped = new Map(
     pending.flatMap((s) =>
-      s.kind === "dropDictionary" && own.has(s.target)
+      (s.kind === "dropDictionary" || taking.has(s.path)) && own.has(s.target)
         ? [[s.target, s.path] as const]
         : [],
     ),
@@ -1788,7 +1800,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const names = new Set(expected.map((o) => o.name));
   // It may replace a view that is created in the same run.
-  const replacing = pending.find((s) => s.kind === "ordinaryView" && s.replace);
+  const replacing = pending.find(mayReplace);
   if (replacing) {
     const [database] = yield* Schema.decodeUnknownEffect(
       Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
@@ -1800,7 +1812,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
       return yield* fault(
         replacing.path,
-        `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
+        replacing.kind === "dictionary"
+          ? `CREATE OR REPLACE DICTIONARY needs a database that gives dictionaries a UUID, and this one uses the ${database.engine} engine. Use DROP DICTIONARY and CREATE DICTIONARY.`
+          : `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
       );
   }
   // Renames and changes in place prove identity by UUID. Refuse before the
@@ -1808,10 +1822,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   for (const target of new Set(
     pending
       // Replacing a view changes its UUID, and that proves the outcome.
-      .filter(
-        (s) =>
-          altersInPlace(s.kind) || (s.kind === "ordinaryView" && s.replace),
-      )
+      .filter((s) => altersInPlace(s.kind) || mayReplace(s))
       .flatMap((s) =>
         s.kind === "exchangeTables" ? [s.target, s.to] : [s.target],
       ),
@@ -1874,13 +1885,15 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     ? yield* expectedFrom(replay, steps, pending)
     : current;
   const drops = pending.filter(
-    (s) => s.kind === "dropDictionary" && !reviewed.absent.has(s.path),
+    (s) =>
+      (s.kind === "dropDictionary" && !reviewed.absent.has(s.path)) ||
+      reviewed.replacedDictionaries.get(s.path)?.takes,
   );
   const present = managedAfter(applied);
   const dictionaries = dictionariesOf(present);
   yield* checkDictionaryUses(
     // Also of one that this run creates, so that it does not stop halfway.
-    new Map(drops.map((s) => [s.target, s.path])),
+    new Map(drops.map((s) => [s.target, s])),
     dictionaries,
     // An earlier statement can still remove the use.
     new Set(present.map((t) => t.name)),
@@ -1891,6 +1904,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   yield* liveDependencies(
     pending.filter((s) => !reviewed.absent.has(s.path)),
     expected,
+    new Set(drops.map((s) => s.path)),
   );
   yield* checkReplacedTables(pending, expected);
   const views = yield* checkKeptViews(
@@ -2158,8 +2172,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     step.kind === "view" ||
     step.kind === "ordinaryView" ||
     step.kind === "dictionary";
-  // The UUID of the view that CREATE OR REPLACE VIEW was sent to replace.
-  const old = step.kind === "ordinaryView" ? attempt.split(":")[1] : undefined;
+  // The UUID of what CREATE OR REPLACE was sent to replace.
+  const old = mayReplace(step) ? attempt.split(":")[1] : undefined;
   if (
     created &&
     (yield* createRejected(attempt, step.target, step.sql, old)) &&
@@ -2180,9 +2194,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   // which restart may drop later. Where absence cannot be proved, nothing else
   // could clear the attempt, so an equal one counts there.
   if (
-    ((step.kind === "ordinaryView" && !old) ||
-      step.kind === "dictionary" ||
-      fresh) &&
+    ((/^(ordinaryView|dictionary)$/.test(step.kind) && !old) || fresh) &&
     (yield* provesAbsence) &&
     (yield* createLogged(attempt, step.sql))
   )
@@ -2194,7 +2206,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   if (old && present === old)
     return yield* fault(
       path,
-      `${step.target} is still the view from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
+      `${step.target} is still the ${step.kind === "dictionary" ? "dictionary" : "view"} from before this statement, and Clickbox cannot prove that ClickHouse refused it, so the request may still arrive and would then delete whatever has this name. Do not run the statement yourself until you have ruled that out. The recovery guide says how. No history was recorded.`,
     );
   const compared = new Map<string, string>();
   const replay = yield* openReplay(root);
@@ -2220,7 +2232,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     return yield* fault(
       path,
       "Cannot prove the intended change is present." +
-        (step.kind === "ordinaryView" && step.replace
+        (mayReplace(step)
           ? " The request may still arrive and would then delete whatever has this name. See the recovery guide before you run it yourself."
           : "") +
         (created && !old

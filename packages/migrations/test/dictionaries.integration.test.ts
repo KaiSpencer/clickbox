@@ -38,6 +38,7 @@ const plainView =
 const mv =
   "CREATE MATERIALIZED VIEW mv TO o AS SELECT dictGet('d', 'name', id) AS x FROM src";
 const drop = "DROP DICTIONARY d";
+const replace = (sql: string) => sql.replace("CREATE", "CREATE OR REPLACE");
 const used = (by: string) => `Dictionary d is used by ${by}.`;
 const reads = (what: string) =>
   `Dictionary d reads ${what}. Drop the dictionary before this statement and create it again after it.`;
@@ -78,6 +79,63 @@ it.effect.each<readonly [string, readonly string[], true | string]>([
     "Use DROP VIEW",
   ],
   ["a second one", [src, d, d], "d already exists at this point"],
+  ["a replacement", [src, replace(d), replace(d), drop], true],
+  [
+    "a replacement of a table",
+    [src, "CREATE TABLE d (id UInt64) ENGINE=Memory", replace(d)],
+    "d already exists at this point.",
+  ],
+  [
+    "a replacement of a view",
+    [src, "CREATE VIEW d AS SELECT id FROM src", replace(d)],
+    "d already exists at this point.",
+  ],
+  [
+    "the old source after a replacement",
+    [
+      src,
+      src.replace("src", "other"),
+      d,
+      replace(d).replace("'src'", "'other'"),
+      "DROP TABLE src",
+    ],
+    true,
+  ],
+  [
+    "the new source after a replacement",
+    [
+      src,
+      src.replace("src", "other"),
+      d,
+      replace(d).replace("'src'", "'other'"),
+      "DROP TABLE other",
+    ],
+    reads("other"),
+  ],
+  [
+    "a replacement that reads what uses it",
+    [
+      src,
+      d,
+      t,
+      byName,
+      replace(dictionary("d", "CLICKHOUSE(TABLE 't')", "x String")),
+    ],
+    "A default of t uses the dictionary d, directly or through another table, so the dictionary cannot read t.",
+  ],
+  [
+    "the same through another dictionary",
+    [
+      src,
+      d,
+      t,
+      byName,
+      dictionary("e", "CLICKHOUSE(TABLE 't')", "x String"),
+      "CREATE TABLE w (id UInt64, name String DEFAULT dictGet('e', 'x', id)) ENGINE=MergeTree ORDER BY id",
+      replace(d).replace("'src'", "'w'"),
+    ],
+    "A default of w uses the dictionary d, directly or through another table",
+  ],
   ["the name of a table", [src, d.replace(" d ", " src ")], "already exists"],
   [
     "the name of a view",
@@ -390,6 +448,141 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  const o = "CREATE TABLE o (id UInt64, x String) ENGINE=MergeTree ORDER BY id";
+  const both = dictionary(
+    "d",
+    "CLICKHOUSE(TABLE 'src')",
+    "name String, n UInt8",
+  );
+  const refuses = (by: string, why: string) =>
+    `Dictionary d is used by ${by}, and ${why}`;
+  const column = "the DEFAULT expression of t.x";
+  const gone = "the new definition has no attribute name";
+  const asN = d.replace("name String", "n UInt8");
+  const complex = (sql: string) => sql.replace("HASHED", "COMPLEX_KEY_HASHED");
+  const key = "the new definition has another key, range or kind of layout";
+  it.effect.each<readonly [string, readonly string[], true | string]>([
+    [
+      "what nobody uses, and the rest of the definition",
+      [
+        both,
+        byName,
+        plainView,
+        mv,
+        replace(d),
+        replace(both.replace("name String", "name String DEFAULT 'x'"))
+          .replace("HASHED", "FLAT")
+          .replace("n UInt8", "n INT")
+          .replace("300", "1"),
+      ],
+      true,
+    ],
+    // INT is Int32.
+    [
+      "another name of the same type",
+      [
+        both.replace("UInt8", "INT"),
+        byName.replace("'name'", "'n'"),
+        replace(both.replace("UInt8", "Int32")).replace("300", "1"),
+      ],
+      true,
+    ],
+    [
+      "an attribute of a default",
+      [d, byName, replace(asN)],
+      refuses(column, gone),
+    ],
+    [
+      "one of a view",
+      [d, plainView, replace(asN)],
+      refuses("the view v", gone),
+    ],
+    [
+      "one of a materialized view",
+      [d, mv, replace(asN)],
+      refuses("the view mv", gone),
+    ],
+    [
+      "a type",
+      [d, byName, replace(d.replace("name String", "name Nullable(String)"))],
+      refuses(
+        column,
+        "its attribute name changes from String to Nullable(String)",
+      ),
+    ],
+    [
+      "the key, also for dictHas",
+      [
+        complex(d),
+        "ALTER TABLE t ADD COLUMN x UInt8 DEFAULT dictHas('d', id)",
+        replace(complex(d)).replace("id UInt64", "id UInt32"),
+      ],
+      refuses(column, key),
+    ],
+    // ClickHouse always reads it as UInt64 there.
+    [
+      "the key of a simple layout",
+      [d, byName, replace(d).replace("id UInt64", "id UInt32")],
+      true,
+    ],
+    [
+      "the kind of layout",
+      [d, plainView, replace(d).replace("HASHED", "COMPLEX_KEY_HASHED")],
+      refuses("the view v", key),
+    ],
+    [
+      "an attribute after its last use is gone",
+      [
+        d,
+        byName,
+        plainView,
+        "ALTER TABLE t DROP COLUMN x",
+        "DROP VIEW v",
+        replace(asN),
+      ],
+      true,
+    ],
+    ["an attribute after DROP and CREATE", [d, drop, asN], true],
+  ])("compares both definitions: %s", ([, statements, expected]) =>
+    Effect.gen(function* () {
+      const replay = yield* openReplay();
+      const steps = yield* history([
+        src,
+        t,
+        "CREATE TABLE o (x String) ENGINE=Memory",
+        ...statements,
+      ]);
+      const result = yield* Effect.result(replay.at(steps));
+      const failed: any =
+        result._tag === "Failure" ? result.failure : undefined;
+      if (expected === true) expect(failed).toBe(undefined);
+      else expect(String(failed?.reason)).toContain(expected);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("still needs the rows of a dictionary after a replacement", () =>
+    Effect.gen(function* () {
+      const folded =
+        "ALTER TABLE t ADD COLUMN x String DEFAULT dictGet('d', 'name', fixed)";
+      const steps = yield* history([
+        ...setup,
+        d,
+        folded,
+        replace(d),
+        folded.replace(" x ", " y "),
+        "ALTER TABLE t ADD COLUMN z UInt8",
+      ]);
+      const replay = yield* openReplay();
+      const applied = steps.length - 3;
+      yield* replay.checked(steps, steps.slice(applied));
+      // One that is not applied is refused as before.
+      const error: any = yield* Effect.flip(
+        replay.at(steps, steps.slice(applied - 1)),
+      );
+      expect(error.path).toBe(steps[applied - 1]!.path);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps lookups without the name of the database", () =>
     Effect.gen(function* () {
       const replay = yield* openReplay();
@@ -666,7 +859,6 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
   });
   const reading = (name: string, table: string, column = "name") =>
     dictionary(name, `CLICKHOUSE(TABLE '${table}')`, `${column} String`);
-  const o = "CREATE TABLE o (id UInt64, x String) ENGINE=MergeTree ORDER BY id";
   const using = (name: string, table = "t") =>
     `CREATE TABLE ${table} (id UInt64, x String DEFAULT dictGet('${name}', 'name', id)) ENGINE=MergeTree ORDER BY id`;
 
@@ -890,6 +1082,137 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("replaces a dictionary that changes", () =>
+    Effect.gen(function* () {
+      const mv2 = mv.replace("SELECT", "SELECT id,");
+      const wide = src.replace("n UInt8", "n UInt8, code String");
+      const files = { src, o, t: using("d"), d, v: plainView, mv: mv2 };
+      const p = yield* saved([src, o, d, using("d"), plainView, mv2], files);
+      const plan = (changed: Record<string, string>, options = {}) =>
+        Effect.andThen(
+          p.schema({ ...files, ...changed }),
+          p.plan({
+            destructive: true,
+            preserve: true,
+            noRename: true,
+            ...options,
+          }),
+        );
+      const REPLACE = "CREATE OR REPLACE DICTIONARY d";
+      // Nothing depends on this, and migrate check names the way.
+      expect(yield* plan({ d: d.replace("HASHED", "FLAT") })).toEqual([
+        REPLACE,
+      ]);
+      expect(yield* p.fails(p.check)).toMatch(
+        /^d: Desired schema differs.*migrate generate/s,
+      );
+      // A new column, the attribute that reads it, and what uses that.
+      const coded = d.replace("name String", "name String, code String");
+      const code = (sql: string) => sql.replace("'name'", "'code'");
+      expect(
+        yield* plan({
+          src: wide,
+          d: coded,
+          t: code(using("d")).replace("x String", "y String"),
+          v: code(plainView),
+          mv: code(mv2),
+        }),
+      ).toEqual([
+        "ALTER TABLE src ADD COLUMN code",
+        REPLACE,
+        "ALTER TABLE t DROP COLUMN x",
+        "ALTER TABLE t ADD COLUMN y",
+        "ALTER TABLE mv MODIFY QUERY SELECT",
+        "CREATE OR REPLACE VIEW v",
+      ]);
+      // An attribute that goes away, with its column.
+      const plain = { t, v: "CREATE VIEW v AS SELECT id FROM src" };
+      const less = {
+        ...plain,
+        mv: "CREATE MATERIALIZED VIEW mv TO o AS SELECT id, 'x' AS x FROM src",
+        d: d.replace("name String", "n UInt8"),
+      };
+      expect(yield* plan(less)).toEqual([
+        "ALTER TABLE t DROP COLUMN x",
+        "ALTER TABLE mv MODIFY QUERY SELECT",
+        "CREATE OR REPLACE VIEW v",
+        REPLACE,
+      ]);
+      // The view has to go first if the dictionary cannot go last.
+      const next = {
+        ...plain,
+        mv: "CREATE MATERIALIZED VIEW mv2 TO o AS SELECT id, 'x' AS x FROM src",
+        d: less.d,
+        src: src.replace("name String, ", ""),
+      };
+      expect(yield* plan(next, { dropView: ["mv"] })).toEqual([
+        "DROP VIEW mv",
+        "DROP VIEW v",
+        "ALTER TABLE t DROP COLUMN x",
+        REPLACE,
+        "ALTER TABLE src DROP COLUMN name",
+        "CREATE VIEW v",
+        "CREATE MATERIALIZED VIEW mv2",
+      ]);
+      // Another table, and the old one goes.
+      const other = src.replace(" src ", " other ");
+      const from = (sql: string) => sql.replace("FROM src", "FROM other");
+      expect(
+        yield* plan(
+          {
+            src: other,
+            d: reading("d", "other"),
+            v: from(plainView),
+            mv: from(mv2),
+          },
+          { dropTable: ["src"] },
+        ),
+      ).toEqual([
+        "DROP VIEW mv",
+        "DROP VIEW v",
+        "CREATE TABLE other",
+        REPLACE,
+        "DROP TABLE src",
+        "CREATE VIEW v",
+        "CREATE MATERIALIZED VIEW mv",
+      ]);
+      // t would have to change both before and after it.
+      const both = {
+        src: wide,
+        d: d.replace("name", "code"),
+        t: code(using("d")).replace("x String", "y String"),
+        v: plain.v,
+        mv: less.mv,
+      };
+      expect(yield* p.fails(plan(both))).toMatch(
+        /t.*: Clickbox cannot put these changes in an order that works/,
+      );
+      expect(
+        yield* p.fails(
+          plan(
+            {
+              src: other,
+              d: reading("d", "other"),
+              v: from(plainView),
+              mv: from(mv2),
+            },
+            { renameTable: ["src=other"] },
+          ),
+        ),
+      ).toMatch(/reads src, which is renamed.*by hand/);
+      // A use that stays.
+      expect(yield* p.fails(plan({ d: less.d }))).toMatch(
+        /has no attribute name|no attribute name/,
+      );
+      expect(yield* p.fails(plan({ d: complex(d) }))).toMatch(
+        /used by .* the new definition has another key/,
+      );
+      yield* plan({ d: d.replace("HASHED", "FLAT") });
+      yield* generate(p.root, "flat", {});
+      expect(yield* p.check).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("refuses what it cannot do with schema/", () =>
     Effect.gen(function* () {
       const p = yield* saved([src, d, using("d")], {});
@@ -903,11 +1226,6 @@ it.layer(platform, { excludeTestServices: true })("replay", (it) => {
           yield* p.schema(files);
           expect(yield* p.fails(p.plan(options))).toMatch(reason);
         });
-      yield* refuses(
-        { ...files, d: d.replace("HASHED", "FLAT") },
-        /^d: Clickbox cannot change a dictionary yet\./,
-      );
-      expect(yield* p.fails(p.check)).toMatch(/^d: Desired schema differs/);
       yield* refuses(
         { src, t: using("d") },
         /t\.sql: t uses the dictionary d, which schema\/ does not define/,

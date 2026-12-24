@@ -12,6 +12,7 @@ import {
   changesParts,
   exchange,
   classify,
+  mayReplace,
   rebuildsIn,
   type Reviewed,
   singleSteps,
@@ -109,6 +110,7 @@ type Live = {
   others: Effect.Success<ReturnType<typeof preflight>>["others"];
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];
+  replacedDictionaries: Reviewed["replacedDictionaries"];
   // Attempts in the journal at plan time, and those of this process.
   attempts: Set<string>;
   // A backfill can start between two statements.
@@ -200,7 +202,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
       yield* unchanged(name, yield* tableUuid(name));
   // Before the attempt is recorded. So if its outcome is lost, nothing had this
   // name when it started, and a dictionary with the same definition is its own.
-  if (live && step.kind === "dictionary") yield* asPlanned(step, undefined);
+  const replacesDictionary = live?.replacedDictionaries.get(step.path);
+  if (live && step.kind === "dictionary" && !replacesDictionary)
+    yield* asPlanned(step, undefined);
+  if (live && replacesDictionary?.takes)
+    yield* checkDictionaryDrop(step, live.managed(step), live.others);
   if (live && step.kind === "dropDictionary" && !live.absent.has(step.path)) {
     yield* asPlanned(step, approved, "Dictionary");
     // Something can use it since the plan.
@@ -227,12 +233,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // ones even if a table was replaced since the check above.
   if (identity) yield* unchanged(step.target, identity);
   if (other && step.kind === "exchangeTables") yield* unchanged(step.to, other);
-  // The view that CREATE OR REPLACE VIEW may replace. Its UUID shows later
-  // whether the statement ran.
-  const old =
-    step.kind === "ordinaryView" && step.replace
-      ? live?.identities.get(step.target)
-      : undefined;
+  // What CREATE OR REPLACE may replace. Its UUID shows later whether the
+  // statement ran.
+  const old = mayReplace(step) ? live?.identities.get(step.target) : undefined;
+  if (live && replacesDictionary && !old)
+    return yield* new InvalidMigration({
+      path: step.path,
+      reason: `Cannot tell which dictionary ${step.target} was planned to be replaced. Review migrate plan again.`,
+    });
   const unsent = (reason: string) =>
     new InvalidMigration({
       path: step.path,
@@ -340,7 +348,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
   }
   if (
     live &&
-    (step.kind === "ordinaryView" || (step.kind === "dropView" && !nothing))
+    (step.kind === "ordinaryView" ||
+      (step.kind === "dictionary" && step.replace) ||
+      (step.kind === "dropView" && !nothing))
   )
     yield* (
       step.kind === "dropView"
@@ -349,7 +359,11 @@ const execute = Effect.fn("Migrator.execute")(function* (
             approved,
             live.ordinary.has(step.path) ? "View" : "MaterializedView",
           )
-        : asPlanned(step, old)
+        : asPlanned(
+            step,
+            old,
+            step.kind === "dictionary" ? "Dictionary" : "View",
+          )
     ).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
@@ -718,6 +732,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       ),
     others: approved.others,
     ordinary: reviewed.ordinary,
+    replacedDictionaries: reviewed.replacedDictionaries,
     attempts: new Set(history.map((e) => e.attempt)),
     unfinished: (step: MigrationSteps[number]) =>
       checkUnfinished(root, id, [step], missingJobs).pipe(
@@ -965,9 +980,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                     old.get(path),
                     older.get(path),
                     viewWarnings.get(path),
-                    kind === "dropDictionary" &&
                     approved?.others &&
-                    !views.absent.has(path)
+                    ((kind === "dropDictionary" && !views.absent.has(path)) ||
+                      views.replacedDictionaries.get(path)?.takes)
                       ? dropWarning(target, approved.others)
                       : undefined,
                   ]

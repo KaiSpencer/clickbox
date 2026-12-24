@@ -39,10 +39,13 @@ import {
 } from "./definition.ts";
 import {
   creationOrder,
+  dictionaryOf,
   dictionarySource,
   ordered,
   usedDictionaries,
 } from "./order.ts";
+import type { DictionaryUses } from "./facts.ts";
+import { takenAway } from "@clickbox/core/dictionary";
 import { changedClauses } from "./rejection.ts";
 import type { Snapshot } from "./catalog.ts";
 
@@ -215,29 +218,93 @@ export const affectedReaders = Effect.fn("Schema.affectedReaders")(function* (
   return readers;
 });
 
+// What a changed dictionary has to wait for, and what has to wait for it.
+const changedDictionary = Effect.fn("Schema.changedDictionary")(function* (
+  name: string,
+  before: Snapshot,
+  after: Snapshot,
+  formerly: ReadonlyMap<string, string>,
+) {
+  const [was, is] = yield* Effect.forEach([before, after], (tables) => {
+    const { sql, columns } = tables.find((t) => t.name === name)!;
+    return dictionaryOf(sql, new Map(columns));
+  });
+  if (!was || !is)
+    return yield* fault(name, "Clickbox cannot read this dictionary.");
+  const from = was.table;
+  const to = is.table;
+  if (from !== undefined && [...formerly.values()].includes(from))
+    return yield* fault(
+      name,
+      `The dictionary reads ${from}, which is renamed, so CREATE OR REPLACE cannot change it in the same migration. Write a migration with DROP DICTIONARY, RENAME TABLE and CREATE DICTIONARY by hand.`,
+    );
+  const columns = (tables: Snapshot, table: string) =>
+    new Set(
+      tables.find((t) => t.name === table)?.columns.map(([column]) => column),
+    );
+  const same = from !== undefined && from === to;
+  const lost = takenAway(was, is);
+  const gained = takenAway(is, was);
+  const touches = (
+    { key, attributes }: ReturnType<typeof takenAway>,
+    used: ReadonlySet<string> | undefined,
+  ) => !!used && (key || [...used].some((a) => attributes.has(a)));
+  return {
+    // Tables whose edits come first, and those whose edits come after.
+    first:
+      to !== undefined &&
+      (!same || is.columns.some((c) => !columns(before, to).has(c)))
+        ? (formerly.get(to) ?? to)
+        : undefined,
+    then:
+      from !== undefined &&
+      (!same || was.columns.some((c) => !columns(after, from).has(c)))
+        ? from
+        : undefined,
+    /** Whether an old definition uses something that goes away. */
+    loses: (uses: DictionaryUses) => touches(lost, uses.get(name)),
+    /** Whether a new definition uses something that was not there. */
+    gains: (uses: DictionaryUses) => touches(gained, uses.get(name)),
+  };
+});
+type Changed = Effect.Success<ReturnType<typeof changedDictionary>>;
+
 type Edits = { readonly name: string; readonly sql: readonly string[] };
 // Puts what happens to a dictionary between the changes to the table that it
-// reads and those to the tables that use it. Without a new or a dropped one, the
-// order stays as it is.
+// reads and those to the tables that use it. Without a new, a changed or a
+// dropped one, the order stays as it is.
 const aroundDictionaries = Effect.fn("Schema.aroundDictionaries")(function* (
   before: Snapshot,
   after: Snapshot,
   edits: readonly Edits[],
   // The old name of each renamed table. Its edits have that name.
   formerly: ReadonlyMap<string, string>,
+  changed: ReadonlyMap<string, Changed>,
 ) {
   const isNew = (name: string, tables: Snapshot, others: Snapshot) =>
     tables.some((t) => t.name === name && t.engine === "Dictionary") &&
     !others.some((t) => t.name === name);
   const created = (name: string) => isNew(name, after, before);
   const dropped = (name: string) => isNew(name, before, after);
-  if (!edits.some(({ name }) => created(name) || dropped(name))) return edits;
+  if (
+    !edits.some(
+      ({ name }) => created(name) || dropped(name) || changed.has(name),
+    )
+  )
+    return edits;
+  const renamed = new Map([...formerly].map(([to, from]) => [from, to]));
   // By name, what has to come first.
   const first = new Map(edits.map(({ name }) => [name, new Set<string>()]));
   for (const { name } of edits) {
-    const [was, is] = [before, after].map(
-      (tables) => tables.find((t) => t.name === name)?.sql ?? "",
+    const [was, is] = [name, renamed.get(name) ?? name].map(
+      (name, i) => [before, after][i]!.find((t) => t.name === name)?.sql ?? "",
     ) as [string, string];
+    const change = changed.get(name);
+    if (change) {
+      if (change.first !== undefined) first.get(name)!.add(change.first);
+      if (change.then !== undefined) first.get(change.then)?.add(name);
+      continue;
+    }
     if (created(name)) {
       const source = yield* dictionarySource(is);
       if (source) first.get(name)!.add(formerly.get(source) ?? source);
@@ -248,10 +315,16 @@ const aroundDictionaries = Effect.fn("Schema.aroundDictionaries")(function* (
       if (source) first.get(source)?.add(name);
       continue;
     }
-    for (const used of yield* usedDictionaries(is))
-      if (created(used)) first.get(name)!.add(used);
-    for (const used of yield* usedDictionaries(was))
-      if (dropped(used)) first.get(used)?.add(name);
+    const [old, next] = [
+      yield* usedDictionaries(was),
+      yield* usedDictionaries(is),
+    ];
+    for (const used of next.keys())
+      if (created(used) || changed.get(used)?.gains(next))
+        first.get(name)!.add(used);
+    for (const used of old.keys())
+      if (dropped(used) || changed.get(used)?.loses(old))
+        first.get(used)?.add(name);
   }
   const sorted: Edits[] = [];
   const left = [...edits];
@@ -278,8 +351,8 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
   declared: ReadonlySet<string>,
   recreated: ReadonlySet<string>,
   restated: ReadonlySet<string>,
-  // The dictionaries that go before the views are replaced.
-  gone: ReadonlySet<string>,
+  // Whether it uses something that goes away before the views are replaced.
+  inWay: (uses: DictionaryUses) => boolean,
 ) {
   const drops: string[] = [];
   const views: string[] = [];
@@ -299,8 +372,7 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
     if (
       !next ||
       recreated.has(view.name) ||
-      (gone.size > 0 &&
-        [...(yield* usedDictionaries(view.sql))].some((d) => gone.has(d))) ||
+      inWay(yield* usedDictionaries(view.sql)) ||
       touched.some((change) => inTheWay(reads, change))
     ) {
       dropped.add(view.name);
@@ -371,6 +443,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
   // Where the edits of each object start.
   const starts: { name: string; at: number }[] = [];
   const retiredDictionaries: Snapshot[number][] = [];
+  const replacedDictionaries: Snapshot[number][] = [];
   // A refresh can undo a change to the table that it replaces, so its view goes
   // before the change and comes back after it.
   const recreated = new Set<string>();
@@ -426,11 +499,14 @@ export const changes = Effect.fn("Schema.changes")(function* (
           `Clickbox cannot turn ${kindOf(previous.engine)} into ${kindOf(next.engine)} with the same name. Use another name, or remove ${name} in one migration and create it again in the next.`,
         );
       if (previous.engine === "Dictionary") {
-        if (next)
-          return yield* fault(
-            name,
-            "Clickbox cannot change a dictionary yet. Write a migration with DROP DICTIONARY and CREATE DICTIONARY by hand, and put the same definition in schema/. This does not work while the default of a column uses the dictionary, because ClickHouse then refuses to drop it.",
+        if (next) {
+          replacedDictionaries.push(next);
+          warnings.push(
+            name +
+              ": ClickHouse has to load the dictionary again. Stored rows keep the values that were looked up when they were inserted.",
           );
+          continue;
+        }
         if (!unwanted.delete(name))
           return yield* fault(
             name,
@@ -1102,18 +1178,34 @@ export const changes = Effect.fn("Schema.changes")(function* (
   // without it. If the table that it reads changes too, it goes before that.
   const late: string[] = [];
   const gone = new Set<string>();
+  const edited = (table: string | undefined) =>
+    after.some((t) => t.name === table) && !before.some((t) => t.name === table)
+      ? true
+      : starts.some(
+          (s, i) =>
+            s.name === table && s.at < (starts[i + 1]?.at ?? edits.length),
+        );
   for (const { name, sql } of retiredDictionaries) {
     const source = yield* dictionarySource(sql);
     const statement = "DROP DICTIONARY " + name + ";";
-    if (
-      starts.some(
-        (s, i) =>
-          s.name === source && s.at < (starts[i + 1]?.at ?? edits.length),
-      )
-    ) {
+    if (edited(source)) {
       starts.push({ name, at: edits.length });
       edits.push(statement);
       gone.add(name);
+    } else late.push(statement);
+  }
+  // The same for a changed one, unless something needs what it adds.
+  const changed = new Map<string, Changed>();
+  for (const { name, sql } of replacedDictionaries) {
+    const change = yield* changedDictionary(name, before, after, formerly);
+    const statement = sql.replace(/^CREATE/, "CREATE OR REPLACE");
+    let early = edited(change.then);
+    for (const t of after)
+      early ||= change.gains(yield* usedDictionaries(t.sql));
+    if (early) {
+      starts.push({ name, at: edits.length });
+      edits.push(statement);
+      changed.set(name, change);
     } else late.push(statement);
   }
   const ordinary = yield* ordinaryChanges(
@@ -1123,7 +1215,10 @@ export const changes = Effect.fn("Schema.changes")(function* (
     options.declaredViews ?? new Set(),
     options.recreatedViews ?? new Set(),
     options.restatedViews ?? new Set(),
-    gone,
+    (uses) =>
+      [...uses.keys()].some(
+        (d) => gone.has(d) || !!changed.get(d)?.loses(uses),
+      ),
   );
   warnings.push(...ordinary.warnings);
   for (const t of yield* creationOrder(after, ordered)) {
@@ -1173,6 +1268,7 @@ export const changes = Effect.fn("Schema.changes")(function* (
       sql: edits.slice(at, starts[i + 1]?.at),
     })),
     formerly,
+    changed,
   );
   const first = options.views === "first";
   const sql = [
