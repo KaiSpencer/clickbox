@@ -2,10 +2,10 @@
 "clickbox-cli": patch
 ---
 
-Stop writing and sending `[HIDDEN]` in place of a key. ClickHouse shows that text instead of the keys and passwords in a definition, and Clickbox copied it. For a default, a TTL or a view with `HMAC`, the result was valid SQL that **computed with the text `[HIDDEN]` as the key**, without an error. `clickbox-cli` 0.9.0 and earlier can do this.
+Stop writing and sending `[HIDDEN]` in place of a key. ClickHouse shows that text instead of the keys and passwords in a definition, and Clickbox copied it. For a default, a TTL or a view with `HMAC`, the result was valid SQL that **computed with the text `[HIDDEN]` as the key**, without an error.
 
-This could happen with `migrate adopt`, `migrate generate`, `migrate revert`, `rebuild create`, `clickbox dev`, and `schema pull --external`, `accept`, `push` and `restore`. They now stop before they write or send anything, and name the object. `migrate check` and `migrate plan` warn about existing migrations with that text.
+In 0.9.0 this happened with `migrate adopt`, `migrate generate`, `migrate revert`, `schema accept`, `schema push`, `schema restore`, `schema pull --external`, and changes to an existing database in `clickbox dev`. `migrate adopt` in 0.8.0 did it too. These commands, and `rebuild create`, now stop before they write or send anything, and name the object. `migrate check` and `migrate plan` warn about existing migrations with that text.
 
-To check a project, search `migrations/`, `schema/` and `external/` for `[HIDDEN]`. If you used `schema push`, `schema restore` or `clickbox dev`, also look at the values in the database. [Recover from failures](https://clickbox.dev/docs/recovery#a-key-that-became-hidden) has a query that finds rows with the wrong key, and the steps to correct them.
+**Check your project:** search `migrations/`, `schema/` and `external/` for `[HIDDEN]`. If you used `schema push` or `schema restore`, also look at the values in the database. If a migration with the text was not applied yet, write the right key into it. If it was, the objects use the wrong key and rows written since then have wrong values. Correcting the definition does not correct those rows. [Recover from failures](https://clickbox.dev/docs/recovery#a-key-that-became-hidden) has the steps.
 
 `clickbox dev` also no longer keeps the old key when you change only the key in `schema/`. It asks for a reset.

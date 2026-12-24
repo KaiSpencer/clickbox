@@ -186,17 +186,30 @@ To look first, run `CHECK TABLE t SETTINGS check_query_single_value_result = 0`.
 
 ## A key that became hidden
 
-ClickHouse does not return the keys and passwords in a definition. It writes `[HIDDEN]` instead, for example `HMAC('sha256', email, '[HIDDEN]')`. `clickbox-cli` 0.9.0 and earlier could copy that text into a migration, a file in `schema/` or `external/`, or a statement for your database. With `HMAC` such a statement is valid, so ClickHouse then **computes with the text `[HIDDEN]` as the key**, without an error.
+ClickHouse does not return the keys and passwords in a definition. It writes `[HIDDEN]` instead, for example `HMAC('sha256', email, '[HIDDEN]')`. Earlier versions of `clickbox-cli` copied that text. With `HMAC` the result is valid SQL, so ClickHouse then **computes with the text `[HIDDEN]` as the key**, without an error.
 
-You can be affected if a default, a TTL or a view calls such a function and you used `migrate adopt`, `migrate generate`, `migrate revert`, `rebuild create`, `clickbox dev`, or `schema pull --external`, `accept`, `push` or `restore`. These commands now stop instead. `migrate check` and `migrate plan` warn about each statement in `migrations/` that has the text, also after it was applied.
+You can be affected if a default, a TTL or a view calls such a function and you used one of these commands of `clickbox-cli` 0.9.0. `migrate adopt` in 0.8.0 did the same. We did not check every command in earlier versions, so search your files if you used one.
 
-**1. Search your files.** Look in `schema/` and `external/` too:
+| Command | Where the text ended up |
+| --- | --- |
+| `migrate adopt` | The baseline in `migrations/`, and `schema/` |
+| `migrate generate`, `migrate revert`, `schema accept` | A migration |
+| `schema pull --external` | `external/` |
+| `schema push`, `schema restore` | Only in the database |
+| `clickbox dev`, for a change to an existing local database | Only in the local database. Run `clickbox dev --reset`. |
+
+These commands now stop instead. `migrate check` and `migrate plan` warn about each statement in `migrations/` that has the text, also after it was applied.
+
+**1. Search your files:**
 
 ```sh
 grep -rnF '[HIDDEN]' migrations schema external
 ```
 
-`schema push`, `schema restore` and `clickbox dev` left no file, so check the database if you used them.
+Put the right key into the files in `schema/` and `external/`. For a migration, it depends on whether a database has it:
+
+- **No database has it yet.** Write the right key into the migration and apply it. Nothing else is needed. For a baseline that you have not recorded with `migrate adopt --apply`, delete it together with `schema/`, and adopt again without the objects that have a key.
+- **A database has it.** Do not edit the migration, because Clickbox then refuses it. Every database where `migrate apply` ran it uses the wrong key, also for rows written since then. Continue with the next steps. The database that you ran `migrate adopt` or `schema accept` on still has the right key, because they only record what is there.
 
 **2. Look at the values in each database.** Neither `schema diff` nor `SHOW CREATE TABLE` can tell you which key an object uses, because both keys look the same there. Compute the value with the wrong key and count the rows that have it. Do the same for the table that a materialized view writes to, and for an ordinary view:
 
@@ -220,7 +233,7 @@ A migration cannot change a default to an expression. Run that statement yoursel
 ALTER TABLE users MODIFY COLUMN email_hash String DEFAULT hex(HMAC('sha256', email, 'your-key'));
 ```
 
-**4. Compute the stored rows again.** An ordinary view is right at once. Rows that a default or a materialized view already wrote keep the wrong value until you replace it, and rows that a TTL deleted are gone:
+**4. Compute the stored rows again.** The new definition does not correct them. Only an ordinary view is right at once. Rows that a default or a materialized view already wrote keep the wrong value until you replace it, and rows that a TTL deleted are gone:
 
 ```sql
 ALTER TABLE users UPDATE email_hash = hex(HMAC('sha256', email, 'your-key')) WHERE email_hash = hex(HMAC('sha256', email, '[HIDDEN]'));
