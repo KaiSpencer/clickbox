@@ -24,6 +24,35 @@ const compose = (...args: string[]) =>
     ["compose", "-f", "replicas.compose.yaml", ...args],
     { cwd: root, env: { ...process.env, CLICKBOX_REPLICAS_IMAGE: image } },
   );
+// The servers write their log to a file, so docker compose logs lacks it.
+const reasons = async () => {
+  const read = (command: Promise<{ stdout: string }>) =>
+    command.then(({ stdout }) => stdout.trim(), String);
+  const found = ["replica1", "replica2"].map(async (name) => {
+    const id = await read(compose("ps", "--all", "--quiet", name));
+    const state = await read(
+      promisify(execFile)("docker", [
+        "inspect",
+        "--format",
+        "{{.State.Status}} {{range .State.Health.Log}}{{.Output}}{{end}}",
+        id,
+      ]),
+    );
+    // Without the stack traces.
+    const errors = await read(
+      compose(
+        "exec",
+        "--no-TTY",
+        name,
+        "sh",
+        "-c",
+        "grep '} <' /var/log/clickhouse-server/clickhouse-server.err.log | tail -n 30",
+      ),
+    );
+    return [name, state, errors].join("\n");
+  });
+  return (await Promise.all(found)).join("\n\n");
+};
 const servers = [
   process.env.CLICKBOX_E2E_REPLICA1_PORT || "18125",
   process.env.CLICKBOX_E2E_REPLICA2_PORT || "18126",
@@ -31,7 +60,13 @@ const servers = [
 
 beforeAll(async () => {
   await compose("down", "--volumes");
-  await compose("up", "--detach", "--wait");
+  try {
+    await compose("up", "--detach", "--wait");
+  } catch (error) {
+    throw new Error("The servers did not start.\n" + (await reasons()), {
+      cause: error,
+    });
+  }
 });
 afterAll(() => compose("down", "--volumes"));
 
