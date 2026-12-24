@@ -292,7 +292,21 @@ ALTER TABLE extra ADD COLUMN note String;
   await migration(3, "ALTER TABLE events DROP PROJECTION by_name;\n");
   await run(all, ...sql(rows, projections));
 
-  // The user's table must survive a view of the same name.
+  // The user's view must survive, even if a migration drops its own one again.
+  await run("", ...sql("CREATE VIEW own AS SELECT 7 AS id"));
+  await migration(
+    4,
+    "CREATE VIEW IF NOT EXISTS own AS SELECT 1 AS id;\nDROP VIEW own;\n",
+  );
+  const own = await dev(project, ...sql(rows));
+  expect(own).toMatchObject({ code: 1, stdout: "" });
+  expect(own.stderr).toContain("own: this already exists here");
+  await rm(join(project.root, "migrations/20260104000000_m4"), {
+    recursive: true,
+  });
+  await run("7\n", ...sql("SELECT id FROM own", "DROP VIEW own"));
+
+  // So must a table that has the name of a view.
   await run(
     "",
     ...sql(
