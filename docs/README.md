@@ -38,8 +38,7 @@ Notes for contributors live in [contributing](contributing).
 
 | Document | Covers |
 | --- | --- |
-| [Testing](contributing/testing.md) | Test suites, fixtures and CI |
-| [Profiling](contributing/profiling.md) | Where tests, migrations and the editor spend time and memory |
+| [Testing](contributing/testing.md) | Test suites, fixtures, CI and profiling |
 | [Releasing](contributing/releasing.md) | Versioning, staging and publishing to npm |
 | [Architecture](contributing/architecture.md) | Package boundaries and how an import flows through them |
 | [Project spec](contributing/project-spec.md) | The original product brief |

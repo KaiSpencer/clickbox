@@ -143,7 +143,7 @@ A failed journal write before dispatch means no SQL is sent. A failed journal wr
 
 `MATERIALIZE PROJECTION` and `CLEAR PROJECTION` change no definition, so comparing schemas proves nothing. `MATERIALIZE` waits by `mutations_sync` and `CLEAR` by `alter_sync`. Clickbox always sends `1`, and refuses `2`, so the mutation on the connected server is the only thing to follow. The attempt ID holds the number of the last mutation of the table before the statement. A finished mutation with the same command and a higher number is the proof, or a `QueryFinish` record in the query log. The query log is read before `system.mutations`, so a mutation that ends in between is not missed. A failed or killed mutation is recorded as failed only when no unfinished one is left, so the next explicit `apply` sends a new attempt. Both statements are safe to run twice.
 
-**Recovery example.** The table creation succeeded, then the connection dropped during the seed INSERT. The next plan reports the table as complete and the INSERT as unresolved. It prints the attempt and query IDs. `clickbox migrate resolve` then looks for proof that the data landed, and records it. Without proof, the attempt stays unresolved. The [recovery guide](../recovery.md) lists what counts as proof.
+The [recovery guide](../recovery.md) shows how to settle an unresolved attempt.
 
 Only one migrator may run per target. Serialize calls within a runner and require external serialization across processes. Stale-plan detection does not provide a distributed lock. Do not advertise concurrent deployment support.
 
