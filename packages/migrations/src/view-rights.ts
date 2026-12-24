@@ -4,7 +4,13 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { granted } from "./attempt.ts";
 import { fault } from "./changes.ts";
-import { invoker, ordinaryParts, writtenUser } from "./definition.ts";
+import {
+  invoker,
+  materializedParts,
+  ordinaryParts,
+  writtenUser,
+} from "./definition.ts";
+import { creates } from "./objects.ts";
 import type { MigrationSteps } from "./source.ts";
 
 const setting = Schema.is(
@@ -17,29 +23,36 @@ const unchecked = (name: string, message: string) =>
 const clausesOf = (steps: MigrationSteps) =>
   Effect.map(
     Effect.forEach(
-      steps.filter((step) => step.kind === "ordinaryView"),
+      steps.filter((step) => creates(step, "view", "materialized view")),
       (step) =>
-        Effect.map(ordinaryParts(step.sql), (parts) => ({ step, parts })),
+        Effect.gen(function* () {
+          const ordinary = yield* ordinaryParts(step.sql);
+          const parts = ordinary ?? (yield* materializedParts(step.sql));
+          const runs = ordinary ? ordinary.runs : parts?.security;
+          return { step, ordinary: !!ordinary, parts, runs };
+        }),
     ),
     (all) =>
-      all.flatMap(({ step, parts }) =>
-        parts?.runs === undefined
+      all.flatMap(({ step, ordinary, parts, runs }) =>
+        !parts || (ordinary && !runs)
           ? []
           : [
               {
                 step,
-                runs: parts.runs,
-                written: parts.securityAt.length > 0,
-                user:
-                  parts.runs === "SQL SECURITY NONE"
-                    ? undefined
-                    : parts.definer,
+                runs,
+                // Whether a server can add a clause that the statement lacks. It
+                // always does that for a view with REFRESH, which is documented.
+                open:
+                  !parts.securityAt.length &&
+                  (ordinary || !("refresh" in parts && parts.refresh)),
+                ordinary,
+                user: runs === "SQL SECURITY NONE" ? undefined : parts.definer,
               },
             ],
       ),
   );
 
-/** Whether the users who have to run these ordinary views exist. */
+/** Whether the users who have to run these views exist. */
 export const checkDefiners = Effect.fn("ViewSecurity.checkDefiners")(function* (
   steps: MigrationSteps,
 ) {
@@ -67,7 +80,7 @@ export const checkDefiners = Effect.fn("ViewSecurity.checkDefiners")(function* (
 });
 
 /**
- * Whether this account can create these ordinary views with their clauses. Call
+ * Whether this account can create these views with their clauses. Call
  * it before the first statement, so that a known problem does not leave half of a
  * migration behind. A plan can come from another account.
  */
@@ -76,18 +89,28 @@ export const checkDeployer = Effect.fn("ViewSecurity.checkDeployer")(function* (
 ) {
   const db = yield* Database;
   const views = yield* clausesOf(steps);
-  const silent = views.find(({ written }) => !written);
+  // The server setting that lets ClickHouse create views without a clause.
+  const ignored = db
+    .rows(
+      "SELECT value FROM system.server_settings WHERE name = 'ignore_empty_sql_security_in_create_view_query'",
+    )
+    .pipe(
+      Effect.map((rows) => (setting(rows) ? rows[0].value : undefined)),
+      Effect.orElseSucceed(() => undefined),
+    );
+  const fed = views.find(({ open, ordinary }) => open && !ordinary);
+  if (fed && /^(0|false)$/.test((yield* ignored) ?? ""))
+    return yield* fault(
+      fed.step.path,
+      `${fed.step.target} does not say who runs it. On this server, ignore_empty_sql_security_in_create_view_query is off, so ClickHouse would add a clause, and the view would differ from this migration. Write DEFINER = a SQL SECURITY DEFINER with the user who should run it, or SQL SECURITY NONE.`,
+    );
+  const silent = views.find(({ open, ordinary }) => open && ordinary);
   if (silent) {
     const rows = yield* db.rows(
       "SELECT value FROM system.settings WHERE name = 'default_normal_view_sql_security'",
     );
     if (setting(rows) && rows[0].value !== "INVOKER") {
-      const ignored = yield* db
-        .rows(
-          "SELECT value FROM system.server_settings WHERE name = 'ignore_empty_sql_security_in_create_view_query'",
-        )
-        .pipe(Effect.orElseSucceed(() => []));
-      if (!setting(ignored) || !/^(1|true)$/.test(ignored[0].value))
+      if (!/^(1|true)$/.test((yield* ignored) ?? ""))
         return yield* fault(
           silent.step.path,
           `${silent.step.target} does not say who runs it, and this account has default_normal_view_sql_security = ${rows[0].value}, which ClickHouse could use for it. Write ${invoker} in the statement, or the clause that you want.`,
@@ -96,7 +119,7 @@ export const checkDeployer = Effect.fn("ViewSecurity.checkDeployer")(function* (
   }
   const seen = new Set<string>();
   for (const { step, runs, user } of views) {
-    if (runs === invoker || seen.has(runs)) continue;
+    if (!runs || runs === invoker || seen.has(runs)) continue;
     seen.add(runs);
     // Nobody needs a grant to name themselves.
     if (

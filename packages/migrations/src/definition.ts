@@ -417,6 +417,8 @@ function columnList(
   return { columns, end };
 }
 
+/** Leaves it to the account that creates the view. The server writes its name. */
+export const currentUser = "DEFINER = CURRENT_USER SQL SECURITY DEFINER";
 /** Without a clause, ClickHouse checks the rights of whoever reads the view. */
 export const invoker = "SQL SECURITY INVOKER";
 // CREATE [OR REPLACE] VIEW [IF NOT EXISTS] name (columns) [DEFINER = …]
@@ -517,6 +519,7 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
   let type = "";
   let empty = false;
   let host = false;
+  let from: string | undefined = "%";
   const spans: (readonly [number, number])[] = [];
   while (as < tokens.length && upper(tokens[as]) !== "AS") {
     const start = as;
@@ -525,6 +528,7 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
       as += tokens[as + 1]?.text === "=" ? 2 : 1;
       user = tokens[as]?.text;
       host = tokens[as + 1]?.text === "@";
+      from = host ? tokens[as + 2]?.text.replace(/^(["'`])(.*)\1$/, "$2") : "%";
       as += host ? 3 : 1;
     } else if (word === "SQL" && upper(tokens[as + 1]) === "SECURITY") {
       type = upper(tokens[as + 2]);
@@ -536,10 +540,12 @@ function clausesBefore(tokens: readonly EditorToken[], end: number) {
     }
     spans.push([start, as]);
   }
-  const definer =
+  const name =
     user === undefined || /^CURRENT_USER$/i.test(user)
       ? undefined
       : userName(user);
+  // ClickHouse has a user a@host beside a, under this whole name.
+  const definer = name === undefined || from === "%" ? name : name + "@" + from;
   return {
     as,
     empty,
@@ -667,11 +673,11 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
     ),
   };
 });
-const materializedParts = Effect.fn("Definition.materializedParts")(function* (
-  sql: string,
-) {
-  return (yield* viewParts(sql)) ?? (yield* storedParts(sql));
-});
+export const materializedParts = Effect.fn("Definition.materializedParts")(
+  function* (sql: string) {
+    return (yield* viewParts(sql)) ?? (yield* storedParts(sql));
+  },
+);
 // The clauses that decide who runs the query of a view of any form.
 export const securityOf = Effect.fn("Definition.securityOf")(function* (
   sql: string,

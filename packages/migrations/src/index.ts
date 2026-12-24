@@ -942,6 +942,10 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
           ? [...(approved.stored ?? new Map<string, StoredDrop>()).values()]
               .map(({ note }) => note + " ")
               .join("") +
+            now
+              .map(({ path }) => reviewed.security.get(path))
+              .map((note) => (note?.changes ? note.text + " " : ""))
+              .join("") +
             "Destructive or sensitive changes require current approval. Review migrate plan then use --confirm <token>."
           : "This token is not for the current plan. Review migrate plan again, then use --confirm <token>.",
     });

@@ -30,6 +30,7 @@ import {
   sameDefinition,
   sameType,
   sameViewQuery,
+  currentUser,
   securityOf,
   settingNames,
   storedParts,
@@ -278,8 +279,9 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   );
 });
 // The security clause of each view that declares one, except INVOKER, which a local replay
-// leaves out. ClickHouse also records who creates a view with REFRESH. Without a
-// declaration that is no part of its definition, so the clause is empty.
+// leaves out. ClickHouse also records who creates a view with REFRESH. Unless the
+// migration names a user, that is no part of its definition, so the clause is empty.
+// Without REFRESH, a view can also have no clause, so CURRENT_USER stays there.
 const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
   steps: MigrationSteps,
 ) {
@@ -288,9 +290,11 @@ const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
     if (creates(step, "view", "materialized view") || step.kind === "dropView")
       clauses.delete(step.target);
     if (!creates(step, "view", "materialized view")) continue;
-    const declared = (yield* securityOf(step.sql))?.security;
-    if (declared || ("refresh" in step && step.refresh))
-      clauses.set(step.target, declared ?? "");
+    const parts = yield* securityOf(step.sql);
+    if (parts?.security) clauses.set(step.target, parts.security);
+    else if ("refresh" in step && step.refresh) clauses.set(step.target, "");
+    else if (parts?.securityAt.length && creates(step, "materialized view"))
+      clauses.set(step.target, currentUser);
   }
   return clauses;
 });
@@ -375,13 +379,16 @@ export const align = Effect.fn("Schema.align")(function* (
   return yield* Effect.forEach(actual, (found) =>
     Effect.gen(function* () {
       const declares = security.get(found.name);
-      const live =
-        declares === undefined
-          ? undefined
-          : (yield* securityOf(found.sql))?.security;
+      const parts =
+        declares === undefined ? undefined : yield* securityOf(found.sql);
       // Someone chose NONE. Any other user is only who created the view, unless
       // the migration declares one. Then both sides need the same quotes.
-      const shown = declares === "" && live !== "SQL SECURITY NONE" ? "" : live;
+      const shown =
+        parts?.security !== "SQL SECURITY NONE" &&
+        (declares === "" ||
+          (declares === currentUser && parts?.securityAt.length))
+          ? declares
+          : parts?.security;
       const table =
         found.engine === "View"
           ? { ...found, sql: yield* plainInvoker(found.sql) }

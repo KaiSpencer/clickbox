@@ -40,7 +40,11 @@ import {
   viewParts,
   withoutColumns,
 } from "./definition.ts";
-import { securityNote } from "./view-security.ts";
+import {
+  materializedNote,
+  materializedRuns,
+  securityNote,
+} from "./view-security.ts";
 import {
   creationOrder,
   dictionaryOf,
@@ -432,7 +436,7 @@ const ordinaryChanges = Effect.fn("Schema.ordinaryChanges")(function* (
       is?.runs ?? invoker,
       (yield* readsOf(view)).tables,
     );
-    if (security) warnings.push(name + ": " + security);
+    if (security) warnings.push(name + ": " + security.text);
     if (!replaces) continue;
     warnings.push(
       name +
@@ -1286,6 +1290,12 @@ export const changes = Effect.fn("Schema.changes")(function* (
         risks.push(
           `${t.name}: each refresh deletes all rows in ${table} and replaces them with the result of its query.`,
         );
+      const security = yield* materializedNote(
+        t.name,
+        previous && (yield* materializedRuns(previous.sql)),
+        t.sql,
+      );
+      if (security) warnings.push(t.name + ": " + security.text);
       const sql = yield* emptyView(t.sql);
       if (sql !== t.sql)
         warnings.push(

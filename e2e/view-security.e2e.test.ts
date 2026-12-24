@@ -7,6 +7,7 @@ import {
   baseUrl,
   connect,
   createUsers,
+  emptyProject,
   fixture,
   role,
   serverTests,
@@ -442,5 +443,205 @@ serverTests("who runs an ordinary view", (it) => {
       yield* p.clean;
       yield* p.command("DROP VIEW v");
     }),
+  );
+});
+
+const CREATE = /^CREATE MATERIALIZED VIEW/;
+const current = "DEFINER = CURRENT_USER SQL SECURITY DEFINER";
+const refresh = "REFRESH EVERY 1 YEAR APPEND";
+const query2 = "SELECT id FROM events WHERE id IN (SELECT id FROM users)";
+const materialized = (clause: string, schedule = "") =>
+  ["CREATE MATERIALIZED VIEW mv", schedule, "TO totals", clause]
+    .concat(schedule && "EMPTY", "AS " + query2)
+    .filter(Boolean)
+    .join(" ");
+// The writer may only insert into events, and the owner may do what mv needs.
+const feeding = Effect.gen(function* () {
+  const p = yield* project;
+  yield* p.migrate(
+    ...["users", "totals"].map(
+      (name) =>
+        `CREATE TABLE ${name} (id UInt32) ENGINE = MergeTree ORDER BY id`,
+    ),
+  );
+  yield* p.command("INSERT INTO users VALUES (1), (2), (3)");
+  const owner = yield* role(p.url, [
+    `SELECT ON ${p.database}.*`,
+    `INSERT ON ${p.database}.totals`,
+  ]);
+  const account = yield* role(p.url, [
+    `SELECT, SHOW, CREATE, ALTER, DROP, INSERT ON ${p.database}.*`,
+    "SELECT, SHOW, CREATE TABLE, CREATE DATABASE, INSERT ON clickbox.*",
+    "SELECT(name) ON system.users",
+    `SET DEFINER ON ${owner.name}`,
+  ]);
+  yield* Effect.addFinalizer(() =>
+    Effect.ignore(p.command("DROP VIEW IF EXISTS mv SYNC")),
+  );
+  const writer = yield* role(p.url, [`INSERT ON ${p.database}.events`]);
+  const client = yield* connect(writer.url);
+  const insert = (id: number) =>
+    Effect.tryPromise(() =>
+      client.command({ query: `INSERT INTO events VALUES (${id})` }),
+    ).pipe(
+      Effect.as("stored"),
+      Effect.catch((error) => Effect.succeed(String(error.cause))),
+    );
+  return { ...p, owner, account, insert };
+});
+
+serverTests("who runs a materialized view", (it) => {
+  it.effect.skipIf(!createUsers)(
+    "names what a lost clause does to whoever inserts",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* feeding;
+        const clause = as(p.owner.name);
+        yield* p.migrate(materialized(clause));
+        yield* p.clean;
+        expect(yield* p.insert(1)).toBe("stored");
+        yield* p.addMigration("lost", `DROP VIEW mv;\n${materialized("")}`);
+        const text = `mv loses ${clause}. Whoever inserts into events then needs SELECT on users. Without it, their inserts fail.`;
+        const plan = yield* p.exec(["migrate", "plan"]);
+        expect(plan.confirmation).toBeTruthy();
+        expect(plan.statements.at(-1).warning).toContain(text);
+        yield* p.exec(["migrate", "apply"], RegExp(text + ".*--confirm"));
+        yield* p.apply();
+        yield* p.clean;
+        expect(yield* p.insert(2)).toMatch(/SELECT\S* ON \S+\.users/);
+      }),
+  );
+
+  for (const schedule of ["", refresh])
+    it.effect.skipIf(!createUsers)(
+      `lets any account deploy CURRENT_USER ${schedule}`,
+      () =>
+        Effect.gen(function* () {
+          const p = yield* feeding;
+          const deployer = p.at(p.account.url);
+          yield* p.addMigration("view", materialized(current, schedule));
+          // The answer got lost, and the server has the name of the account.
+          const silent = yield* proxy(p.account.url, {
+            rules: [{ match: CREATE, fault: "loseResponse", once: true }],
+          });
+          yield* p.apply(silent.url, /Unknown outcome/);
+          const attempt = silent.sent(CREATE)[0]!.queryId!;
+          yield* p.exec(["migrate", "resolve", attempt]);
+          yield* p.clean;
+          expect(yield* deployer(["schema", "diff"])).toEqual({ changes: [] });
+
+          yield* p.migrate("DROP VIEW mv");
+          yield* p.addMigration("again", materialized(current, schedule));
+          yield* p.apply(p.account.url);
+          yield* p.clean;
+          const drift = p.command("ALTER TABLE mv MODIFY SQL SECURITY NONE");
+          yield* drift;
+          yield* p.exec(
+            ["schema", "diff"],
+            RegExp(`"runs":{"from":"the account that deploys","to":"${none}"}`),
+          );
+          // What restore writes still leaves it to the account.
+          const restore = ["schema", "restore", "--preserve-history"];
+          const plan = yield* deployer(restore);
+          yield* deployer([
+            ...restore,
+            "--allow-destructive",
+            "--confirm",
+            plan.confirmation,
+          ]);
+          yield* p.clean;
+          const [{ sql }] = (yield* p.rows(
+            "SELECT create_table_query AS sql FROM system.tables WHERE database = currentDatabase() AND name = 'mv'",
+          )) as [{ sql: string }];
+          expect(sql).toContain(as(p.account.name));
+        }),
+    );
+
+  it.effect.skipIf(!createUsers)(
+    "stops early if its user or a grant is missing",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* feeding;
+        const add = (clause: string) =>
+          p.addMigration(
+            "view",
+            `CREATE TABLE first (id UInt8) ENGINE=MergeTree ORDER BY id;\n${materialized(clause)}`,
+          );
+        const remove = (dir: string) =>
+          p.fs.remove(join(p.migrations, dir), { recursive: true });
+        const missing = yield* add(as("cb_nobody"));
+        yield* p.exec(
+          ["migrate", "plan"],
+          /The user cb_nobody, who has to run mv, does not exist/,
+        );
+        yield* remove(missing);
+        const deployer = p.at(p.account.url);
+        const open = yield* add(none);
+        yield* deployer(
+          ["migrate", "apply"],
+          /Missing grant ALLOW SQL SECURITY NONE ON \*\.\*/,
+        );
+        yield* remove(open);
+        yield* add(as(p.owner.name));
+        yield* admin(
+          `REVOKE SET DEFINER ON ${p.owner.name} FROM ${p.account.name}`,
+        );
+        yield* deployer(
+          ["migrate", "apply"],
+          RegExp(`Missing grant SET DEFINER ON ${p.owner.name}`),
+        );
+        expect(yield* p.rows("EXISTS TABLE first")).toEqual([{ result: 0 }]);
+        yield* admin(
+          `GRANT SET DEFINER ON ${p.owner.name} TO ${p.account.name}`,
+        );
+        // Without a look at the users, ClickHouse decides.
+        yield* admin(
+          `REVOKE SELECT(name) ON system.users FROM ${p.account.name}`,
+        );
+        yield* deployer(["migrate", "apply"]);
+        yield* p.clean;
+      }),
+  );
+
+  it.effect.skipIf(!createUsers)(
+    "keeps a baseline with a clause, and notices a user with a host",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* emptyProject;
+        const user = yield* role(p.url, [`SELECT, INSERT ON ${p.database}.*`]);
+        for (const name of ["events", "users", "totals"])
+          yield* p.command(
+            `CREATE TABLE ${name} (id UInt32) ENGINE = MergeTree ORDER BY id`,
+          );
+        yield* p.command(materialized(as(user.name)));
+        yield* Effect.addFinalizer(() =>
+          Effect.ignore(p.command("DROP VIEW IF EXISTS mv SYNC")),
+        );
+        yield* p.fs.remove(join(p.dir, "schema"), { recursive: true });
+        const { baseline } = yield* p.exec(["migrate", "adopt"]);
+        expect(
+          yield* p.fs.readFileString(join(p.migrations, baseline)),
+        ).toContain(as(user.name));
+        yield* p.exec(["migrate", "adopt", "--apply"]);
+        const clean = Effect.gen(function* () {
+          expect(yield* p.exec(["schema", "diff"])).toEqual({ changes: [] });
+        });
+        yield* clean;
+
+        // Later migrations can still build on it.
+        yield* p.addMigration("other", "CREATE VIEW o AS SELECT 1 AS x");
+        yield* p.exec(["migrate", "apply"]);
+        yield* clean;
+        // ClickHouse has another user beside this one, with a host in its name.
+        const host = `${user.name}@'localhost'`;
+        yield* admin(`CREATE USER ${host}`);
+        yield* Effect.addFinalizer(() =>
+          Effect.ignore(admin(`DROP USER IF EXISTS ${host}`)),
+        );
+        yield* p.command(`ALTER TABLE mv MODIFY ${as(host)}`);
+        yield* p.exec(["schema", "diff"], /@localhost` SQL SECURITY DEFINER"}/);
+        yield* p.command(`ALTER TABLE mv MODIFY ${as(user.name)}`);
+        yield* clean;
+      }),
   );
 });

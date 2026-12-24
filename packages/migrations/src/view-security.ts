@@ -1,5 +1,15 @@
 import * as Effect from "effect/Effect";
-import { invoker, ordinaryParts, writtenUser } from "./definition.ts";
+import { parseSql } from "@clickbox/core/parser";
+import {
+  currentUser,
+  invoker,
+  materializedParts,
+  ordinaryParts,
+  writtenUser,
+} from "./definition.ts";
+import { queryReads, storedSources, trigger } from "./facts.ts";
+import type { SecurityNote } from "./model.ts";
+import { creates } from "./objects.ts";
 import type { MigrationSteps } from "./source.ts";
 
 // DEFINER and SQL SECURITY decide with whose rights ClickHouse runs the query of
@@ -57,6 +67,9 @@ export const leavesOut = (view: string, from: string) =>
 // A list for a sentence. Names from the migrations only.
 const listed = (tables: Iterable<string>) => [...tables].sort().join(", ");
 
+const userIn = (runs: string) =>
+  runs.slice("DEFINER = ".length, -" SQL SECURITY DEFINER".length);
+
 /** What a clause means for whoever reads the view. */
 const meaning = (runs: string, tables: Iterable<string>) => {
   const reads = listed(tables) || "what it reads";
@@ -64,8 +77,7 @@ const meaning = (runs: string, tables: Iterable<string>) => {
     return `Everyone who reads the view needs their own rights on ${reads}.`;
   if (runs === "SQL SECURITY NONE")
     return `ClickHouse checks nobody's rights on ${reads}, so everyone who may read the view gets its rows.`;
-  const user = runs.slice("DEFINER = ".length, -" SQL SECURITY DEFINER".length);
-  return `ClickHouse reads ${reads} with the rights of ${user}, who needs SELECT there, and everyone who may read the view gets its rows.`;
+  return `ClickHouse reads ${reads} with the rights of ${userIn(runs)}, who needs SELECT there, and everyone who may read the view gets its rows.`;
 };
 
 /**
@@ -77,26 +89,86 @@ export function securityNote(
   from: string | undefined,
   to: string,
   tables: Iterable<string>,
-) {
+): SecurityNote | undefined {
   if ((from ?? invoker) === to)
     return to === invoker
       ? undefined
-      : `${view} ${from ? "keeps" : "has"} ${to}. ${meaning(to, tables)}`;
-  return (
-    (from
-      ? `Who runs ${view} changes from ${from} to ${to}. `
-      : `${view} is created with ${to}. `) + meaning(to, tables)
-  );
+      : { text: `${view} keeps ${to}. ${meaning(to, tables)}`, changes: false };
+  return {
+    text:
+      (from
+        ? `Who runs ${view} changes from ${from} to ${to}. `
+        : `${view} is created with ${to}. `) + meaning(to, tables),
+    changes: from !== undefined,
+  };
 }
+
+// A materialized view can leave this open. With REFRESH, the server then writes the
+// account that creates the view. Without it, there is a case that no clause says.
+const nobody = "no clause";
+const deployer = "the account that deploys";
+
+/** Who runs a materialized view, in words. */
+export const materializedRuns = Effect.fn("ViewSecurity.materializedRuns")(
+  function* (sql: string) {
+    const parts = yield* materializedParts(sql);
+    return (
+      parts?.security ??
+      (parts?.refresh || parts?.securityAt.length ? deployer : nobody)
+    );
+  },
+);
+
+/**
+ * Who runs a materialized view after a statement, who did before, and whose
+ * inserts or refreshes can fail. Nothing if the statement leaves it open and it
+ * was open before.
+ */
+export const materializedNote = Effect.fn("ViewSecurity.materializedNote")(
+  function* (view: string, from: string | undefined, sql: string) {
+    const to = yield* materializedRuns(sql);
+    const parts = yield* materializedParts(sql);
+    const changes = from !== undefined && from !== to;
+    if (!changes && !parts?.securityAt.length) return undefined;
+    const { select } = (yield* parseSql(sql)) as { readonly select?: unknown };
+    const { tables } = queryReads(select);
+    const source = trigger(select) ?? "its source";
+    const others = parts?.refresh
+      ? [...tables]
+      : storedSources(select, source, tables);
+    const destination =
+      parts && "destination" in parts ? parts.destination : view;
+    const means =
+      to === nobody
+        ? others.length
+          ? `Whoever inserts into ${source} then needs SELECT on ${listed(others)}. Without it, their inserts fail.`
+          : `Its query reads nothing but the inserted rows, so whoever inserts into ${source} needs no other rights.`
+        : to === "SQL SECURITY NONE"
+          ? `ClickHouse checks nobody's rights on ${listed(tables)} and ${destination}.`
+          : `ClickHouse runs it with the rights of ${to === deployer ? deployer : userIn(to)}, who needs ${
+              parts?.replaces
+                ? "SELECT, INSERT, CREATE TABLE and DROP TABLE on the whole database, because every refresh fills a new table. Without them, ClickHouse refuses the view."
+                : `SELECT on ${listed(tables)} and INSERT on ${destination}. Without them, ${parts?.refresh ? "its refreshes" : `inserts into ${source}`} fail.`
+            }`;
+    const says = changes
+      ? to === nobody
+        ? `${view} loses ${from}.`
+        : `Who runs ${view} changes from ${from} to ${to}.`
+      : `${view} ${from ? "keeps" : "is created with"} ${to === deployer ? "CURRENT_USER" : to}.`;
+    return { text: says + " " + means, changes } satisfies SecurityNote;
+  },
+);
 
 const runsNow = (sql: string | undefined) =>
   sql === undefined
     ? Effect.succeed(undefined)
-    : Effect.map(ordinaryParts(sql), (parts) =>
-        parts
-          ? (parts.runs ?? "a clause that Clickbox cannot read")
-          : undefined,
-      );
+    : Effect.gen(function* () {
+        const parts = yield* ordinaryParts(sql);
+        if (parts) return parts.runs ?? "a clause that Clickbox cannot read";
+        return (yield* materializedParts(sql))
+          ? yield* materializedRuns(sql)
+          : undefined;
+      });
 
 /** Who runs a view that changed on the target, if that is another user now. */
 export const securityDrift = Effect.fn("ViewSecurity.drift")(function* ({
@@ -117,11 +189,12 @@ export const driftNote = (
   { from, to }: { readonly from: string; readonly to: string },
 ) => `Who runs ${view} changed from ${from} to ${to}.`;
 
-/** The last definition of every ordinary view, also of one that was dropped. */
+/** The last definition of every view, also of one that was dropped. */
 export const lastViews = (steps: MigrationSteps) => {
   const last = new Map<string, string>();
   for (const step of steps)
-    if (step.kind === "ordinaryView") last.set(step.target, step.sql);
+    if (creates(step, "view", "materialized view"))
+      last.set(step.target, step.sql);
   return [...last].map(([name, sql]) => ({ name, sql }));
 };
 
@@ -152,14 +225,33 @@ export const lostClause = Effect.fn("ViewSecurity.lostClause")(function* (
   return undefined;
 });
 
-/** The first view that loses its clause because schema/ does not have it. */
+/**
+ * The first view that loses its clause because schema/ does not have it. Every
+ * view with REFRESH shows a user on a server, so only `before`, from the migrations, tells
+ * whether somebody chose that one.
+ */
 export const checkStated = Effect.fn("ViewSecurity.checkStated")(function* (
   desired: MigrationSteps,
   before: readonly { readonly name: string; readonly sql: string }[],
+  live: typeof before = [],
 ) {
   for (const step of desired) {
+    if (creates(step, "materialized view")) {
+      const parts = yield* materializedParts(step.sql);
+      if (!parts || parts.securityAt.length) continue;
+      for (const { name, sql } of [...(parts.refresh ? [] : live), ...before]) {
+        if (name !== step.target) continue;
+        const was = yield* materializedParts(sql);
+        if (was?.securityAt.length)
+          return {
+            path: step.target,
+            reason: `${name} has ${was.security ?? currentUser}, and its definition in schema/ does not say who runs it. Add the clause there to keep it. To remove it on purpose, write a migration by hand that drops the view and creates it without the clause.`,
+          };
+      }
+      continue;
+    }
     if (step.kind !== "ordinaryView") continue;
-    for (const { name, sql } of before) {
+    for (const { name, sql } of [...live, ...before]) {
       if (name !== step.target) continue;
       const reason = yield* notStated(step, sql);
       if (reason) return { path: step.target, reason };

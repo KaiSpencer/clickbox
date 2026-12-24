@@ -26,7 +26,7 @@ import {
 import { takenAway } from "@clickbox/core/dictionary";
 import { parseSql } from "@clickbox/core/parser";
 import { declaredViews, invokerViews } from "./definition.ts";
-import { checkStated } from "./view-security.ts";
+import { checkStated, lastViews } from "./view-security.ts";
 import { assignedSettings, mergeMode, projections } from "./facts.ts";
 import { changesParts, classify, keptTables, singleSteps } from "./model.ts";
 import { byHand, hiddenReason, hidingValues } from "./hidden.ts";
@@ -339,7 +339,7 @@ export const generate = Effect.fn("Schema.generate")(function* (
       );
   if (!revert) {
     yield* checkSources(root, desired).pipe(namesView(desired));
-    const lost = yield* checkStated(desired, before);
+    const lost = yield* checkStated(desired, lastViews(history), before);
     if (lost) return yield* fault(lost.path, lost.reason);
   }
   const after = yield* reconstructChecked(desired, root).pipe(
