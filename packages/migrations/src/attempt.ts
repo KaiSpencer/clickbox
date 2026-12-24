@@ -12,7 +12,13 @@ import {
   MigrationJournal,
 } from "./journal.ts";
 import { jobKind, rebuildOf } from "./model.ts";
-import { Event, isZone, newAttempts, withoutRejections } from "./plan.ts";
+import {
+  Event,
+  isZone,
+  newAttempts,
+  newEvents,
+  withoutRejections,
+} from "./plan.ts";
 
 // Only the caller that still owns dispatch can prove it never sent the SQL.
 // If either reconciliation request fails, leave the attempt unresolved.
@@ -146,6 +152,43 @@ export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
       event,
       `A migration has run or started since this ${jobKind(event.path)} began.`,
       `Check migrate status, then run the ${jobKind(event.path)} again.`,
+    );
+});
+
+// Looks again just before a job is recorded as verified. A migration can drop a
+// column and add it back, or let another view write to the destination, and the
+// tables look the same afterwards. So any migration stops the job, whatever it
+// is about. The next command knows it, and repeats only the checks.
+export const checkMigrationsAfterRun = Effect.fn(
+  "Attempt.checkMigrationsAfterRun",
+)(function* (id: string, job: string, action: string, known: readonly Event[]) {
+  const migrations = yield* MigrationJournal.pipe(
+    Effect.provide(MigrationJournal.clickhouse(id)),
+  );
+  const history = yield* Effect.result(migrations.read);
+  const attempts = new Set(known.map((e) => e.attempt));
+  const unverified =
+    "Every batch is written, but this run did not record the job as verified.";
+  const again =
+    action === "reverify"
+      ? `check backfill status, and reverify if it says "needs verification"`
+      : "resume";
+  if (
+    history._tag === "Failure" ||
+    // A journal that is gone reads as an empty one.
+    !attempts.isSubsetOf(new Set(history.success.map((e) => e.attempt)))
+  )
+    return yield* fault(
+      job,
+      `Cannot read the migration journal again. ${unverified} Check migrate status, then ${again}. That repeats only the checks and inserts nothing again.`,
+    );
+  const paths = new Set(
+    newEvents(history.success, attempts).map((e) => e.path),
+  );
+  if (paths.size)
+    return yield* fault(
+      job,
+      `A migration ran in the meantime: ${[...paths].join(", ")}. ${unverified} If it did not change the tables or the view of this job, ${again}. That repeats only the checks and inserts nothing again. If it did, Clickbox can't tell whether earlier batches still fit. Compare it with the columns and the view that the job uses. If it changed their values, start over with a new destination table and a new job.`,
     );
 });
 

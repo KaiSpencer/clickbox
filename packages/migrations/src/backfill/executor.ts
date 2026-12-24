@@ -3,6 +3,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import {
   checkMigrations,
+  checkMigrationsAfterRun,
   checkOtherRuns,
   insertOutcome,
   startAttempt,
@@ -27,11 +28,7 @@ import {
   rowsOf,
   stateOf,
 } from "./visible.ts";
-import {
-  checkMigrationsAfterRun,
-  checkViewAfterRun,
-  compareDefinitions,
-} from "./checked.ts";
+import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import { parseFilter } from "./filter.ts";
 import { checkFilterColumns } from "./scaffold.ts";
 import {
@@ -516,11 +513,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, spec.destination, expected, applied);
   yield* sameZone;
-  yield* checkMigrationsAfterRun(name, context, [
-    spec.source,
-    spec.destination,
-    view,
-  ]);
+  yield* checkMigrationsAfterRun(id, name, action, context.migrationEvents);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     "verified",

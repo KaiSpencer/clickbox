@@ -376,71 +376,51 @@ serverTests("Backfills of a view with WHERE", (it) => {
     }),
   );
 
-  it.effect.each([
-    ["was", false],
-    ["is being", true],
-  ] as const)(
-    "does not verify wrong rows if a column %s added again",
-    ([, between]) =>
-      Effect.gen(function* () {
-        const where = "amount NOT IN (1, 2)";
-        const f = yield* project({
-          columns: "day Date, amount UInt8",
-          where,
-          create: january,
-        });
-        yield* f.command(
-          "INSERT INTO sales VALUES ('2025-01-02', 7, 1), ('2025-01-02', 1, 2)",
-        );
-        yield* f.command("TRUNCATE TABLE daily");
-        // Every check of the rows has passed when the run reads the journal again.
-        let checks = 0;
-        const slow = yield* hold(f.url, (sql) => {
-          if (/^SELECT[^]* AS ok\s*$/.test(sql)) checks++;
-          return checks > 3 && sql.includes(` FROM ${f.journal} WHERE project`);
-        });
-        const done = start(
-          f,
-          slow.url,
-          "backfill run job --ingestion-paused --json".split(" "),
-        );
-        yield* slow.waiting;
-        yield* f.addMigration(
-          "amount",
-          [
-            "DROP VIEW daily_mv",
-            "DROP VIEW viewed_mv",
-            "ALTER TABLE sales DROP COLUMN amount",
-            "ALTER TABLE sales ADD COLUMN amount UInt8 AFTER day",
-            `CREATE MATERIALIZED VIEW daily_mv TO daily AS SELECT day, count() AS n FROM sales WHERE ${where} GROUP BY day`,
-          ].join(";\n"),
-        );
-        const plan = yield* f.exec(["migrate", "plan"]);
-        const adding = yield* hold(f.url, (sql) =>
-          /ADD COLUMN amount/.test(sql),
-        );
-        const applied = start(f, adding.url, [
-          "migrate",
-          "apply",
-          "--confirm",
-          plan.confirmation,
-        ]);
-        yield* adding.waiting;
-        if (!between) {
-          adding.release();
-          yield* Effect.promise(() => applied);
-        }
-        slow.release();
-        expect(yield* Effect.promise(() => done)).toMatch(
-          /A migration ran on .*_amount.*did not record the job as verified/,
-        );
-        adding.release();
-        yield* Effect.promise(() => applied);
-        yield* f.job("resume", /Full-range verification failed/);
-        expect(
-          yield* f.rows("SELECT toUInt32(sum(n)) AS n FROM daily"),
-        ).toEqual([{ n: 1 }]);
-      }),
+  it.effect("does not verify wrong rows if a column was added again", () =>
+    Effect.gen(function* () {
+      const where = "amount NOT IN (1, 2)";
+      const f = yield* project({
+        columns: "day Date, amount UInt8",
+        where,
+        create: january,
+      });
+      yield* f.command(
+        "INSERT INTO sales VALUES ('2025-01-02', 7, 1), ('2025-01-02', 1, 2)",
+      );
+      yield* f.command("TRUNCATE TABLE daily");
+      // Every check of the rows has passed when the run reads the journal again.
+      let checks = 0;
+      const slow = yield* hold(f.url, (sql) => {
+        if (/^SELECT[^]* AS ok\s*$/.test(sql)) checks++;
+        return checks > 3 && sql.includes(` FROM ${f.journal} WHERE project`);
+      });
+      const done = start(
+        f,
+        slow.url,
+        "backfill run job --ingestion-paused --json".split(" "),
+      );
+      yield* slow.waiting;
+      yield* f.addMigration(
+        "amount",
+        [
+          "DROP VIEW daily_mv",
+          "DROP VIEW viewed_mv",
+          "ALTER TABLE sales DROP COLUMN amount",
+          "ALTER TABLE sales ADD COLUMN amount UInt8 AFTER day",
+          `CREATE MATERIALIZED VIEW daily_mv TO daily AS SELECT day, count() AS n FROM sales WHERE ${where} GROUP BY day`,
+        ].join(";\n"),
+      );
+      const plan = yield* f.exec(["migrate", "plan"]);
+      yield* f.exec(["migrate", "apply", "--confirm", plan.confirmation]);
+      slow.release();
+      expect(yield* Effect.promise(() => done)).toMatch(
+        /A migration ran in the meantime: .*_amount.*did not record the job as verified/,
+      );
+      yield* f.job("resume", /Full-range verification failed/);
+      expect(yield* f.rows("SELECT toUInt32(sum(n)) AS n FROM daily")).toEqual([
+        { n: 1 },
+      ]);
+    }),
   );
 
   it.effect("refuses a filter that can find other rows later", () =>

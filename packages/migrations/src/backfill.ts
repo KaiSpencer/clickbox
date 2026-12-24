@@ -1,5 +1,6 @@
 import {
   checkMigrations,
+  checkMigrationsAfterRun,
   checkOtherRuns,
   insertOutcome,
   running,
@@ -64,11 +65,7 @@ import {
   unclear,
 } from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
-import {
-  checkMigrationsAfterRun,
-  checkViewAfterRun,
-  compareDefinitions,
-} from "./backfill/checked.ts";
+import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
 export {
   loadDefinition,
@@ -1200,11 +1197,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, destination, expected, applied);
-  yield* checkMigrationsAfterRun(name, { id, root, action, migrationEvents }, [
-    source,
-    destination,
-    view,
-  ]);
+  yield* checkMigrationsAfterRun(id, name, action, migrationEvents);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     crypto.randomUUID(),
