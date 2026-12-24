@@ -30,6 +30,7 @@ import {
 } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import { parseFilter } from "./filter.ts";
+import { checkFirstReverify } from "./reverify.ts";
 import { checkFilterColumns } from "./scaffold.ts";
 import {
   checkPath,
@@ -258,7 +259,9 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   if ((status.state === "needs verification") !== (action === "reverify"))
     return yield* fault(
       name,
-      "Reverify only a previously verified job after a schema change.",
+      status.state === "needs verification"
+        ? `The schema changed. Check the change, then run clickbox backfill reverify ${name} --ingestion-paused.`
+        : "Reverify only a job whose batches are all verified, after a schema change.",
     );
   if (status.state === "verified") return summary();
   if (requested && action !== "resume" && action !== "reverify")
@@ -294,17 +297,23 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
       (b) => b.phase === "pending" || b.phase === "rejected",
     );
   const unwritten = nothingCopied();
+  // Nothing has compared the whole range and the definitions yet.
+  const first = !records.some((e) => /^(re)?verified/.test(e.path));
   const view =
-    context.checked && action !== "reverify"
-      ? yield* compareDefinitions(
-          name,
-          spec,
-          context.checked,
-          expected,
-          applied,
-          !unwritten,
-        )
-      : undefined;
+    action === "reverify"
+      ? first
+        ? yield* checkFirstReverify(job, context.checked, expected, applied)
+        : undefined
+      : context.checked
+        ? yield* compareDefinitions(
+            name,
+            spec,
+            context.checked,
+            expected,
+            applied,
+            unwritten ? "start" : "resume",
+          )
+        : undefined;
   if (
     unwritten &&
     (yield* db.rows(
@@ -508,12 +517,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   if (!verified(yield* db.rows(job.verify, params(spec.range.type, full))))
     return yield* fault(
       name,
-      "Full-range verification failed. ClickHouse may have skipped rows in single batches, although it finds them in the whole range. See https://clickbox.dev/docs/backfills#if-clickhouse-skips-rows. Otherwise fix the data and resume without reinserting.",
+      `Full-range verification failed. ClickHouse may have skipped rows in single batches, although it finds them in the whole range. See https://clickbox.dev/docs/backfills#if-clickhouse-skips-rows. Otherwise fix the data and ${action === "reverify" ? "reverify" : "resume"} without reinserting.`,
     );
   if (view !== undefined)
     yield* checkViewAfterRun(name, view, spec.destination, expected, applied);
   yield* sameZone;
-  yield* checkMigrationsAfterRun(id, name, action, context.migrationEvents);
+  yield* checkMigrationsAfterRun(id, name, context.migrationEvents);
   yield* save(
     action === "reverify" ? "reverified/" + digest : "verified",
     "verified",

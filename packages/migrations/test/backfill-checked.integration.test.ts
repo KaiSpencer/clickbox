@@ -39,7 +39,7 @@ const project = Effect.fn(function* (sql: string) {
   const job = yield* readJob(root, "job");
   const compare = Effect.fn(function* (
     checked: Checked = job.checked!,
-    started = false,
+    when: "start" | "resume" | "reverify" = "start",
     edit: (expected: Snapshot) => Snapshot = (expected) => expected,
   ) {
     const steps = yield* load(root);
@@ -50,7 +50,7 @@ const project = Effect.fn(function* (sql: string) {
       checked,
       expected,
       steps,
-      started,
+      when,
     ).pipe(
       Effect.catch((e) => Effect.succeed("reason" in e ? e.reason : String(e))),
     );
@@ -119,7 +119,8 @@ it.layer(platform)((it) => {
         const other = respelled(job.checked!);
         expect(other).not.toEqual(job.checked);
         expect(yield* compare(other)).toBe("totals_mv");
-        expect(yield* compare(other, true)).toBe("totals_mv");
+        expect(yield* compare(other, "resume")).toBe("totals_mv");
+        expect(yield* compare(other, "reverify")).toBe("totals_mv");
       }),
     60_000,
   );
@@ -277,7 +278,7 @@ it.layer(platform)((it) => {
         expect(first).toMatch(
           /^totals_mv changed after this job was created, in 20270102000000_query\. .*new database.*remove "checked"/,
         );
-        const later = yield* p.compare(checked, true);
+        const later = yield* p.compare(checked, "resume");
         expect(later).toMatch(/^totals_mv changed .*Restore the definition/);
         expect(later).not.toMatch(/"checked"|remove/);
       }
@@ -293,7 +294,7 @@ it.layer(platform)((it) => {
         "20270105000000_back",
         "ALTER TABLE totals_mv MODIFY QUERY SELECT id, sum(amount) AS n FROM events GROUP BY id;",
       );
-      expect(yield* p.compare(undefined, true)).toBe("totals_mv");
+      expect(yield* p.compare(undefined, "resume")).toBe("totals_mv");
     }),
   );
 
@@ -384,7 +385,7 @@ it.layer(platform)((it) => {
       }
       // Bytes that are not UTF-8 are compared too.
       expect(
-        yield* p.compare(checked, false, (expected) =>
+        yield* p.compare(checked, "start", (expected) =>
           expected.map((t) =>
             t.name === "events"
               ? { ...t, sql: t.sql.replace(/;?$/, " COMMENT '\\xFF'") }
@@ -428,7 +429,7 @@ it.layer(platform)((it) => {
           view,
       );
       expect(yield* p.compare()).toBe("totals_mv");
-      expect(yield* p.compare(undefined, true)).toBe("totals_mv");
+      expect(yield* p.compare(undefined, "resume")).toBe("totals_mv");
     }),
   );
 

@@ -161,7 +161,7 @@ export const checkMigrations = Effect.fn("Attempt.checkMigrations")(function* (
 // is about. The next command knows it, and repeats only the checks.
 export const checkMigrationsAfterRun = Effect.fn(
   "Attempt.checkMigrationsAfterRun",
-)(function* (id: string, job: string, action: string, known: readonly Event[]) {
+)(function* (id: string, job: string, known: readonly Event[]) {
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
@@ -169,10 +169,9 @@ export const checkMigrationsAfterRun = Effect.fn(
   const attempts = new Set(known.map((e) => e.attempt));
   const unverified =
     "Every batch is written, but this run did not record the job as verified.";
+  // A changed schema needs reverify, also after a run.
   const again =
-    action === "reverify"
-      ? `check backfill status, and reverify if it says "needs verification"`
-      : "resume";
+    'check backfill status, then reverify if it says "needs verification" and resume if not';
   if (
     history._tag === "Failure" ||
     // A journal that is gone reads as an empty one.

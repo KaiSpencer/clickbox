@@ -140,7 +140,7 @@ A backfill inserts by table name, so after a swap its rows would go to the wrong
 3. Before the first insert of the process, read the migration journal (`checkMigrations`). Stop if it has an attempt that was not there when the process began.
 4. Insert, then append `succeeded`.
 
-A swap appends its own `started`, then reads the migration journal (`soleAttempt`), then the whole backfill journal (`checkUnfinished`), and only then sends `EXCHANGE TABLES`. It continues only if every job in that journal is finished: a `verified` row, exactly one acknowledged attempt per batch, and nothing open. A copy that was given up needs a `closed` row and nothing open.
+A swap appends its own `started`, then reads the migration journal (`soleAttempt`), then the whole backfill journal (`checkUnfinished`), and only then sends `EXCHANGE TABLES`. It continues only if every job in that journal is finished: a `verified` or `reverified` row, exactly one acknowledged attempt per batch, and nothing open. A copy that was given up needs a `closed` row and nothing open.
 
 Take any insert and any swap that is sent, and compare the insert's `started` row with the swap's read of the backfill journal:
 
@@ -159,7 +159,7 @@ The other rows of a job do not insert anything:
 | Row | Why it cannot hide an insert |
 | --- | --- |
 | `verified` | A run writes it after it has seen every batch acknowledged. If another attempt is open or acknowledged for any batch, the job is not finished, whatever this row says. Two runs can both write it. They count if both have the digest of the job. |
-| `reverified` and a check of one batch | They only read, so two runs can both write one. The job must still have a `verified` row and one attempt per batch. |
+| `reverified` and a check of one batch | They only read, so two runs can both write one. The job must still have one acknowledged attempt and a passed check for every batch. A job whose schema changed before it was verified has no `verified` row, but then `checkOtherRuns` still stops every insert, because each batch has an attempt. |
 | `succeeded` from `backfill resolve` | It needs proof from the query log that this insert has ended. |
 | `failed` after an insert was sent | It needs an answer from the server that proves that nothing was written. |
 | Pause and resume requests | They are not part of the state of a job. |
