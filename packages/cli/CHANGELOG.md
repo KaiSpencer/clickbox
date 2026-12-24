@@ -1,5 +1,103 @@
 # clickbox-cli
 
+## 0.10.0
+
+### Minor Changes
+
+- 9662cc0: `migrate adopt` supports dictionaries. It orders them with the tables and views that use them, and names what else to select with `--table`. It refuses a dictionary with inline credentials, or with something else that Clickbox does not support, and never shows its definition.
+- ecf62d3: `backfill create` now supports views that group by `toDate(ts)` or `toDate(ts, 'Asia/Tokyo')` of a `DateTime`. `--from` and `--to` are days in the time zone that the view uses, and days with 23 or 25 hours are copied as a whole.
+
+  If neither the column nor the key names a time zone, such a job also records the one in use, and stops if it changes before the job is verified.
+
+  Upgrade the CLI everywhere before you commit such a job. Earlier versions refuse it with `Invalid version 2 backfill.json`.
+
+- 9c7f2bd: A backfill can now be verified if its schema changed after every batch was checked but before the job was verified, for example because a migration added a column that the job doesn't use. `status` then says `needs verification` instead of `blocked`, and `backfill reverify` finishes the job without inserting anything. It names the change and stops if the job uses a changed column, or if the view, the destination or anything else in the source changed.
+
+  Upgrade the CLI everywhere, including CI, before you use `reverify` on such a job. Earlier versions then report `Inconsistent journal` for this job, and migrations that wait for it stay blocked there.
+
+- 9e795e8: `backfill create` now supports views with a `WHERE` that compares columns with fixed values, such as `status IN ('paid', 'sent') AND amount > 0`. It refuses filters that could find other rows later or with other settings, such as `ts > now()`, and says why.
+
+  Such a job stops if its files and the definition of the view no longer have the same filter.
+
+  Upgrade the CLI everywhere before you commit such a job. Earlier versions refuse it with `Invalid version 2 backfill.json`.
+
+- f7d4a59: `clickbox dev` now also works in projects without a `schema/` directory. It creates the local database from `external/` and all your migrations, then loads `seed/`. New statements at the end of your migrations run in place if they keep every row. If you edit or remove a statement that already ran, or a new one could lose, rewrite or change rows, Clickbox explains why and offers a reset. Every new `MODIFY COLUMN` with a type or default also needs a reset. So does a new column, unless the table uses `MergeTree` or `ReplacingMergeTree`, and a new projection, unless it uses `MergeTree`, because merges of other engines could change your rows.
+
+  In projects with `schema/`, a change no longer runs if you made a table, column, index or projection of the same name in the local database yourself, or changed the type of a column that it modifies. Clickbox names it instead.
+
+  An ordinary view with the name of one in your definitions belongs to the definitions. If you replaced it by hand in the local database, the next change to it replaces or drops yours. New tables and views are created without `IF NOT EXISTS` there, so ClickHouse refuses a name that you took while a change was running.
+
+- eb526c6: Support `CREATE DICTIONARY` in `schema/`, and column defaults and views there that use a dictionary. `migrate generate` creates new dictionaries, and orders tables, dictionaries and views by what they use. `migrate check` compares dictionaries too, and `clickbox dev` creates them empty.
+
+  A missing file never drops a dictionary. `migrate generate`, `migrate check` and `schema push` stop and say what to add to `schema/`. To drop the dictionary instead, run `migrate generate` with `--drop-dictionary <name>`.
+
+- e5153c5: Support `CREATE DICTIONARY` and `DROP DICTIONARY` in migrations, for tables that Clickbox manages and for PostgreSQL, MySQL and HTTP sources with a named collection. Clickbox refuses a definition with a password, an address or an option that it does not know, and keeps the statement out of errors, `--json` and the migration history. It also hides the definition of a live dictionary that it would refuse.
+
+  Clickbox refuses changes to a table that would break a dictionary that reads it, and stops before a dictionary is dropped while a default or a view still uses it. It does not check dictionaries that no migration created. `migrate plan` lists them, and `--confirm` approves that list.
+
+- 27c179b: Support `dictGet`, `dictGetOrDefault`, `dictGetOrNull` and `dictHas` in column defaults, views, materialized views and typed queries, for dictionaries that a migration creates. Offline checks know their types without loading the dictionary. Clickbox refuses an unknown dictionary or attribute, a name that is not in quotes, a key that is the same for every row in a statement that is not applied yet, and `DROP DICTIONARY` while a default or a view in your migrations uses it. `migrate check` and `clickbox ci` only warn about such a key. `migrate plan` warns that inserts and queries fail while the dictionary cannot load.
+
+  `schema push` can change a table that a dictionary reads, unless the change would break the dictionary.
+
+- 1c7c5be: Change the sorting key, primary key or partition key of a `MergeTree` table that holds rows. `clickbox rebuild create <table>` writes the migration from `schema/`, `clickbox rebuild run <table> --ingestion-paused` copies and compares the rows, and `clickbox migrate apply` swaps the tables. Writes must stay paused from the start of the copy until the swap. It works for plain `MergeTree` tables on one server, not on ClickHouse Cloud. Before you pause writes, `rebuild create` and `migrate apply` look for rows that do not fit the new table. This finds most problems, not all of them. If a copy stops later, the old table keeps its rows and stays in use. See the new guide "Rebuild a table".
+
+  `migrate generate`, `migrate check`, `migrate rebase` and `schema push` leave out the old table that a rebuild keeps, until you drop it with `--drop-table`.
+
+- e4b4fe8: `schema accept`, `schema restore` and `schema push` support dictionaries. `accept` records a changed dictionary in a new migration. `restore` and `push` use `CREATE OR REPLACE DICTIONARY`, so the name always exists, and never send it again after a lost answer. To drop a dictionary, pass `--drop-dictionary <name>`.
+
+  They refuse to record or replace a dictionary with inline credentials, or with something else that Clickbox does not support, and never show its definition.
+
+- 3fe75b5: Support `CREATE OR REPLACE DICTIONARY` in migrations. `migrate generate` writes it when a dictionary in `schema/` changes, in an order that works for the tables and views that use the dictionary.
+
+  Clickbox compares both definitions. It refuses a new one without an attribute that a default or a view uses, or with another type for it, another key or another kind of layout. `migrate plan` warns that the dictionary has to load again, and that stored rows keep the values that were looked up when they were inserted. After a lost answer, Clickbox never sends the statement again, and `migrate resolve` records it only if the target has a new dictionary with the intended definition.
+
+- fa55363: `rebuild restart` now also works after an insert whose outcome is unknown, for example because the connection was lost and the query log has no record of it. Before, such a rebuild could not go on, and later migrations waited for it.
+
+  Each insert of a copy now carries a condition that lets it write only to the table that the copy began with. If it still arrives after the restart, it fails and writes nothing to the new copy. `restart` says that the outcome is unknown before it asks for approval, and never sends the insert again.
+
+  Inserts that an earlier version of Clickbox sent do not have this condition. If the outcome of one is unknown, `restart` still refuses until `rebuild resolve` has found it in the query log. A copy that an earlier version has started can continue.
+
+  After a restart with an unknown insert, use this version or a later one for the rest of the rebuild. Earlier versions see the open insert and refuse to copy or swap the tables.
+
+- 3cdf71e: `migrate revert` supports migrations that create, replace or drop a dictionary. The earlier definition comes from your migrations. To undo a migration that creates a dictionary, pass `--drop-dictionary <name>`. If a later migration needs what the revert would remove, the error now names what needs it, for tables and views too.
+
+  `migrate apply` now looks for objects that started to use a dictionary right before it sends `DROP DICTIONARY`, after it recorded the attempt. If it finds one, it sends nothing and records the attempt as failed.
+
+### Patch Changes
+
+- f7d526e: A backfill is no longer recorded as verified if a migration ran in the meantime. For example, a column that was dropped and added again looks the same, but the copied rows can have other values. The error names the migration. If it has nothing to do with the job, `resume` repeats only the checks and inserts nothing again.
+- 5c4d097: You can upgrade in the middle of a rebuild. A copy that Clickbox 0.9.0 has started, paused or verified continues where it was.
+
+  In rare cases `rebuild status` asks you to run `rebuild restart` instead. The table keeps all its rows. This can happen if:
+
+  - the table has more than 10 million rows and no partitions, and ClickHouse has not merged away rows that you deleted with `DELETE FROM`,
+  - the partition key depends on the time zone of the server, for example `toYYYYMM(ts)` with a `DateTime` that has no time zone of its own, and that time zone has changed since the rows were written, or
+  - the table has partitions and a column of its own named `_partition_value`.
+
+- 654f320: `clickbox dev` no longer runs a change from `schema/` in place if merges could then change or delete your local rows. Before, a new number column in a `SummingMergeTree` table deleted older rows whose numbers were all 0. A new column now needs a reset, unless the table uses `MergeTree` or `ReplacingMergeTree`. A new or dropped projection needs one, unless the table uses `MergeTree`. A table whose `TTL` has a `GROUP BY` always needs one for these changes. The same goes for a table that you replaced by hand with one of another engine.
+
+  The note about a removed `TTL` in `clickbox dev`, `migrate generate` and `migrate plan` now names the rule that is gone. It said that nothing expires any more, even if the table or a column had another `TTL`.
+
+- cad0265: Clickbox now gets complete answers from the server, or stops, if the settings of the ClickHouse user cut results short without an error. This concerns `limit`, `offset`, `page`, overflow modes such as `read_overflow_mode = 'break'`, `additional_table_filters`, `additional_result_filter`, `filter`, the query cache and a few others.
+
+  Before, with `limit` set for the user or its settings profile and a history with more rows than that, `migrate apply` could send a statement again that was already applied. An `INSERT` then stored its rows twice. `migrate resolve` could record an attempt as verified that the server had refused. `migrate plan` could also miss a view that a change breaks. The default settings of ClickHouse are not affected.
+
+  Clickbox now sends the default of these settings with everything it reads. Your migration statements keep the settings of your user, and a `SETTINGS` clause in a query still wins.
+
+  **Accounts with a locked setting:** if the server does not let the account change one of these settings and it has another value than the default, such as `limit = 1000`, commands that read from the server now stop. The error names the setting and the value to set for the account or in its settings profile. A setting that is locked at its default is fine.
+
+  If the user has a `filter`, which cannot be turned off, commands that read the migration history stop. Rebuilds and backfills now also handle `page`.
+
+- 82afbb3: `migrate plan` warns if an ordinary view sets `compatibility` to a version before 21.2 in its own `SETTINGS` and reads something that the migration changes. On ClickHouse 26.6 and 26.7, the target gives a wrong answer about the types of such a view before the migration has run. So `plan` said nothing, and only `apply` reported a view with outdated types, after the last statement.
+- 8042526: A typed query no longer promises a row type that a parameter can change through a name from `ARRAY JOIN`, `WHERE`, the select list or a subquery. Before, only names from `WITH` counted. Such a query now has `Record<string, unknown>` rows, also if the name stands for only the parameter, as in `SELECT id FROM (SELECT {id:UInt64} AS id)` or `SELECT id FROM t ARRAY JOIN {ids:Array(UInt64)} AS id`. An alias in the outer select list, as in `SELECT {id:UInt64} AS id`, keeps its exact type. A parameter behind a scalar subquery is still not noticed.
+- 5dbce5a: Success now means that the rows were written, also for a table with the setting `async_insert = 1`.
+
+  ClickHouse can queue inserts into such a table although Clickbox sends `async_insert = 0`. If your account or client also had `wait_for_async_insert = 0` (the default is 1), an insert was reported as done before ClickHouse had checked its rows. Rows that it refused later were lost without an error. This affected `insert()`, writers and `INSERT` statements in migrations on every supported ClickHouse version, and `INSERT … SELECT` in commands, backfills and rebuilds since ClickHouse 26.10.
+
+  - `clickbox` now waits until such rows are written. If the account may not change this setting, the error names it.
+  - `clickbox-cli` now sends its writes with settings that stop ClickHouse from queueing them, and benchmarks wait for their rows. A `SETTINGS` clause in the SQL of a dev fixture still wins. Migrations do not accept one on an `INSERT` of rows. Before, a server that turned the setting on for all tables could also store the migration history under the wrong database, whatever `wait_for_async_insert` was. Later commands then did not find it, and `migrate status` showed applied migrations as pending.
+  - `migrate resolve`, `backfill resolve` and `rebuild resolve` no longer take the query log as proof for an insert that was queued without waiting, or if the log does not show whether it was.
+
 ## 0.9.0
 
 ### Minor Changes
