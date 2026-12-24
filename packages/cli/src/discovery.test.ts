@@ -59,3 +59,16 @@ test("selects by name what it finds on disk", () => {
     rmSync(root, { recursive: true });
   }
 });
+
+test("names clickbox init if tsconfig.json has no entry yet", () => {
+  const root = mkdtempSync(join(tmpdir(), "clickbox-discovery-"));
+  try {
+    const file = join(root, "tsconfig.json");
+    writeFileSync(file, "{}");
+    expect(() => project(root)).toThrow(
+      `Expected clickbox-cli in ${file}. Run clickbox init to add it.`,
+    );
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+});

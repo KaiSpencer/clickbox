@@ -38,7 +38,9 @@ export function project(
   if (explicitPaths && input === undefined && !found?.directory)
     found = undefined;
   if (found && !found.directory)
-    throw new InputError("Expected clickbox-cli in " + found.path);
+    throw new InputError(
+      `Expected clickbox-cli in ${found.path}. Run clickbox init to add it.`,
+    );
   return {
     root: found ? dirname(found.path) : root,
     config: found?.path,

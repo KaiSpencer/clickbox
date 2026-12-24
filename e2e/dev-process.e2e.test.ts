@@ -314,7 +314,7 @@ test("checks definitions first and adapts what one server cannot run", async () 
   expect(unmapped).toEqual({
     code: 1,
     stdout: "",
-    stderr: `Expected clickbox-cli in ${join(project.root, "tsconfig.json")}\n`,
+    stderr: `Expected clickbox-cli in ${join(project.root, "tsconfig.json")}. Run clickbox init to add it.\n`,
   });
   await rm(join(project.root, "tsconfig.json"));
   await expect(docker("inspect", project.name)).rejects.toThrow();
