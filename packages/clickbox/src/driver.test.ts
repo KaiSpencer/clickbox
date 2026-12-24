@@ -15,6 +15,12 @@ test("blames the account only for settings that it may not change", () => {
   expect(rejected("Setting limit should not be changed")).toThrow(
     /^ClickHouse rejected the query\. This account may not change the setting limit$/,
   );
+  // The message can quote a value.
+  expect(
+    rejected(
+      "Setting log_comment shouldn't be 'Setting 'enable_analyzer' cannot be disabled'",
+    ),
+  ).toThrow(/This account may not change the setting log_comment$/);
   // From 26.9.
   expect(
     rejected(

@@ -227,7 +227,10 @@ test("names the setting, its value and where to change it", () => {
   expect(refused("command", limit)).not.toContain("'0'");
   expect(refused("query", limit, "BAD_ARGUMENTS")).toBeUndefined();
   expect(
-    refused("query", "Setting log_comment shouldn't be 'x cannot be disabled'"),
+    refused(
+      "query",
+      "Setting log_comment shouldn't be 'Setting 'enable_analyzer' cannot be disabled'",
+    ),
   ).toMatch(/does not let this account change the setting log_comment/);
   // From 26.9. No account can change this.
   for (const name of ["enable_analyzer", "allow_experimental_analyzer"])

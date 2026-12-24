@@ -60,13 +60,19 @@ test("selects by name what it finds on disk", () => {
   }
 });
 
-test("names clickbox init if tsconfig.json has no entry yet", () => {
+test("says how to add a missing entry", () => {
   const root = mkdtempSync(join(tmpdir(), "clickbox-discovery-"));
   try {
     const file = join(root, "tsconfig.json");
     writeFileSync(file, "{}");
     expect(() => project(root)).toThrow(
       `Expected clickbox-cli in ${file}. To add it, run clickbox init in the directory of that file.`,
+    );
+    // clickbox init does not edit this one.
+    const other = join(root, "tsconfig.app.json");
+    writeFileSync(other, "{}");
+    expect(() => project(other)).toThrow(
+      `Expected clickbox-cli in ${other}. Add { "package": "clickbox-cli", "extensions": [".sql"] } to its contentMappers.`,
     );
   } finally {
     rmSync(root, { recursive: true });
