@@ -29,10 +29,13 @@ import {
   sameDefinition,
   sameType,
   sameViewQuery,
+  securityOf,
   settingNames,
+  storedParts,
   viewParts,
   withGlobalWith,
   withSecurity,
+  withStorage,
   withoutInjected,
   type Rendering,
 } from "./definition.ts";
@@ -49,6 +52,53 @@ export const tables = Schema.Array(table);
 export const isView = (engine: string | undefined) =>
   engine === "MaterializedView" || engine === "View";
 export type Snapshot = typeof tables.Type;
+/**
+ * The engine that Clickbox gives a materialized view without a TO table. Its rows
+ * are its own, so it has an identity like a table. Code that does not know this
+ * engine must not take it for a view that can be dropped and created again.
+ */
+export const storedView = "StoredView";
+export const isMaterialized = (engine: string | undefined) =>
+  engine === "MaterializedView" || engine === storedView;
+// ClickHouse keeps the rows of such a view in a table with one of these names,
+// and builds the result of a refresh in the last one.
+export const hiddenTable =
+  /^\.(inner\..+|(tmp\.)?inner_id\.[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})$/s;
+type Row = {
+  readonly name: string;
+  readonly engine: string;
+  readonly sql: string;
+  readonly database: string;
+  readonly uuid?: string | undefined;
+};
+/** The table with the rows of a view, if this account can see it. */
+export const hiddenOf = <T extends Row>(view: Row, rows: readonly T[]) =>
+  rows.find(
+    ({ name }) =>
+      name === ".inner_id." + view.uuid || name === ".inner." + view.name,
+  );
+/**
+ * A materialized view without a TO table as it really is, or nothing for any
+ * other object. Its own definition misses changes to the hidden table.
+ */
+export const storedDefinition = Effect.fn("Schema.storedDefinition")(function* (
+  view: Row,
+  rows: readonly Row[],
+) {
+  if (view.engine !== "MaterializedView" || !view.sql) return undefined;
+  const { sql } = yield* portable(view.sql, view.database);
+  if (!(yield* storedParts(sql))) return undefined;
+  const hidden = hiddenOf(view, rows);
+  if (!hidden?.sql)
+    return yield* fault(
+      view.name,
+      `Cannot see the table that holds the rows of ${view.name}. Grant SHOW TABLES and SHOW COLUMNS on this database. If this account has both, the table is gone and the view cannot be read.`,
+    );
+  return yield* withStorage(
+    sql,
+    (yield* portable(hidden.sql, hidden.database, hidden.engine)).sql,
+  );
+});
 // Nothing is stored in either, so a new one with the same definition is as good.
 export const hasIdentity = (engine: string | undefined) =>
   !isView(engine) && engine !== "Dictionary";
@@ -95,7 +145,7 @@ export const readSchema = Effect.fn("Schema.read")(function* (
     ) AS details USING name
     WHERE database = currentDatabase()
       AND is_temporary = 0
-      ${names && filter ? "AND has(JSONExtract({managed:String}, 'Array(String)'), name)" : ""}
+      ${names && filter ? "AND (has(JSONExtract({managed:String}, 'Array(String)'), name) OR startsWith(name, '.inner'))" : ""}
       AND name != '_clickbox_migrations'
       AND NOT (database = 'clickbox' AND name IN ('migrations','backfills'))
     ORDER BY name`,
@@ -104,19 +154,22 @@ export const readSchema = Effect.fn("Schema.read")(function* (
   );
   const result: Snapshot[number][] = [];
   for (const row of rows) {
-    if (names && !names.has(row.name)) continue;
+    if (names ? !names.has(row.name) : hiddenTable.test(row.name)) continue;
     if (!row.sql)
       return yield* fault(
         row.name,
         "Missing definition. Verify metadata privileges.",
       );
-    const { sql, engine } = yield* portable(
-      row.engine === "Dictionary"
-        ? yield* shownDictionary(row.name, row.sql)
-        : row.sql,
-      row.database,
-      row.engine,
-    );
+    const stored = yield* storedDefinition(row, rows);
+    const { sql, engine } = stored
+      ? { sql: stored, engine: storedView }
+      : yield* portable(
+          row.engine === "Dictionary"
+            ? yield* shownDictionary(row.name, row.sql)
+            : row.sql,
+          row.database,
+          row.engine,
+        );
     if (row.uuid && !isView(engine)) identities?.set(row.name, row.uuid);
     result.push({
       name: row.name,
@@ -153,7 +206,7 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
   const declared = new Map<string, ReadonlySet<string>>();
   const security = yield* declaredSecurity(steps);
   for (const step of effective(steps)) {
-    if (step.kind === "create")
+    if (step.kind === "create" || step.kind === "storedView")
       declared.set(step.target, yield* settingNames(step.sql));
     if (step.kind === "modifySetting" || step.kind === "resetSetting") {
       const { set, reset } = alteredSettings(yield* parseSql(step.sql));
@@ -170,10 +223,14 @@ export const replayed = Effect.fn("Schema.replayed")(function* (
       exchange(declared, step.target, step.to);
   }
   return yield* Effect.forEach(snapshot, (t) =>
-    (security.has(t.name)
-      ? withSecurity(t.sql, security.get(t.name)!)
-      : withoutInjected(t.sql, declared.get(t.name))
-    ).pipe(Effect.map((sql) => ({ ...t, sql }))),
+    withoutInjected(t.sql, declared.get(t.name)).pipe(
+      Effect.flatMap((sql) =>
+        security.has(t.name)
+          ? withSecurity(sql, security.get(t.name)!)
+          : Effect.succeed(sql),
+      ),
+      Effect.map((sql) => ({ ...t, sql })),
+    ),
   );
 });
 // The security clause of each view that declares one, which a local replay
@@ -186,9 +243,10 @@ const declaredSecurity = Effect.fn("Schema.declaredSecurity")(function* (
   for (const step of steps) {
     if (step.kind === "view" || step.kind === "dropView")
       clauses.delete(step.target);
-    if (step.kind !== "view") continue;
-    const declared = (yield* viewParts(step.sql))?.security;
-    if (declared || step.refresh) clauses.set(step.target, declared ?? "");
+    if (step.kind !== "view" && step.kind !== "storedView") continue;
+    const declared = (yield* securityOf(step.sql))?.security;
+    if (declared || (step.kind === "view" && step.refresh))
+      clauses.set(step.target, declared ?? "");
   }
   return clauses;
 });
@@ -248,7 +306,7 @@ const declaredVersions = Effect.fn("Schema.declaredVersions")(function* (
         if (!names.delete(name)) names.add(name);
     // Only these declare types, which a version can belong to.
     if (
-      !["create", "addColumn", "view", "ordinaryView", "modifyQuery"].includes(
+      !/^(create|addColumn|view|storedView|ordinaryView|modifyQuery)$/.test(
         step.kind,
       )
     )
@@ -276,7 +334,7 @@ export const align = Effect.fn("Schema.align")(function* (
       const live =
         declares === undefined
           ? undefined
-          : (yield* viewParts(found.sql))?.security;
+          : (yield* securityOf(found.sql))?.security;
       // Someone chose NONE. Any other user is only who created the view, unless
       // the migration declares one. Then both sides need the same quotes.
       const shown = declares === "" && live !== "SQL SECURITY NONE" ? "" : live;

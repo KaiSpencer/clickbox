@@ -477,6 +477,31 @@ export function ordinaryClauses(
   return String(found);
 }
 
+// A materialized view without a TO table: the columns and the engine of a table,
+// and the query of a view.
+export function storedClauses(
+  ast: unknown,
+  engines: readonly string[],
+  local: (name: string) => boolean,
+) {
+  const { targets, columns_list, select, ...view } = node(ast);
+  const [target] = children({ children: node(targets).targets });
+  return [
+    createClauses(
+      {
+        database: view.database,
+        has_uuid: view.has_uuid,
+        columns_list,
+        storage: target?.inner_engine,
+      },
+      engines,
+    ),
+    viewClauses({ ...view, database: undefined, select }, local),
+  ]
+    .filter(Boolean)
+    .join(", ");
+}
+
 export function viewClauses(ast: unknown, local: (name: string) => boolean) {
   const found = new Clauses();
   const { refresh_strategy: refresh, ...query } = node(ast);

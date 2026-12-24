@@ -1,5 +1,6 @@
 import * as Effect from "effect/Effect";
-import { viewParts } from "@clickbox/migrations/definition";
+import { isMaterialized } from "@clickbox/migrations/catalog";
+import { storedParts, viewParts } from "@clickbox/migrations/definition";
 import { stateType } from "@clickbox/migrations/state-type";
 import { validateReplay } from "@clickbox/migrations/validate";
 import type { Snapshot } from "@clickbox/migrations/local";
@@ -73,10 +74,14 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
 ) {
   const views: View[] = [];
   const limitations: Limitation[] = [];
-  for (const table of tables.filter((t) => t.engine === "MaterializedView")) {
+  for (const table of tables.filter((t) => isMaterialized(t.engine))) {
     const step = steps.findLast((s) => s.target === table.name);
     const sql = step?.kind === "view" ? step.sql : table.sql;
-    const parts = yield* viewParts(sql);
+    // A view without a TO table writes to itself.
+    const own = yield* storedParts(sql);
+    const parts = own
+      ? { ...own, destination: table.name }
+      : yield* viewParts(sql);
     const info = parts
       ? yield* Effect.option(
           validateReplay([
@@ -94,11 +99,12 @@ export const reviewViews = Effect.fn("Impact.reviewViews")(function* (
                 ]
               : []),
             {
-              kind: "view",
+              ...(own
+                ? { kind: "storedView" as const }
+                : { kind: "view" as const, destination: parts.destination }),
               sql,
               path: table.name,
               target: table.name,
-              destination: parts.destination,
               digest: "",
             },
           ]),

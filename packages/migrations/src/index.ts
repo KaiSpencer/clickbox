@@ -36,6 +36,7 @@ import { olderServer } from "./older-server.ts";
 import { replacedBy } from "./definition.ts";
 import { drift, tableIds } from "./schema.ts";
 import {
+  startsEmpty,
   createdIdentity,
   ownIdentity,
   awaitRewrite,
@@ -555,7 +556,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       new ExecutionUncertain({ path: step.path, attempt, cause }),
   );
   if (released) settled = yield* tableIdentity(released).pipe(uncertain);
-  if (live && step.kind === "create")
+  if (live && (step.kind === "create" || step.kind === "storedView"))
     created = yield* (
       identified ? live.own(step.path) : createdIdentity(step.target)
     ).pipe(uncertain);
@@ -953,6 +954,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 yield* clearedLater(pending, views.absent, views.idle),
               )
             : new Map<string, string>();
+          const empty = preview
+            ? yield* startsEmpty(pending, views)
+            : new Map<string, string>();
           const reads = preview
             ? yield* readsStored(pending)
             : new Map<string, string>();
@@ -983,6 +987,7 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 warning:
                   [
                     ...warnings,
+                    empty.get(path),
                     reads.get(path),
                     old.get(path),
                     older.get(path),

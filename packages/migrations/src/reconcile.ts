@@ -37,7 +37,7 @@ import {
   unrecorded,
   waiting,
 } from "./leftovers.ts";
-import { isView, outdatedColumns } from "./catalog.ts";
+import { isMaterialized, isView, outdatedColumns } from "./catalog.ts";
 import { changedViews, kindOf, readsOf, affectedReaders } from "./changes.ts";
 import { mayReplace } from "./model.ts";
 import { declarations } from "./facts.ts";
@@ -562,10 +562,10 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         (t) =>
           !accept &&
           !push &&
-          t.engine === "MaterializedView" &&
+          isMaterialized(t.engine) &&
           desired.some(
             (d) =>
-              d.name === t.name && d.engine === t.engine && d.sql !== t.sql,
+              d.name === t.name && isMaterialized(d.engine) && d.sql !== t.sql,
           ),
       )
       .map((t) => t.name),
@@ -581,7 +581,7 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     )
       return yield* fault(
         view.name,
-        "Refusing to replace a materialized view without an explicit TO table.",
+        "Refusing to replace a materialized view without an explicit TO table, because its rows would be lost. Undo the change on the target.",
       );
   }
   // CREATE OR REPLACE VIEW could delete a table that takes the name, now or when

@@ -46,6 +46,9 @@ const ownJournal = Effect.gen(function* () {
   return { journal, cwd };
 });
 
+// The table with the rows of a view that has no TO table.
+const hidden = ".inner_id.uuid";
+
 // Every definition in a database, with its own name and UUIDs masked.
 const definitions = (client: ClickHouseClient, name: string) =>
   rows<{ name: string; engine: string; sql: string }>(
@@ -55,6 +58,7 @@ const definitions = (client: ClickHouseClient, name: string) =>
     Effect.map((all) =>
       all.map((row) => ({
         ...row,
+        name: row.name.replace(/^\.inner_id\..*/, hidden),
         sql: row.sql
           .replaceAll(name + ".", "db.")
           .replace(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g, "uuid"),
@@ -250,10 +254,9 @@ const shapes: readonly Shape[] = [
     name: "a materialized view with an inner table",
     ddl: [
       tableOf("country String"),
-      "CREATE MATERIALIZED VIEW counts ENGINE = MergeTree ORDER BY country AS SELECT country, count() AS n FROM t GROUP BY country",
+      "CREATE MATERIALIZED VIEW counts ENGINE = SummingMergeTree PARTITION BY country ORDER BY (country, day) TTL day + INTERVAL 90 YEAR SETTINGS index_granularity = 1024 DEFINER = CURRENT_USER SQL SECURITY DEFINER POPULATE AS SELECT country, toDate('2026-01-01') AS day, count() AS n FROM t GROUP BY country, day",
     ],
     seed: ["INSERT INTO t VALUES (1, 'GB')"],
-    refused: /counts: Materialized views without an explicit TO table/,
   },
   {
     name: "a plain view",
@@ -374,7 +377,9 @@ serverTests("Adopting existing databases", (it) => {
           }
           const captured = yield* exec(["migrate", "adopt"]);
           const live = yield* definitions(source.client, source.name);
-          expect([...captured.objects].sort()).toEqual(live.map((o) => o.name));
+          expect([...captured.objects].sort()).toEqual(
+            live.map((o) => o.name).filter((name) => name !== hidden),
+          );
           expect(yield* exec(["migrate", "adopt", "--apply"])).toMatchObject({
             recorded: true,
             objects: captured.objects,

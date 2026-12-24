@@ -404,6 +404,8 @@ const keepsRows: Readonly<Record<Kind, boolean | readonly string[]>> = {
   dropColumn: false,
   // Except for an ordinary view, which holds nothing.
   dropView: false,
+  // Only adoption writes one, so a database that is there already has it.
+  storedView: false,
   // A dictionary holds no rows either. A finer rule can come later.
   dictionary: false,
   dropDictionary: false,

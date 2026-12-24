@@ -1,0 +1,490 @@
+import { Effect } from "effect";
+import { expect } from "@effect/vitest";
+import { join } from "node:path";
+import { clickbox, clickboxJson } from "./fixtures.ts";
+import { proxy } from "./proxy.ts";
+import {
+  connect,
+  createUsers,
+  emptyProject,
+  role,
+  serverTests,
+} from "./server.ts";
+
+// Materialized views without a TO table. ClickHouse keeps their rows in a table
+// with a hidden name, and drops that table with the view. Clickbox adopts such a
+// view and must never do anything that loses its rows.
+
+const table =
+  "CREATE TABLE t (id UInt32, c String, n UInt8) ENGINE = MergeTree ORDER BY id";
+const view =
+  "CREATE MATERIALIZED VIEW counts ENGINE = SummingMergeTree ORDER BY c AS SELECT c, sum(n) AS total FROM t GROUP BY c";
+// A name of the hidden table, in any form.
+const hiddenName = /inner_id|\.inner/;
+
+// A database that Clickbox has not seen, with the given objects.
+const existing = Effect.fn("StoredViews.existing")(function* (
+  ddl: readonly string[] = [table, view],
+) {
+  const project = yield* emptyProject;
+  for (const directory of [project.migrations, join(project.dir, "schema")])
+    yield* project.fs.remove(directory, { recursive: true, force: true });
+  for (const sql of ddl) yield* project.command(sql);
+  const hidden = Effect.map(
+    project.rows(
+      "SELECT concat('`.inner_id.', toString(uuid), '`') AS hidden FROM system.tables WHERE database = currentDatabase() AND name = 'counts'",
+    ),
+    ([row]) => (row as { hidden: string }).hidden,
+  );
+  const rows = project.rows("SELECT c, total FROM counts FINAL ORDER BY c");
+  // The whole output, also of a command that fails.
+  const output = (args: readonly string[]) =>
+    clickbox([...args, project.migrations, "--json"], project.url, project.cwd);
+  // What the project does in an empty database.
+  const elsewhere = Effect.gen(function* () {
+    const other = yield* emptyProject;
+    const run = (args: string[], failure?: RegExp) =>
+      clickboxJson(
+        [...args, project.migrations],
+        other.url,
+        failure,
+        project.cwd,
+      );
+    return { ...other, run };
+  });
+  return { ...project, hidden, stored: rows, output, elsewhere };
+});
+const adopted = Effect.fn("StoredViews.adopted")(function* (
+  ddl?: readonly string[],
+) {
+  const project = yield* existing(ddl);
+  yield* project.command("INSERT INTO t VALUES (1, 'a', 1), (2, 'a', 2)");
+  yield* project.exec(["migrate", "adopt"]);
+  yield* project.exec(["migrate", "adopt", "--apply"]);
+  expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+  return project;
+});
+
+serverTests("Materialized views that keep their own rows", (it) => {
+  it.effect("no command that repairs drift loses the rows", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const hidden = yield* project.hidden;
+      yield* project.exec(["migrate", "generate", "same", "--preview"]);
+      for (const [change, undo] of [
+        [
+          `ALTER TABLE ${hidden} MODIFY SETTING merge_with_ttl_timeout = 7200`,
+          `ALTER TABLE ${hidden} RESET SETTING merge_with_ttl_timeout`,
+        ],
+        [
+          `ALTER TABLE ${hidden} MODIFY TTL toDate('2026-01-01') + toIntervalYear(90 + total * 0)`,
+          `ALTER TABLE ${hidden} REMOVE TTL`,
+        ],
+        [
+          "ALTER TABLE counts MODIFY QUERY SELECT c, sum(n) + 1 AS total FROM t GROUP BY c",
+          "ALTER TABLE counts MODIFY QUERY SELECT c, sum(n) AS total FROM t GROUP BY c",
+        ],
+      ] as const) {
+        yield* project.command(change);
+        const diff = yield* project.output(["schema", "diff"]);
+        expect(diff.stdout).toContain('"counts"');
+        expect(diff.stdout).not.toMatch(hiddenName);
+        for (const args of [
+          ["schema", "restore", "--allow-destructive", "--preserve-history"],
+          ["schema", "push", "--allow-destructive", "--preserve-history"],
+          ["schema", "accept", "--allow-destructive", "--preserve-history"],
+          ["migrate", "plan"],
+        ]) {
+          const { exitCode, stdout } = yield* project.output(args);
+          expect({ args, exitCode, stdout }).toMatchObject({
+            args,
+            exitCode: 1,
+            stdout: expect.stringContaining("counts"),
+          });
+          expect(stdout).not.toMatch(hiddenName);
+        }
+        expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+        yield* project.command(undo);
+        expect(yield* project.exec(["schema", "diff"])).toEqual({
+          changes: [],
+        });
+      }
+    }),
+  );
+
+  it.effect("writing a default of the server down is no drift", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const hidden = yield* project.hidden;
+      yield* project.command(
+        `ALTER TABLE ${hidden} MODIFY SETTING index_granularity = 8192`,
+      );
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
+
+  it.effect("refuses statements and edits that change or drop it", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const file = join(project.dir, "schema/counts.sql");
+      const saved = yield* project.fs.readFileString(file);
+      expect(saved).not.toMatch(hiddenName);
+      const generate = (failure: RegExp) =>
+        project.exec(
+          ["migrate", "generate", "next", "--allow-destructive"],
+          failure,
+        );
+      yield* project.fs.writeFileString(
+        file,
+        saved.replace("ORDER BY c", "ORDER BY (c, total)"),
+      );
+      yield* generate(/counts: .*keeps its own rows.*Undo the change/);
+      yield* project.fs.remove(file);
+      yield* generate(/counts: .*keeps its own rows.*Restore its definition/);
+      yield* project.fs.writeFileString(file, saved);
+      yield* project.file(
+        "schema/more.sql",
+        "CREATE MATERIALIZED VIEW more (id UInt32) ENGINE = MergeTree ORDER BY id AS SELECT id FROM t;",
+      );
+      yield* generate(/more.*TO/);
+      yield* project.fs.remove(join(project.dir, "schema/more.sql"));
+      yield* project.exec(
+        "backfill create job --view counts --from 0 --to 10".split(" "),
+        /counts: This view keeps its own rows/,
+      );
+      for (const sql of [
+        "DROP VIEW counts",
+        "DROP TABLE counts",
+        "RENAME TABLE counts TO other",
+        "ALTER TABLE counts MODIFY QUERY SELECT c, sum(n) AS total FROM t GROUP BY c",
+        "ALTER TABLE counts ADD COLUMN x UInt8",
+        "CREATE OR REPLACE VIEW counts AS SELECT 1 AS c",
+        "CREATE MATERIALIZED VIEW more (id UInt32) ENGINE = MergeTree ORDER BY id AS SELECT id FROM t",
+      ]) {
+        const name = yield* project.addMigration("refused", sql);
+        for (const command of ["check", "plan", "apply"]) {
+          const { exitCode, stdout } = yield* project.output([
+            "migrate",
+            command,
+          ]);
+          expect({ sql, command, exitCode, stdout }).toMatchObject({
+            exitCode: 1,
+            stdout: expect.stringMatching(/counts|more|TO table/),
+          });
+        }
+        yield* project.fs.remove(join(project.migrations, name), {
+          recursive: true,
+        });
+      }
+      expect(yield* project.stored).toEqual([{ c: "a", total: 3 }]);
+      yield* project.command("INSERT INTO t VALUES (3, 'b', 5)");
+      expect(yield* project.stored).toEqual([
+        { c: "a", total: 3 },
+        { c: "b", total: 5 },
+      ]);
+    }),
+  );
+
+  // Someone can change the hidden table. The view does not follow until its
+  // query is set again, and adoption prints that only where it works.
+  const other = (hidden: string) => ({
+    "a new column": `ALTER TABLE ${hidden} ADD COLUMN extra UInt8`,
+    "a new column in between": `ALTER TABLE ${hidden} ADD COLUMN extra UInt8 AFTER c`,
+    "a column with another type": `ALTER TABLE ${hidden} MODIFY COLUMN total Float64`,
+    "a column in another place": `ALTER TABLE ${hidden} MODIFY COLUMN total UInt64 FIRST`,
+  });
+  for (const name of Object.keys(other("")) as (keyof ReturnType<
+    typeof other
+  >)[])
+    it.effect(`names ${name} of the hidden table, and the fix works`, () =>
+      Effect.gen(function* () {
+        const project = yield* existing();
+        yield* project.command("INSERT INTO t VALUES (1, 'a', 1)");
+        const hidden = yield* project.hidden;
+        yield* project.command(other(hidden)[name]);
+        const { exitCode, stdout } = yield* project.output([
+          "migrate",
+          "adopt",
+        ]);
+        expect({ exitCode, stdout }).toMatchObject({ exitCode: 1 });
+        const { error } = JSON.parse(stdout) as { error: string };
+        const [reason, fix] = error.split("\n");
+        expect(reason).toMatch(/^counts: The view has the columns/);
+        expect(fix).toMatch(/^ALTER TABLE counts MODIFY QUERY SELECT .*;$/);
+        const parts = project.rows(
+          `SELECT name, toString(modification_time) AS at FROM system.parts WHERE database = currentDatabase() AND active AND concat('\`', table, '\`') = '${hidden}'`,
+        );
+        const before = yield* parts;
+        expect(before).toHaveLength(1);
+        yield* project.command(fix!);
+        expect(yield* parts).toEqual(before);
+        yield* project.exec(["migrate", "adopt"]);
+        yield* project.exec(["migrate", "adopt", "--apply"]);
+        yield* project.command("INSERT INTO t VALUES (2, 'b', 2)");
+        const read = (yield* project.stored) as { c: string; total: unknown }[];
+        expect(read.map((r) => [r.c, Number(r.total)])).toEqual([
+          ["a", 1],
+          ["b", 2],
+        ]);
+        const empty = yield* project.elsewhere;
+        yield* empty.run(["migrate", "apply"]);
+        expect(yield* empty.run(["schema", "diff"])).toEqual({ changes: [] });
+      }),
+    );
+  it.effect("prints no fix for a column that is gone", () =>
+    Effect.gen(function* () {
+      const project = yield* existing();
+      const hidden = yield* project.hidden;
+      yield* project.command(`ALTER TABLE ${hidden} DROP COLUMN total`);
+      const { error } = yield* Effect.map(
+        project.output(["migrate", "adopt"]),
+        ({ stdout }) => JSON.parse(stdout) as { error: string },
+      );
+      expect(error).toMatch(/^counts: The view has the columns .*total/);
+      expect(error).not.toContain("MODIFY QUERY");
+    }),
+  );
+
+  it.effect("names what it cannot adopt", () =>
+    Effect.gen(function* () {
+      for (const [ddl, reason] of [
+        [
+          "CREATE MATERIALIZED VIEW counts REFRESH EVERY 1 YEAR ENGINE = MergeTree ORDER BY c EMPTY AS SELECT c FROM t",
+          /counts: .*only without REFRESH/,
+        ],
+        [
+          "CREATE MATERIALIZED VIEW counts ENGINE = Log AS SELECT c FROM t",
+          /counts: /,
+        ],
+      ] as const) {
+        const project = yield* existing([table, ddl]);
+        yield* project.exec(["migrate", "adopt"], reason);
+        // The other objects can still be adopted.
+        expect(
+          (yield* project.exec(["migrate", "adopt", "--table", "t"])).objects,
+        ).toEqual(["t"]);
+      }
+      const chained = yield* existing([
+        table,
+        view,
+        "CREATE TABLE u (c String) ENGINE = MergeTree ORDER BY c",
+        "CREATE MATERIALIZED VIEW last TO u AS SELECT c FROM counts",
+      ]);
+      yield* chained.exec(
+        ["migrate", "adopt"],
+        /last: .*last reads counts, .*never runs a view for the rows of counts/,
+      );
+    }),
+  );
+
+  it.effect("reports a hidden table that belongs to no view", () =>
+    Effect.gen(function* () {
+      const project = yield* existing();
+      const left = ".inner_id." + crypto.randomUUID();
+      yield* project.command(
+        `CREATE TABLE \`${left}\` (id UInt32) ENGINE = MergeTree ORDER BY id`,
+      );
+      const result = yield* project.exec(["migrate", "adopt"]);
+      expect(result.objects).toEqual(["t", "counts"]);
+      expect(result.skipped).toEqual([left]);
+      yield* project.exec(["migrate", "adopt", "--apply"]);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      expect(
+        yield* project.fs.readFileString(
+          join(project.migrations, result.baseline),
+        ),
+      ).not.toMatch(hiddenName);
+    }),
+  );
+
+  it.effect("is no external contract, and its hidden table is neither", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted([
+        table,
+        view,
+        "CREATE MATERIALIZED VIEW other ENGINE = MergeTree ORDER BY c AS SELECT c FROM t",
+      ]);
+      const hidden = (yield* project.hidden).replaceAll("`", "");
+      for (const name of ["counts", "other", hidden])
+        yield* project.exec(
+          ["schema", "pull", "--external", "--table", name],
+          /Select an unmanaged source table|Unsupported or incomplete/,
+        );
+    }),
+  );
+
+  it.effect("stops when the table with the rows is gone", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      yield* project.command(
+        `RENAME TABLE ${yield* project.hidden} TO elsewhere`,
+      );
+      yield* project.exec(
+        ["schema", "diff"],
+        /counts: Cannot see the table that holds the rows of counts/,
+      );
+      yield* project.exec(
+        ["schema", "restore", "--allow-destructive"],
+        /Cannot see the table that holds the rows/,
+      );
+    }),
+  );
+  it.effect.skipIf(!createUsers)(
+    "stops for an account that sees only the view",
+    () =>
+      Effect.gen(function* () {
+        const project = yield* existing();
+        const { url } = yield* role(project.url, [
+          `SHOW, SELECT ON ${project.database}.counts`,
+          `SHOW, SELECT ON ${project.database}.t`,
+        ]);
+        yield* clickboxJson(
+          [
+            "migrate",
+            "adopt",
+            "--table",
+            "t",
+            "--table",
+            "counts",
+            project.migrations,
+          ],
+          url,
+          /counts: Cannot see the table that holds the rows of counts\. Grant SHOW TABLES/,
+          project.cwd,
+        );
+      }),
+  );
+
+  it.effect("ordinary views and queries read it like a table", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted([
+        table,
+        view,
+        "CREATE VIEW big AS SELECT c, total FROM counts WHERE total > 1",
+      ]);
+      expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+      yield* project.addMigration(
+        "big",
+        "CREATE OR REPLACE VIEW big AS SELECT c, total AS sum FROM counts",
+      );
+      yield* project.addMigration("n", "ALTER TABLE t ADD COLUMN extra UInt8");
+      const { confirmation } = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec([
+        "migrate",
+        "apply",
+        ...(confirmation ? ["--confirm", confirmation] : []),
+      ]);
+      expect(yield* project.rows("SELECT c, sum FROM big")).toEqual([
+        { c: "a", sum: 3 },
+      ]);
+      // The view follows the name of its source, as after a rebuild.
+      yield* project.addMigration(
+        "swap",
+        "CREATE TABLE fresh (id UInt32, c String, n UInt8, extra UInt8) ENGINE = MergeTree ORDER BY (id, c);\nEXCHANGE TABLES t AND fresh",
+      );
+      const swap = yield* project.exec(["migrate", "plan"]);
+      yield* project.exec(["migrate", "apply", "--confirm", swap.confirmation]);
+      yield* project.command("INSERT INTO t VALUES (3, 'a', 4, 0)");
+      expect(yield* project.stored).toEqual([{ c: "a", total: 7 }]);
+      // A column that the view reads stays.
+      yield* project.addMigration("gone", "ALTER TABLE t DROP COLUMN n");
+      yield* project.exec(["migrate", "plan"], /counts/);
+    }),
+  );
+
+  it.effect("warns that it starts empty when the source has rows", () =>
+    Effect.gen(function* () {
+      const project = yield* existing();
+      yield* project.exec(["schema", "pull", "--external", "--table", "t"]);
+      yield* project.exec(["migrate", "adopt", "--table", "counts"]);
+      const target = yield* project.elsewhere;
+      yield* target.command(table);
+      const plan = Effect.map(target.run(["migrate", "plan"]), JSON.stringify);
+      expect(yield* plan).not.toContain("starts empty");
+      yield* target.command("INSERT INTO t VALUES (1, 'a', 1)");
+      expect(yield* plan).toMatch(/t already has rows\. The view starts empty/);
+      yield* target.run(["migrate", "apply"]);
+      yield* target.command("INSERT INTO t VALUES (2, 'b', 2)");
+      expect(yield* target.rows("SELECT c, total FROM counts")).toEqual([
+        { c: "b", total: 2 },
+      ]);
+    }),
+  );
+
+  it.effect("a lost reply to its CREATE is resolved, not repeated", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const target = yield* project.elsewhere;
+      const faulty = yield* proxy(target.url, {
+        rules: [
+          { match: /MATERIALIZED VIEW/, fault: "loseResponse", once: true },
+        ],
+      });
+      const run = (args: string[], failure?: RegExp) =>
+        clickboxJson(
+          [...args, project.migrations],
+          faulty.url,
+          failure,
+          project.cwd,
+        );
+      yield* run(["migrate", "apply"], /Unknown outcome for attempt/);
+      const sent = faulty.sent(/CREATE MATERIALIZED VIEW/);
+      expect(sent).toHaveLength(1);
+      yield* run(["migrate", "apply"], /Unknown outcome for attempt/);
+      yield* target.command("INSERT INTO t VALUES (1, 'a', 4)");
+      yield* run(["migrate", "resolve", sent[0]!.queryId!]);
+      yield* run(["migrate", "apply"]);
+      expect(faulty.sent(/CREATE MATERIALIZED VIEW/)).toHaveLength(1);
+      expect(yield* run(["schema", "diff"])).toEqual({ changes: [] });
+      expect(yield* target.rows("SELECT total FROM counts")).toEqual([
+        { total: 4 },
+      ]);
+      // A view that someone made again is another one, and its rows are gone.
+      yield* target.command("DROP VIEW counts");
+      yield* target.command(view);
+      yield* run(["schema", "diff"], /replaced/);
+    }),
+  );
+
+  it.effect("is refused in a database that gives views no UUID", () =>
+    Effect.gen(function* () {
+      const project = yield* adopted();
+      const name = "ordinary_" + crypto.randomUUID().replaceAll("-", "");
+      const target = new URL(project.url);
+      const admin = yield* connect(project.url);
+      const send = (query: string) =>
+        Effect.tryPromise(() =>
+          admin.command({
+            query,
+            clickhouse_settings: { allow_deprecated_database_ordinary: 1 },
+          }),
+        );
+      yield* Effect.acquireRelease(
+        send(`CREATE DATABASE ${name} ENGINE = Ordinary`),
+        () => Effect.orDie(send(`DROP DATABASE IF EXISTS ${name}`)),
+      );
+      target.pathname = "/" + name;
+      yield* clickboxJson(
+        ["migrate", "apply", project.migrations],
+        target.href,
+        /counts .*only in a database that gives views a UUID, .* the Ordinary engine/,
+        project.cwd,
+      );
+      expect(
+        yield* project.rows(
+          `SELECT name FROM system.tables WHERE database = '${name}'`,
+        ),
+      ).toEqual([]);
+      yield* send(`CREATE TABLE ${name}.t AS t`);
+      yield* send(
+        `CREATE MATERIALIZED VIEW ${name}.counts ENGINE = MergeTree ORDER BY c AS SELECT c FROM ${name}.t`,
+      );
+      yield* clickboxJson(
+        ["migrate", "adopt", join(project.dir, "again/migrations")],
+        target.href,
+        /counts: .*only in a database that gives views a UUID/,
+        project.cwd,
+      );
+    }),
+  );
+});

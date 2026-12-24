@@ -46,7 +46,8 @@ import {
   mayReplace,
 } from "./model.ts";
 import { keepsFailing, partsState } from "./projection-parts.ts";
-import { validateDeployment, viewDefiner } from "./validate.ts";
+import { isMaterialized, storedView } from "./catalog.ts";
+import { validateDeployment, viewDefiner, type ViewEdges } from "./validate.ts";
 import {
   clashes,
   declaredColumns,
@@ -733,7 +734,7 @@ const liveCycles = Effect.fn("Migration.liveCycles")(function* (
     ),
   );
   const names = new Set(
-    managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
+    managed.filter((t) => isMaterialized(t.engine)).map((t) => t.name),
   );
   const home = live[0]?.local;
   if (home === undefined) return;
@@ -1075,6 +1076,7 @@ export const managedAfter = (
   for (const step of singleSteps(steps)) {
     if (step.kind === "create") engines.set(step.target, "");
     if (step.kind === "view") engines.set(step.target, "MaterializedView");
+    if (step.kind === "storedView") engines.set(step.target, storedView);
     if (step.kind === "ordinaryView") engines.set(step.target, "View");
     if (step.kind === "dictionary") engines.set(step.target, "Dictionary");
     if (step.kind === "renameTable")
@@ -1345,7 +1347,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   // Validation checks what these read.
   const checked = new Set(
     managed
-      .filter((t) => /^(MaterializedView|Dictionary)$/.test(t.engine))
+      .filter((t) => isMaterialized(t.engine) || t.engine === "Dictionary")
       .map((t) => t.name),
   );
   const dropped = new Map(
@@ -1614,7 +1616,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   if (!pending.some((s) => s.kind === "view")) return;
   const managed = new Set<string>();
   for (const step of applied) {
-    if (/^(create|view|ordinaryView|dictionary)$/.test(step.kind))
+    if (/^(create|view|storedView|ordinaryView|dictionary)$/.test(step.kind))
       managed.add(step.target);
     if (/^drop(View|Table|Dictionary)$/.test(step.kind))
       managed.delete(step.target);
@@ -1653,6 +1655,47 @@ export const checkReplacing = Effect.fn("Migration.checkReplacing")(function* (
         ? `CREATE OR REPLACE DICTIONARY needs a database that gives dictionaries a UUID, and this one uses the ${database.engine} engine. Use DROP DICTIONARY and CREATE DICTIONARY.`
         : `CREATE OR REPLACE VIEW needs a database that gives views a UUID, and this one uses the ${database.engine} engine. Use DROP VIEW and CREATE VIEW.`,
     );
+});
+// The name of the hidden table has the UUID of its view, and nothing else proves
+// that a view is still the one that Clickbox recorded.
+export const needsUuids = Effect.fn("Migration.needsUuids")(function* (
+  pending: MigrationSteps,
+) {
+  const step = pending.find((s) => s.kind === "storedView");
+  if (!step) return;
+  const [database] = yield* Schema.decodeUnknownEffect(
+    Schema.Tuple([Schema.Struct({ engine: Schema.String })]),
+  )(
+    yield* (yield* Database).rows(
+      "SELECT engine FROM system.databases WHERE name=currentDatabase()",
+    ),
+  );
+  if (!/^(Atomic|Shared|Replicated)$/.test(database.engine))
+    return yield* fault(
+      step.path,
+      `${step.target} is a materialized view that keeps its own rows. Clickbox supports that only in a database that gives views a UUID, and this one uses the ${database.engine} engine.`,
+    );
+});
+/** What a pending view without a TO table does not get, by statement. */
+export const startsEmpty = Effect.fn("Migration.startsEmpty")(function* (
+  pending: MigrationSteps,
+  views: ReadonlyMap<string, ViewEdges>,
+) {
+  const notes = new Map<string, string>();
+  for (const step of pending) {
+    const source = views.get(step.path)?.source;
+    if (step.kind !== "storedView" || source === undefined) continue;
+    const rows = yield* (yield* Database).rows(
+      "SELECT 1 FROM system.tables WHERE database=currentDatabase() AND name={source:String} AND total_rows>0",
+      { source },
+    );
+    if (rows.length)
+      notes.set(
+        step.path,
+        `${source} already has rows. The view starts empty and gets only rows that are inserted from now on.`,
+      );
+  }
+  return notes;
 });
 // Elsewhere another replica can still finish a refresh after DROP VIEW.
 export const atomicOnly = Effect.fn("Migration.atomicOnly")(function* (
@@ -1709,7 +1752,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   now: MigrationSteps = pending,
 ) {
   for (const step of pending) {
-    if (step.kind !== "view") continue;
+    if (step.kind !== "view" && step.kind !== "storedView") continue;
     const user = viewDefiner(yield* parseSql(step.sql));
     if (!user) continue;
     const db = yield* Database;
@@ -1728,6 +1771,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   }
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
+  yield* needsUuids(pending);
   const sensitive = now.some((s) => classify(s, reviewed).approval);
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
@@ -1885,6 +1929,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     if (
       step.kind === "create" ||
       step.kind === "view" ||
+      step.kind === "storedView" ||
       step.kind === "ordinaryView" ||
       step.kind === "dictionary"
     ) {
@@ -2202,6 +2247,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const created =
     step.kind === "create" ||
     step.kind === "view" ||
+    step.kind === "storedView" ||
     step.kind === "ordinaryView" ||
     step.kind === "dictionary";
   // The UUID of what CREATE OR REPLACE was sent to replace.
@@ -2299,7 +2345,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     ? empty === compared.get(kept)
       ? empty
       : undefined
-    : id && (step.kind === "create" || replaced)
+    : id && (step.kind === "create" || step.kind === "storedView" || replaced)
       ? yield* createdIdentity(kept)
       : undefined;
   const identified = !!id && fresh;

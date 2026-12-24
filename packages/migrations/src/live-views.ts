@@ -3,6 +3,7 @@ import { Database } from "@clickbox/core";
 import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
+import { isMaterialized } from "./catalog.ts";
 import { fault } from "./changes.ts";
 import { definedViews, viewParts } from "./definition.ts";
 import { trigger } from "./facts.ts";
@@ -132,11 +133,12 @@ export const checkReplacingViews = Effect.fn("Migration.checkReplacingViews")(
     pending: MigrationSteps,
     managed: readonly { name: string; engine: string; sql?: string }[],
   ) {
-    const own = managed.filter((t) => t.engine === "MaterializedView");
+    const own = managed.filter((t) => isMaterialized(t.engine));
     const uses: { path: string; table: string; reason: string }[] = [];
     for (const step of pending) {
       if (
         step.kind === "create" ||
+        step.kind === "storedView" ||
         step.kind === "view" ||
         step.kind === "ordinaryView" ||
         step.kind === "dropView" ||
@@ -221,7 +223,7 @@ export const checkReplacedTables = Effect.fn("Migration.checkReplacedTables")(
     );
     if (!created.length) return;
     const own = new Set(
-      managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
+      managed.filter((t) => isMaterialized(t.engine)).map((t) => t.name),
     );
     const db = yield* Database;
     const views = yield* materializedViews;

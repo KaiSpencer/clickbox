@@ -8,7 +8,7 @@ import { fault, InvalidMigration } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
 import {
   emptyDictionary,
-  viewParts,
+  securityOf,
   withSecurity,
 } from "@clickbox/migrations/definition";
 import { asPlanned, createdUuid } from "@clickbox/migrations/deploy";
@@ -177,9 +177,9 @@ export const desired = Effect.fn("Dev.desired")(function* (
     // The history keeps the source of a dictionary, so that an edit is noticed.
     if (step.kind === "dictionary") sql = step.sql;
     // Replay also removes the schedule of a view, which a real server can run.
-    if (step.kind === "view") {
+    if (step.kind === "view" || step.kind === "storedView") {
       sql = step.sql;
-      if ((yield* viewParts(sql))?.securityAt.length) {
+      if ((yield* securityOf(sql))?.securityAt.length) {
         sql = yield* withSecurity(sql, "");
         notes.push(
           step.target + ": runs without its DEFINER or SQL SECURITY clause",
@@ -206,7 +206,8 @@ export const desired = Effect.fn("Dev.desired")(function* (
   // Views and dictionaries. One can take the name of another that was dropped.
   const others = new Map<string, string>();
   for (const { kind, target } of steps)
-    if (/^(view|ordinaryView|dictionary)$/.test(kind)) others.set(target, kind);
+    if (/^(view|storedView|ordinaryView|dictionary)$/.test(kind))
+      others.set(target, kind);
     else if (/^drop(View|Dictionary)$/.test(kind)) others.delete(target);
   const remarks = [...others]
     .filter(([, kind]) => kind === "dictionary")

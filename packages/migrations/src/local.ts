@@ -25,7 +25,11 @@ import {
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { applySteps, type ExecutionUncertain } from "./index.ts";
-import { InvalidMigration, type MigrationSteps } from "./source.ts";
+import {
+  adoptedOnly,
+  InvalidMigration,
+  type MigrationSteps,
+} from "./source.ts";
 
 function replayFailure(error: ExecutionUncertain) {
   const reason =
@@ -143,6 +147,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
     ...managed.filter((s) => s.kind === "create").map((s) => s.target),
   ]);
   const steps = managed.map((s) => ({ ...s, path: "../schema/" + s.path }));
+  yield* adoptedOnly(root, steps);
   for (const step of steps) {
     if (
       names.has(step.target) ||
@@ -160,7 +165,7 @@ export const desiredSteps = Effect.fn("Replay.desired")(function* (
   const all = [...external, ...steps];
   const views = yield* validateReplay((yield* adaptLocal(all)).local);
   for (const step of steps) {
-    if (step.kind !== "view") continue;
+    if (step.kind !== "view" && step.kind !== "storedView") continue;
     for (const source of views.get(step.path)!.sources)
       if (!known.has(source)) return yield* missing(step.path, source);
   }

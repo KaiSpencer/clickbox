@@ -97,9 +97,11 @@ export const inOrder = (steps: MigrationSteps) =>
         ? "materialized view"
         : s.kind === "ordinaryView"
           ? "view"
-          : s.kind === "dictionary"
-            ? "dictionary"
-            : "table",
+          : s.kind === "storedView"
+            ? "stored view"
+            : s.kind === "dictionary"
+              ? "dictionary"
+              : "table",
   }));
 export const definitions = Effect.fn("Schema.definitions")(function* (
   directory: string,
@@ -121,7 +123,7 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   const steps = yield* readSteps(directory, [files]);
   const seen = new Set<string>();
   for (const s of steps) {
-    if (!/^(create|dictionary|view|ordinaryView)$/.test(s.kind))
+    if (!/^(create|dictionary|view|storedView|ordinaryView)$/.test(s.kind))
       return yield* fault(
         s.path,
         "Desired schema files may contain only CREATE statements.",
@@ -256,10 +258,12 @@ const replayStep = Effect.fn("Schema.replayStep")(function* (
   const [old] = replaced ? yield* readSchema(db, new Set([step.target])) : [];
   // A replay must not run on a schedule. STOP VIEWS stops only existing views.
   const statements =
-    step.kind === "view"
+    step.kind === "view" || step.kind === "storedView"
       ? [
           yield* localView(step.sql),
-          ...(step.refresh ? ["SYSTEM STOP VIEWS"] : []),
+          ...(step.kind === "view" && step.refresh
+            ? ["SYSTEM STOP VIEWS"]
+            : []),
         ]
       : [step.sql];
   for (const sql of statements)
@@ -459,7 +463,7 @@ export const openReplay = Effect.fn("Schema.openReplay")(function* (
         ? yield* snapshotCache(
             root,
             hash([
-              "schema-v7",
+              "schema-v8",
               [...names],
               current.version,
               [...external, ...ddl].map((s) => s.sql),

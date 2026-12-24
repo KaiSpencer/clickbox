@@ -7,7 +7,12 @@ import { dictionaryUses, type DictionaryUses, queryReads } from "./facts.ts";
 type Definition = {
   readonly name: string;
   readonly sql: string;
-  readonly kind: "table" | "dictionary" | "view" | "materialized view";
+  readonly kind:
+    | "table"
+    | "dictionary"
+    | "stored view"
+    | "view"
+    | "materialized view";
 };
 
 /** How creationOrder reads an object that has its engine. */
@@ -23,9 +28,11 @@ export const ordered = (object: {
       ? "materialized view"
       : object.engine === "View"
         ? "view"
-        : object.engine === "Dictionary"
-          ? "dictionary"
-          : "table",
+        : object.engine === "StoredView"
+          ? "stored view"
+          : object.engine === "Dictionary"
+            ? "dictionary"
+            : "table",
 });
 
 /** The attributes that a definition looks up, by dictionary. */
@@ -53,8 +60,8 @@ export const dictionarySource = (sql: string) =>
 
 /**
  * The order in which to create objects of one database: tables and
- * dictionaries, then ordinary views, each after the views that it reads, then
- * materialized views.
+ * dictionaries, then materialized views without a TO table, then ordinary views,
+ * each after the views that it reads, then the other materialized views.
  *
  * Tables and materialized views never move among themselves, not even for
  * DEPENDS ON. ClickHouse accepts any order there, and saved baselines and
@@ -112,7 +119,10 @@ export const creationOrder = Effect.fn("Schema.creationOrder")(function* <T>(
       yield* place(item);
     tables = [...placed];
   }
-  return [...tables, ...sorted, ...of("materialized view")].map(
-    (o) => o.object,
-  );
+  return [
+    ...tables,
+    ...of("stored view"),
+    ...sorted,
+    ...of("materialized view"),
+  ].map((o) => o.object);
 });

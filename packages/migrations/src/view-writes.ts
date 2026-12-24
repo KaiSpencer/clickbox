@@ -384,7 +384,7 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
   const swapped = [step.target, step.to];
   const views = new Map<string, MigrationSteps[number]>();
   for (const s of before) {
-    if (s.kind === "view" || s.kind === "ordinaryView") views.set(s.target, s);
+    if (/^(view|storedView|ordinaryView)$/.test(s.kind)) views.set(s.target, s);
     if (s.kind === "dropView") views.delete(s.target);
   }
   const using = [...views.values()].filter((view) => {
@@ -394,6 +394,11 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
       : [...(edges.ordinary.get(view.path)?.reads?.tables ?? [])];
     return swapped.some((name) => uses.includes(name));
   });
+  // One with its own rows cannot be created again.
+  const instead = (view: MigrationSteps[number]) =>
+    view.kind === "storedView"
+      ? "Clickbox cannot drop this view, because it keeps its own rows."
+      : "Drop the view first and create it again after the swap.";
   if (using.length) {
     const live = yield* readSchema(yield* Database, new Set(swapped));
     const [a, b] = yield* Effect.forEach(swapped, (name) => {
@@ -409,14 +414,14 @@ export const checkExchange = Effect.fn("Schema.checkExchange")(function* <
     if (a!.columns !== b!.columns)
       return yield* fault(
         step.path,
-        `View ${using[0]!.target} uses one of these tables, so both need the same columns with the same types and defaults, in the same order, and the same constraints. Drop the view first and create it again after the swap.`,
+        `View ${using[0]!.target} uses one of these tables, so both need the same columns with the same types and defaults, in the same order, and the same constraints. ${instead(using[0]!)}`,
       );
     if (a!.storage !== b!.storage)
       for (const view of using)
         if (readsStorage(yield* parseSql(view.sql)))
           return yield* fault(
             step.path,
-            `The query of view ${view.target} uses FINAL, SAMPLE or a virtual column, so both tables need the same engine, keys, indexes and projections. Drop the view first and create it again after the swap.`,
+            `The query of view ${view.target} uses FINAL, SAMPLE or a virtual column, so both tables need the same engine, keys, indexes and projections. ${instead(view)}`,
           );
   }
   yield* change;

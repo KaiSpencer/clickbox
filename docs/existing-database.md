@@ -34,9 +34,9 @@ The runner applies the committed migration SQL, not the files in `schema/`. Afte
 
 - Full adoption checks database-wide `SHOW TABLES` with `CHECK GRANT`. With narrower permissions, name each intended object using `--table`. Missing or invisible names stop capture.
 - Adoption covers one database and the [supported SQL](migration-reference.md#supported-sql). If it finds an object it cannot adopt, it names the object and the reason. Use `--table` to select the others.
-- For a materialized view, include its destination, and either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
+- For a materialized view with a `TO` table, include that table. For every materialized view, either select its source or [pull it as an external contract](#tables-you-do-not-manage) first.
 - A table that a view [replaces on a schedule](migration-reference.md#views-that-replace-their-table) can only be adopted together with that view, because each refresh gives the table a new identity. This needs a database with the `Atomic` engine. If the view is in another database, use `--table` to select other objects.
-- Full adoption skips the temporary tables that ClickHouse makes for a refresh, named `.tmp.inner_id.<uuid>`, and lists them. A server crash can leave one behind.
+- Full adoption skips internal tables of ClickHouse that belong to no view, and lists them. A running refresh uses one named `.tmp.inner_id.<uuid>`. Others, such as `.inner_id.<uuid>`, can be left over from a crash and can still hold rows. Clickbox never drops them.
 - Database qualifiers are removed, so the target database can have a different name in each environment.
 - Verification compares server-rendered definitions conservatively. A formatting or version difference can need review even when the schemas are equivalent.
 
@@ -47,6 +47,33 @@ Adoption includes [ordinary views](migration-reference.md#ordinary-views). If yo
 ClickHouse keeps the columns and types that a view had when it was created, so a view can be older than its tables. If a view still returns an old type, or a column that its query no longer returns, adoption stops and prints a `CREATE OR REPLACE VIEW` statement for each such view. Replacing a view changes what its readers get, so review the statements, run them yourself and adopt again. A view that only misses newer columns is adopted as it is.
 
 Some views cannot be managed, such as those with query parameters or `SQL SECURITY`. See [what is not supported](migration-reference.md#ordinary-views).
+
+## Materialized views without a `TO` table
+
+Such a view keeps its rows itself, in an internal table named `.inner_id.<uuid>`. Dropping the view deletes those rows. Adoption saves the view with its columns, engine, keys, TTL and settings, and never writes the internal table to a file. This is the only way to bring one under Clickbox: a new view needs [an explicit `TO` table](migration-reference.md#view-queries).
+
+What you can do with an adopted one:
+
+- Read it in queries and in ordinary views. It then works like a table.
+- Check it for drift with `schema diff`. This includes changes that someone made to the internal table, such as another TTL.
+- Create it in an empty database with `migrate apply`, as part of the baseline. It gets only the rows that are inserted after that. If its source table already has rows, `migrate plan` warns that the view starts empty.
+- Change its source table, as long as the view does not use the changed column.
+
+What Clickbox refuses:
+
+- Changing, renaming or dropping the view, and inserting into it.
+- Repairing it with `schema restore`, `push` or `accept`, because that would lose rows. Undo the change on the server yourself.
+- Dropping or renaming its source table, or changing a column that it reads.
+- Using it in a dictionary, another materialized view or a [backfill](backfills.md).
+- Adopting one with `REFRESH`, or in a database with the `Ordinary` engine.
+
+**A materialized view that reads such a view never runs.** ClickHouse creates it without an error, but does not run it when rows arrive. If your database has one, adoption stops and names it.
+
+To get a view that Clickbox can manage in full, create a table and a new materialized view with `TO` that writes to it. Then [backfill](backfills.md) the older rows and let your queries read the new table.
+
+If someone changed the columns of the internal table, the view still has the old ones, and adoption stops. It prints an `ALTER TABLE … MODIFY QUERY` statement if that brings both in line without changing rows. Review it, run it yourself and adopt again.
+
+To adopt the view, an account needs `SHOW TABLES` and `SHOW COLUMNS` on the database, because it has to see the internal table.
 
 ## Dictionaries
 

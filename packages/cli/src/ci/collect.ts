@@ -1278,6 +1278,7 @@ export const collect = Effect.fn("CI.collect")(function* (
       }
       const name =
         step.kind === "create" ||
+        step.kind === "storedView" ||
         step.kind === "view" ||
         step.kind === "ordinaryView" ||
         step.kind === "dictionary" ||

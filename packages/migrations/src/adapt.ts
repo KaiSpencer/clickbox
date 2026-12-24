@@ -44,6 +44,10 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
       );
       continue;
     }
+    if (step.kind === "storedView") {
+      local.push({ ...step, sql: yield* localView(step.sql) });
+      continue;
+    }
     if (step.kind === "dictionary") {
       local.push({ ...step, sql: yield* emptyDictionary(step.sql) });
       continue;

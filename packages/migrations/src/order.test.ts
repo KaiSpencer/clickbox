@@ -10,7 +10,9 @@ const order = (definitions: readonly (readonly [string, string])[]) =>
     name,
     sql,
     kind: sql.startsWith("CREATE MATERIALIZED VIEW")
-      ? ("materialized view" as const)
+      ? sql.includes(" TO ")
+        ? ("materialized view" as const)
+        : ("stored view" as const)
       : sql.startsWith("CREATE VIEW")
         ? ("view" as const)
         : sql.startsWith("CREATE DICTIONARY")
@@ -36,6 +38,21 @@ it.effect("tables come before materialized views and keep their order", () =>
         table("x"),
       ]),
     ).toEqual(["z", "y", "x", "a", "b"]);
+  }),
+);
+
+it.effect("a view that keeps its rows comes after tables, before readers", () =>
+  Effect.gen(function* () {
+    expect(
+      yield* order([
+        view("a", "SELECT id FROM m"),
+        [
+          "m",
+          "CREATE MATERIALIZED VIEW m (id UInt8) ENGINE = MergeTree ORDER BY id AS SELECT id FROM z",
+        ],
+        table("z"),
+      ]),
+    ).toEqual(["z", "m", "a"]);
   }),
 );
 

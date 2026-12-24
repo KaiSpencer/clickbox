@@ -6,7 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import { safely } from "./backfill.ts";
 import { InvalidMigration } from "./changes.ts";
-import { isView } from "./catalog.ts";
+import { isView, storedView } from "./catalog.ts";
 import { readSettings } from "./definition.ts";
 import { preflight } from "./deploy.ts";
 import { commentOf, declarations, keyColumns, names } from "./facts.ts";
@@ -237,7 +237,7 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         "No migration creates this table. Rebuild only a table that Clickbox manages.",
       );
     if (!to) return yield* fault(table, "schema/ does not define this table.");
-    if (isView(from.engine) || isView(to.engine))
+    if ([from, to].some((t) => isView(t.engine) || t.engine === storedView))
       return yield* fault(
         table,
         "This is a view. Only a table can be rebuilt.",
