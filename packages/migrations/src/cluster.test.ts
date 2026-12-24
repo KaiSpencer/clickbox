@@ -15,6 +15,8 @@ type State = {
   readonly mutations?: readonly string[];
   readonly replicas: readonly { version: number; pointer?: string }[];
   readonly entry?: Record<string, string>;
+  // Nodes of the entry that a row policy hides.
+  readonly hidden?: number;
   readonly position?: number;
   readonly server?: string;
 };
@@ -22,12 +24,13 @@ type State = {
 const keeper = (states: readonly State[]) => {
   let reads = 0;
   const now = () => states[Math.min(reads, states.length - 1)]!;
-  const node = (path: string, name: string, value = "", version = "0") => ({
-    path,
-    name,
-    value,
-    version,
-  });
+  const node = (
+    path: string,
+    name: string,
+    value = "",
+    version = "0",
+    children = "0",
+  ) => ({ path, name, value, version, children });
   const rows = (sql: string, bindings: Record<string, string | null> = {}) => {
     if (sql.includes("formatQuerySingleLine")) return [{ sql: bindings.sql }];
     if (sql.includes("AS log")) return [{ log }];
@@ -52,7 +55,15 @@ const keeper = (states: readonly State[]) => {
       ]),
       ...Object.entries(state.entry ?? {}).map(([name, value]) =>
         name === "value"
-          ? node(log, "query-1", value)
+          ? node(
+              log,
+              "query-1",
+              value,
+              "0",
+              String(
+                Object.keys(state.entry!).length - 1 + (state.hidden ?? 0),
+              ),
+            )
           : node(log + "/query-1", name, value),
       ),
     ];
@@ -183,6 +194,13 @@ it.live.each<readonly [string, DatabaseError, State, State, string]>([
     { ...none, entry: { value: value(), active: "", synced: "" } },
     { ...none, entry: { value: value(), active: "", synced: "" } },
     "refused",
+  ],
+  [
+    "a row policy hides what became of it",
+    server("DUPLICATE_COLUMN"),
+    none,
+    { ...none, hidden: 1, entry: { value: value(), active: "", synced: "" } },
+    "unclear",
   ],
   [
     // ClickHouse removes the nodes of an old entry first, also `committed`.

@@ -1053,6 +1053,23 @@ it.live("records a refusal only if nothing can have run", () =>
     const { applied } = yield* at(0, "migrate apply --confirm " + confirmation);
     expect(applied).toHaveLength(1);
 
+    // A row policy hides that this one ran, so it must not count as refused.
+    yield* migration(
+      "20261202500000_seen",
+      "CREATE VIEW seen AS SELECT 1 AS x;\n",
+    );
+    yield* send(
+      0,
+      "CREATE ROW POLICY hide ON system.zookeeper USING name NOT IN ('committed', 'try') TO guarded",
+    );
+    expect(
+      yield* Effect.flip(apply(1000, "lost", undefined, "guarded")),
+    ).toMatchObject({ _tag: "ExecutionUncertain" });
+    const { attempt } = yield* at(0, "migrate status");
+    yield* send(0, "DROP ROW POLICY hide ON system.zookeeper");
+    yield* at(0, "migrate resolve " + attempt);
+    expect((yield* at(0, "migrate status")).pending).toBe(0);
+
     // Without access to Keeper, for a statement that does not need it.
     for (const server of [0, 1] as const) {
       yield* send(server, "CREATE USER limited IDENTIFIED BY 'clickbox'");

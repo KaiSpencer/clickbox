@@ -33,6 +33,7 @@ const nodes = Schema.Struct({
   name: Schema.String,
   value: Schema.String,
   version: Schema.String,
+  children: Schema.String,
 });
 // Fails without the grant, and if the server cannot reach Keeper.
 const keeper = Effect.fn("Cluster.keeper")(function* (
@@ -41,7 +42,7 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
   if (!paths.length) return [];
   return yield* rowsOf(nodes)(
     yield* (yield* Database).rows(
-      `SELECT path, name, value, toString(version) AS version FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")})`,
+      `SELECT path, name, value, toString(version) AS version, toString(numChildren) AS children FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")})`,
     ),
   );
 });
@@ -98,12 +99,17 @@ const inLog = Effect.fn("Cluster.inLog")(function* (
     found = yield* keeper([path, path + "/finished"]);
     if (has("try")) return { is: "running" } as const;
   }
-  if (!has("committed"))
+  if (!has("committed")) {
+    // A row policy could hide `committed` or `try`, but not from this number.
+    const now = (yield* keeper([log])).find((e) => e.name === entry!.name);
+    const whole =
+      Number(now?.children) === found.filter((n) => n.path === path).length;
     // ClickHouse removes these nodes of an old entry before the entry itself, and
     // `committed` with them. So without them, it can have run.
     return {
-      is: has("active") && has("synced") ? "refused" : "removed",
+      is: whole && has("active") && has("synced") ? "refused" : "removed",
     } as const;
+  }
   return {
     is: "committed",
     finished: new Map(

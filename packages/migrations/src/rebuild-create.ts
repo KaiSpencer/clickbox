@@ -407,6 +407,8 @@ export const createRebuild = Effect.fn("Rebuild.create")(function* (
         ]
       : []),
   ];
+  // Also for another table, because the history is shared.
+  yield* refuseReplicatedSteps(history);
   return {
     table,
     old: rebuild.old,
@@ -444,8 +446,6 @@ const checkTarget = Effect.fn("Rebuild.checkTarget")(function* (
   steps: MigrationSteps,
   r: Rebuild,
 ) {
-  // Also for another table, because the history is shared.
-  yield* refuseReplicatedSteps(steps);
   return yield* Effect.gen(function* () {
     yield* checkReplicas({ project: true, jobs: true });
     const journal = yield* MigrationJournal.pipe(
