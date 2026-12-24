@@ -2414,16 +2414,6 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
       path,
       `${step.target} still exists, although system.tables does not list it for this account. No history was recorded.`,
     );
-  // The rows are in its internal table, which can outlive the view.
-  if (storedDrops.has(path))
-    yield* storedGone(
-      path,
-      step.target,
-      yield* recordedView(
-        step,
-        yield* recordedIdentities(steps.slice(0, index), events),
-      ),
-    );
   // The view disappears before the server has stopped its refresh, which can
   // still swap in another table. The statement ends after that.
   const replaced =
@@ -2459,6 +2449,17 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
     return yield* fault(
       path,
       "Another command ended this attempt first. Nothing more was recorded. Check migrate status.",
+    );
+  // The rows are in its internal table, which can outlive the view.
+  // This is the last look before the drop is recorded.
+  if (storedDrops.has(path))
+    yield* storedGone(
+      path,
+      step.target,
+      yield* recordedView(
+        step,
+        yield* recordedIdentities(steps.slice(0, index), events),
+      ),
     );
   yield* journal.append(
     {

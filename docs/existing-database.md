@@ -97,6 +97,8 @@ If the response is lost, Clickbox never sends the statement again. Run `npx clic
 
 **If the view is gone already**, use the same steps. The plan then says that there is nothing to drop, and `apply` records the statement without running it. You can also use `npx clickbox schema accept --drop-view counts --allow-destructive`, which writes the migration too. Then remove the view from `schema/`. Both work only if the view and its internal table are both gone. If one of them still exists or is detached, or if the view was renamed, Clickbox stops, because the rows can still be there. Save the rows that you need, drop what is left yourself, and run the command again. For this check, the account also needs `SHOW TABLES` on the database and `SELECT` on `system.detached_tables`, without a row policy on `system.tables` or `system.detached_tables`. Two cases it cannot see: an internal table that someone gave another name, and a view or internal table that someone moved to a database where the account has no `SHOW TABLES`. Clickbox deletes nothing then, but it records the drop, so look for such a table first if you need the rows.
 
+"Gone" means gone when Clickbox last looks, right before it records the drop. If someone brings the internal table back after that, for example with `UNDROP`, Clickbox no longer manages it and never touches it. Copy the rows that you need into another table, then drop the recovered one yourself. ClickHouse no longer deletes it on its own.
+
 `schema push` and `schema restore` never drop such a view.
 
 ### If the view was dropped

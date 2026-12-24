@@ -116,7 +116,8 @@ const seesAll = Effect.fn("StoredDrop.seesAll")(function* (
 
 /**
  * Proves that somebody dropped the view and its internal table, so that there is
- * nothing left to delete. Anything that is still there can hold the rows.
+ * nothing left to delete. Anything that is still there can hold the rows. Call it
+ * last before the drop is recorded. Somebody can still recover the table later.
  */
 export const storedGone = Effect.fn("StoredDrop.gone")(function* (
   path: string,
@@ -183,7 +184,7 @@ export const storedGone = Effect.fn("StoredDrop.gone")(function* (
       path,
       internal && left.every((row) => row.name === table)
         ? `${target} is gone, but its internal table still exists and can hold its rows. Clickbox does not delete it or record the drop. See ${docs}.`
-        : `Cannot prove that ${target} is gone. It is detached or has another name, or something else has its name. Nothing was recorded. See ${docs}.`,
+        : `Cannot prove that ${target} is gone. It is detached or has another name, or something else has its name. See ${docs}.`,
     );
   return {
     target,

@@ -570,9 +570,11 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         `This materialized view keeps its own rows, so ${action.replace("-", " ")} does not drop it. Use migrate generate --drop-view ${name}.`,
       );
   // Accepting that one is gone records that its rows are, too.
-  if (accept) {
-    const recorded = yield* recordedIdentities(steps, events);
-    for (const { name, engine } of expected) {
+  const recorded = accept
+    ? yield* recordedIdentities(steps, events)
+    : new Map<string, string>();
+  const stillGone = Effect.gen(function* () {
+    for (const { name, engine } of accept ? expected : []) {
       if (engine !== storedView || actual.some((t) => t.name === name))
         continue;
       const view = recorded.get(name);
@@ -580,7 +582,8 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
         return yield* fault(name, "Your migrations did not record this view.");
       yield* storedGone(name, name, view);
     }
-  }
+  });
+  yield* stillGone;
   // A replaced view is dropped before any edits. Verify from the state
   // immediately after that drop, without executing the old query locally.
   const rebuilt = new Set(
@@ -921,6 +924,16 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
     yield* journal.prepare;
     yield* sameDictionaries(
       `Nothing was recorded. Delete ${path} and preview again.`,
+    );
+    yield* stillGone.pipe(
+      Effect.mapError((error) =>
+        error._tag === "InvalidMigration"
+          ? fault(
+              error.path,
+              `${error.reason} Nothing was recorded. Delete ${path} and preview again.`,
+            )
+          : error,
+      ),
     );
     yield* journal.append({
       ...(ids !== "[]" && { table_ids: ids }),

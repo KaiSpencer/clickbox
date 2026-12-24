@@ -3,7 +3,7 @@ import { expect } from "@effect/vitest";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { clickbox, clickboxJson } from "./fixtures.ts";
-import { proxy } from "./proxy.ts";
+import { type Match, proxy } from "./proxy.ts";
 import {
   connect,
   createUsers,
@@ -100,13 +100,14 @@ const between = Effect.fn("StoredViews.between")(function* <A, E, R, B, F, Q>(
   url: string,
   change: Effect.Effect<A, E, R>,
   apply: (url: string) => Effect.Effect<B, F, Q>,
+  match: Match = /^INSERT INTO [^]*"started"/,
 ) {
   const arrived = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const server = yield* proxy(url, {
     rules: [
       {
-        match: /^INSERT INTO [^]*"started"/,
+        match,
         fault: {
           holdRequest: () => {
             arrived.resolve();
@@ -959,6 +960,54 @@ serverTests("Materialized views that keep their own rows", (it) => {
       yield* project.apply(confirmation, undefined, server.url);
       expect(server.requests.some((r) => r.sql.startsWith("DROP"))).toBe(false);
       expect(yield* project.exec(["schema", "diff"])).toEqual({ changes: [] });
+    }),
+  );
+
+  it.effect("looks again right before it records that one is gone", () =>
+    Effect.gen(function* () {
+      const back = (hidden: string) =>
+        `CREATE TABLE ${hidden} (c String) ENGINE = MergeTree ORDER BY c`;
+      const refused = /counts is gone, but its internal table still exists/;
+      const project = yield* dropping();
+      const hidden = yield* project.hidden;
+      yield* project.command("DROP VIEW counts");
+      const { confirmation } = yield* project.plan;
+      yield* between(project.url, project.command(back(hidden)), (url) =>
+        project.apply(confirmation, refused, url),
+      );
+      yield* project.command(`DROP TABLE ${hidden} SYNC`);
+      yield* project.apply((yield* project.plan).confirmation);
+
+      const accepting = yield* adopted();
+      const table = yield* accepting.hidden;
+      yield* accepting.command("DROP VIEW counts");
+      const accept =
+        "schema accept --drop-view counts --allow-destructive".split(" ");
+      const preview = yield* accepting.exec(accept);
+      let reads = 0;
+      yield* between(
+        accepting.url,
+        accepting.command(back(table)),
+        (url) =>
+          clickboxJson(
+            [
+              ...accept,
+              accepting.migrations,
+              "--confirm",
+              preview.confirmation,
+            ],
+            url,
+            /internal table still exists.* Nothing was recorded\. Delete /,
+            accepting.cwd,
+          ),
+        // The second one comes right before the migration is written.
+        ({ sql }) => sql.includes("engine='Dictionary'") && ++reads === 2,
+      );
+      expect(
+        yield* accepting.rows(
+          `SELECT phase FROM ${accepting.journal} WHERE phase = 'accepted'`,
+        ),
+      ).toEqual([]);
     }),
   );
 

@@ -216,8 +216,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // Somebody dropped it before the plan.
   const gone = !!stored && !stored.table;
   const nothing = gone || live?.absent.has(step.path);
-  if (gone) yield* sameStored(step.path, stored);
-  else if (nothing) yield* provenAbsent(step);
+  if (nothing && !gone) yield* provenAbsent(step);
   // `clickbox rebuild run` copies the rows. The check right before the swap
   // decides whether they are all there.
   const copied = !!live && step.kind === "insert" && !!step.copy;
@@ -353,7 +352,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
     (step.kind === "ordinaryView" ||
       (step.kind === "dictionary" && step.replace) ||
       ((step.kind === "dropView" || step.kind === "dropDictionary") &&
-        !nothing))
+        (!nothing || gone)))
   )
     yield* (
       // Something can use what it takes away since the plan. This needs several
@@ -365,21 +364,24 @@ const execute = Effect.fn("Migrator.execute")(function* (
           : Effect.void
       ).pipe(
         Effect.andThen(
-          step.kind === "dropView"
-            ? asPlanned(
-                step,
-                approved,
-                live.ordinary.has(step.path) ? "View" : "MaterializedView",
-              ).pipe(
-                Effect.andThen(
-                  stored ? sameStored(step.path, stored) : Effect.void,
+          gone
+            ? // The last look before this is recorded.
+              sameStored(step.path, stored)
+            : step.kind === "dropView"
+              ? asPlanned(
+                  step,
+                  approved,
+                  live.ordinary.has(step.path) ? "View" : "MaterializedView",
+                ).pipe(
+                  Effect.andThen(
+                    stored ? sameStored(step.path, stored) : Effect.void,
+                  ),
+                )
+              : asPlanned(
+                  step,
+                  step.kind === "dropDictionary" ? approved : old,
+                  step.kind === "ordinaryView" ? "View" : "Dictionary",
                 ),
-              )
-            : asPlanned(
-                step,
-                step.kind === "dropDictionary" ? approved : old,
-                step.kind === "ordinaryView" ? "View" : "Dictionary",
-              ),
         ),
         Effect.catch((error) =>
           Effect.gen(function* () {
