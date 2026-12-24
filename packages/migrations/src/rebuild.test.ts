@@ -255,7 +255,7 @@ it.effect("compares the rows of a journal with their number", () =>
   Effect.gen(function* () {
     const event = { path: "a", digest: "d", attempt: "1", phase: "started" };
     // The server has three rows. `limit` cuts what each connection returns.
-    const connection = (limit: number, changed: number): DatabaseShape => ({
+    const connection = (limit: number): DatabaseShape => ({
       rows: (sql) =>
         Effect.sync(() => {
           if (sql.startsWith("EXISTS")) return [{ result: 1 }];
@@ -275,11 +275,13 @@ it.effect("compares the rows of a journal with their number", () =>
         }),
       command: () => Effect.void,
       append: () => Effect.void,
-      withSettings: () => connection(changed, changed),
     });
     const read = (limit: number, changed: number) =>
       jobJournal(crypto.randomUUID()).read.pipe(
-        Effect.provideService(Database, connection(limit, changed)),
+        Effect.provideService(Database, {
+          ...connection(limit),
+          withSettings: () => connection(changed),
+        }),
       );
     expect(yield* read(2, 3)).toHaveLength(3);
     const error = yield* Effect.flip(read(2, 2));
