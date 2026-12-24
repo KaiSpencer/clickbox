@@ -168,6 +168,21 @@ const modified = Effect.fn("Schema.modified")(function* (
 });
 
 /**
+ * The tables that these statements may only change because of their engine. The
+ * live table must still have it.
+ */
+const engines = (statements: Planned, tables: Snapshot) => {
+  const targets = new Set(
+    single(statements)
+      .filter(({ kind }) => typeof keepsRows[kind as Kind] === "object")
+      .map(({ target }) => target),
+  );
+  return tables
+    .filter(({ name }) => targets.has(name))
+    .map(({ name, engine }) => ({ table: name, engine }));
+};
+
+/**
  * Why these statements could change rows in a merge. ClickHouse accepts them for
  * tables of any engine, and the planner has no opinion about that.
  */
@@ -240,6 +255,7 @@ export const inPlaceChanges = Effect.fn("Schema.inPlaceChanges")(
       safe: true as const,
       adds: yield* additions(result.changes, from, to),
       modifies: yield* modified(result.changes, from),
+      engines: engines(result.changes, from),
       statements,
       // These statements delete whatever has the name of the view.
       views: result.changes
@@ -521,6 +537,10 @@ export const migrationChanges = Effect.fn("Schema.migrationChanges")(
       safe: true as const,
       adds: yield* additions(planned, from, yield* replay.at(steps)),
       modifies: [],
+      engines: engines(
+        sent.map((step) => classify(step)),
+        from,
+      ),
       statements: sent.map((step) => step.sql),
       views: [],
       notes: [...new Set(notes)],

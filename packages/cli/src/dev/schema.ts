@@ -1,6 +1,7 @@
 import { AnalysisEngine, Database, type DatabaseError } from "@clickbox/core";
 import { withFile } from "@clickbox/core/data-file";
 import { editorTokens } from "@clickbox/core/lexer";
+import { parseSql } from "@clickbox/core/parser";
 import { adaptLocal } from "@clickbox/migrations/adapt";
 import { fault, InvalidMigration } from "@clickbox/migrations/changes";
 import { inPlaceChanges, migrationChanges } from "@clickbox/migrations/desired";
@@ -17,6 +18,7 @@ import {
 } from "@clickbox/migrations/local";
 import { activeTables } from "@clickbox/migrations/model";
 import { externalSteps, load } from "@clickbox/migrations/source";
+import { groupsRows } from "@clickbox/migrations/validate";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -317,6 +319,48 @@ const conflicts = Effect.fn("Dev.conflicts")(function* (
           ];
     }),
   ];
+});
+
+const Table = Schema.Struct({
+  name: Schema.String,
+  engine: Schema.String,
+  sql: Schema.String,
+});
+/**
+ * Tables that the user replaced or changed so that merges could now change rows
+ * after a statement of this plan. The plan knows only the definitions.
+ */
+const merging = Effect.fn("Dev.merging")(function* (
+  expected: readonly { readonly table: string; readonly engine: string }[],
+) {
+  if (!expected.length) return [];
+  const live = yield* (yield* Database)
+    .rows(
+      `SELECT name, engine, create_table_query AS sql FROM system.tables WHERE database = '${database}' AND name IN (${expected.map(({ table }) => text(table)).join(", ")})`,
+    )
+    .pipe(Effect.flatMap(decode(Table)));
+  return yield* Effect.forEach(
+    expected,
+    Effect.fnUntraced(function* ({ table, engine }) {
+      const found = live.find(({ name }) => name === table);
+      if (found?.engine !== engine)
+        return [
+          `${table}: this ${found ? "has the engine " + found.engine : "does not exist"} here, but the definitions made it ${engine}. To continue without a reset, change it back yourself and restart clickbox dev.`,
+        ];
+      const groups = yield* parseSql(found.sql).pipe(
+        Effect.map(groupsRows),
+        // Nobody knows what its merges do.
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      return groups === false
+        ? []
+        : [
+            groups
+              ? `${table}: this has a TTL with GROUP BY here, but not in the definitions. To continue without a reset, remove it yourself and restart clickbox dev.`
+              : `${table}: Clickbox cannot read the definition that this has here, so merges could change rows.`,
+          ];
+    }),
+  ).pipe(Effect.map((reasons) => reasons.flat()));
 });
 
 /** A write failed, so the database matches no definitions. Never repeat it. */
@@ -697,6 +741,7 @@ export const apply = Effect.fn("Dev.apply")(function* (
       const reasons = plan.safe
         ? [
             ...(yield* conflicts(plan.adds, plan.modifies)),
+            ...(yield* merging(plan.engines)),
             ...(yield* taken(
               plan.views.filter((v) => !plan.adds.some((a) => a.table === v)),
             )),

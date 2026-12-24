@@ -39,6 +39,7 @@ it.live("applies what keeps every row", () =>
       safe: true,
       adds: [],
       modifies: [],
+      engines: [],
       statements: [],
       views: [],
       notes: [],
@@ -71,6 +72,7 @@ it.live("a new view runs as written and says what it misses", () =>
       safe: true,
       adds: [{ table: "counts" }],
       modifies: [],
+      engines: [],
       statements: [counts()],
       views: [],
       notes: ["counts: only rows inserted from now on reach it."],
@@ -296,7 +298,14 @@ it.live.each([
       expect(yield* plan([table("", expiry)], [table("", "")])).toMatchObject({
         safe: true,
         statements: [expect.stringContaining("REMOVE TTL")],
-        notes: ["events: nothing expires any more."],
+        notes: ["events: its rows no longer expire."],
+      });
+      // The rows of the table still expire.
+      const values = (rule: string) =>
+        table(", note String" + rule, expiry + " + INTERVAL 9 DAY");
+      expect(yield* plan([values(" " + expiry)], [values("")])).toMatchObject({
+        safe: true,
+        notes: ["events.note: its values no longer expire."],
       });
     }),
   30_000,

@@ -51,7 +51,7 @@ The history holds the statements that the database was built from: `external/`, 
 
 The second rule is strict on purpose. What an `INSERT` did depends on defaults, on views and on the views behind them, so to prove that an edit gives the same rows would need every rule of ClickHouse. Earlier versions tried, and each review found another case. A needless reset of local data costs little, while a wrong "nothing to do" makes the database useless for tests. The message names the statement and the way without a reset. While it stays edited, further saves do not repeat the offer. The history still holds the old list, so undoing the edit ends the offer.
 
-For `schema/` as well, nothing runs if the database already has a table, view, column, index or projection that the plan would create. Only the user can have made it, and `IF NOT EXISTS` would take it for the planned one. ClickHouse also skips a new column `x` if any column `x.a` exists, because that belongs to a `Nested` column `x`. A later change of its type could then rewrite values. For the same reason, a column that a plan for `schema/` modifies must still have the type that the applied definitions gave it. `MODIFY COLUMN` repeats the type. If the user has widened it, a new default would narrow it again and rewrite the values.
+For `schema/` as well, nothing runs if the database already has a table, view, column, index or projection that the plan would create. Only the user can have made it, and `IF NOT EXISTS` would take it for the planned one. ClickHouse also skips a new column `x` if any column `x.a` exists, because that belongs to a `Nested` column `x`. A later change of its type could then rewrite values. For the same reason, a column that a plan for `schema/` modifies must still have the type that the applied definitions gave it. `MODIFY COLUMN` repeats the type. If the user has widened it, a new default would narrow it again and rewrite the values. And before a statement that is only safe for some engines, the live table must still have the engine that the definitions gave it, and no `TTL` with `GROUP BY`. Only the tables of such statements are looked at, and nothing else about them is compared.
 
 ### Which new statements run
 
@@ -60,7 +60,7 @@ The question for each kind is: can it change what a stored row returns, now or a
 A plan for `schema/` uses the same list for the kinds that depend on the engine: a new column, and a projection that is added or dropped. For the others, the planner decides. It applies three kinds that need a reset in the table below:
 
 - A new default, with a note that it may affect older rows.
-- `REMOVE TTL`, with a note that nothing expires any more. It deletes nothing, while a reset would delete every row.
+- `REMOVE TTL`, with a note that the rows or the values no longer expire. It deletes nothing, while a reset would delete every row.
 - Most settings. They change what merges and inserts do from then on.
 
 | Statement | Can it change stored rows? |

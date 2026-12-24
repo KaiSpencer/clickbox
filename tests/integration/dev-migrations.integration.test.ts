@@ -949,6 +949,58 @@ it.live("a reset for a migration says that it is only about local rows", () =>
 );
 
 it.live(
+  "a new column looks at the engine that the table has by now",
+  () =>
+    Effect.gen(function* () {
+      const wide = events.replace("a String", "a String, x UInt8");
+      const summing = {
+        engine: "SummingMergeTree",
+        sql: events.replace("MergeTree", "SummingMergeTree"),
+      };
+      const grouping = {
+        engine: "MergeTree",
+        sql: "CREATE TABLE dev.events (`id` UInt64, `at` DateTime) ENGINE = MergeTree ORDER BY id TTL at + toIntervalDay(1) GROUP BY id SETTINGS index_granularity = 8192",
+      };
+      for (const [source, after] of [
+        ["schema", [wide]],
+        ["migrations", [events, "ALTER TABLE events ADD COLUMN x UInt8"]],
+      ] as const)
+        for (const [now, reason] of [
+          [
+            summing,
+            /^events: this has the engine SummingMergeTree here, .* made it MergeTree/,
+          ],
+          [grouping, /^events: this has a TTL with GROUP BY here/],
+          [undefined, undefined],
+        ] as const) {
+          const named = (list: readonly string[]) =>
+            source === "schema"
+              ? list.map((sql) => ({ path: "../schema/events.sql", sql }))
+              : steps(...list);
+          const { server, writes, live } = yield* devServer(
+            "/project",
+            named([events]),
+            (_, answer) => answer(),
+          );
+          Object.assign(live, now);
+          const outcome = yield* apply(
+            server,
+            { statements: named(after), notes: [], tables: [], source },
+            "keep",
+            () => true,
+          ).pipe(connected(server));
+          expect(outcome, source).toMatchObject(
+            reason
+              ? { is: "risky", reasons: [expect.stringMatching(reason)] }
+              : { is: "altered" },
+          );
+          if (reason) expect(writes).toEqual([]);
+        }
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  20_000,
+);
+
+it.live(
   "a new default never changes a type that the user gave a column",
   () =>
     Effect.gen(function* () {
