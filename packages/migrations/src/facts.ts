@@ -698,43 +698,67 @@ export function queryReads(query: unknown): Reads {
 export function trigger(
   query: unknown,
   scope: Scope = none,
+  // Gets each name on the way there, and its alias or an empty text.
+  pass?: (name: string, alias: string) => void,
 ): string | undefined {
   const current = node(query);
-  if (current.type === "Subquery") return trigger(children(current)[0], scope);
+  if (current.type === "Subquery")
+    return trigger(children(current)[0], scope, pass);
   if (current.type === "SelectWithUnionQuery")
-    return trigger(children(current.list_of_selects)[0], scope);
+    return trigger(children(current.list_of_selects)[0], scope, pass);
   if (current.type !== "SelectQuery") return undefined;
   const inner = within(current, scope);
   const from = node(children(current.tables)[0]?.table_expression);
-  if (from.subquery) return trigger(from.subquery, inner);
-  const name = text(node(from.database_and_table_name).name);
+  if (from.subquery) {
+    pass?.("", text(node(from.subquery).alias));
+    return trigger(from.subquery, inner, pass);
+  }
+  const table = node(from.database_and_table_name);
+  const name = text(table.name);
+  pass?.(name, text(table.alias));
   const element = inner.get(name);
-  return element ? trigger(element.query, element.scope) : name || undefined;
+  return element
+    ? trigger(element.query, element.scope, pass)
+    : name || undefined;
 }
 
 /**
  * The tables whose stored rows an incremental view reads. These are all but its
- * source, which gives it only the inserted ones. If the source, or a name from
- * WITH, occurs more than once, the source can also be one of them.
+ * source, which gives it only the inserted ones. If the query uses a name on the
+ * way to the source again, it can read the stored rows of that one too.
  */
 export function storedSources(
   query: unknown,
   source: string,
   tables: ReadonlySet<string>,
 ): readonly string[] {
-  const seen = new Set<string>();
-  let again = false;
+  const names = new Set<string>();
+  const aliased = new Set<string>();
+  trigger(query, none, (name, alias) => {
+    names.add(name);
+    aliased.add(alias);
+  });
+  const uses = new Map<string, number>();
   const walk = (value: unknown): void => {
     if (!value || typeof value !== "object") return;
     if (!Array.isArray(value)) {
-      const name = text(node(node(value).database_and_table_name).name);
-      if (seen.has(name) && (name === source || !tables.has(name)))
-        again = true;
-      if (name) seen.add(name);
+      const current = node(value);
+      const right = membership.test(text(current.name))
+        ? children(current.arguments)[1]
+        : undefined;
+      for (const { name } of [
+        node(current.database_and_table_name),
+        // IN n reads the table or subquery n.
+        right?.type === "Identifier" ? right : node(undefined),
+      ])
+        uses.set(text(name), (uses.get(text(name)) ?? 0) + 1);
     }
     for (const child of Object.values(value)) walk(child);
   };
   walk(query);
+  const again = [...names, ...aliased].some(
+    (name) => name && (uses.get(name) ?? 0) > (names.has(name) ? 1 : 0),
+  );
   return [...tables].filter((name) => name !== source || again);
 }
 

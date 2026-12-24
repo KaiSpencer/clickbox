@@ -1,6 +1,7 @@
 import { Database, DatabaseError, type DatabaseShape } from "@clickbox/core";
 import { expect, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { ActiveCluster, onCluster, readHistory, refusal } from "./cluster.ts";
@@ -585,8 +586,18 @@ const select = {
   scalar: "WITH (SELECT max(id) FROM t) AS m SELECT id + m AS id FROM s",
   itself: "SELECT id FROM t WHERE id IN (SELECT max(id) FROM t)",
   named: "WITH n AS (SELECT id FROM t) SELECT id FROM n",
+  member: "WITH n AS (SELECT id FROM t) SELECT id FROM n WHERE id IN n",
+  through:
+    "WITH a AS (SELECT id FROM t), b AS (SELECT id FROM a) SELECT id FROM b WHERE id NOT IN a",
   twice:
     "WITH n AS (SELECT id FROM t) SELECT a.id AS id FROM n AS a INNER JOIN n AS b ON a.id = b.id",
+};
+const once = {
+  // The other table is read twice, but this one only by its inserts.
+  "beside a repeated name":
+    "WITH n AS (SELECT id FROM s) SELECT t.id AS id FROM t INNER JOIN n AS a ON a.id = t.id INNER JOIN n AS b ON b.id = t.id",
+  "with its own alias": "SELECT t.id AS id FROM t AS t",
+  "in a subquery": "SELECT id FROM (SELECT id FROM t) AS x",
 };
 const plainRefused = /reads the stored rows of t, which uses MergeTree/;
 const outside = /reads t, which has 3 replicas, but the database has 2/;
@@ -599,8 +610,22 @@ it.live.each<
   ]
 >([
   ["a plain source", { query: select.source, engine: "MergeTree" }, undefined],
+  ...Object.entries(once).map(
+    ([use, query]) =>
+      ["plain " + use, { query, engine: "MergeTree" }, undefined] as const,
+  ),
   ["one in WITH", { query: select.named, engine: "MergeTree" }, undefined],
-  ...(["joined", "subquery", "scalar", "itself", "twice"] as const).map(
+  ...(
+    [
+      "joined",
+      "subquery",
+      "scalar",
+      "itself",
+      "member",
+      "through",
+      "twice",
+    ] as const
+  ).map(
     (use) =>
       [
         "plain and " + use,
@@ -677,5 +702,77 @@ it.live("treats a project as replicated because of an external table", () =>
       }).pipe(Effect.provideService(Database, healthy(["a", "b"]).db));
     expect(yield* active("ReplicatedMergeTree")).toEqual([true, true]);
     expect(yield* active("MergeTree")).toEqual([false, false]);
+
+    // Its own tables need a replicated engine too then.
+    const own = yield* parse(
+      table("d", "MergeTree"),
+      "CREATE MATERIALIZED VIEW v TO d AS SELECT id FROM t;",
+    );
+    const external = yield* parse(table("t", "ReplicatedMergeTree"));
+    const start = onCluster(
+      { steps: own, external },
+      "id",
+      Effect.flatMap(ActiveCluster, (c) => c!.start(own)),
+    ).pipe(Effect.provideService(Database, healthy(["a", "b"]).db));
+    expect(yield* Effect.flip(start)).toMatchObject({
+      reason: expect.stringMatching(
+        /^d has no replicated engine, and app has 2/,
+      ),
+    });
+  }),
+);
+
+it.live("finds an outside replica although the migration changes more", () =>
+  Effect.gen(function* () {
+    const view = (rest: string) =>
+      `CREATE MATERIALIZED VIEW v ${rest}TO d AS SELECT id FROM t;`;
+    const tables = [
+      table("t", "ReplicatedMergeTree"),
+      table("d", "ReplicatedMergeTree"),
+    ];
+    const told: string[] = [];
+    const db = {
+      rows: () =>
+        Effect.succeed([
+          { name: "t", engine: "ReplicatedMergeTree", total: 3, members: 2 },
+        ]),
+      withSettings: () => db,
+    } as unknown as DatabaseShape;
+    const advise = Effect.fnUntraced(function* (
+      pending: number,
+      ...sql: string[]
+    ) {
+      const steps = yield* parse(...tables, ...sql);
+      const views = yield* validateDeployment(steps);
+      told.length = 0;
+      yield* onCluster(
+        { steps, external: [], views },
+        "id",
+        Effect.flatMap(ActiveCluster, (c) =>
+          c!.advise(steps, steps.slice(-pending)),
+        ),
+      ).pipe(
+        Effect.provideService(Database, db),
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          error: (text: string) => void told.push(text),
+        }),
+      );
+      return told.join();
+    });
+    // The first statement keeps the table, so nothing may be sent.
+    expect(
+      yield* advise(2, "ALTER TABLE t ADD COLUMN extra UInt64;", view("")),
+    ).toMatch(/would stop\. View v reads t, which has 3/);
+    // The view keeps its query.
+    const refreshing = view("REFRESH EVERY 1 YEAR APPEND ");
+    expect(
+      yield* advise(
+        1,
+        refreshing,
+        "ALTER TABLE v MODIFY REFRESH EVERY 2 YEAR APPEND;",
+      ),
+    ).toMatch(/^Clickbox: View v reads t, which has 3/);
+    expect(yield* advise(1, refreshing, "DROP VIEW v;")).toBe("");
   }),
 );

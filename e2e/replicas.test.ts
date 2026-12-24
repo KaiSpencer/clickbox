@@ -905,6 +905,13 @@ it.live("lets a view read only rows that all servers have", () =>
       send(1, `DROP TABLE outside.${table} SYNC`);
     for (const table of ["theirs", "events"]) {
       yield* outsider(table);
+      // Changing a table first does not hide what it is.
+      if (table === "events")
+        yield* refused(
+          "ALTER TABLE events ADD COLUMN extra UInt64;\n" +
+            view("again", table),
+          /View again reads events, which has 3 replicas/,
+        );
       const warned = yield* refused(
         `CREATE TABLE early (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\n` +
           view("again", table),

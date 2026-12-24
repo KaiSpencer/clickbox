@@ -289,9 +289,8 @@ export type Project = {
   readonly views?: ReadonlyMap<string, ViewEdges>;
 };
 const stateOf = Effect.fn("Cluster.state")(function* (project: Project) {
-  const state = yield* replicatedState(project.steps);
   const { ever } = yield* replicatedState(project.external);
-  return { ...state, ever: state.ever || ever };
+  return yield* replicatedState(project.steps, undefined, ever);
 });
 const sourceRow = Schema.Struct({
   name: Schema.String,
@@ -342,8 +341,8 @@ const make = (
    * A view runs only on the server that gets an insert, and reads the rows of
    * one server. So each table that it reads must have exactly the replicas of
    * the database. Only the source of a view without REFRESH can be plain: each
-   * server then runs the view for its own rows. `skip` has names that an earlier
-   * statement creates or changes, so they mean something else until then.
+   * server then runs the view for its own rows. `skip` has names that mean
+   * another table, or none, until an earlier statement has run.
    */
   const checkSources = Effect.fn("Cluster.sources")(function* (
     step: Step,
@@ -384,7 +383,8 @@ const make = (
     const skip = new Set<string>();
     for (const step of pending) {
       yield* checkSources(step, skip);
-      skip.add(step.target);
+      if (/^(create|dropTable|renameTable)$/.test(step.kind))
+        skip.add(step.target);
       if (step.kind === "renameTable") skip.add(step.to);
     }
   });
@@ -395,13 +395,16 @@ const make = (
   ) {
     const applied = steps.slice(0, steps.length - pending.length);
     const existing = new Map<string, Step>();
+    const defines = (step: Step) =>
+      !!views?.has(step.path) && step.kind !== "modifyRefresh";
     for (const step of applied) {
       if (step.kind === "dropView") existing.delete(step.target);
-      else if (views?.has(step.path) && step.kind !== "modifyRefresh")
-        existing.set(step.target, step);
+      else if (defines(step)) existing.set(step.target, step);
     }
-    // What the migration changes is not what these read now.
-    for (const step of pending) existing.delete(step.target);
+    // These get another query, which the second check is about, or are dropped.
+    for (const step of pending)
+      if (step.kind === "dropView" || defines(step))
+        existing.delete(step.target);
     const warn = (prefix: string) =>
       Effect.catch((error: Unread) =>
         Console.error(
