@@ -30,12 +30,13 @@ import {
   align,
   alignLive,
   differences,
-  isView,
+  hasIdentity,
   readSchema,
   replayed,
   replayReason,
   tables,
   type Snapshot,
+  withoutDictionaries,
 } from "./catalog.ts";
 
 export const hash = (value: unknown) =>
@@ -104,6 +105,11 @@ export const definitions = Effect.fn("Schema.definitions")(function* (
   const steps = yield* readSteps(directory, [files]);
   const seen = new Set<string>();
   for (const s of steps) {
+    if (s.kind === "dictionary")
+      return yield* fault(
+        s.path,
+        `Clickbox cannot read dictionaries from schema/ yet. Keep ${s.target} only in your migrations, and remove it here.`,
+      );
     if (s.kind !== "create" && s.kind !== "view" && s.kind !== "ordinaryView")
       return yield* fault(
         s.path,
@@ -140,6 +146,15 @@ export const checkOwnership = Effect.fn("Schema.checkOwnership")(function* (
       (step.kind === "view" && contracts.has(step.destination))
     )
       return yield* fault(step.target, "Cannot write to an external table.");
+    else if (
+      step.kind === "dictionary" &&
+      step.source !== undefined &&
+      contracts.has(step.source)
+    )
+      return yield* fault(
+        step.target,
+        `A dictionary cannot read the external table ${step.source} yet.`,
+      );
 });
 const checkReplay = Effect.fn("Schema.checkReplay")(function* (
   external: MigrationSteps,
@@ -432,7 +447,7 @@ export function tableIds(
 ) {
   return JSON.stringify(
     tables
-      .filter((t) => !isView(t.engine) && !/^0[-0]+$/.test(t.uuid))
+      .filter((t) => hasIdentity(t.engine) && !/^0[-0]+$/.test(t.uuid))
       .map((t) => [t.name, t.uuid]),
   );
 }
@@ -498,6 +513,14 @@ export const recordedIdentities = Effect.fn("Schema.recordedIdentities")(
 );
 
 export type Replay = Effect.Success<ReturnType<typeof openReplay>>;
+// Every history is still replayed with its dictionaries, so a change that would
+// break one is refused.
+export const tablesOnly = (replay: Replay): Replay => ({
+  ...replay,
+  at: (...args) => Effect.map(replay.at(...args), withoutDictionaries),
+  checked: (...args) =>
+    Effect.map(replay.checked(...args), withoutDictionaries),
+});
 export type Expected = {
   readonly expected: Snapshot;
   readonly contracts: Snapshot;
@@ -553,6 +576,7 @@ export const drift = Effect.fn("Schema.drift")(function* (
     if (
       step.kind === "renameTable" ||
       step.kind === "dropView" ||
+      step.kind === "dropDictionary" ||
       step.kind === "dropTable"
     )
       owned.add(step.target);

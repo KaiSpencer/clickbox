@@ -7,6 +7,7 @@
     "./parser": "./src/parser.ts",
     "./exact": "./src/exact.ts",
     "./lexer": "./src/lexer.ts",
+    "./dictionary": "./src/dictionary.ts",
     "./wasm": "./src/wasm.ts",
     "./functions": "./src/functions.ts",
     "./data-file": "./src/data-file.ts",

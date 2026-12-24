@@ -1058,7 +1058,6 @@ export default [
 
         // Both periods are too much for this account, but one is not.
         const other = yield* p.account;
-        yield* log("", 94, 300_000, 1, false);
         const [{ rows }] = (yield* Effect.promise(async () =>
           (
             await p.admin.query({
@@ -1068,9 +1067,12 @@ export default [
             })
           ).json(),
         )) as [{ rows: number }];
+        yield* log("", 94, 300_000, 1, false);
+        // The command reads the log twice, so both periods take 600,000 more.
+        // Other tests add rows at the same time.
         yield* Effect.promise(() =>
           p.admin.command({
-            query: `ALTER USER ${other.name} SETTINGS readonly=2, max_rows_to_read=${rows + 100_000}`,
+            query: `ALTER USER ${other.name} SETTINGS readonly=2, max_rows_to_read=${2 * rows + 300_000}`,
           }),
         );
         const limited = p.start(["--json", "--since", "2d"], other.url);

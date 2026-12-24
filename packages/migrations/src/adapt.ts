@@ -3,7 +3,7 @@ import { parseSql } from "@clickbox/core/parser";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
-import { localView, misreadView } from "./definition.ts";
+import { emptyDictionary, localView, misreadView } from "./definition.ts";
 import { viewClauses } from "./rejection.ts";
 import type { MigrationSteps } from "./source.ts";
 
@@ -42,6 +42,10 @@ export const adaptLocal = Effect.fn("Replay.adapt")(function* (
       local.push(
         accepted ? { ...step, sql: yield* localView(step.sql) } : step,
       );
+      continue;
+    }
+    if (step.kind === "dictionary") {
+      local.push({ ...step, sql: yield* emptyDictionary(step.sql) });
       continue;
     }
     if (

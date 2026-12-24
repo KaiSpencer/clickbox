@@ -1,5 +1,160 @@
 # clickbox-cli
 
+## 0.9.0
+
+### Minor Changes
+
+- 46c7370: `backfill create` now stores the definitions of the view and its tables in `backfill.json`, as `checked`. `backfill run` and `backfill resume` stop if one of them has changed since, because the job could then copy wrong rows. They also check the view again before they record the job as verified.
+
+  Existing jobs have no `checked` and run as before. `backfill plan` says when a job has none.
+
+  Upgrade the CLI everywhere before you commit a new job. Version 0.8.0 and earlier refuse such a job with `Invalid version 2 backfill.json`, or run it without the comparison if it has no `version`.
+
+- 5e03354: `backfill create` now supports `AggregatingMergeTree` destinations. Views can write `SimpleAggregateFunction` columns, and the states of `count`, `sum`, `min`, `max`, `avg` and `uniqExact`. The generated check compares the stored states, so it finds rows that were added twice even when an average does not change.
+- fbf1535: `backfill create` now writes jobs for views with several keys, and for `sum`, `min` and `max` as well as `count()`. The destination can be a `MergeTree`, `SummingMergeTree` or `Memory` table. Choose the column to split into batches with `--range-column` when several keys qualify. Views whose result could not be checked exactly, such as sums of floats, are refused with the reason. This also applies to views with one key and `count()` whose destination could lose rows, such as a `ReplacingMergeTree` or a count stored as `UInt8`.
+
+  `backfill run`, `resume` and `reverify` now send safe values for settings that can make a copy or its check wrong without an error, such as `group_by_overflow_mode`. If the server doesn't allow that and your user has an unsafe value, they stop and name the setting and its safe value.
+
+  `requires` in `backfill.json` now names the latest migration that changes the view or one of its two tables, not always the one that creates the view. A job can't run before that migration is applied.
+
+- 39ce210: Check every branch that an `Enum` or `Bool` parameter chooses. ClickHouse ignores the branch of an `if`, `multiIf` or `CASE WHEN` that a parameter rules out, so a misspelled column there used to pass and fail in production. `clickbox check`, the type mapper and the editor now try each value, and name the ones that fail, as in `UNKNOWN_IDENTIFIER when sort is "oldest"`. Comparing an `Enum` parameter with a name it doesn't list is an error too.
+
+  Existing queries with `Bool` parameters can show new errors. Fix the branch that the error names, because the query fails at runtime with those values. If a query has more than 64 combinations of these values, use fewer such parameters in it or split it.
+
+  Rows also keep their exact type when `WITH` names a parameter that the selected columns don't use.
+
+- e719bf5: Add `clickbox ci`, a report on what a branch does to your ClickHouse schema and queries. It lists broken queries, migrations that a deployed database would refuse, data loss, rewrites, missing backfills and changed types, compared with the commit where the branch started. It needs no database. `clickbox ci init` writes a GitHub workflow that keeps one comment on each pull request up to date, together with your benchmarks. It replaces the workflow of `clickbox bench init --github`.
+- e046bb6: Add `clickbox dev`, a local ClickHouse for your project. It runs in Docker, creates the tables in `schema/`, loads sample rows from `seed/` and applies schema changes when you save them. A change that would lose or rewrite rows is explained and waits for a reset. `clickbox dev -- npm run dev` also starts your application with `CLICKBOX_URL` set to that database. Set `dev: { version }` in `clickbox.config.ts` to choose the ClickHouse release.
+- f3399a2: Accept `EXCHANGE TABLES a AND b` in hand-written migrations, to put a rebuilt table in place of the original. The swap needs approval and an `Atomic` database, and Clickbox tracks the UUIDs of both tables. It is never sent twice: after a lost connection, `migrate resolve` checks which table has which name. `migrate revert` refuses a migration with a swap.
+
+  No swap runs while a backfill of the project has started and is not verified. `backfill run` and `backfill resume` now look at the migration history again before their first insert, and stop without sending it if a migration has run or started since they began.
+
+  Two overlapping runs of one backfill no longer write rows twice. Before every insert, a run checks that no other run has written that batch or finished the job, and stops if so.
+
+- 5137c7a: `migrate generate`, `migrate revert`, `migrate adopt` and `clickbox dev` now handle ordinary views.
+
+  `generate` replaces a view after the changes it depends on and before the views that read it. This includes views whose files you did not edit, such as one that returns a widened column. To remove a view, pass `--drop-view`.
+
+  `adopt` takes over existing views. If a view still returns old types from before a change to its table, `adopt` stops and prints the statements that fix it.
+
+- 99afac5: Add `clickbox insights`, which ranks your `.sql` files by what they cost in production. It reads the query log of the server in `CLICKBOX_URL` and shows runs, failures, time, rows and bytes read, and peak memory for each file. It changes nothing on the server and needs an account that can read ten columns of `system.query_log`, none of which hold SQL text or parameter values. It counts queries from SQL imports built with `clickbox` and `clickbox-cli` 0.8.0 or later.
+
+  It adds up all versions of a file, also old ones that it finds in your local Git history, and compares the cost of one run with the period before. When a changed file first ran in production, it says so. Name a file, as in `clickbox insights queries/report.sql`, to see each version on its own.
+
+  It reads the log of one server. `--cluster <name>` adds up the logs of every server of a cluster, and says so when one did not answer.
+
+  `--untagged` lists the queries that belong to no file, with their kind, tables and cost, but without SQL text. It needs three more columns of `system.query_log`.
+
+  `clickbox insights queries/user.sql --suggest` looks for a skip index that would let one file read less. It tries the index on the sample data of your benchmarks in a temporary ClickHouse server, and prints the line for your schema or the statement for a new migration. It changes nothing on the server, and needs Docker and the grant `SHOW COLUMNS`.
+
+- 96cafc7: Support ordinary views in migrations: `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. Clickbox checks each view offline, orders `schema/` by what the views read, and gives typed queries the columns of the view.
+
+  ClickHouse keeps the columns and types that a view had when it was created. Clickbox refuses a migration that would leave a view with outdated types, and `migrate plan` names the views that miss a new column.
+
+  `CREATE OR REPLACE VIEW` would silently delete a table with the same name, so Clickbox checks the target again right before it sends the statement. After a lost connection it is never sent twice, and `migrate resolve` finds out whether it ran.
+
+- 1eddd22: Migrations can now contain `ALTER TABLE … MATERIALIZE PROJECTION`, which builds a projection for the rows that are already stored. It needs approval, and `migrate plan` says that it can take hours and needs disk space. If nothing else in the run can change the size of the table, it also shows that size. If the connection drops, `migrate apply` watches the mutation until it is done and never sends the statement again. `migrate resolve` tells finished, running, failing and killed mutations apart. `CLEAR PROJECTION` deletes the stored data of a projection. On replicated tables, Clickbox waits for the replica that it is connected to.
+
+  If a projection name was used before, clear the projection in the same migration, right after you add it. This deletes old files that the new projection could read. On tables that are not replicated, `migrate plan` then leaves out its note about them.
+
+- db2b2ed: Migrations can now add and drop the projections of an existing table, with `ALTER TABLE … ADD PROJECTION` and `DROP PROJECTION`. `migrate generate` writes both, and replaces a projection whose definition changed. A new projection covers only rows that are inserted later, unless you build it for the others with `MATERIALIZE PROJECTION`.
+
+  By default, `DELETE FROM` fails on a table with a projection, so adding the first one to an existing table needs approval, unless the table sets `lightweight_mutation_projection_mode`. On engines such as `ReplacingMergeTree`, Clickbox names the setting that ClickHouse needs. `migrate generate` now refuses a new or changed table that has a projection and `deduplicate_merge_projection_mode = 'ignore'`, because queries can then return wrong results. Existing migrations with that setting still work, with a warning.
+
+- caa4ae1: `schema accept`, `schema restore` and `schema push` now handle ordinary views. `accept` records a changed view in a migration without touching it. `restore` and `push` drop the view and create it again, and never use `CREATE OR REPLACE VIEW`, which could delete a table with the same name.
+
+  `restore` and `push` now check each object right before they change or drop it, and stop if it is not the one from the preview. If the response to a statement is lost, the message gives its query ID and says how to find out whether it ran.
+
+- 48e8793: `migrate plan` and `migrate apply` now ask the target whether a view would keep outdated types after something that it reads changes. A server setting can change the types that a query returns, and the offline checks cannot see that. Both commands stop before the first statement and name the view to replace.
+
+  A view that is older than a column of its table is no longer reported as drift if its types depend on a server setting.
+
+### Patch Changes
+
+- e6d497e: Report invalid parameters of an aggregate function, such as `quantile(2)(size)`, as an error in the query instead of an engine failure.
+- 195cc6e: Functions that Clickbox refuses in a direct call, such as `sleep` and user-defined functions, are now also refused when they are called by name, as in `* APPLY(sleep)` or `arrayMap(sleep, xs)`. This applies to `clickbox check`, `clickbox explain`, the TypeScript mapper and the editor. `clickbox explain` already refused the `APPLY` form. An `Identifier` parameter can no longer supply the function, as in `arrayMap({f:Identifier}, xs)`. Columns that share a name with a refused function still work, except as the first of several arguments of these array and map functions.
+- 4256f20: Jobs from `backfill create` for a view with one key and `count()` into a `SummingMergeTree` or `AggregatingMergeTree` now add up the rows of a group in `verify.sql`. A correct copy could fail this check until ClickHouse merged the rows. Existing jobs keep their files.
+
+  `backfill create` refuses a `Memory` destination with `max_rows_to_keep` or `max_bytes_to_keep`, because the job could never pass its final check.
+
+  When a limit such as `max_rows_to_group_by` stops a batch, the error now names it. A backfill can also use columns that are called `settings` or `outfile`.
+
+- 4d40c65: Fix backfills that could end as `verified` although rows were missing from the destination. ClickHouse can skip rows without an error, and the copy and its check then missed the same ones.
+
+  **Which versions and when:**
+
+  - **The time zone changed after rows were written** (the server's, or that of the session that created the table), and the source has an expression such as `toYYYYMM(ts)` or `toDate(ts)` in its partition key, sorting key or a skip index. This affects jobs over a time range of a `DateTime` without a time zone in 0.6.0 to 0.8.0. It also affects jobs over a range of integers that the source turns into a time, as in `PARTITION BY toYYYYMM(toDateTime(id))`, in all versions up to 0.8.0.
+  - **The default of the range column changed,** the column was added to a table that already had rows, and the filter of the job had been used before the change. This affects all versions up to 0.8.0 with ClickHouse 26.8 and later. We did not see it on 26.3.
+  - **The cleanup of a dropped index or projection was stopped,** and a new one with the same name was added. This affects all versions up to 0.8.0.
+  - **You wrote the job yourself, it groups by an expression such as `toDate(ts)`, and the time zone changed.** A projection or the sorting key could then put rows on an old day. This affects all versions up to 0.8.0.
+  - **You wrote the job yourself, it uses `FINAL`, `DISTINCT` or a window function, and the time zone changed** while the source is partitioned by a time. ClickHouse can run these for each partition alone, so the destination can have rows twice or wrong values although the job is `verified`. `FINAL` can also do this without a new time zone, if a setting such as `do_not_merge_across_partitions_select_final` is on. We saw it for `FINAL` with the default settings, and for the other two on ClickHouse 26.8.
+
+  If none of these applies to you, your jobs are not affected.
+
+  **How to find out:** compare the destination with the source, as described in [Check a job from version 0.8.0 or earlier](https://clickbox.dev/docs/backfills#check-a-job-from-version-080-or-earlier). Row counts of the source are not enough. For a job with `FINAL`, `DISTINCT` or a window function, fill a new destination and compare the two tables.
+
+  **How to repair:** [fill a new destination](https://clickbox.dev/docs/backfills#fill-a-new-destination). Don't empty the old destination, because it can have rows that the source no longer has.
+
+  **What changes:** a job now counts its rows with and without its filter, and stops if ClickHouse skips some. Jobs that have started get this check when you resume them. Their files and history stay valid.
+
+  **Some handwritten jobs now stop:** those whose `backfill.sql` gives the name of the range column to something else, as in `SELECT user_id AS id FROM events WHERE id >= …`, names a query with `WITH`, has a second filter such as `PREWHERE` or `HAVING`, or uses `DISTINCT`, `FINAL` or a window function. This includes jobs that have already started. Clickbox can't be sure then that the result is right. A job can't use `FINAL` at all, see [tables that need `FINAL`](https://clickbox.dev/docs/backfills#tables-that-need-final). For `DISTINCT`, use `GROUP BY`. The docs list [these queries and what to write instead](https://clickbox.dev/docs/backfills#queries-that-clickbox-cant-check). A range column with a name such as `null` or `true` now needs backticks in version 2 jobs, because SQL reads it as a value without them. Jobs from `backfill create` are not affected.
+
+  **Every job stops if the setting `final` is on** for your ClickHouse user or in `CLICKBOX_URL`, also a job from `backfill create` and one that has started. It applies `FINAL` to every table, so a job could write several versions of a row after a time zone change. A backfill now always reads every stored row, as a live view does. If that is what you want, add `clickhouse_setting_final=0` to `CLICKBOX_URL`.
+
+  **Every job now reads its range column in full twice,** before the first batch and before the final check. This includes a job that is already running when you upgrade the CLI, which gets at least the second read. A read limit such as `max_rows_to_read` or `max_execution_time` can stop it, and then the job stops too. The error names the limit and says that nothing wrong was found. Raise the limit and `resume`: finished batches are not copied twice.
+
+  **Jobs can get slower.** They no longer use projections, the query condition cache or grouping in stored order. If a job relies on a projection, its batches read more rows.
+
+- b7d646c: Accept a backfill that two runs checked at the same time. Before, two overlapping runs that only verified the same batches, finished the job together or ran `backfill reverify` together left a correct job `blocked`, and a migration that waited for it could not run. An insert that is open, repeated or conflicting still blocks the job.
+- 3bd198d: `clickbox bench` reports how many fixture rows the tables hold after loading. Before, the number was too high when a sample query filtered its rows or when a materialized view wrote rows to another table.
+
+  When ClickHouse refuses a statement, `clickbox bench` now prints the error once instead of twice.
+
+- cad5674: `clickbox bench` no longer counts rows that a sample query filters out in its insert rates. Before, the rates were too high for such a query. They still can be if a materialized view reads from the table.
+- e046bb6: `clickbox bench` can load `.jsonl` and `.ndjson` sample data. Before, these files failed with an error about object mode. An `INSERT` in a sample data file can now also start with a comment. The first row of a `.csv` file, or of CSV or TSV rows after an `INSERT`, is loaded as data, unless the `INSERT` itself turns header detection on. Before, ClickHouse could take a row of text for a header and leave it out.
+- 65caefc: Keep brackets and other punctuation in the Markdown report of `clickbox bench`, for example in `Duration (ms)` and in the names of benchmarks.
+- 1276827: Fix wrong migrations for definitions with bytes that are not UTF-8, such as `DEFAULT '\xFF'`. Versions 0.1.0 to 0.8.0 read such a byte as the character `�`. `migrate generate` then wrote `DEFAULT '�'`, and applying that stored other values than you asked for. It also reported no changes between `'\xFF'` and `'\xFE'`. In 0.1.0 and 0.2.0 this affected comments and the queries of views. Later versions also got defaults, `ENUM` names, TTLs, indexes, projections and table settings wrong.
+
+  Every command that reads a definition now keeps these bytes and writes them as `\xFF`. Other definitions are read as before, including ones with a real `�`.
+
+  If you use such bytes, finish running backfills on those tables before you upgrade, because the new version can refuse to resume them. After the upgrade, search `migrations/`, `schema/` and `external/` for `�`. If you find any that you did not write yourself, follow these steps in order:
+
+  1. In `schema/`, write the right bytes, such as `'\xFF'`. `schema pull` and `migrate adopt` could write the wrong character there too.
+  2. For a table in `external/`, run `clickbox schema pull --external --table <name>` again and confirm the change.
+  3. Run `clickbox schema diff` before you generate anything. If the recorded definition has `�` where the server has a byte such as `\xFF`, the server is right and the record is wrong. This is the case after `migrate adopt`. Run `clickbox schema accept`, which corrects the record and leaves the table as it is. **Do not run `schema restore` here.** It would write the wrong character to the server.
+  4. If `schema accept` refuses, because the difference is in a constraint, an `ENUM` name, a computed column or a key column, record a new starting point. Move `migrations/` and `schema/` to another place, set a new `journal` table in `clickbox.config.ts`, and run `clickbox migrate adopt`, then `clickbox migrate adopt --apply` on each database.
+  5. A table that a migration created has the wrong character on the server too, so `schema diff` does not report it. Run `clickbox migrate generate fix_bytes`. It writes a migration that corrects the definition, which you review and apply like any other. It refuses what it cannot change in an existing table: `ENUM` names, constraints, `ALIAS` and other computed columns, defaults that are more than a plain string, and defaults of key columns. For those, write the `ALTER TABLE` yourself if ClickHouse accepts it, or create a replacement table and copy the rows with a backfill.
+
+  None of these steps changes rows that already stored the wrong default. Find them with the bytes of `�`, for example `SELECT * FROM events WHERE position(name, '\xEF\xBF\xBD') > 0`, and correct them yourself. Rows in which someone stored a real `�` match as well.
+
+- e9a0cb1: `migrate apply` checks a materialized view again right before it sends `DROP VIEW`. If someone has put another view under that name in the meantime, it stops and does not delete it.
+
+  `migrate resolve` no longer records a dropped table or materialized view as gone when a row policy only hides it from the account.
+
+- 1ed4307: `clickbox check --compare` and `clickbox ci` now compare the aggregate states that a view writes with the columns of its destination, instead of asking you to check such views by hand. They no longer report a view that writes a value of the right type to a `SimpleAggregateFunction` column, such as `count()` to `SimpleAggregateFunction(sum, UInt64)`.
+- 93592ed: Find more objects that break when a migration renames or drops a table. Clickbox now also stops for unmanaged `Alias` tables, window views, tables made from a table function such as `remote()` or `merge()`, dictionaries that read the table through `merge()` or in their `WHERE`, and tables with a constraint, projection, TTL or default that reads it in a subquery or with `hasColumnInTable`. Before, `migrate plan` and `migrate apply` did not mention them, and they failed after the change. If Clickbox cannot tell whether one of them uses the table, the rename or drop still runs.
+- fa95201: Ignore `log_level` in `CLICKBOX_URL`. Before, `?log_level=ERROR` or lower turned on the logs of the ClickHouse client in commands such as `check --live`, `explain` and `migrate`, in the TypeScript mapper and in the language server. A failed query then printed the server's full error, including SQL text and parameter values, to the terminal and to CI logs. `INFO`, `DEBUG` and `TRACE` also wrote log lines to stdout, which broke `--json` output, the mapper and the language server. Clients that your application creates are not affected, and other URL parameters still work.
+- e046bb6: Commands that search a project for queries, such as `clickbox check`, now skip the `seed/` directory next to `migrations/`, because its files are sample data. If you keep application queries in a directory with that name, move them.
+- f814a34: Fix a migration that stayed blocked after a lost connection. This happened with `ADD INDEX IF NOT EXISTS` for an index that exists, and `DROP INDEX IF EXISTS` for one that does not. Such a statement changes nothing, so `clickbox migrate resolve` could not prove that it ran. Clickbox now records it without sending it.
+- 96d4636: Fix a migration history that stayed blocked after `clickbox migrate resolve`. This happened if the journal record of the original `migrate apply` arrived later than the one of `migrate resolve`, or if two people resolved the same attempt at the same time.
+
+  If another command ends the attempt first, `clickbox migrate resolve` now stops and records nothing more.
+
+- 5137c7a: `migrate rebase` now checks the moved migration in its new place for ordinary views that would return outdated types, and refuses the rebase if it finds one.
+- 7ae5f01: `clickbox migrate plan` now warns if `EXCHANGE TABLES` gives a table its first projection, because `DELETE FROM` then fails on that table by default.
+- 6b808d9: Fix an index or a column that is dropped and added again with the same name, which could give wrong query results. ClickHouse deletes the files of a dropped index or column in the background. Until that has finished, a new index with the same name could read the old files, and queries then missed rows without an error. If the deletion was stopped, for example with `KILL MUTATION`, a new column with the same name showed the old values.
+
+  You can be affected in two cases:
+
+  - The account that ran Clickbox has `alter_sync = 0`, which is not the default, and Clickbox dropped an index and added one with the same name. `migrate generate` does this for every changed index. Queries are right again once the deletion has finished. This concerns `clickbox-cli` 0.7.0 and 0.8.0.
+  - Somebody stopped the deletion after a `DROP INDEX` or `DROP COLUMN`, and the name was added again later. The table stays wrong until you repair it. This concerns `DROP INDEX` since 0.7.0, and `DROP COLUMN` in every release.
+
+  To repair an index, run `ALTER TABLE t CLEAR INDEX x`, wait until it has finished, and then run `ALTER TABLE t MATERIALIZE INDEX x`. Do this for every index that was added again after its deletion was stopped, or if you are not sure. To see whether queries missed rows, compare a `count()` with a filter with and without `SETTINGS use_skip_indexes = 0` while nothing writes to the table. Another result means that the index is wrong, but the same result does not prove that it is right. For a column, and for a rename that was stopped, see "A stopped cleanup" in the recovery guide.
+
+  `migrate apply`, `schema push`, `schema restore` and `clickbox dev` now wait until the files are gone. They set `alter_sync = 1` for these statements if the account has 0, and stop before the statement if the account may not change it. Before they add a column or an index, they check the server for old files that it could read, and stop if there are any. After a server restart, ClickHouse no longer reports the files of an index whose deletion was stopped. If you stopped one, follow the recovery guide before you use the name again. `migrate resolve` does not record such a drop or rename until its files are gone. If the name was used before and the table has rows, this check needs `SELECT` on `system.mutations` and `system.parts_columns` for a column, and on `system.mutations`, `system.parts` and `system.data_skipping_indices` for an index.
+
+- 25f4c17: Accept ordinary views that return a `Tuple` with named fields, such as `Tuple(id UInt64, name String)`. Clickbox refused such a view, because it read the type that its query returns as another type.
+
 ## 0.8.0
 
 ### Minor Changes

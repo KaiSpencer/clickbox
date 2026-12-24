@@ -1,4 +1,8 @@
-import { DefinitionText, definitionText } from "@clickbox/core/exact";
+import {
+  DefinitionText,
+  definitionText,
+  parseExact,
+} from "@clickbox/core/exact";
 import {
   createLogged,
   createRejected,
@@ -83,7 +87,7 @@ export const tableUuid = Effect.fn("Migration.tableUuid")(function* (
 // Other statements that are never sent only name indexes and projections. The comparison
 // with the recorded schema covers those.
 const dropsObject = ({ kind }: MigrationSteps[number]) =>
-  kind === "dropTable" || kind === "dropView" || kind === "dropColumn";
+  /^drop(Table|View|Dictionary|Column)$/.test(kind);
 // Without this grant an existing table or column looks absent.
 const canSeeDrop = Effect.fn("Migration.canSeeDrop")(function* (
   step: MigrationSteps[number],
@@ -148,12 +152,12 @@ const provesAbsence = Effect.gen(function* () {
     ]),
   )(rows);
 });
-// Whether a refused CREATE VIEW left nothing behind.
+// Whether a refused CREATE VIEW or CREATE DICTIONARY left nothing behind.
 export const nothingCreated = (
   step: MigrationSteps[number],
   replaced: string | undefined,
 ) =>
-  step.kind !== "ordinaryView" || replaced
+  !/^(ordinaryView|dictionary)$/.test(step.kind) || replaced
     ? Effect.succeed(true)
     : tableExists(step.target).pipe(
         Effect.map((exists) => !exists),
@@ -167,10 +171,18 @@ export const nothingCreated = (
 export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
   step: Extract<
     MigrationSteps[number],
-    { kind: "ordinaryView" | "dropView" | "create" | "view" }
+    {
+      kind:
+        | "ordinaryView"
+        | "dropView"
+        | "create"
+        | "view"
+        | "dictionary"
+        | "dropDictionary";
+    }
   >,
   expected: string | undefined,
-  engine: "View" | "MaterializedView" = "View",
+  engine: "View" | "MaterializedView" | "Dictionary" = "View",
 ) {
   const db = yield* Database;
   const { target } = step;
@@ -188,7 +200,13 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
       { target },
     ),
   );
-  const drops = step.kind === "dropView";
+  const drops = step.kind === "dropView" || step.kind === "dropDictionary";
+  // Nothing recorded which dictionary the migration created.
+  if (step.kind === "dropDictionary" && expected === undefined)
+    return yield* fault(
+      step.path,
+      `Cannot tell whether ${target} is the dictionary that was planned. Review migrate plan again.`,
+    );
   const none = !drops && expected === undefined;
   if (
     none
@@ -200,7 +218,7 @@ export const asPlanned = Effect.fn("Migration.asPlanned")(function* (
       step.path,
       (none
         ? target + " exists, but no migration created it"
-        : target + " is not the view that was planned") +
+        : `${target} is not the ${engine === "Dictionary" ? "dictionary" : "view"} that was planned`) +
         (step.kind === "ordinaryView" && step.replace
           ? ", and CREATE OR REPLACE VIEW would delete it."
           : ".") +
@@ -258,9 +276,10 @@ export const ownIdentity = Effect.fn("Migration.ownIdentity")(function* (
 // What CREATE VIEW left under its name. IF NOT EXISTS also succeeds over a table
 // that somebody created after the last check, and later statements would then
 // take that table for the view and could delete it.
-export const viewIdentity = Effect.fn("Migration.viewIdentity")(function* (
+export const createdUuid = Effect.fn("Migration.createdUuid")(function* (
   path: string,
   name: string,
+  engine: "View" | "Dictionary",
 ) {
   const db = yield* Database;
   const [found] = yield* Schema.decodeUnknownEffect(
@@ -271,10 +290,10 @@ export const viewIdentity = Effect.fn("Migration.viewIdentity")(function* (
       { name },
     ),
   );
-  if (found?.engine !== "View")
+  if (found?.engine !== engine)
     return yield* fault(
       path,
-      `${name} is not an ordinary view after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
+      `${name} is not ${engine === "View" ? "an ordinary view" : "a dictionary"} after this statement, so somebody else created or replaced it at the same time. No later statement was sent. Inspect schema diff.`,
     );
   return found.uuid;
 });
@@ -1006,6 +1025,194 @@ const usesTable = Effect.fnUntraced(function* (
   );
 });
 const definitions = `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND NOT (match(engine, ${sqlPattern(separate)}) AND NOT match(create_table_query, ${sqlPattern(expressions)}))`;
+// The server also has tables with the engine Dictionary.
+const isDictionary =
+  "(engine='Dictionary' AND NOT startsWith(create_table_query,'CREATE TABLE'))";
+// Everything that can call dictGet() or a function like it, read a dictionary as a
+// table, or be a table of the Dictionary engine. An empty definition is hidden.
+const dictionaryCalls = (own: ReadonlySet<string>) =>
+  `SELECT database AS db,currentDatabase() AS local,name,engine,${definitionText("create_table_query")} AS sql FROM system.tables WHERE NOT is_temporary AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema') AND (create_table_query='' OR match(create_table_query,'(?i)dict(get|has|isin|ionary)')) AND (NOT ${isDictionary} OR (database=currentDatabase() AND ${nameFilter(own)})) ORDER BY db,name`;
+const dictionaryCall = Schema.is(
+  Schema.Struct({
+    name: Schema.String.check(Schema.isPattern(/^dict(ionary$|get|has|isin)/i)),
+    arguments: Schema.Struct({ children: Schema.Array(Schema.Unknown) }),
+  }),
+);
+function callsDictionary(
+  value: unknown,
+  home: string,
+  dictionary: string,
+): Use {
+  if (!value || typeof value !== "object") return false;
+  const uses = Object.values(value).map((item) =>
+    callsDictionary(item, home, dictionary),
+  );
+  if (dictionaryCall(value)) {
+    const name = text(value.arguments.children[0]);
+    // Without a database, it is the one that the caller is connected to.
+    uses.push(
+      name === undefined
+        ? "unclear"
+        : name === dictionary || name === home + "." + dictionary,
+    );
+  }
+  return either(uses);
+}
+/** What these steps leave behind. The engine of a table is not known here. */
+export const managedAfter = (steps: MigrationSteps) => {
+  const engines = new Map<string, string>();
+  for (const step of singleSteps(steps)) {
+    if (step.kind === "create") engines.set(step.target, "");
+    if (step.kind === "view") engines.set(step.target, "MaterializedView");
+    if (step.kind === "ordinaryView") engines.set(step.target, "View");
+    if (step.kind === "dictionary") engines.set(step.target, "Dictionary");
+    if (step.kind === "renameTable")
+      engines.set(step.to, engines.get(step.target) ?? "");
+    if (/^(drop(Table|View|Dictionary)|renameTable)$/.test(step.kind))
+      engines.delete(step.target);
+  }
+  return Array.from(engines, ([name, engine]) => ({ name, engine }));
+};
+const dictionariesOf = (managed: readonly { name: string; engine: string }[]) =>
+  new Set(managed.filter((t) => t.engine === "Dictionary").map((t) => t.name));
+// ClickHouse itself refuses to drop a dictionary only if the default of a column
+// uses it. A view that uses it makes every later insert fail.
+const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
+  function* (
+    // The path of the migration by the name of the dictionary.
+    dropped: ReadonlyMap<string, string>,
+    own: ReadonlySet<string>,
+  ) {
+    if (!dropped.size) return;
+    const db = yield* Database;
+    const rows = yield* readable(
+      Effect.flatMap(db.rows(dictionaryCalls(own)), viewRows),
+    );
+    for (const row of rows) {
+      const ast = yield* Effect.option(parseExact(row.sql));
+      for (const [target, path] of dropped) {
+        if (row.db === row.local && row.name === target) continue;
+        const use =
+          ast._tag === "None"
+            ? "unclear"
+            : callsDictionary(ast.value, row.local, target);
+        if (use)
+          return yield* fault(
+            path,
+            (use === "unclear"
+              ? `Cannot tell whether ${row.db}.${row.name} (${row.engine}) uses ${target}`
+              : `${row.db}.${row.name} uses ${target}`) +
+              ". Without the dictionary, inserts or queries there would fail. Review and remove dependent objects first.",
+          );
+      }
+    }
+  },
+);
+/**
+ * The dictionaries that no migration created. Their query can use another one in
+ * ways that no definition shows, so Clickbox does not look for that. The approval
+ * of a drop covers this list.
+ */
+const otherDictionaries = Effect.fn("Migration.otherDictionaries")(function* (
+  own: ReadonlySet<string>,
+) {
+  const db = yield* Database;
+  const list = (sql: string) =>
+    Effect.flatMap(
+      db.rows(sql),
+      Schema.decodeUnknownEffect(
+        Schema.Array(
+          Schema.Struct({
+            db: Schema.String,
+            name: Schema.String,
+            uuid: Schema.String,
+          }),
+        ),
+      ),
+    );
+  const tables = yield* list(
+    `SELECT database AS db,name,toString(uuid) AS uuid FROM system.tables WHERE ${isDictionary} AND NOT (database=currentDatabase() AND ${nameFilter(own)}) ORDER BY db,name`,
+  );
+  // Such as those from a configuration file of the server.
+  const others = list(
+    "SELECT database AS db,name,'' AS uuid FROM system.dictionaries WHERE (database,name) NOT IN (SELECT database,name FROM system.tables) ORDER BY db,name",
+  );
+  // Some servers let every account read it.
+  const configured = granted(
+    yield* db.rows("CHECK GRANT SELECT ON system.dictionaries"),
+  )
+    ? yield* others
+    : yield* Effect.orElseSucceed(others, () => undefined);
+  let complete = configured !== undefined;
+  for (const grant of ["SHOW TABLES", "SHOW DICTIONARIES"])
+    complete &&= granted(yield* db.rows(`CHECK GRANT ${grant} ON *.*`));
+  return { found: [...tables, ...(configured ?? [])], complete };
+});
+type OtherDictionaries = Effect.Success<ReturnType<typeof otherDictionaries>>;
+const shownNames = 10;
+export function dropWarning(
+  target: string,
+  { found, complete }: OtherDictionaries,
+) {
+  const names = found
+    .slice(0, shownNames)
+    .map(({ db, name }) => (db ? db + "." : "") + name);
+  const more = found.length - names.length;
+  if (complete && !found.length) return undefined;
+  return [
+    ...(found.length
+      ? [
+          `No migration created these dictionaries: ${names.join(", ")}${more ? ` and ${more} more` : ""}.`,
+        ]
+      : []),
+    ...(complete
+      ? []
+      : [
+          `This account may not see every dictionary and database on the server, so there can be ${found.length ? "more" : "dictionaries that no migration created"}.`,
+        ]),
+    `Clickbox did not check whether one of them uses ${target}. If one does, it can no longer reload, and returns old values or errors.`,
+  ].join(" ");
+}
+export const sameDictionaries = Effect.fn("Migration.sameDictionaries")(
+  function* (
+    path: string,
+    own: ReadonlySet<string>,
+    approved: OtherDictionaries | undefined,
+  ) {
+    const now = yield* otherDictionaries(own);
+    const added = now.found.find(
+      (d) =>
+        !approved?.found.some(
+          (a) => a.db === d.db && a.name === d.name && a.uuid === d.uuid,
+        ),
+    );
+    if (added || (!now.complete && approved?.complete))
+      return yield* fault(
+        path,
+        (added
+          ? `Dictionary ${added.db ? added.db + "." : ""}${added.name} is new since the approval, and no migration created it.`
+          : "The account can see less than at the approval.") +
+          " This statement did not run. Review migrate plan again.",
+      );
+  },
+);
+/**
+ * Everything that the plan checked before a dictionary is dropped. Call this
+ * right before the statement: an object can use it since then.
+ */
+export const checkDictionaryDrop = Effect.fn("Migration.checkDictionaryDrop")(
+  function* (
+    step: MigrationSteps[number],
+    // What exists right now from migrations.
+    managed: ReturnType<typeof managedAfter>,
+    approved: OtherDictionaries | undefined,
+  ) {
+    const own = dictionariesOf(managed);
+    yield* checkDictionaryUses(new Map([[step.target, step.path]]), own);
+    yield* liveDependencies([step], managed);
+    yield* sameDictionaries(step.path, own, approved);
+  },
+);
 // Everything that uses a table follows its name, so a swap gives it another
 // table. Clickbox checks that only for the views that it manages.
 const checkSwaps = Effect.fn("Migration.checkSwaps")(function* (
@@ -1092,8 +1299,18 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   const ordinary = new Set(
     managed.filter((t) => t.engine === "View").map((t) => t.name),
   );
+  // Validation checks what these read.
   const checked = new Set(
-    managed.filter((t) => t.engine === "MaterializedView").map((t) => t.name),
+    managed
+      .filter((t) => /^(MaterializedView|Dictionary)$/.test(t.engine))
+      .map((t) => t.name),
+  );
+  const dropped = new Map(
+    pending.flatMap((s) =>
+      s.kind === "dropDictionary" && own.has(s.target)
+        ? [[s.target, s.path] as const]
+        : [],
+    ),
   );
   const destinations = new Map<string, string>();
   const targets = new Map<string, string>();
@@ -1107,6 +1324,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         "dropColumn",
         "renameColumn",
       ].includes(step.kind) ||
+      dropped.has(step.target) ||
       ((step.kind === "dropView" || step.kind === "ordinaryView") &&
         ordinary.has(step.target))
     )
@@ -1274,6 +1492,7 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
         s.target === target &&
         (s.kind === "renameTable" ||
           s.kind === "dropTable" ||
+          dropped.has(target) ||
           // The steps that drop or replace an ordinary view.
           ordinary.has(target)),
     ),
@@ -1288,8 +1507,14 @@ export const liveDependencies = Effect.fn("Migration.dependencies")(function* (
   );
   for (const row of others) {
     if (row.db === row.local && own.has(row.name)) continue;
+    // The approval covers other dictionaries: see otherDictionaries.
+    const listed =
+      row.engine === "Dictionary" && !row.sql.startsWith("CREATE TABLE");
     for (const [target, path] of removed)
-      if ((yield* usesTable(row, target, "")) === true)
+      if (
+        !(listed && dropped.has(target)) &&
+        (yield* usesTable(row, target, "")) === true
+      )
         return yield* fault(
           path,
           `Live dependency from ${row.db}.${row.name} uses ${target}. Review and remove dependent objects first.`,
@@ -1342,9 +1567,9 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
   if (!pending.some((s) => s.kind === "view")) return;
   const managed = new Set<string>();
   for (const step of applied) {
-    if (/^(create|view|ordinaryView)$/.test(step.kind))
+    if (/^(create|view|ordinaryView|dictionary)$/.test(step.kind))
       managed.add(step.target);
-    if (step.kind === "dropView" || step.kind === "dropTable")
+    if (/^drop(View|Table|Dictionary)$/.test(step.kind))
       managed.delete(step.target);
     if (step.kind === "renameTable") {
       managed.delete(step.target);
@@ -1357,11 +1582,7 @@ const unmanagedViews = Effect.fn("Migration.unmanagedViews")(function* (
       if (!managed.has(step.target))
         return yield* occupied(step.path, step.target);
     // A pending statement can remove the old object first.
-    if (
-      step.kind === "dropView" ||
-      step.kind === "dropTable" ||
-      step.kind === "renameTable"
-    )
+    if (/^(drop(View|Table|Dictionary)|renameTable)$/.test(step.kind))
       live.delete(step.target);
   }
 });
@@ -1444,6 +1665,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // Each statement checks its table against the identities approved here.
   const approve = Effect.fnUntraced(function* (
     managed: readonly { name: string }[],
+    others?: OtherDictionaries,
   ) {
     const identities = new Map<string, string>();
     if (!sensitive && !(pin && now.length))
@@ -1464,6 +1686,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     const reviewedAs = [
       ...(sensitive ? [] : ["not sensitive"]),
       ...(missingJobs.length ? [{ missingJobs }] : []),
+      ...(others ? [{ others }] : []),
     ];
     return {
       token: approval(
@@ -1479,8 +1702,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     !project &&
     !sensitive &&
     !pending.some((s) => s.kind === "view" && s.replaces) &&
-    // A new column can break one of these, and only a replay finds that.
-    !steps.some((s) => s.kind === "ordinaryView") &&
+    // A new column can break a view, and only a replay finds that. A CREATE
+    // DICTIONARY needs proof that nothing had its name.
+    !steps.some((s) => /^(ordinaryView|dictionary)$/.test(s.kind)) &&
     // Everything else needs a replay to find what ClickHouse refuses, and a
     // live table can have another engine, where a setting deletes rows.
     pending.every((s) =>
@@ -1500,6 +1724,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         ...(yield* approve([])),
         proposed: undefined,
         views: undefined,
+        others: undefined,
       };
     // This path has no drift check, and pending statements can use a table that
     // no migration created. The token therefore includes live definitions.
@@ -1520,6 +1745,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       ...(yield* approve(live)),
       proposed: undefined,
       views: undefined,
+      others: undefined,
     };
   }
   // One engine replays the applied history, then continues with the pending
@@ -1609,14 +1835,15 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     if (
       step.kind === "create" ||
       step.kind === "view" ||
-      step.kind === "ordinaryView"
+      step.kind === "ordinaryView" ||
+      step.kind === "dictionary"
     ) {
       if (unmanaged.has(step.target))
         return yield* occupied(step.path, step.target);
       names.add(step.target);
     } else if (
       reviewed.absent.has(step.path) &&
-      (step.kind === "dropTable" || step.kind === "dropView")
+      /^drop(Table|View|Dictionary)$/.test(step.kind)
     ) {
       if (unmanaged.has(step.target))
         return yield* occupied(step.path, step.target);
@@ -1625,11 +1852,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
         step.path,
         "Refusing to modify unmanaged object " + step.target,
       );
-    if (
-      step.kind === "dropView" ||
-      step.kind === "dropTable" ||
-      step.kind === "renameTable"
-    )
+    if (/^(drop(View|Table|Dictionary)|renameTable)$/.test(step.kind))
       names.delete(step.target);
     if (step.kind === "renameTable") {
       if (names.has(step.to) || unmanaged.has(step.to))
@@ -1643,6 +1866,18 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   const proposed = pending.length
     ? yield* expectedFrom(replay, steps, pending)
     : current;
+  const drops = pending.filter(
+    (s) => s.kind === "dropDictionary" && !reviewed.absent.has(s.path),
+  );
+  const dictionaries = dictionariesOf(managedAfter(applied));
+  yield* checkDictionaryUses(
+    // Also of one that this run creates, so that it does not stop halfway.
+    new Map(drops.map((s) => [s.target, s.path])),
+    dictionaries,
+  );
+  const others = drops.length
+    ? yield* otherDictionaries(dictionaries)
+    : undefined;
   yield* liveDependencies(
     pending.filter((s) => !reviewed.absent.has(s.path)),
     expected,
@@ -1657,7 +1892,12 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     reviewed.rewrites,
     now.length,
   );
-  return { ...(yield* approve(expected)), proposed, views };
+  return {
+    ...(yield* approve(expected, others)),
+    proposed,
+    views,
+    others,
+  };
 }, Effect.scoped);
 
 export const compareLive = Effect.fn("Schema.compareLive")(function* (
@@ -1906,7 +2146,8 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   const created =
     step.kind === "create" ||
     step.kind === "view" ||
-    step.kind === "ordinaryView";
+    step.kind === "ordinaryView" ||
+    step.kind === "dictionary";
   // The UUID of the view that CREATE OR REPLACE VIEW was sent to replace.
   const old = step.kind === "ordinaryView" ? attempt.split(":")[1] : undefined;
   if (
@@ -1929,7 +2170,9 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   // which restart may drop later. Where absence cannot be proved, nothing else
   // could clear the attempt, so an equal one counts there.
   if (
-    ((step.kind === "ordinaryView" && !old) || fresh) &&
+    ((step.kind === "ordinaryView" && !old) ||
+      step.kind === "dictionary" ||
+      fresh) &&
     (yield* provesAbsence) &&
     (yield* createLogged(attempt, step.sql))
   )
@@ -1982,7 +2225,7 @@ export const resolveAttempt = Effect.fn("Migration.resolve")(function* (
   if (uncleaned)
     return yield* fault(path, uncleaned + " No history was recorded.");
   if (
-    (step.kind === "dropView" || step.kind === "dropTable") &&
+    /^drop(View|Table|Dictionary)$/.test(step.kind) &&
     before.some((t) => t.name === step.target) &&
     (yield* tableExists(step.target))
   )
