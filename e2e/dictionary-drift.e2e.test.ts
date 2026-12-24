@@ -366,9 +366,16 @@ serverTests("Dictionaries that somebody changed", (it) => {
     .replace("id UInt64", "id String")
     .replace("HASHED", "COMPLEX_KEY_HASHED");
   const REFUSED =
-    /v uses d, and its definition is not the approved one any more.*was not sent/s;
+    /The definition of v is not the approved one any more, and it can use d\..*was not sent/s;
   it.effect.each([
     ["apply", "a broken view", dictionary(both), plain, broken],
+    [
+      "apply",
+      "a view that reads it as a table",
+      dictionary(both),
+      plain,
+      "CREATE OR REPLACE VIEW v AS SELECT more FROM d",
+    ],
     ["restore", "a broken view", dictionary(both), plain, broken],
     ["push", "a broken view", dictionary(both), plain, broken],
     [
@@ -456,12 +463,34 @@ serverTests("Dictionaries that somebody changed", (it) => {
       }),
   );
 
-  it.effect("reports a view that changes after the last check", () =>
+  it.effect("does not drop one that a changed view reads as a table", () =>
+    Effect.gen(function* () {
+      const p = yield* project(src, d, "CREATE VIEW v AS SELECT id FROM src");
+      yield* p.addMigration("next", "DROP DICTIONARY d");
+      const { confirmation } = yield* p.run(["migrate", "plan"]);
+      const other = "CREATE OR REPLACE VIEW v AS SELECT id FROM d";
+      const slow = yield* during(p, /\(\?i\)dict/, 2, [other], (url) =>
+        p.run(["migrate", "apply", "--confirm", confirmation], REFUSED, url),
+      );
+      expect(slow.sent(/^DROP DICTIONARY/)).toEqual([]);
+    }),
+  );
+
+  it.effect.each([
+    ["after the last check", REPLACE, 1, broken],
+    // This one has nothing to do with d.
+    [
+      "and does not use it",
+      /\(\?i\)dict/,
+      2,
+      "CREATE OR REPLACE VIEW v AS SELECT name FROM src",
+    ],
+  ] as const)("reports a view that changes %s", ([, match, n, other]) =>
     Effect.gen(function* () {
       const p = yield* project(src, dictionary(both), plain);
       yield* p.addMigration("next", replace(d));
       const { confirmation } = yield* p.run(["migrate", "plan"]);
-      const slow = yield* during(p, REPLACE, 1, [broken], (url) =>
+      const slow = yield* during(p, match, n, [other], (url) =>
         p.run(
           ["migrate", "apply", "--confirm", confirmation],
           /Target verification failed after apply/,

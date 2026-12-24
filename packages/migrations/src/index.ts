@@ -108,8 +108,8 @@ type Live = {
   managed: (step: MigrationSteps[number]) => ReturnType<typeof managedAfter>;
   // The ones that the approval of a drop covers.
   others: Effect.Success<ReturnType<typeof preflight>>["others"];
-  // What was approved to exist before a statement that takes something away from
-  // who uses a dictionary.
+  // What was approved to exist before a dictionary is dropped, or replaced by one
+  // that takes something away.
   before: Effect.Success<ReturnType<typeof preflight>>["before"];
   // Statements on ordinary views.
   ordinary: Reviewed["ordinary"];

@@ -791,7 +791,6 @@ export const reconcile = Effect.fn("Schema.reconcile")(function* (
           replacedDictionaries.get(s.path)?.takes,
       );
       for (const drop of drops) {
-        if (drop.kind !== "dictionary") continue;
         const steps = [
           ...base,
           ...parsed

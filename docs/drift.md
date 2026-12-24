@@ -44,7 +44,7 @@ If a table was renamed outside Clickbox, restore the original name before genera
 
 `schema accept` records a changed dictionary as `CREATE OR REPLACE DICTIONARY` in the new migration, with the definition that it has on the target. It does not touch the dictionary. If someone dropped it, pass `--drop-dictionary countries` to accept that. The usual rules apply to the new definition: it can only read a table from your migrations, and must still have what your defaults and views use.
 
-`schema restore` and `schema push` replace a changed dictionary in one step, so its name always exists. It then has to load again, and the next query or insert that uses it fails if the source is down. If the new definition lacks something that the live one has, such as an attribute, both commands look for uses outside your migrations and list other dictionaries, as [`migrate plan` does](migration-reference.md#dictionaries). They look again right before the statement, and also stop if somebody changed a managed object that uses the dictionary since the preview.
+`schema restore` and `schema push` replace a changed dictionary in one step, so its name always exists. It then has to load again, and the next query or insert that uses it fails if the source is down. If the new definition lacks something that the live one has, such as an attribute, both commands look for uses outside your migrations and list other dictionaries, as [`migrate plan` does](migration-reference.md#dictionaries). They look again right before the statement, and also stop if somebody changed a managed table or view since the preview and its new definition names the dictionary.
 
 Some definitions need your decision first:
 

@@ -1103,14 +1103,13 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
     // Objects whose use of it was already checked in the migrations.
     checked: ReadonlySet<string> = new Set(),
   ) {
-    // The checked objects that use it.
-    const known = new Set<string>();
-    if (!dropped.size) return known;
+    if (!dropped.size) return;
     const db = yield* Database;
     const rows = yield* readable(
       Effect.flatMap(db.rows(dictionaryCalls(own)), viewRows),
     );
     for (const row of rows) {
+      if (row.db === row.local && checked.has(row.name)) continue;
       const ast = yield* Effect.option(parseExact(row.sql));
       for (const [target, step] of dropped) {
         if (row.db === row.local && row.name === target) continue;
@@ -1118,9 +1117,7 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
           ast._tag === "None"
             ? "unclear"
             : callsDictionary(ast.value, row.local, target);
-        if (use && row.db === row.local && checked.has(row.name))
-          known.add(row.name);
-        else if (use)
+        if (use)
           return yield* fault(
             step.path,
             (use === "unclear"
@@ -1132,7 +1129,6 @@ const checkDictionaryUses = Effect.fn("Migration.checkDictionaryUses")(
           );
       }
     }
-    return known;
   },
 );
 /** The migrations before a statement, and what they create. */
@@ -1140,27 +1136,28 @@ export type StateBefore = {
   readonly steps: MigrationSteps;
   readonly expected: Snapshot;
 };
-// The names of those that do not have their approved definition any more. Leave
-// out the columns of a view: a setting of the target can give them other types
-// than replay, and no lookup depends on them.
-const changedSince = Effect.fn("Migration.changedSince")(function* (
-  names: ReadonlySet<string>,
+// A managed object that can use the dictionary and does not have its approved
+// definition any more. Leave out the columns of a view: a setting of the target
+// can give them other types than replay, and no lookup depends on them.
+const changedUser = Effect.fn("Migration.changedUser")(function* (
+  dictionary: string,
   { expected, steps }: StateBefore,
 ) {
-  const live = yield* inspectAgainst(expected, steps, names);
-  return yield* Effect.filter([...names], (name) =>
-    Effect.gen(function* () {
-      const [before, after] = [expected, live].map((tables) =>
-        tables.find((t) => t.name === name),
-      );
-      if (!before || !after || before.engine !== after.engine) return true;
-      if (before.sql === after.sql) return false;
-      if (!isView(before.engine)) return true;
-      const partsOf = before.engine === "View" ? ordinaryParts : viewParts;
-      const [a, b] = [yield* partsOf(before.sql), yield* partsOf(after.sql)];
-      return !a || !b || !(yield* sameViewQuery(a, b, exact));
-    }),
-  );
+  const names = new Set(expected.map((t) => t.name));
+  names.delete(dictionary);
+  for (const after of yield* inspectAgainst(expected, steps, names)) {
+    const before = expected.find((t) => t.name === after.name);
+    if (before?.sql === after.sql) continue;
+    // The definition of a dictionary can be hidden, so it counts as a use.
+    if (after.engine !== "Dictionary" && !mentions(after.sql, dictionary))
+      continue;
+    if (before?.engine !== after.engine || !isView(after.engine))
+      return after.name;
+    const partsOf = after.engine === "View" ? ordinaryParts : viewParts;
+    const [a, b] = [yield* partsOf(before.sql), yield* partsOf(after.sql)];
+    if (!a || !b || !(yield* sameViewQuery(a, b, exact))) return after.name;
+  }
+  return undefined;
 });
 /**
  * The dictionaries that no migration created. Their query can use another one in
@@ -1282,20 +1279,19 @@ export const checkDictionaryDrop = Effect.fn("Migration.checkDictionaryDrop")(
     before: StateBefore | undefined,
   ) {
     const own = dictionariesOf(managed);
-    const users = yield* checkDictionaryUses(
+    yield* checkDictionaryUses(
       new Map([[step.target, step]]),
       own,
       // Validation knows which attributes these use. Nothing may use a dropped
       // one.
       new Set(step.kind === "dictionary" ? managed.map((t) => t.name) : []),
     );
-    // Somebody can have changed one of these since the approval.
-    const [changed] =
-      before && users.size ? yield* changedSince(users, before) : users;
+    // The checks here skip managed objects, but somebody can have changed one.
+    const changed = before && (yield* changedUser(step.target, before));
     if (changed)
       return yield* fault(
         step.path,
-        `${changed} uses ${step.target}, and its definition is not the approved one any more. The new definition of the dictionary could break it. Run clickbox schema diff.`,
+        `The definition of ${changed} is not the approved one any more, and it can use ${step.target}. This statement could break it. Run clickbox schema diff.`,
       );
     yield* liveDependencies([step], managed, new Set([step.path]));
     yield* sameDictionaries(step.path, own, approved);
@@ -1962,24 +1958,27 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       names.add(step.to);
     }
   }
-  const before = new Map<string, StateBefore>();
-  for (const [i, step] of pending.entries())
-    if (reviewed.replacedDictionaries.get(step.path)?.takes) {
-      const earlier = steps.slice(0, applied.length + i);
-      before.set(step.path, {
-        steps: earlier,
-        // Only the whole migration has to leave every view right.
-        expected: i ? yield* replay.at(earlier) : expected,
-      });
-    }
-  const proposed = pending.length
-    ? yield* expectedFrom(replay, steps, pending)
-    : current;
   const drops = pending.filter(
     (s) =>
       (s.kind === "dropDictionary" && !reviewed.absent.has(s.path)) ||
       reviewed.replacedDictionaries.get(s.path)?.takes,
   );
+  const before = new Map<string, StateBefore>();
+  for (const [i, step] of pending.entries())
+    if (drops.includes(step)) {
+      const earlier = steps.slice(0, applied.length + i);
+      before.set(step.path, {
+        steps: earlier,
+        // Only the whole migration has to leave every view right.
+        expected: (i ? yield* replay.at(earlier) : expected).filter(
+          // A pending statement repairs these.
+          (t) => !repairs.has(t.name),
+        ),
+      });
+    }
+  const proposed = pending.length
+    ? yield* expectedFrom(replay, steps, pending)
+    : current;
   const present = managedAfter(applied);
   const dictionaries = dictionariesOf(present);
   yield* checkDictionaryUses(
