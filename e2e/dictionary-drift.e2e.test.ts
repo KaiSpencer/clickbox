@@ -342,7 +342,7 @@ serverTests("Dictionaries that somebody changed", (it) => {
       for (const [match, n, changes, reason] of [
         [/\(\?i\)dict/, 2, [using], /other uses d.*was not sent/s],
         [
-          /AND name=\{target:String\}/,
+          /AS sql FROM .* AND name=\{name:String\}/,
           1,
           [replace(dictionary(both))],
           /d is not the dictionary that was planned.*was not sent/s,
