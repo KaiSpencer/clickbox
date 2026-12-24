@@ -630,6 +630,19 @@ const alter = Effect.fn("Dev.alter")(function* (
   const uuids = new Map(
     [...views.found].map(([name, { uuid }]) => [name, uuid]),
   );
+  const ordinary = (step: (typeof steps)[number]) =>
+    (step.kind === "ordinaryView" || step.kind === "dropView") &&
+    views.names.includes(step.target)
+      ? step
+      : undefined;
+  // Without a UUID, a drop could delete a view that somebody creates by then.
+  for (const name of new Set(views.names)) {
+    const first = steps.find((step) => ordinary(step)?.target === name);
+    if (first?.kind === "dropView" && !uuids.has(name))
+      return {
+        refused: `${name}: this view does not exist here any more, so it cannot be dropped. To continue without a reset, create a view with this name yourself and restart clickbox dev.`,
+      };
+  }
   yield* begin(
     progress,
     entry(db, wanted.statements, position + 1, "creating"),
@@ -640,15 +653,12 @@ const alter = Effect.fn("Dev.alter")(function* (
       yield* identified(server, path);
       // To undo an edit that was applied can cost all rows, so look once more.
       if (i === 0 && !current()) return "superseded";
-      const step = steps[i]!;
-      const ordinary =
-        (step.kind === "ordinaryView" || step.kind === "dropView") &&
-        views.names.includes(step.target);
+      const view = ordinary(steps[i]!);
       const checked = yield* Effect.result(
         Effect.gen(function* () {
           // The same check as in a deployment, for what somebody did since then.
-          if (ordinary) yield* asPlanned(step, uuids.get(step.target));
-          const sender = yield* waiting(step);
+          if (view) yield* asPlanned(view, uuids.get(view.target));
+          const sender = yield* waiting(steps[i]!);
           if (sender.refused !== undefined)
             return yield* fault(path, sender.refused);
           return sender.db;
@@ -660,12 +670,12 @@ const alter = Effect.fn("Dev.alter")(function* (
         return yield* new Unfinished({ path, reason });
       }
       yield* run(path, checked.success.command(sql));
-      if (!ordinary) continue;
-      if (step.kind === "dropView") uuids.delete(step.target);
+      if (!view) continue;
+      if (view.kind === "dropView") uuids.delete(view.target);
       else
         uuids.set(
-          step.target,
-          yield* createdUuid(path, step.target, "View").pipe(
+          view.target,
+          yield* createdUuid(path, view.target, "View").pipe(
             Effect.mapError(
               (error) =>
                 new Unfinished({

@@ -779,6 +779,57 @@ it.live(
             statements: JSON.stringify(steps(events, old)),
           });
         }
+      // The same with only another kind.
+      for (const sql of [replace, drop]) {
+        const { run, objects, history, reads } = yield* begin(sql);
+        const late = { ...mine, uuid: "ours" };
+        reads.on = () => {
+          if (history.length > 1) objects.splice(0, 1, late);
+        };
+        expect(yield* run).toMatchObject({ is: "risky" });
+        expect(objects).toEqual([late]);
+      }
+      // A view that was dropped by hand could be another one by then.
+      for (const fresh of [[drop], [add, drop]]) {
+        const { run, objects, reads, writes } = yield* begin(...fresh);
+        objects.splice(0);
+        let looks = 0;
+        reads.on = () => {
+          if (++looks > 8) objects.splice(0, 1, others);
+        };
+        expect(yield* run).toMatchObject({
+          is: "risky",
+          reasons: [expect.stringMatching(/^o: this view does not exist here/)],
+        });
+        expect(writes).toEqual([]);
+      }
+      // The user's own view has the name of a new one, even of a short-lived one.
+      for (const create of [
+        "CREATE VIEW n AS SELECT 1 AS x",
+        "CREATE VIEW IF NOT EXISTS n AS SELECT 1 AS x",
+        "CREATE OR REPLACE VIEW n AS SELECT 1 AS x",
+      ])
+        for (const fresh of [[create], [create, "DROP VIEW n"]]) {
+          const { run, columns, objects, writes } = yield* begin(...fresh);
+          objects.push({ ...others, name: "n" });
+          columns.push({ table: "n", name: "x", type: "UInt8" });
+          expect(yield* run, fresh.join()).toMatchObject({
+            is: "risky",
+            reasons: [expect.stringMatching(/^n: this already exists here/)],
+          });
+          expect(writes).toEqual([]);
+        }
+      // A table takes the name right after the view was created.
+      const swapped = yield* begin(replace, add);
+      swapped.reads.on = () => {
+        if (swapped.writes.includes("CREATE OR"))
+          swapped.objects.splice(0, 1, mine);
+      };
+      expect(String(yield* Effect.flip(swapped.run))).toContain(
+        "o is not an ordinary view after this statement",
+      );
+      expect(swapped.writes).not.toContain("ALTER TABLE");
+      expect(swapped.history.at(-1)!.phase).toBe("creating");
       // Something else has run by then.
       const { run, objects, history, reads } = yield* begin(add, replace);
       reads.on = () => {

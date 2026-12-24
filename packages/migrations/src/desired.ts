@@ -123,6 +123,13 @@ const additions = Effect.fn("Schema.additions")(function* (
   );
   for (const { kind, target, sql } of single(statements)) {
     const columns = known.get(target);
+    // A later statement can drop this view, so it is not always in the result.
+    if (
+      kind === "ordinaryView" &&
+      !columns &&
+      !added.some(({ table }) => table === target)
+    )
+      added.push({ table: target });
     if (!columns) continue;
     if (kind === "addIndex" || kind === "addProjection") {
       const part = kind === "addIndex" ? "index" : "projection";

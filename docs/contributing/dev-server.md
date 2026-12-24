@@ -26,7 +26,7 @@ Each round takes one copy of the contents of all files ([files.ts](../../package
 `inPlaceChanges` in [desired.ts](../../packages/migrations/src/desired.ts) compares the last applied statements with the saved ones. It uses the planner behind `migrate generate`, including the replay that proves the result. The outcome decides what happens:
 
 - **Every row stays as it is:** the statements run at once. This also holds between two sessions. A changed query in a materialized view counts as safe, because the stored results do not change. So does a changed schedule or query of a view that replaces its table at each refresh. That table holds only the result of the view, which any refresh replaces, and a reset would delete all other rows as well. The command says that the next refresh may come sooner.
-- **Rows or values would be lost or rewritten, or the planner refuses:** nothing changes, and the command says why. A deleted view also waits. The database is changed only by a reset, never by copying rows. A possible rename counts as a loss, because only the user knows whether it is one.
+- **Rows or values would be lost or rewritten, or the planner refuses:** nothing changes, and the command says why. A deleted materialized view also waits. The database is changed only by a reset, never by copying rows. A possible rename counts as a loss, because only the user knows whether it is one.
 - **The files are not valid:** nothing changes and the session goes on.
 
 After each valid save the project's queries are checked against the same definitions, as `clickbox check --source desired` or `--source history` does. Saving a query does not start a check, because the editor does that.
@@ -81,7 +81,7 @@ A plan for `schema/` uses the same list for the kinds that depend on the engine:
 | `CREATE DICTIONARY`, `DROP DICTIONARY` | No, but both need a reset for now. |
 | Everything else | Yes, so it needs a reset. |
 
-Right before each statement that creates, replaces or drops an ordinary view, the kind and UUID of what has its name are checked, as in `migrate apply`. `CREATE OR REPLACE VIEW` would delete a table that somebody gave this name in the meantime. A view that somebody replaced before the plan was made is replaced like the planned one, because it holds no rows. The same goes for `schema/`.
+Right before each statement that creates, replaces or drops an ordinary view, the kind and UUID of what has its name are checked, as in `migrate apply`. A view that a migration drops must exist when the change is planned, because otherwise its UUID is not known. A new one must not, even if a later statement drops it again. `CREATE OR REPLACE VIEW` would delete a table that somebody gave this name in the meantime. A view that somebody replaced before the plan was made is replaced like the planned one, because it holds no rows. The same goes for `schema/`.
 
 A dictionary is created with `SOURCE(NULL())`, so it is empty. Its source can be another server, a named collection that the local server does not have makes `CREATE DICTIONARY` fail, and a `CLICKHOUSE` source without a user cannot log in to a server with a password. The history keeps the statement as written, so an edit of the source is an edit like any other.
 
