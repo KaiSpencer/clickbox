@@ -2287,14 +2287,17 @@ it.live("refuses jobs whose rows depend on the server", () =>
 it.live("lets a migration wait until every server has a backfill", () =>
   Effect.gen(function* () {
     const found = yield* shared(
-      "gated",
+      "released",
       copySchema +
         "CREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1;\n",
     );
     const { at, job, apply, migration, fs, dir } = found;
     yield* at(0, "migrate apply");
     yield* jobFiles(found, "copy");
-    yield* send(0, "INSERT INTO gated.events SELECT number FROM numbers(40)");
+    yield* send(
+      0,
+      "INSERT INTO released.events SELECT number FROM numbers(40)",
+    );
     // The view fills its table with the job, and is gone before the check.
     yield* migration(
       "20270102000000_later",
@@ -2310,7 +2313,7 @@ it.live("lets a migration wait until every server has a backfill", () =>
       expect(yield* Effect.flip(apply(1000, "arrives", token))).toMatchObject({
         reason: expect.stringMatching(reason),
       });
-      expect(yield* count(0, "gated.events")).toBe(40);
+      expect(yield* count(0, "released.events")).toBe(40);
       // No attempt is open.
       expect(yield* at(1, "migrate status")).toMatchObject({ pending: 1 });
       expect(yield* at(1, "migrate status")).not.toHaveProperty("blocked");
@@ -2324,26 +2327,26 @@ it.live("lets a migration wait until every server has a backfill", () =>
 
     // The last server to answer lacks rows, so its check would count too few.
     const fetches = (action: "STOP" | "START", table: string) =>
-      send(1, `SYSTEM ${action} FETCHES gated.${table}`);
+      send(1, `SYSTEM ${action} FETCHES released.${table}`);
     yield* fetches("STOP", "copies");
-    yield* send(0, "INSERT INTO gated.copies VALUES (1000)");
-    const before = yield* phasesOf("gated", "copy");
+    yield* send(0, "INSERT INTO released.copies VALUES (1000)");
+    const before = yield* phasesOf("released", "copy");
     expect(yield* Effect.flip(job(1, "reverify", "copy", 1000))).toMatchObject({
       reason: expect.stringMatching(
         /replica2 does not have all rows of copies yet.* Then run clickbox backfill reverify copy --ingestion-paused\. It inserts nothing\./,
       ),
     });
-    expect(yield* phasesOf("gated", "copy")).toEqual(before);
+    expect(yield* phasesOf("released", "copy")).toEqual(before);
     yield* fetches("START", "copies");
     expect(
       yield* at(1, "backfill reverify copy --ingestion-paused"),
     ).toMatchObject({ state: "verified" });
-    expect(yield* insertsInto("gated", "copies")).toBe(4);
+    expect(yield* insertsInto("released", "copies")).toBe(4);
 
     // Verified, but a server that was away does not have everything.
     for (const table of ["copies", "odd"]) {
       yield* fetches("STOP", table);
-      yield* send(0, `INSERT INTO gated.${table} VALUES (1001)`);
+      yield* send(0, `INSERT INTO released.${table} VALUES (1001)`);
       yield* stops(
         new RegExp(
           `^0 statements applied\\. Backfill copy is verified, but not every replica has the rows\\. Replica replica2 does not have all rows of ${table} yet.* Then run migrate apply again\\.$`,
@@ -2355,8 +2358,8 @@ it.live("lets a migration wait until every server has a backfill", () =>
     yield* at(1, "migrate apply --confirm " + token);
     for (const server of [0, 1] as const) {
       expect(yield* at(server, "migrate status")).toMatchObject({ pending: 0 });
-      expect(yield* count(server, "gated.copies")).toBe(42);
-      expect(yield* count(server, "gated.odd")).toBe(21);
+      expect(yield* count(server, "released.copies")).toBe(42);
+      expect(yield* count(server, "released.odd")).toBe(21);
     }
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -2387,22 +2390,21 @@ it.live("sends a seed only once its views can read all rows", () =>
     expect(status).not.toHaveProperty("blocked");
     expect(yield* insertsInto("joined", "events")).toBe(0);
     yield* send(0, "SYSTEM START FETCHES joined.sides");
-    // The attempt of this wait stays open, but it never sends anything.
-    for (const noted of ["never sent", "lost"] as const) {
-      expect(
-        yield* Effect.flip(apply(1000, { noted, phase: "failed" })),
-      ).toMatchObject({
-        reason: expect.stringMatching(
-          /^This INSERT was not sent, because Clickbox could not confirm a row of the history\./,
-        ),
-      });
-      const { attempt } = yield* at(1, "migrate status");
-      if (noted === "lost") expect(attempt).toBeUndefined();
-      else
-        expect(yield* at(1, "migrate resolve " + attempt)).toMatchObject({
-          unsent: true,
-        });
-    }
+    // Rows of this wait can be missing. They never stand for a statement.
+    for (const phase of ["started", "failed"])
+      for (const noted of ["never sent", "lost"] as const) {
+        expect(yield* Effect.flip(apply(1000, { noted, phase }))).toMatchObject(
+          {
+            reason: expect.stringMatching(
+              /^This INSERT was not sent, because Clickbox could not confirm a row of the history\./,
+            ),
+          },
+        );
+        const status = yield* at(1, "migrate status");
+        expect(status).toMatchObject({ pending: 1 });
+        expect(status).not.toHaveProperty("blocked");
+        expect(status.statements.at(-1)).not.toHaveProperty("rejected");
+      }
     expect(yield* insertsInto("joined", "events")).toBe(0);
     yield* at(0, "migrate apply");
     for (const server of [0, 1] as const)

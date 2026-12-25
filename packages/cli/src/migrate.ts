@@ -845,19 +845,17 @@ const execute = Effect.fn("CLI.execute")(function* (
       data,
       text: data.stopped
         ? `ClickHouse did not finish ${data.path}, because it failed or somebody stopped it. No rows changed. Correct the cause if there is one, then run clickbox migrate apply to send it again.`
-        : data.unsent
-          ? `Recorded that ${data.path} was not sent. Run clickbox migrate apply.`
-          : data.rejected
-            ? "ClickHouse rejected " +
-              data.path +
-              " and " +
-              (data.swap ? "changed" : "created") +
-              " nothing. " +
-              correction(data.pinned) +
-              ", then run clickbox migrate apply."
-            : data.repaired
-              ? `Recorded ${data.path}, because you confirmed that every replica is repaired. Clickbox did not prove it.`
-              : "Verified " + data.path,
+        : data.rejected
+          ? "ClickHouse rejected " +
+            data.path +
+            " and " +
+            (data.swap ? "changed" : "created") +
+            " nothing. " +
+            correction(data.pinned) +
+            ", then run clickbox migrate apply."
+          : data.repaired
+            ? `Recorded ${data.path}, because you confirmed that every replica is repaired. Clickbox did not prove it.`
+            : "Verified " + data.path,
     };
   }
   if (action === "adopt") {

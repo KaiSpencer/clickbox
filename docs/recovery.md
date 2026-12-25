@@ -63,8 +63,6 @@ clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABL
 
 If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
 
-If the ID of the attempt begins with `ready-`, Clickbox only waited for the replicas and sent nothing. Run `migrate resolve <attempt-id>` on any server, then `migrate apply`.
-
 ### An `INSERT` in a project with replicated tables
 
 An `INSERT` is not in that log.

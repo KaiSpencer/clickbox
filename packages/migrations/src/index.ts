@@ -74,6 +74,7 @@ import * as Schema from "effect/Schema";
 import {
   type Event,
   correction,
+  neverSent,
   pinned,
   plan,
   rejectedCollection,
@@ -1155,7 +1156,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             ? steps.slice(steps.findIndex((s) => s.path === blocked.path))
             : yield* Effect.fromResult(result);
           const rejected = new Set(
-            history.filter((e) => e.phase === "failed").map((e) => e.path),
+            history
+              .filter(
+                (e) => e.phase === "failed" && !e.attempt.startsWith(neverSent),
+              )
+              .map((e) => e.path),
           );
           const stated = statedBy(history);
           if (preview) yield* checkBaseline(pending);

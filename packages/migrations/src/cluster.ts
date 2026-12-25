@@ -14,7 +14,7 @@ import {
   SharedJournal,
 } from "./journal.ts";
 import { singleSteps, type SingleStep } from "./model.ts";
-import { rejectedGrant } from "./plan.ts";
+import { neverSent, rejectedGrant } from "./plan.ts";
 import { readParts } from "./projection-parts.ts";
 import { isCloud } from "./replicas.ts";
 import { isReplicated, replicatedState } from "./replicated.ts";
@@ -167,8 +167,6 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
 });
 
 const accepted = "ClickHouse accepted this INSERT.";
-/** Attempts that only wait for the replicas. No statement ever has such an ID. */
-export const neverSent = "ready-";
 // The path of a list in Keeper, how many entries it has, and its last change.
 const Listed = Schema.Tuple([Schema.String, Schema.String, Schema.String]);
 /**
@@ -1331,7 +1329,8 @@ const make = (
   /**
    * Waits until every replica has all rows that these tables have now, before a
    * statement that needs them. Only a new row of the history can show that. So this
-   * records a start and at once that nothing was sent, which leaves no attempt open.
+   * records a start and at once that nothing was sent. `plan` ignores both, also if only
+   * one arrives, and older versions ignore the pair.
    */
   const ready = Effect.fn("Cluster.ready")(function* (
     step: Pick<Step, "path" | "digest">,
@@ -1353,7 +1352,7 @@ const make = (
           Effect.mapError((error) =>
             fault(
               step.path,
-              `${before}Clickbox could not confirm a row of the history. ${error.message} Nothing was sent. Make sure that all replicas are online. If migrate status then shows an unfinished attempt, run migrate resolve ${row.attempt}. Then run migrate apply again.`,
+              `${before}Clickbox could not confirm a row of the history. ${error.message} Nothing was sent. Make sure that all replicas are online, then run migrate apply again.`,
             ),
           ),
         );

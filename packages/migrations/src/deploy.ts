@@ -76,7 +76,6 @@ import {
   ActiveCluster,
   byHand,
   lookAgain,
-  neverSent,
   type Cluster,
   onCluster,
   readHistory,
@@ -2314,16 +2313,6 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  // It ended between its two rows.
-  if (attempt.startsWith(neverSent)) {
-    yield* journal.append({
-      attempt,
-      path,
-      digest: step.digest,
-      phase: "failed",
-    });
-    return { path, attempt, unsent: true };
-  }
   const views = yield* validateDeployment(steps);
   const { rewrites, absent, idle, storedDrops } = views;
   const cluster = yield* ActiveCluster;
