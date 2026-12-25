@@ -19,6 +19,7 @@ import type { Event } from "../plan.ts";
 import type { MigrationSteps } from "../source.ts";
 import { drift } from "../schema.ts";
 import { fault } from "../changes.ts";
+import { everyRow } from "../cluster.ts";
 import { estimate, verified, type Planned } from "./planner.ts";
 import { params, type Checked } from "./ranges.ts";
 import {
@@ -30,6 +31,7 @@ import {
 } from "./visible.ts";
 import { checkViewAfterRun, compareDefinitions } from "./checked.ts";
 import { parseFilter } from "./filter.ts";
+import type { Servers } from "./servers.ts";
 import { checkFirstReverify } from "./reverify.ts";
 import { checkFilterColumns } from "./scaffold.ts";
 import {
@@ -62,6 +64,8 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     migrationEvents: readonly Event[];
     root: string;
     checked: Checked | undefined;
+    // In a project with replicated tables.
+    servers: Servers | undefined;
   },
 ) {
   const {
@@ -76,6 +80,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     options,
     applied,
     root,
+    servers,
   } = context;
   const { name, spec, batches, full } = job;
   const journal = jobJournal(id);
@@ -314,6 +319,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
             unwritten ? "start" : "resume",
           )
         : undefined;
+  // From here on, any server can answer.
+  if (servers) {
+    yield* journal.prepare;
+    yield* servers.ready("This run has not sent anything, because ");
+  }
   if (
     unwritten &&
     (yield* db.rows(
@@ -380,6 +390,13 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   const processBatch = Effect.fn("Backfill.processBatch")(function* (
     b: Detail,
   ) {
+    const sends = b.phase === "pending" || b.phase === "rejected";
+    if (stopped) return;
+    // Before the attempt, so that nothing is open if this stops.
+    if (sends)
+      yield* (
+        servers?.wait(`Batch ${b.index} was not sent, because `) ?? Effect.void
+      );
     if (stopped || (yield* pauseRequested)) {
       stopped = true;
       return;
@@ -387,7 +404,7 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     if (stopped) return;
     const bindings = params(spec.range.type, b);
     const path = writePath(b.index);
-    if (b.phase === "pending" || b.phase === "rejected") {
+    if (sends) {
       // Also since the comparison above, which must count the same days.
       yield* sameZone;
       const attempt = crypto.randomUUID();
@@ -406,7 +423,13 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
         yield* checkMigrations(id, context.migrationEvents, journal, event);
       checked = true;
       const grant = yield* sendBatch(
-        { sql: job.sql, attempt, target: spec.destination, params: bindings },
+        {
+          sql: job.sql,
+          attempt,
+          target: spec.destination,
+          params: bindings,
+          settings: servers && everyRow,
+        },
         (phase) => save(path, phase, attempt, performance.now() - start),
         (stopped) =>
           fault(
@@ -425,6 +448,12 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
           "Rejected batch " + b.index + ". Grant " + grant + " and resume.",
         );
     }
+    // For an insert of an earlier run, the last row of this run is newer.
+    if (servers)
+      yield* servers.wait(
+        `Batch ${b.index} is inserted but not checked yet, because `,
+        sends ? { attempt: b.attempt!, phase: "succeeded" } : undefined,
+      );
     // The insert is recorded, so its outcome stays known.
     yield* sameZone;
     b.phase = "verifying";
@@ -432,12 +461,14 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
     const valid = verified(
       yield* db.rows(job.verify, bindings, undefined, "verify-" + b.attempt),
     );
+    const attempt = crypto.randomUUID();
     yield* save(
       checkPath(b.index),
       valid ? "verified" : "failed",
-      undefined,
+      attempt,
       performance.now() - check,
     );
+    if (valid) servers?.confirmed({ attempt, phase: "verified" });
     if (!valid)
       return yield* fault(
         name,
@@ -495,6 +526,11 @@ export const executeBatches = Effect.fn("Backfill.executeBatches")(function* (
   };
   if (stopped || status.completed < total) return result;
   if (yield* pauseRequested) return { ...result, pauseRequested: true };
+  yield* (
+    servers?.ready(
+      "Every batch is inserted and checked, but the job is not verified yet, because ",
+    ) ?? Effect.void
+  );
   // An index can be built again during a pause, with the values of another time
   // zone. Compare before the final check: as long as the time zone stays, rows
   // that ClickHouse finds now are also found by that check.

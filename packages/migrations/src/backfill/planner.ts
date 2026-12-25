@@ -178,7 +178,7 @@ export const loadDefinition = Effect.fn("Backfill.definition")(function* (
       name,
       "Use one verification SELECT with typed from and to parameters.",
     );
-  return { name, spec, sql, verify, ast };
+  return { name, spec, sql, verify, ast, check };
 });
 export type Definition = Effect.Success<ReturnType<typeof loadDefinition>>;
 
@@ -197,7 +197,7 @@ const independent = Effect.fn("Backfill.independent")(function* (
     daysOf(spec.range) !== undefined ||
     !names.includes(spec.range.column) ||
     !names.every((c) => /^[A-Za-z_]\w*$/.test(c)) ||
-    !["Memory", "MergeTree"].includes(destination.engine)
+    !["Memory", "MergeTree", "ReplicatedMergeTree"].includes(destination.engine)
   )
     return false;
   const prefix =

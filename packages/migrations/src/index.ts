@@ -895,7 +895,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       return yield* new InvalidMigration({
         path: waits.path,
         reason:
-          "This migration waits for a backfill, and Clickbox cannot run backfills with replicated tables yet.",
+          "This migration waits for a backfill, and Clickbox does not support that with replicated tables yet.",
       });
     const obstacle = yield* cluster.obstacle(pending);
     if (obstacle) return yield* new InvalidMigration(obstacle);

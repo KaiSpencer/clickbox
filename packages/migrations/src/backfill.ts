@@ -13,8 +13,7 @@ import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
 import { checkReplicas } from "./replicas.ts";
-import { readHistory } from "./cluster.ts";
-import { refuseReplicatedSteps } from "./replicated.ts";
+import { ActiveCluster, isShared, onCluster, readHistory } from "./cluster.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -36,6 +35,7 @@ import {
   rebuildOf,
   rebuildsIn,
 } from "./model.ts";
+import { validateDeployment } from "./validate.ts";
 import { knownSettings, refuseFilter, safeSettings } from "./settings.ts";
 import {
   externalSteps,
@@ -69,6 +69,11 @@ import {
 } from "./backfill/visible.ts";
 import { executeBatches, type Options } from "./backfill/executor.ts";
 import { checkViewAfterRun, compareDefinitions } from "./backfill/checked.ts";
+import {
+  makeServers,
+  refuseServerDays,
+  refuseServerQueries,
+} from "./backfill/servers.ts";
 import { checkedDefinitions, intervals } from "./backfill/ranges.ts";
 import { checkFilter, unchecked } from "./backfill/scaffold.ts";
 export { scaffoldJob } from "./backfill/scaffold.ts";
@@ -871,34 +876,39 @@ export const safely = Effect.fn("Backfill.safely")(function* (name: string) {
   return yield* Effect.fail(answer.failure);
 });
 
-const runAction = Effect.fn("Backfill.action")(function* (
+const runOn = Effect.fn("Backfill.actionOn")(function* (
   root: string,
   name: string,
   action: string,
   paused: boolean,
-  limit?: number,
-  options: Options = {},
+  limit: number | undefined,
+  options: Options,
+  {
+    steps,
+    shared,
+  }: { readonly steps: MigrationSteps; readonly shared: boolean },
 ) {
   const job = yield* readJob(root, name);
   const id = yield* projectId(root);
   if (!id) return yield* fault(name, "A project ID is required.");
+  const copies = action === "run" || action === "resume";
+  if (shared && copies) {
+    if (!("ast" in job))
+      return yield* fault(
+        name,
+        'This job has no "version" in backfill.json, and Clickbox runs such jobs only in projects without replicated tables. Create it again with clickbox backfill create. See https://clickbox.dev/docs/backfills#replicated-tables',
+      );
+    yield* refuseServerQueries(job);
+  }
   // resolve only settles an earlier run. So does pause, unless there is none.
-  if (["run", "resume", "reverify"].includes(action))
+  if (!shared && ["run", "resume", "reverify"].includes(action))
     yield* checkReplicas({ project: true, jobs: true });
   const db = yield* Database;
   const journal = jobJournal(id);
-  const steps = yield* load(root);
-  // The others write to the history too.
-  const external = yield* externalSteps(root);
-  if (action !== "status")
-    yield* refuseReplicatedSteps([...external, ...steps]);
   const migrations = yield* MigrationJournal.pipe(
     Effect.provide(MigrationJournal.clickhouse(id)),
   );
-  const migrationEvents = yield* readHistory(
-    { steps, external },
-    migrations.read,
-  );
+  const migrationEvents = yield* migrations.read;
   const pending = yield* Effect.fromResult(plan(steps, migrationEvents));
   const applied = steps.slice(0, steps.length - pending.length);
   const { source, destination, requires } = job.spec;
@@ -935,7 +945,7 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const records = eventsFor(history, name);
   if (action === "run" || action === "resume")
     yield* refuseDuringRebuild(name, history);
-  if (action === "pause" && !records.length)
+  if (!shared && action === "pause" && !records.length)
     yield* checkReplicas({ project: true, jobs: true });
   const pauseKey = name + ".pause";
   const pauses = history.filter((e) => e.path === pauseKey).length;
@@ -943,9 +953,16 @@ const runAction = Effect.fn("Backfill.action")(function* (
   if ("ast" in job) {
     const objects = yield* inspectSchema(new Set([source, destination]));
     const prepared = yield* planDefinition(job, objects);
+    if (shared && copies) yield* refuseServerDays(prepared);
+    const digest = yield* fingerprint(prepared, objects);
+    const cluster = yield* ActiveCluster;
     return yield* executeBatches(prepared, {
       id,
-      digest: yield* fingerprint(prepared, objects),
+      digest,
+      servers:
+        cluster && copies
+          ? yield* makeServers(job, digest, journal, cluster, pending[0]?.path)
+          : undefined,
       records,
       pauses,
       resumes,
@@ -1177,6 +1194,48 @@ const runAction = Effect.fn("Backfill.action")(function* (
     "verified",
   );
   return { ...summary, completed, state: "verified" };
+});
+
+const runAction = Effect.fn("Backfill.action")(function* (
+  root: string,
+  name: string,
+  action: string,
+  paused: boolean,
+  limit?: number,
+  options: Options = {},
+) {
+  // The others write to the history too.
+  const steps = yield* load(root);
+  const external = yield* externalSteps(root);
+  const shared = yield* isShared({ steps, external });
+  if (shared && action === "reverify")
+    yield* fault(
+      name,
+      "Clickbox cannot run backfill reverify yet in a project that has replicated tables. Nothing was changed. See https://clickbox.dev/docs/backfills#replicated-tables",
+    );
+  const reads = action === "status" || action === "plan";
+  // Which tables a batch also fills through views.
+  const views = shared && !reads ? yield* validateDeployment(steps) : undefined;
+  const project = { steps, external, ...(views ? { views } : {}) };
+  const db = yield* Database;
+  const act = runOn(root, name, action, paused, limit, options, {
+    steps,
+    shared,
+  });
+  // Without replicated tables, both only run the action.
+  return yield* (
+    reads
+      ? readHistory(project, act)
+      : onCluster(project, yield* projectId(root), act, true)
+  ).pipe(
+    Effect.provideService(
+      Database,
+      // A batch or a check must read from one server, which has all rows.
+      shared && !reads
+        ? db.withSettings!({ enable_parallel_replicas: "0" })
+        : db,
+    ),
+  );
 });
 
 export const runJob = Effect.fn("Backfill.run")(function* (

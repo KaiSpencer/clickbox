@@ -6,7 +6,12 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import { serverException } from "./attempt.ts";
 import { fault, type InvalidMigration } from "./changes.ts";
-import { JournalName, JournalReplicas, SharedJournal } from "./journal.ts";
+import {
+  backfillTable,
+  JournalName,
+  JournalReplicas,
+  SharedJournal,
+} from "./journal.ts";
 import { singleSteps, type SingleStep } from "./model.ts";
 import { rejectedGrant } from "./plan.ts";
 import { readParts } from "./projection-parts.ts";
@@ -54,7 +59,7 @@ const unescaped = (text: string) =>
   );
 const guide =
   "See https://clickbox.dev/docs/migration-reference#replicated-tables";
-const keeperGrant = "SELECT ON system.zookeeper";
+export const keeperGrant = "SELECT ON system.zookeeper";
 
 /**
  * What proves that every server has a change. Each statement is an entry of the
@@ -315,10 +320,13 @@ const replicasOf = Effect.fn("Cluster.replicas")(function* (
 const inspect = Effect.fn("Cluster.inspect")(function* (
   path: string,
   plain: string | undefined,
+  // Whether the command also uses the history of the backfills.
+  jobs: boolean,
 ) {
   const db = yield* Database;
   const journal = yield* JournalName;
   const [home, name] = journal.split(".") as [string, string];
+  const batches = backfillTable(journal).split(".")[1]!;
   const databases = yield* rowsOf(
     Schema.Struct({
       name: Schema.String,
@@ -340,12 +348,15 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
   const create = (database: string) =>
     `CREATE DATABASE ${database} ENGINE = Replicated('/clickhouse/databases/${database}', '{shard}', '{replica}')`;
   const own = databases.find((d) => d.name === home);
-  const tables = yield* rowsOf(Schema.Struct({ engine: Schema.String }))(
+  const histories = yield* rowsOf(
+    Schema.Struct({ name: Schema.String, engine: Schema.String }),
+  )(
     yield* db.rows(
-      "SELECT engine FROM system.tables WHERE database={home:String} AND name={name:String}",
-      { home, name },
+      `SELECT name, engine FROM system.tables WHERE database={home:String} AND name IN ({name:String}${jobs ? ",{batches:String}" : ""})`,
+      { home, name, ...(jobs ? { batches } : {}) },
     ),
   );
+  const tables = histories.filter((t) => t.name === name);
   if (!own)
     return yield* fault(
       path,
@@ -358,6 +369,11 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
     return yield* fault(
       path,
       `All replicas must share the migration history, and ${tables.length ? journal : `the database ${home}`} is not replicated. Clickbox never converts a journal. Create a database for a new one on every server, with the shard and replica names that ${target.name} uses: ${create(home + "_replicated")}. Then set journal to "${home}_replicated.${name}" in clickbox.config.ts. ${guide}`,
+    );
+  if (histories.some((t) => t.engine !== "ReplicatedMergeTree"))
+    return yield* fault(
+      path,
+      `All replicas must share the history of the backfills, and ${home}.${batches} is not replicated, so each server has rows of its own. Clickbox never converts it. Make sure that no job is running, then run RENAME TABLE ${home}.${batches} TO ${home}.${batches}_old, and CREATE TABLE ${home}.${batches} AS ${home}.${batches}_old ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt). The new one knows none of the earlier jobs. https://clickbox.dev/docs/backfills#if-the-history-of-backfills-is-not-replicated says how to keep those that are verified.`,
     );
   const { names: members, place } = yield* replicasOf(target.name, path);
   if (members.length > 1 && plain !== undefined)
@@ -374,7 +390,7 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
       path,
       `All replicas must share the migration history, but the database ${home} does not have replica ${without.map((m) => m.split("|").at(-1)).join(", ")} of ${target.name}. Create ${home} on every server with the same path in Keeper, and with the shard and replica names that ${target.name} uses. ${guide}`,
     );
-  if (tables.length) {
+  for (const history of histories) {
     const [state] = yield* rowsOf(
       Schema.Struct({
         total: Schema.Number,
@@ -384,7 +400,7 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
     )(
       yield* db.rows(
         "SELECT toUInt32(total_replicas) AS total, toUInt32(active_replicas) AS active, toUInt8(is_readonly OR is_session_expired) AS broken FROM system.replicas WHERE database={home:String} AND table={name:String}",
-        { home, name },
+        { home, name: history.name },
       ),
     );
     if (
@@ -395,14 +411,14 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
     )
       return yield* fault(
         path,
-        `Not every replica of ${journal} works. Check system.replicas on each server, then try again.`,
+        `Not every replica of ${home}.${history.name} works. Check system.replicas on each server, then try again.`,
       );
   }
   return { target: members, journal: keepers, place };
 });
 
 /**
- * For seeds. By default, ClickHouse writes nothing if a table recently got the same
+ * For seeds and batches. By default, ClickHouse writes nothing if a table recently got the same
  * rows. insert_deduplicate = 0 does not turn that off. An account could also ignore
  * an error in a view, or wait for a quorum.
  */
@@ -459,6 +475,7 @@ export const isShared = (project: Project) =>
 const make = (
   state: Effect.Success<ReturnType<typeof stateOf>>,
   project: Project,
+  jobs = false,
 ) => {
   let first: string | undefined;
   let { steps } = project;
@@ -471,7 +488,11 @@ const make = (
    */
   const check = Effect.fn("Cluster.check")(
     function* (path: string) {
-      const found = yield* inspect(path, temporary ?? [...state.plain][0]);
+      const found = yield* inspect(
+        path,
+        temporary ?? [...state.plain][0],
+        jobs,
+      );
       const now = JSON.stringify(found);
       if (first !== undefined && first !== now)
         return yield* fault(
@@ -542,39 +563,53 @@ const make = (
         );
     }
   });
-  /** The tables that get rows from a seed, also through views of the migrations. */
-  const filled = (step: Sent) => {
+  /**
+   * The tables that get rows from an insert, also through the views that exist
+   * before the statement with this path, or after all of them. `stored` has those
+   * whose rows these views also read, such as the other side of a join.
+   */
+  const throughViews = (target: string, path?: string) => {
     const active = new Map<string, ViewEdges>();
     for (const s of steps) {
-      if (s.path === step.path) break;
+      if (s.path === path) break;
       const edges = views?.get(s.path);
       if (s.kind === "dropView") active.delete(s.target);
       else if (edges) active.set(s.target, edges);
     }
-    const tables = new Set([step.target]);
-    for (const table of tables)
-      for (const { source, destination, refresh } of active.values())
-        if (source === table && !refresh) tables.add(destination);
-    return [...tables];
+    const filled = new Set([target]);
+    const stored = new Set<string>();
+    for (const table of filled)
+      for (const edges of active.values())
+        if (edges.source === table && !edges.refresh) {
+          filled.add(edges.destination);
+          for (const name of edges.stored) stored.add(name);
+        }
+    return { filled: [...filled], stored: [...stored] };
   };
+  const filled = (step: Sent) => throughViews(step.target, step.path).filled;
+  /** An account can be forbidden to change a setting. */
+  const checkInserts = Effect.fn("Cluster.checkInserts")(function* (
+    path: string,
+  ) {
+    yield* (yield* Database).withSettings!(everyRow)
+      .rows("SELECT 1")
+      .pipe(
+        Effect.mapError((error) =>
+          fault(
+            path,
+            `Clickbox sends INSERT with ${Object.entries(everyRow)
+              .map(([name, value]) => `${name} = '${value}'`)
+              .join(
+                ", ",
+              )}, so that ClickHouse writes all rows or returns an error. It could not check that this account can change these settings. ${error.cause instanceof Error ? error.cause.message.slice(0, 300) : ""}`,
+          ),
+        ),
+      );
+  });
   const checkAll = Effect.fnUntraced(function* (pending: MigrationSteps) {
     const now = new Map<string, string | undefined>();
-    // An account can be forbidden to change a setting.
     if (pending.some((step) => step.kind === "insert"))
-      yield* (yield* Database).withSettings!(everyRow)
-        .rows("SELECT 1")
-        .pipe(
-          Effect.mapError((error) =>
-            fault(
-              pending[0]!.path,
-              `Clickbox sends INSERT with ${Object.entries(everyRow)
-                .map(([name, value]) => `${name} = '${value}'`)
-                .join(
-                  ", ",
-                )}, so that ClickHouse writes all rows or returns an error. It could not check that this account can change these settings. ${error.cause instanceof Error ? error.cause.message.slice(0, 300) : ""}`,
-            ),
-          ),
-        );
+      yield* checkInserts(pending[0]!.path);
     for (const step of pending) {
       yield* checkSources(step, now);
       const { target } = step;
@@ -971,25 +1006,40 @@ const make = (
   });
 
   /**
-   * Whether every replica has the rows of an INSERT that has ended well. Each part
+   * Whether every replica has all rows that these tables had when a row was added
+   * to a history. Each part
    * is an entry in the log of its table. A replica copies the entries into its own
    * queue, together with its place in the log, and removes one once it has the part.
    * So wait until each replica is past the present end of the log, and then for the
    * parts that it has in its queue at that moment. Later inserts do not matter.
    *
-   * The end counts only from a server that sees the insert in Keeper, because one
-   * with a new session can show an older state. The part with the
-   * `confirmed` row of the history proves that. It is written only once ClickHouse
-   * confirmed the insert, by its answer or in the query log.
+   * The end counts only from a server that sees that row in Keeper, because one
+   * with a new session can show an older state. So the row must be newer than the
+   * inserts that matter: write it only once ClickHouse confirmed them, by its answer
+   * or in the query log.
+   *
+   * With `changes`, every replica must also have the definition that the table had
+   * then, and have finished its mutations.
    */
-  const landed = Effect.fn("Cluster.landed")(function* (
-    step: Sent,
-    attempt: string,
+  const complete = Effect.fn("Cluster.complete")(function* (
+    names: readonly string[],
+    {
+      journal,
+      attempt,
+      phase,
+      changes = false,
+    }: {
+      readonly journal: string;
+      readonly attempt: string;
+      readonly phase: "confirmed" | "succeeded" | "accepted" | "verified";
+      readonly changes?: boolean;
+    },
     until: number,
+    // What the reason why this stops is about.
+    before: string,
+    notice = "",
   ): Effect.fn.Return<Outcome, Unread, Database> {
     const db = yield* Database;
-    const names = filled(step);
-    const journal = yield* JournalName;
     const [home, history] = [
       journal.split(".")[0]!,
       journal.split(".").at(-1)!,
@@ -1013,20 +1063,22 @@ const make = (
       const table = tables.find((t) => t.name === name);
       if (!table?.members || (isReplicated(table.engine) && !table.root))
         return open(
-          `${accepted} But Clickbox cannot see the replicas of ${name}. Check system.replicas on the server.`,
+          `${before}Clickbox cannot see the replicas of ${name}. Check system.replicas on the server.`,
         );
       if (isReplicated(table.engine)) roots.set(table.root, name);
+      else if (table.members > 1 && table.engine === "View")
+        return open(
+          `${before}${name} is a view, and Clickbox can only check tables. Read its tables directly.`,
+        );
       else if (table.members > 1)
         return open(
-          `${accepted} But ${name} uses ${table.engine}, so only one server has the rows.`,
+          `${before}${name} uses ${table.engine}, so only one server has the rows.`,
         );
     }
     if (!roots.size) return { is: "done" };
     const { members, record } = tables[0]!;
     if (!record)
-      return open(
-        `${accepted} But Clickbox cannot find the history in Keeper.`,
-      );
+      return open(`${before}Clickbox cannot find the history in Keeper.`);
     const replicas = (all: readonly string[]) =>
       Effect.map(
         keeper(all.flatMap((root) => [root, root + "/replicas"])),
@@ -1044,6 +1096,9 @@ const make = (
             };
           }),
       );
+    // The parts of the history with this row, and how many of them Keeper shows.
+    const shows = (paths: readonly string[]) =>
+      `WITH (SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase={phase:String}) AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown`;
     // The last entry of each log. ClickHouse can remove an entry once every replica
     // has copied it to its queue. So if a log is empty, the replica that is the
     // furthest shows where it ended.
@@ -1067,8 +1122,8 @@ const make = (
         }),
       )(
         yield* db.rows(
-          `WITH (SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='confirmed') AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops, (SELECT groupArray((path, value)) FROM system.zookeeper WHERE notEmpty(tops) AND name='log_pointer' AND path IN (${each.map(literal).join(",")})) AS places SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, tops, places, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
-          { attempt },
+          `${shows(at.paths)}, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops, (SELECT groupArray((path, value)) FROM system.zookeeper WHERE notEmpty(tops) AND name='log_pointer' AND path IN (${each.map(literal).join(",")})) AS places SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, tops, places, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
+          { attempt, phase },
         ),
       );
       if (!seen?.parts || seen.known !== seen.parts) return undefined;
@@ -1095,17 +1150,68 @@ const make = (
       }
       return last;
     });
-    let last = yield* ends;
-    // Another insert or a merge can come between two reads.
-    for (let tries = 1; last === undefined && tries < 20; tries++) {
-      yield* Effect.sleep("250 millis");
-      last = yield* ends;
-    }
-    if (!last)
-      return open(
-        `${accepted} But this server does not show it in Keeper, so Clickbox cannot tell which replicas have the rows.`,
+    // The version of each table, and its last mutation. Both only grow.
+    const defined = Effect.gen(function* () {
+      const [at] = yield* replicas([record]);
+      const tops = [...roots.keys()];
+      const [seen] = yield* rowsOf(
+        Schema.Struct({
+          parts: Schema.Number,
+          known: Schema.Number,
+          versions: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+          tops: Schema.Array(Listed),
+          mutations: Schema.Array(
+            Schema.Tuple([Schema.String, Schema.String, Schema.String]),
+          ),
+        }),
+      )(
+        yield* db.rows(
+          `${shows(at!.paths)}, (SELECT groupArray((path, toString(version))) FROM system.zookeeper WHERE shown=length(mine) AND name='metadata' AND path IN (${tops.map(literal).join(",")})) AS versions, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(versions) AND name='mutations' AND path IN (${tops.map(literal).join(",")})) AS tops SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, versions, tops, groupArray((path, name, toString(czxid))) AS mutations FROM system.zookeeper WHERE path IN (${tops.map((root) => literal(root + "/mutations")).join(",")})`,
+          { attempt, phase },
+        ),
       );
-    const end = last;
+      if (!seen?.parts || seen.known !== seen.parts) return undefined;
+      const found = new Map<string, { version: number; mutation: string }>();
+      for (const root of tops) {
+        const version = seen.versions.find(([path]) => path === root)?.[1];
+        const known = listed(
+          seen.tops.find(([path]) => path === root),
+          seen.mutations.filter(([path]) => path === root + "/mutations"),
+        );
+        if (version === undefined || !known) return undefined;
+        const mutation =
+          known
+            .map(([, name]) => name)
+            .toSorted()
+            .at(-1) ?? "";
+        found.set(root, { version: Number(version), mutation });
+      }
+      return found;
+    });
+    // Another insert or a merge can come between two reads.
+    const settled = Effect.fnUntraced(function* <T, E, R>(
+      read: Effect.Effect<T | undefined, E, R>,
+    ) {
+      let found = yield* read;
+      for (let tries = 1; found === undefined && tries < 20; tries++) {
+        yield* Effect.sleep("250 millis");
+        found = yield* read;
+      }
+      return found;
+    });
+    const end = yield* settled(ends);
+    const last = changes && end ? yield* settled(defined) : undefined;
+    if (!end || (changes && !last))
+      return open(
+        `${before}this server does not show ${changes ? "the last row of the history" : "it"} in Keeper, so Clickbox cannot tell which replicas have the rows.`,
+      );
+    // An entry with one of these types brings rows. DROP PARTITION, OPTIMIZE with
+    // DEDUPLICATE or CLEANUP and others take some away. So with `changes`, only a
+    // plain merge does not count, whose text has nothing after these lines, and a
+    // mutation, which has its own proof.
+    const fetches = changes
+      ? "NOT match(value, '\\nmutate\\n|\\nmerge\\n[^:]*\\ndeduplicate: 0\\n(part_type: \\w+\\n)?$')"
+      : "match(value, '\\n(get|attach)\\n')";
     // What each replica still had to fetch when it was past the end of the log.
     // The names in a queue are new after the replica copied another one, so this also
     // keeps the last change of its `is_lost`.
@@ -1153,9 +1259,12 @@ const make = (
         }),
       )(
         yield* db.rows(
-          `WITH (SELECT groupArray((path, name, value, toString(mzxid))) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','is_lost')) AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops, (SELECT groupArray((path, name, toString(czxid), match(value, '\\n(get|attach)\\n'))) FROM system.zookeeper WHERE notEmpty(tops) AND path IN (${paths.map((path) => literal(path + "/queue")).join(",")})) AS queue SELECT places, tops, queue, groupArray((path, toString(mzxid))) AS after FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name='is_lost'`,
+          `WITH (SELECT groupArray((path, name, value, toString(mzxid))) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','is_lost')) AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops, (SELECT groupArray((path, name, toString(czxid), ${fetches})) FROM system.zookeeper WHERE notEmpty(tops) AND path IN (${paths.map((path) => literal(path + "/queue")).join(",")})) AS queue SELECT places, tops, queue, groupArray((path, toString(mzxid))) AS after FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name='is_lost'`,
         ),
       );
+      const values = last ? yield* keeper(paths) : [];
+      const value = (path: string, name: string) =>
+        values.find((n) => n.path === path && n.name === name)?.value ?? "";
       const place = (path: string, name: string) =>
         seen?.places.find((n) => n[0] === path && n[1] === name);
       // The number of the entry that a replica reads next.
@@ -1186,16 +1295,42 @@ const make = (
           const known = waits.get(path);
           const names = known?.lost === changed ? known.names : fetches;
           waits.set(path, { lost: changed, names });
-          return names.some((name) => fetches.includes(name)) ? late : [];
+          if (names.some((name) => fetches.includes(name))) return late;
+          const own = last?.get(root);
+          if (!own) return [];
+          const replica = path.slice(path.lastIndexOf("/") + 1);
+          return !(
+            Number(value(path, "metadata_version") || NaN) >= own.version
+          )
+            ? [`${replica} still has an older definition of ${roots.get(root)}`]
+            : value(path, "mutation_pointer") < own.mutation
+              ? [
+                  `${replica} has not finished a mutation of ${roots.get(root)}, such as ALTER TABLE … DELETE`,
+                ]
+              : [];
         }),
       );
     });
-    const left = yield* wait(look, until, accepted + " ");
+    const left = yield* wait(look, until, notice);
     return left === undefined
       ? { is: "done" }
       : open(
-          `${accepted} But not every replica has the rows. Replica ${left}. Check its log and system.replication_queue there.`,
+          `${before}not every replica has the rows. Replica ${left}. Check its log${changes ? "," : " and"} system.replication_queue${changes ? " and system.mutations" : ""} there.`,
         );
+  });
+  /** The same for a seed that has ended well. */
+  const landed = Effect.fnUntraced(function* (
+    step: Sent,
+    attempt: string,
+    until: number,
+  ) {
+    return yield* complete(
+      filled(step),
+      { journal: yield* JournalName, attempt, phase: "confirmed" },
+      until,
+      accepted + " But ",
+      accepted + " ",
+    );
   });
 
   /**
@@ -1402,6 +1537,9 @@ const make = (
     follow,
     arrived,
     landed,
+    complete,
+    throughViews,
+    checkInserts,
     position,
     versionBefore,
     /** Whether a step changes the definition of a replicated table. */
@@ -1434,6 +1572,7 @@ export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
   project: Project,
   id: string | undefined,
   command: Effect.Effect<A, E, R>,
+  jobs = false,
 ) {
   // Part of a command that already has one. It keeps the replicas of its start.
   if (yield* ActiveCluster) return yield* command;
@@ -1445,7 +1584,7 @@ export const onCluster = Effect.fn("Cluster.run")(function* <A, E, R>(
       ".clickbox.json",
       "Replicated tables need a project ID, because the history is shared. Run clickbox migrate init.",
     );
-  const cluster = make(state, project);
+  const cluster = make(state, project, jobs);
   const db = yield* Database;
   return yield* command.pipe(
     Effect.provideService(Database, db.withSettings!(settings)),
@@ -1481,24 +1620,16 @@ export const warnStop =
       ),
     );
 
-/** Warns about what would stop `migrate apply`. False if this is another project. */
+/** Warns about what would stop a command. False if this is another project. */
 export const adviseCluster = Effect.fn("Cluster.advise")(function* (
   project: Project,
+  command = "migrate apply",
+  jobs = false,
 ) {
   const state = yield* stateOf(project);
   if (!state.ever) return false;
-  yield* make(state, project)
+  yield* make(state, project, jobs)
     .check([...project.steps, ...project.external][0]!.path)
-    .pipe(
-      Effect.timeout("8 seconds"),
-      Effect.catch((error) =>
-        Console.error(
-          "Clickbox: migrate apply would stop. " +
-            ("reason" in error && error.reason
-              ? error.reason
-              : "Could not check the replicas."),
-        ),
-      ),
-    );
+    .pipe(warnStop(command));
   return true;
 });

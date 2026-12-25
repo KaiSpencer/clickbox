@@ -545,7 +545,14 @@ const execute = Effect.fn("CLI.execute")(function* (
   const advise = Effect.gen(function* () {
     const steps = yield* load(root);
     const external = yield* externalSteps(root);
-    if (yield* adviseCluster({ steps, external })) return;
+    if (
+      yield* adviseCluster(
+        { steps, external },
+        job ? "backfill run" : undefined,
+        job,
+      )
+    )
+      return;
     const id = yield* projectId(root);
     // These also read the history of the backfills that migrations wait for.
     const jobs =

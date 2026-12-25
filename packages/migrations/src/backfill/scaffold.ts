@@ -11,7 +11,9 @@ import { definedViews, viewParts } from "../definition.ts";
 import { fault, reconstruct, type Snapshot } from "../schema.ts";
 import { externalSteps, load, type MigrationSteps } from "../source.ts";
 import { plainDeep, stateType } from "../state-type.ts";
-import { refuseReplicatedSteps } from "../replicated.ts";
+import { isShared } from "../cluster.ts";
+import { plainSteps } from "../replicated.ts";
+import { refuseServerDays, refuseServerQueries } from "./servers.ts";
 import { validateDeployment } from "../validate.ts";
 import { decodeSpec, loadDefinition, planDefinition } from "./planner.ts";
 import {
@@ -1227,7 +1229,7 @@ export const checkFilter = Effect.fn("Backfill.checkFilter")(function* (
       spec.source,
       {
         name: spec.destination,
-        engine: target.storage.engine.name,
+        engine: merging(target.storage.engine.name),
         sql: checked.destination,
         columns: [],
       },
@@ -1253,6 +1255,8 @@ export const checkFilter = Effect.fn("Backfill.checkFilter")(function* (
 
 const temporal = ["Date", "DateTime", "DateTime('UTC')"];
 
+// A replicated table merges and sums its rows like the plain one.
+const merging = (engine: string) => engine.replace(/^Replicated/, "");
 // Every group must lie in one batch, so the range column has to be a key.
 export const scaffoldJob = Effect.fn("Backfill.create")(function* (
   root: string,
@@ -1289,12 +1293,18 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       view,
       "A view with REFRESH reads its tables on a schedule, so it has no missing rows to fill. Expected a managed incremental view.",
     );
-  yield* refuseReplicatedSteps([...(yield* externalSteps(root)), ...history]);
+  const external = yield* externalSteps(root);
+  yield* plainSteps([...external, ...history]);
+  const shared = yield* isShared({ steps: history, external });
   const views = yield* validateDeployment(history);
   const { source, destination } = views.get(definition.path)!;
   const snapshot = yield* reconstruct(history, undefined, root);
-  const table = snapshot.find((t) => t.name === source);
-  const target = snapshot.find((t) => t.name === destination);
+  const plain = (name: string) => {
+    const found = snapshot.find((t) => t.name === name);
+    return found && { ...found, engine: merging(found.engine) };
+  };
+  const table = plain(source);
+  const target = plain(destination);
   if (!table || !target)
     return yield* fault(view, "Expected a view between two managed tables.");
   // The whole query, because WITH can give a key another meaning.
@@ -1356,9 +1366,10 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
       return trees._tag === "Some" && isDeepStrictEqual(...trees.value);
     });
   const numeric = unsigned.test(columnType);
-  // The first release wrote only these jobs without a version.
+  // The first release wrote only these jobs without a version. Those do not run
+  // in a project with replicated tables.
   const unversioned =
-    numeric && !strategy && concurrency === undefined && !unit;
+    !shared && numeric && !strategy && concurrency === undefined && !unit;
   const single =
     !shape.filter &&
     shape.keys.length === 1 &&
@@ -1470,11 +1481,14 @@ export const scaffoldJob = Effect.fn("Backfill.create")(function* (
           filter(key),
           "version" in spec,
         );
-  if ("version" in spec)
-    yield* planDefinition(
-      yield* loadDefinition(name, spec, sql, verify),
-      snapshot,
-    );
+  if ("version" in spec) {
+    const job = yield* loadDefinition(name, spec, sql, verify);
+    const planned = yield* planDefinition(job, snapshot);
+    if (shared) {
+      yield* refuseServerQueries(job);
+      yield* refuseServerDays(planned);
+    }
+  }
   const checked = definitionsOf({ source, destination }, view, snapshot);
   const fs = yield* FileSystem.FileSystem;
   const dir = resolve(root, "..", "backfills", name);

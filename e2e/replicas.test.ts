@@ -15,6 +15,7 @@ import {
 } from "effect";
 import { Database, DatabaseError, type DatabaseShape } from "@clickbox/core";
 import { Migrator } from "@clickbox/migrations";
+import { runJob } from "@clickbox/migrations/backfill";
 import { adopt } from "@clickbox/migrations/adopt";
 import { proofs, ReplicaWait } from "@clickbox/migrations/cluster";
 import { JournalName } from "@clickbox/migrations/journal";
@@ -23,7 +24,7 @@ import { parseChanges } from "@clickbox/migrations/generate";
 import range from "../compatibility.json" with { type: "json" };
 import { columns, untaggedColumns } from "../packages/cli/src/insights/log.ts";
 import { sourceHash } from "../packages/mapper/src/source-hash.ts";
-import { cli, clickbox, clickboxJson, root } from "./fixtures.ts";
+import { cli, clickbox, clickboxJson, root, run } from "./fixtures.ts";
 import { held } from "./proxy.ts";
 
 // Two servers that share one Keeper. Only `nub run test:replicas` runs this.
@@ -164,6 +165,13 @@ const project = Effect.gen(function* () {
     });
   return { fs, dir, migrations, migration, job };
 });
+
+// A newer ClickHouse version adds this notice to every command.
+const own = (stderr: string) =>
+  stderr.replace(
+    /^Clickbox: ClickHouse \S+ is outside the tested range \S+\. Continuing\.\n/m,
+    "",
+  );
 
 const split = /has 2 replicas.*Nothing was changed.*#replicated-databases/;
 
@@ -530,7 +538,7 @@ it.live("describes replicated tables, and names what does not work yet", () =>
     yield* clickboxJson(
       ["backfill", "run", "copy", "--ingestion-paused"],
       servers[0] + "/alone",
-      refused,
+      /This job has no .*version.* only in projects without replicated tables/,
       mine.cwd,
     );
     expect(
@@ -562,7 +570,9 @@ it.live("describes replicated tables, and names what does not work yet", () =>
       );
       expect(exitCode).toBe(0);
       expect(stderr).toMatch(missing);
-      expect(stderr).toMatch(/^Clickbox: migrate adopt --apply would stop\. /);
+      expect(own(stderr)).toMatch(
+        /^Clickbox: migrate adopt --apply would stop\. /,
+      );
       expect(stderr).not.toContain("plain tables");
       yield* found.at(server, "migrate adopt --apply", missing);
     }
@@ -668,36 +678,52 @@ type Answer =
   | "early"
   | { other: string }
   | { after: Effect.Effect<void, unknown> }
-  // Whether the row of the history that follows a seed gets there.
-  | { noted: "never sent" | "lost" };
+  // Whether the row of the history that follows a seed gets there, or the one of
+  // a batch with this phase.
+  | { noted: "never sent" | "lost"; phase?: string }
+  // Something else happens before the first row with this phase.
+  | { first: Effect.Effect<void, unknown>; phase: string };
 const inProcess =
   (url: string, wait: number, answer: Answer) =>
   <A, E, R>(command: Effect.Effect<A, E, R>) =>
     Effect.gen(function* () {
       const real = yield* Database;
+      let done = false;
       const broken = (db: DatabaseShape): DatabaseShape => ({
         ...db,
         withSettings: (more) => broken(db.withSettings!(more)),
         append: (table, row) =>
           typeof answer === "object" &&
-          "noted" in answer &&
-          row.phase === "confirmed"
+          "first" in answer &&
+          row.phase === answer.phase &&
+          !done
             ? Effect.andThen(
-                answer.noted === "lost" ? db.append(table, row) : Effect.void,
-                Effect.fail(
-                  new DatabaseError({
-                    operation: "append",
-                    cause: new Error("socket hang up"),
-                  }),
-                ),
+                Effect.suspend(() => {
+                  done = true;
+                  return Effect.orDie(answer.first);
+                }),
+                db.append(table, row),
               )
-            : db.append(table, row),
+            : typeof answer === "object" &&
+                "noted" in answer &&
+                row.phase === (answer.phase ?? "confirmed")
+              ? Effect.andThen(
+                  answer.noted === "lost" ? db.append(table, row) : Effect.void,
+                  Effect.fail(
+                    new DatabaseError({
+                      operation: "append",
+                      cause: new Error("socket hang up"),
+                    }),
+                  ),
+                )
+              : db.append(table, row),
         command: (sql, id, ...rest) => {
           // Only a statement that changes the schema has an ID.
           if (
             id === undefined ||
             answer === "arrives" ||
-            (typeof answer === "object" && "noted" in answer)
+            (typeof answer === "object" &&
+              ("noted" in answer || "first" in answer))
           )
             return db.command(sql, id, ...rest);
           if (typeof answer === "object" && "after" in answer)
@@ -795,6 +821,20 @@ const shared = Effect.fnUntraced(function* (name: string, schema: string) {
         Effect.provide(Migrator.layer),
         inProcess(url(0, user), wait, answer),
       ),
+    // The same for a backfill, on one of the servers.
+    job: (
+      server: 0 | 1,
+      action: string,
+      name: string,
+      wait: number,
+      answer: Answer = "arrives",
+      batches?: number,
+      concurrency?: number,
+      user?: string,
+    ) =>
+      runJob(migrations, name, action, true, batches, { concurrency }).pipe(
+        inProcess(url(server, user), wait, answer),
+      ),
     // The same for the commands that keep no journal of their statements.
     correct: (
       action: "schema-restore" | "schema-push",
@@ -879,7 +919,7 @@ CREATE TABLE brief (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
     // Nothing here changes a table, so this needs no access to Keeper.
     const plan = yield* text(0, "migrate plan", "applier");
     expect(plan).toMatchObject({ exitCode: 0 });
-    expect(plan.stderr).not.toContain("Clickbox:");
+    expect(own(plan.stderr)).not.toContain("Clickbox:");
     const first = yield* at(0, "migrate apply", undefined, "applier");
     expect(first.applied).toHaveLength(5);
     for (const server of [0, 1] as const) {
@@ -992,7 +1032,9 @@ it.live("lets a view read only rows that all servers have", () =>
     expect(
       yield* fs.readFileString(join(dir, "external", "theirs.sql")),
     ).toContain("ENGINE = ReplicatedMergeTree ORDER BY id");
-    expect((yield* text(0, "migrate plan")).stderr).not.toContain("Clickbox:");
+    expect(own((yield* text(0, "migrate plan")).stderr)).not.toContain(
+      "Clickbox:",
+    );
     expect((yield* at(0, "migrate apply")).applied).toHaveLength(5);
     expect((yield* at(1, "schema diff")).changes).toEqual([]);
 
@@ -1836,6 +1878,515 @@ it.live("does not call a seed failed or done without a proof", () =>
       expect((yield* at(0, "migrate status")).pending).toBe(0);
     }
     yield* send(0, "DROP TABLE default.fails");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+const jobFiles = Effect.fnUntraced(function* (
+  { fs, dir }: { fs: FileSystem.FileSystem; dir: string },
+  name: string,
+  files: {
+    destination?: string;
+    to?: number;
+    size?: number;
+    concurrency?: number;
+    column?: string;
+    type?: string;
+    select?: string;
+    verify?: string;
+  } = {},
+) {
+  const {
+    destination = "copies",
+    to = 40,
+    size = 10,
+    concurrency = 1,
+    column = "id",
+    type = "UInt64",
+    select = "id",
+    verify = "1",
+  } = files;
+  const path = join(dir, "backfills", name);
+  yield* fs.makeDirectory(path, { recursive: true });
+  const bounds = `WHERE ${column} >= {from:${type}} AND ${column} < {to:${type}}`;
+  for (const [file, content] of Object.entries({
+    "backfill.json": JSON.stringify({
+      version: 2,
+      strategy: "range",
+      source: "events",
+      destination,
+      range: { column, type, from: 0, to },
+      batchSize: size,
+      concurrency,
+    }),
+    "backfill.sql": `INSERT INTO ${destination} (id) SELECT ${select} FROM events ${bounds}`,
+    // Like the check that Clickbox writes, it reads only one server.
+    "verify.sql": `SELECT (SELECT (count(), sum(id)) FROM events ${bounds}) = (SELECT (count(), sum(id)) FROM ${destination} WHERE id >= {from:${type}} AND id < {to:${type}}) AND ${verify} AS ok`,
+  }))
+    yield* fs.writeFileString(join(path, file), content);
+});
+const copySchema = `CREATE TABLE events (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+CREATE TABLE copies (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+`;
+const phasesOf = (database: string, job: string) =>
+  Effect.map(
+    rows<{ row: string }>(
+      0,
+      `SELECT concat(path, ' ', phase) AS row FROM shared.migrations_backfills WHERE database_name = '${database}' AND startsWith(path, '${job}/') ORDER BY path, phase`,
+    ),
+    (found) => found.map((r) => r.row.slice(job.length + 1)),
+  );
+const insertsInto = Effect.fnUntraced(function* (
+  database: string,
+  table: string,
+) {
+  let n = 0;
+  for (const server of [0, 1] as const) {
+    yield* send(server, "SYSTEM FLUSH LOGS");
+    n += yield* count(
+      server,
+      `system.query_log WHERE type = 'QueryStart' AND is_initial_query AND current_database = '${database}' AND startsWith(query, 'INSERT INTO ${table} ')`,
+    );
+  }
+  return n;
+});
+
+it.live("copies batches only while every server has all rows", () =>
+  Effect.gen(function* () {
+    const found = yield* shared(
+      "copied",
+      copySchema +
+        "CREATE TABLE sides (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_odd TO odd AS SELECT copies.id AS id FROM copies INNER JOIN sides ON sides.id = copies.id % 2;\n",
+    );
+    const { at, job, migration } = found;
+    yield* at(0, "migrate apply");
+    yield* jobFiles(found, "copy");
+    yield* jobFiles(found, "none");
+    // It has not dropped the view yet, and the new one does not exist.
+    yield* migration(
+      "20270102000000_later",
+      "DROP VIEW to_odd;\nCREATE TABLE later (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_later TO later AS SELECT id FROM copies;\n",
+    );
+    const events = (from: number, n: number) =>
+      send(
+        0,
+        `INSERT INTO copied.events SELECT number + ${from} FROM numbers(${n})`,
+      );
+    const second = (action: string) => send(1, "SYSTEM " + action);
+    const stops = Effect.fnUntraced(function* (
+      reason: RegExp,
+      batches?: number,
+    ) {
+      const error = yield* Effect.flip(
+        job(1, "resume", "copy", 1000, "arrives", batches),
+      );
+      expect(error).toMatchObject({
+        reason: expect.stringMatching(reason),
+      });
+      expect(error).toMatchObject({
+        reason: expect.stringMatching(
+          /Then run clickbox backfill resume copy\. It goes on from there/,
+        ),
+      });
+    });
+    // It knows that these rows are dropped, but still has them.
+    yield* events(0, 5);
+    yield* send(1, "SYSTEM SYNC REPLICA copied.events");
+    yield* second("STOP REPLICATION QUEUES copied.events");
+    yield* send(0, "ALTER TABLE copied.events DROP PARTITION tuple()");
+    yield* stops(/replica2 does not have all rows of events yet/);
+    expect(yield* count(1, "copied.events")).toBe(5);
+    yield* second("START REPLICATION QUEUES copied.events");
+    // The same for repeated rows. A plain merge keeps all rows, so it can wait.
+    for (let i = 0; i < 2; i++) yield* events(100, 2);
+    yield* send(1, "SYSTEM SYNC REPLICA copied.events");
+    yield* second("STOP REPLICATION QUEUES copied.events");
+    yield* send(0, "OPTIMIZE TABLE copied.events FINAL");
+    expect(yield* job(1, "run", "none", 1000, "arrives", 1)).toMatchObject({
+      state: "paused",
+      completed: 1,
+    });
+    yield* send(0, "OPTIMIZE TABLE copied.events FINAL DEDUPLICATE");
+    yield* stops(/replica2 does not have all rows of events yet/);
+    expect(yield* count(1, "copied.events")).toBe(4);
+    yield* second("START REPLICATION QUEUES copied.events");
+    yield* events(0, 15);
+
+    // This server would copy 15 of 20 rows, and its own check would pass.
+    yield* second("STOP FETCHES copied.events");
+    yield* events(15, 5);
+    yield* stops(
+      /has not sent anything, because not every replica has the rows\. Replica replica2 does not have all rows of events yet/,
+    );
+    yield* second("START FETCHES copied.events");
+    // It would also copy rows that the other server has already deleted.
+    yield* second("STOP MERGES copied.events");
+    yield* send(0, "ALTER TABLE copied.events DELETE WHERE id = 3");
+    yield* stops(/Replica replica2 has not finished a mutation of events/);
+    expect(yield* phasesOf("copied", "copy")).toEqual([]);
+    yield* second("START MERGES copied.events");
+
+    // The view would leave out rows for good, although the copy is complete.
+    yield* second("STOP FETCHES copied.sides");
+    yield* send(0, "INSERT INTO copied.sides VALUES (1)");
+    yield* stops(/replica2 does not have all rows of sides yet/);
+    expect(yield* phasesOf("copied", "copy")).toEqual([]);
+    yield* second("START FETCHES copied.sides");
+
+    // The batch is inserted, and only its check has to wait.
+    for (const [i, table] of (["copies", "odd"] as const).entries()) {
+      yield* send(0, `SYSTEM STOP FETCHES copied.${table}`);
+      yield* stops(
+        new RegExp(
+          `Batch ${i} is inserted but not checked yet, because not every replica has the rows\\. Replica replica1 does not have all rows of ${table}`,
+        ),
+        1,
+      );
+      expect(yield* phasesOf("copied", "copy")).toEqual([
+        ...Array.from({ length: i }, (_, n) => `v2/check/${n} verified`),
+        ...Array.from({ length: i + 1 }, (_, n) => [
+          `v2/insert/${n} started`,
+          `v2/insert/${n} succeeded`,
+        ]).flat(),
+      ]);
+      yield* send(0, `SYSTEM START FETCHES copied.${table}`);
+    }
+
+    // Rows that came during a pause. The rows of the last run do not cover them.
+    yield* at(0, "backfill pause copy");
+    yield* second("STOP FETCHES copied.events");
+    yield* events(20, 20);
+    yield* at(1, "backfill run copy --ingestion-paused", /Pause requested/);
+    yield* stops(/replica2 does not have all rows of events yet/);
+    yield* second("START FETCHES copied.events");
+    expect(
+      yield* at(0, "backfill resume copy --ingestion-paused"),
+    ).toMatchObject({ state: "verified", completed: 4 });
+    for (const server of [0, 1] as const) {
+      expect(yield* at(server, "backfill status copy")).toMatchObject({
+        state: "verified",
+      });
+      expect(yield* count(server, "copied.copies")).toBe(39);
+      expect(yield* count(server, "copied.odd")).toBe(19);
+    }
+    // Four, and one of the job none.
+    expect(yield* insertsInto("copied", "copies")).toBe(5);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("never sends a batch again without knowing what became of it", () =>
+  Effect.gen(function* () {
+    const found = yield* shared("unsure", copySchema);
+    const { at, job } = found;
+    yield* at(0, "migrate apply");
+    yield* send(0, "INSERT INTO unsure.events SELECT number FROM numbers(40)");
+    for (const [i, answer] of (
+      [
+        "lost",
+        { noted: "lost", phase: "succeeded" },
+        { noted: "never sent", phase: "succeeded" },
+      ] as const
+    ).entries()) {
+      const name = "copy" + i;
+      const table = "copies";
+      yield* send(0, "TRUNCATE TABLE unsure.copies");
+      yield* jobFiles(found, name);
+      const before = yield* insertsInto("unsure", table);
+      expect(
+        yield* Effect.flip(job(0, "run", name, 1000, answer)),
+      ).toMatchObject({
+        reason: expect.stringMatching(/Unknown outcome for batch 0/),
+      });
+      const lost = i === 1;
+      expect(yield* phasesOf("unsure", name)).toEqual([
+        "v2/insert/0 started",
+        ...(lost ? ["v2/insert/0 succeeded"] : []),
+      ]);
+      if (!lost) {
+        for (const server of [0, 1] as const)
+          for (const action of ["run", "resume"])
+            yield* at(
+              server,
+              `backfill ${action} ${name} --ingestion-paused`,
+              /[Uu]ncertain|outcome/,
+            );
+        expect(yield* insertsInto("unsure", table)).toBe(before + 1);
+        // Only the server that got it can prove it.
+        yield* at(1, `backfill resolve ${name}`, /Cannot prove INSERT outcome/);
+        yield* at(0, `backfill resolve ${name}`);
+      }
+      expect(
+        yield* at(1, `backfill resume ${name} --ingestion-paused`),
+      ).toMatchObject({ state: "verified" });
+      expect(yield* insertsInto("unsure", table)).toBe(before + 4);
+      for (const server of [0, 1] as const)
+        expect(yield* count(server, "unsure.copies")).toBe(40);
+    }
+    // Nobody sent it, and nothing can prove that.
+    yield* send(0, "TRUNCATE TABLE unsure.copies");
+    for (const [name, answer] of [
+      ["unsent", "never sent"],
+      ["unstarted", { noted: "lost", phase: "started" }],
+    ] as const) {
+      yield* jobFiles(found, name);
+      yield* Effect.flip(job(0, "run", name, 1000, answer));
+      expect(yield* phasesOf("unsure", name)).toEqual(["v2/insert/0 started"]);
+      yield* send(0, "SYSTEM FLUSH LOGS");
+      for (const action of ["run", "resume", "resolve"])
+        yield* at(
+          0,
+          `backfill ${action} ${name} --ingestion-paused`.replace(
+            /(resolve.*) --.*/,
+            "$1",
+          ),
+          /./,
+        );
+      expect(yield* count(0, "unsure.copies")).toBe(0);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("copies with several workers and runs at once", () =>
+  Effect.gen(function* () {
+    const found = yield* shared("busy", copySchema);
+    const { at, job, url, dir } = found;
+    const migrations = join(dir, "migrations");
+    yield* at(0, "migrate apply");
+    yield* send(0, "INSERT INTO busy.events SELECT number FROM numbers(400)");
+    yield* jobFiles(found, "many", { to: 400, concurrency: 4 });
+    yield* send(1, "SYSTEM STOP FETCHES busy.copies");
+    // Every worker stops at the same replica, and only once.
+    const began = Date.now();
+    yield* Effect.flip(job(0, "run", "many", 3000));
+    expect(Date.now() - began).toBeLessThan(12_000);
+    const open = (yield* phasesOf("busy", "many")).filter((p) =>
+      p.endsWith("succeeded"),
+    ).length;
+    expect(open).toBeGreaterThan(0);
+    expect(open).toBeLessThanOrEqual(4);
+    yield* send(1, "SYSTEM START FETCHES busy.copies");
+    // Two processes, each with its own server.
+    const both = yield* Effect.all(
+      ([0, 1] as const).map((server) =>
+        Effect.result(
+          run(
+            [
+              process.execPath,
+              cli,
+              ..."backfill run many --ingestion-paused".split(" "),
+              migrations,
+            ],
+            url(server),
+            undefined,
+            dir,
+          ),
+        ),
+      ),
+      { concurrency: 2 },
+    );
+    for (const result of both)
+      if (result._tag === "Failure")
+        expect(String(result.failure)).toMatch(
+          /Another run|Uncertain|no outcome|outcome of/i,
+        );
+    expect(
+      yield* at(1, "backfill resume many --ingestion-paused"),
+    ).toMatchObject({ state: "verified", completed: 40 });
+    expect(yield* insertsInto("busy", "copies")).toBe(40);
+    for (const server of [0, 1] as const)
+      expect(yield* count(server, "busy.copies")).toBe(400);
+
+    // One run writes a batch after another one has read the history. So the
+    // other one only sees it in the row that all servers confirm.
+    yield* send(0, "TRUNCATE TABLE busy.copies");
+    yield* jobFiles(found, "raced");
+    expect(
+      yield* Effect.flip(
+        job(0, "run", "raced", 60_000, {
+          first: Effect.asVoid(
+            at(1, "backfill run raced --ingestion-paused --batches 1"),
+          ),
+          phase: "started",
+        }),
+      ),
+    ).toMatchObject({
+      reason: expect.stringMatching(
+        /Another run is or was working on this backfill\. This batch was not sent/,
+      ),
+    });
+    expect(
+      yield* at(0, "backfill resume raced --ingestion-paused"),
+    ).toMatchObject({ state: "verified", completed: 4 });
+    expect(yield* insertsInto("busy", "copies")).toBe(44);
+
+    // A replica that comes during a run has not confirmed any row so far.
+    yield* send(0, "TRUNCATE TABLE busy.copies");
+    yield* jobFiles(found, "grown", { to: 400 });
+    const error = yield* Effect.flip(
+      job(0, "run", "grown", 60_000, {
+        after: send(
+          1,
+          "CREATE DATABASE IF NOT EXISTS busier ENGINE = Replicated('/clickbox/busy', '1', 'third')",
+        ),
+      }),
+    );
+    expect(error).toMatchObject({
+      reason: expect.stringMatching(/Unknown outcome for batch 0/),
+    });
+    yield* send(1, "DROP DATABASE busier SYNC");
+    yield* send(0, "SYSTEM FLUSH LOGS");
+    yield* at(0, "backfill resolve grown");
+    yield* at(1, "backfill resume grown --ingestion-paused");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("refuses jobs whose rows depend on the server", () =>
+  Effect.gen(function* () {
+    const found = yield* shared(
+      "choosy",
+      copySchema.replace("(id UInt64)", "(id UInt64, at DateTime)"),
+    );
+    const { at, migration, fs, dir } = found;
+    yield* at(0, "migrate apply");
+    yield* send(
+      0,
+      "INSERT INTO choosy.events SELECT number, now() FROM numbers(9)",
+    );
+    yield* send(
+      0,
+      "CREATE TABLE choosy.beside (id UInt64) ENGINE = MergeTree ORDER BY id",
+    );
+    for (const [name, files, reason] of [
+      [
+        "host",
+        { verify: "hostName() != ''" },
+        /verify\.sql uses function hostName/,
+      ],
+      [
+        "lookup",
+        { select: "dictGet('d', 'v', id)" },
+        /backfill\.sql uses function dictGet/,
+      ],
+      [
+        "member",
+        { verify: "0 NOT IN beside" },
+        /verify\.sql has beside after IN, which can be a table or a column/,
+      ],
+      [
+        "plain",
+        { verify: "(SELECT count() FROM beside) = 0" },
+        /beside uses MergeTree, so only one server has the rows/,
+      ],
+    ] as const) {
+      yield* jobFiles(found, name, files);
+      yield* at(1, `backfill run ${name} --ingestion-paused`, reason);
+      yield* at(1, `backfill status ${name}`);
+    }
+    yield* jobFiles(found, "copy");
+    yield* at(
+      0,
+      "backfill reverify copy --ingestion-paused",
+      /cannot run backfill reverify yet/,
+    );
+    yield* at(0, "backfill run copy --ingestion-paused");
+    yield* migration("20270102000000_after", "DROP TABLE events;\n");
+    yield* fs.writeFileString(
+      join(dir, "migrations", "20270102000000_after", "requires.json"),
+      JSON.stringify({ backfill: "copy" }),
+    );
+    yield* at(0, "migrate apply", /waits for a backfill/);
+    expect(yield* count(1, "choosy.copies")).toBe(9);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("fills a view, and starts a new history of backfills", () =>
+  Effect.gen(function* () {
+    const found = yield* shared(
+      "filled",
+      "CREATE TABLE events (id UInt64, day Date, kind String, n UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\n",
+    );
+    const { at, migration, fs, dir } = found;
+    // A history of its own, which somebody created without a replicated engine.
+    yield* fs.writeFileString(
+      join(dir, "clickbox.config.ts"),
+      'export default { journal: "shared.filled" };\n',
+    );
+    yield* at(0, "migrate apply");
+    const history = "shared.filled_backfills";
+    yield* send(
+      0,
+      `CREATE TABLE ${history} (project UUID, database_name String DEFAULT currentDatabase(), path String, digest String, attempt String, phase String, recorded_at DateTime64(3) DEFAULT now64(3), checksum_version UInt8 DEFAULT 1, query_id String ALIAS attempt, duration_ms Nullable(UInt64), table_ids String) ENGINE = MergeTree ORDER BY (project, database_name, path, attempt)`,
+    );
+    yield* send(
+      0,
+      "INSERT INTO filled.events SELECT number, toDate('2026-01-01') + number % 6, if(number % 3 = 0, 'a', 'b'), 1 FROM numbers(60)",
+    );
+    yield* migration(
+      "20270102000000_views",
+      `CREATE TABLE totals (day Date, n UInt64) ENGINE = ReplicatedSummingMergeTree ORDER BY day;
+CREATE MATERIALIZED VIEW to_totals TO totals AS SELECT day, sum(n) AS n FROM events WHERE kind = 'a' GROUP BY day;
+CREATE TABLE counts (id UInt64, n UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW to_counts TO counts AS SELECT id, count() AS n FROM events GROUP BY id;
+`,
+    );
+    yield* at(1, "migrate apply");
+    yield* at(
+      0,
+      "backfill create totals --view to_totals --from 2026-01-01 --to 2026-01-07 --batch-size 2",
+    );
+    yield* at(
+      0,
+      "backfill create counts --view to_counts --from 0 --to 60 --batch-size 20 --concurrency 3",
+    );
+    const plain =
+      /shared\.filled_backfills is not replicated, so each server has rows of its own\. .*RENAME TABLE shared\.filled_backfills TO shared\.filled_backfills_old/;
+    for (const action of ["run", "resume", "pause"])
+      yield* at(
+        1,
+        `backfill ${action} totals` +
+          (action === "pause" ? "" : " --ingestion-paused"),
+        plain,
+      );
+    const renew = Effect.gen(function* () {
+      yield* send(0, `RENAME TABLE ${history} TO ${history}_old`);
+      yield* send(
+        0,
+        `CREATE TABLE ${history} AS ${history}_old ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt)`,
+      );
+    });
+    yield* renew;
+    expect(
+      yield* at(0, "backfill run totals --ingestion-paused --batches 1"),
+    ).toMatchObject({ state: "paused", completed: 1 });
+    expect(
+      yield* at(1, "backfill resume totals --ingestion-paused"),
+    ).toMatchObject({ state: "verified", completed: 3 });
+    expect(
+      yield* at(1, "backfill run counts --ingestion-paused"),
+    ).toMatchObject({ state: "verified", completed: 3 });
+    for (const server of [0, 1] as const) {
+      expect(
+        yield* rows(
+          server,
+          "SELECT toString(sum(n)) AS n FROM filled.totals UNION ALL SELECT toString(sum(n)) FROM filled.counts",
+        ),
+      ).toEqual(expect.arrayContaining([{ n: "20" }, { n: "60" }]));
+    }
+    // As the guide says, a verified job can move to another history.
+    yield* send(0, `DROP TABLE ${history}_old SYNC`);
+    yield* renew;
+    yield* at(
+      0,
+      "backfill run totals --ingestion-paused",
+      /Use an empty isolated destination/,
+    );
+    yield* send(
+      0,
+      `INSERT INTO ${history} SELECT * FROM ${history}_old WHERE database_name = 'filled' AND startsWith(path, 'totals/')`,
+    );
+    for (const server of [0, 1] as const)
+      expect(yield* at(server, "backfill status totals")).toMatchObject({
+        state: "verified",
+      });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -3130,8 +3681,12 @@ it.live("does not trust a new server that still lacks history", () =>
 // The second server loses its data here, because it is in memory.
 it.live("names a server that is offline, and writes nothing", () =>
   Effect.gen(function* () {
-    const { at, migration } = yield* shared("offline", events);
+    const found = yield* shared("offline", copySchema);
+    const { at, migration } = found;
     yield* at(0, "migrate apply");
+    yield* jobFiles(found, "copy");
+    yield* at(0, "backfill run copy --ingestion-paused --batches 1");
+    const batches = yield* count(0, "shared.migrations_backfills");
     yield* migration(
       "20261202000000_note",
       "ALTER TABLE events ADD COLUMN note String;\n",
@@ -3139,8 +3694,14 @@ it.live("names a server that is offline, and writes nothing", () =>
     const history = yield* count(0, "shared.migrations");
     yield* Effect.promise(() => compose("stop", "replica2"));
     yield* at(0, "migrate apply", /Replica replica2 of offline is offline/);
+    yield* at(
+      0,
+      "backfill run copy --ingestion-paused",
+      /Replica replica2 of offline is offline\. .*Then run clickbox backfill resume copy/,
+    );
+    expect(yield* count(0, "shared.migrations_backfills")).toBe(batches);
     expect(yield* count(0, "shared.migrations")).toBe(history);
-    expect(yield* columnsOf(0, "offline.events")).toBe("id,old");
+    expect(yield* columnsOf(0, "offline.events")).toBe("id");
     yield* Effect.promise(() =>
       compose("up", "--detach", "--wait", "replica2"),
     );
