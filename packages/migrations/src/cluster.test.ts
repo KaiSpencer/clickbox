@@ -1571,6 +1571,196 @@ it.live.each<
   }),
 );
 
+// Before a batch, every server must also have the definition and the mutations.
+it.live.each<
+  readonly [
+    string,
+    {
+      // The names of the mutations, and how many there are.
+      readonly mutations?: readonly string[];
+      readonly total?: number;
+      // For each replica, its version of the table and its last mutation.
+      readonly at: readonly (readonly [number, string])[];
+      readonly known?: number;
+    },
+    "done" | RegExp,
+  ]
+>([
+  [
+    "all have both",
+    {
+      mutations: ["0000000001", "0000000000"],
+      at: [
+        [3, "0000000001"],
+        [3, "0000000001"],
+      ],
+    },
+    "done",
+  ],
+  [
+    "there is no mutation",
+    {
+      at: [
+        [3, ""],
+        [4, ""],
+      ],
+    },
+    "done",
+  ],
+  [
+    "one has an older definition",
+    {
+      at: [
+        [3, ""],
+        [2, ""],
+      ],
+    },
+    /replica2 still has an older definition of events/,
+  ],
+  [
+    "one has not finished the last mutation",
+    {
+      mutations: ["0000000000", "0000000001"],
+      at: [
+        [3, "0000000000"],
+        [3, "0000000001"],
+      ],
+    },
+    /replica1 has not finished a mutation of events/,
+  ],
+  [
+    "one has not finished any mutation",
+    {
+      mutations: ["0000000000"],
+      at: [
+        [3, "0000000000"],
+        [3, ""],
+      ],
+    },
+    /replica2 has not finished a mutation of events/,
+  ],
+  [
+    "a mutation is hidden",
+    {
+      mutations: ["0000000000"],
+      total: 2,
+      at: [
+        [3, "0000000000"],
+        [3, "0000000000"],
+      ],
+    },
+    /does not show the last row of the history/,
+  ],
+  [
+    "the server shows an older state of Keeper",
+    {
+      known: 0,
+      at: [
+        [3, ""],
+        [3, ""],
+      ],
+    },
+    /does not show the last row of the history/,
+  ],
+])("waits for changes before a batch: %s", ([, t, wanted]) =>
+  Effect.gen(function* () {
+    const steps = yield* parse(table("events", "ReplicatedMergeTree"));
+    const { mutations = [], total = mutations.length, at, known = 1 } = t;
+    const path = (i: number) => `/t/replicas/replica${i + 1}`;
+    const node = (path: string, name: string, value = "", children = "0") => ({
+      path,
+      name,
+      value,
+      version: "0",
+      children,
+    });
+    const rows = (sql: string): unknown[] => {
+      if (sql.includes("AS record"))
+        return [
+          {
+            name: "events",
+            engine: "ReplicatedMergeTree",
+            root: "/t",
+            record: "/j",
+            members: 2,
+          },
+        ];
+      if (sql.includes("AS versions"))
+        return [
+          {
+            parts: 1,
+            known,
+            versions: known ? [["/t", "3"]] : [],
+            tops: known ? [["/t", String(total), "10"]] : [],
+            mutations: mutations.map((name) => ["/t/mutations", name, "9"]),
+          },
+        ];
+      if (sql.includes("AS known"))
+        return [
+          {
+            parts: 1,
+            known: 1,
+            places: at.map((_, i) => [path(i), "5"]),
+            logs: [["/t/log", "log-0000000004", "9"]],
+            tops: [["/t", "1", "10"]],
+          },
+        ];
+      if (sql.includes("AS places"))
+        return [
+          {
+            places: at.flatMap((_, i) => [
+              [path(i), "log_pointer", "5", "1"],
+              [path(i), "is_lost", "0", "1"],
+            ]),
+            after: at.map((_, i) => [path(i), "1"]),
+            tops: at.map((_, i) => [path(i), "0", "10"]),
+            queue: [],
+          },
+        ];
+      if (sql.includes(`'${path(0)}'`))
+        return at.flatMap(([version, pointer], i) => [
+          node(path(i), "metadata_version", String(version)),
+          node(path(i), "mutation_pointer", pointer),
+        ]);
+      return ["/t", "/j"].flatMap((root) =>
+        sql.includes(`'${root}'`)
+          ? [
+              node(root, "replicas", "", "2"),
+              ...at.map((_, i) => node(root + "/replicas", `replica${i + 1}`)),
+            ]
+          : [],
+      );
+    };
+    const db = {
+      rows: (sql: string) => Effect.sync(() => rows(sql)),
+      withSettings: () => db,
+    } as unknown as DatabaseShape;
+    const found = yield* onCluster(
+      { steps, external: [] },
+      "id",
+      Effect.flatMap(ActiveCluster, (c) =>
+        c!.complete(
+          ["events"],
+          {
+            journal: "clickbox.backfills",
+            attempt: "mine",
+            phase: "accepted",
+            changes: true,
+          },
+          Date.now(),
+          "",
+        ),
+      ),
+    ).pipe(Effect.provideService(Database, db));
+    if (wanted === "done") expect(found).toEqual({ is: "done" });
+    else
+      expect(found).toMatchObject({
+        is: "open",
+        reason: expect.stringMatching(wanted),
+      });
+  }),
+);
+
 // How a view uses the table t, next to its other table.
 const select = {
   source: "SELECT id FROM t",

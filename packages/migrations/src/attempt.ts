@@ -61,11 +61,13 @@ export const sendBatch = Effect.fn("Attempt.sendBatch")(function* <
     readonly attempt: string;
     readonly target: string;
     readonly params?: Record<string, string>;
+    readonly settings?: Record<string, string> | undefined;
   },
   record: (phase: "failed" | "succeeded") => Effect.Effect<unknown, E, R>,
   unknown: (stopped: string) => ReturnType<typeof fault>,
 ) {
-  const db = yield* Database;
+  const own = yield* Database;
+  const db = insert.settings ? own.withSettings!(insert.settings) : own;
   return yield* db.command(insert.sql, insert.attempt, insert.params).pipe(
     Effect.as(undefined),
     // Only a recognised rejection proves that the batch wrote nothing.

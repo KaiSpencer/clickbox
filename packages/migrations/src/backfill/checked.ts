@@ -8,6 +8,7 @@ import {
   openReplay,
   type Snapshot,
 } from "../schema.ts";
+import { plainSteps } from "../replicated.ts";
 import type { MigrationSteps } from "../source.ts";
 import { validateDeployment, validateReplay } from "../validate.ts";
 import type { Checked } from "./ranges.ts";
@@ -82,10 +83,13 @@ export const replay = Effect.fn("Backfill.replayDefinitions")(function* (
   tables: Tables,
   definitions: readonly Checked[],
 ) {
+  // The embedded engine cannot create a replicated table.
   const admitted = yield* Effect.forEach(definitions, (d) =>
-    admit(name, tables, d),
+    admit(name, tables, d).pipe(
+      Effect.flatMap(({ steps }) => plainSteps(steps)),
+    ),
   );
-  for (const { steps } of admitted) {
+  for (const steps of admitted) {
     const edges = yield* validateReplay(steps);
     const { source } = edges.get(steps[2]!.path)!;
     if (source !== tables.source)
@@ -95,7 +99,7 @@ export const replay = Effect.fn("Backfill.replayDefinitions")(function* (
       );
   }
   const engine = yield* openReplay();
-  return yield* Effect.forEach(admitted, ({ steps }) => engine.at(steps));
+  return yield* Effect.forEach(admitted, (steps) => engine.at(steps));
 }, Effect.scoped);
 
 const list = (names: readonly string[]) =>
