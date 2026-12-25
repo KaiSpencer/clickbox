@@ -129,7 +129,8 @@ Any server of a project with replicated tables can answer any query. A server th
 - **The wait comes before the attempt.** If a replica stays behind, no batch is open and `resume` goes on.
 - **Mutations and definitions** are compared in the same way: the last mutation and the version of each table, read with the same evidence, and then the numbers that each replica has reached. Both only grow. A killed mutation is gone from Keeper and can't be found.
 - **Views on the destination** write only once, on the server that ran the batch. So the tables that they join must be complete there too, or their rows are missing for good. Only views of applied migrations count: a pending one can drop a view that still writes, or add one that does not exist.
-- **A batch has no quorum**, and is sent with `everyRow`, like a seed. If all replicas can't confirm its `succeeded` row, the job stops: no second row, no wait, no other batch. The outcome then needs `resolve` on the server that ran it.
+- **Queued entries** of every type count, except merges and mutations. A `DROP PARTITION` that waits in a queue changes the rows as much as a missing part, and a type that Clickbox does not know must not pass.
+- **A batch has no quorum**, and is sent with `everyRow`, like a seed. If all replicas can't confirm its `succeeded` row, the job stops: no second row, no wait, no new attempt. Batches that other workers have already started still finish. The outcome then needs `resolve` on the server that ran it.
 - **Two runs at once** are safe for the same reason as on one server. All replicas confirm the `started` row before the run reads the rows of others, so at least one of two runs sees the other.
 - **Workers take turns to wait**, so that only one of them asks Keeper at a time. If one gives up, the others stop too, instead of waiting for the same replica.
 - **`enable_parallel_replicas = 0`**, because a query would otherwise read from several servers.

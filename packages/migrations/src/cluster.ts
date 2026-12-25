@@ -1205,6 +1205,12 @@ const make = (
       return open(
         `${before}this server does not show ${changes ? "the last row of the history" : "it"} in Keeper, so Clickbox cannot tell which replicas have the rows.`,
       );
+    // An entry with one of these types brings rows. DROP PARTITION and others take
+    // some away, so with `changes`, every type counts that is not known to keep
+    // the rows. Mutations have their own proof.
+    const fetches = changes
+      ? "NOT match(value, '\\n(merge|mutate)\\n')"
+      : "match(value, '\\n(get|attach)\\n')";
     // What each replica still had to fetch when it was past the end of the log.
     // The names in a queue are new after the replica copied another one, so this also
     // keeps the last change of its `is_lost`.
@@ -1252,7 +1258,7 @@ const make = (
         }),
       )(
         yield* db.rows(
-          `WITH (SELECT groupArray((path, name, value, toString(mzxid))) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','is_lost')) AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops, (SELECT groupArray((path, name, toString(czxid), match(value, '\\n(get|attach)\\n'))) FROM system.zookeeper WHERE notEmpty(tops) AND path IN (${paths.map((path) => literal(path + "/queue")).join(",")})) AS queue SELECT places, tops, queue, groupArray((path, toString(mzxid))) AS after FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name='is_lost'`,
+          `WITH (SELECT groupArray((path, name, value, toString(mzxid))) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','is_lost')) AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops, (SELECT groupArray((path, name, toString(czxid), ${fetches})) FROM system.zookeeper WHERE notEmpty(tops) AND path IN (${paths.map((path) => literal(path + "/queue")).join(",")})) AS queue SELECT places, tops, queue, groupArray((path, toString(mzxid))) AS after FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name='is_lost'`,
         ),
       );
       const values = last ? yield* keeper(paths) : [];

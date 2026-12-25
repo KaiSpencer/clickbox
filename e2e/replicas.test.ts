@@ -1987,6 +1987,14 @@ it.live("copies batches only while every server has all rows", () =>
         ),
       });
     });
+    // It knows that these rows are dropped, but still has them.
+    yield* events(0, 5);
+    yield* send(1, "SYSTEM SYNC REPLICA copied.events");
+    yield* second("STOP REPLICATION QUEUES copied.events");
+    yield* send(0, "ALTER TABLE copied.events DROP PARTITION tuple()");
+    yield* stops(/replica2 does not have all rows of events yet/);
+    expect(yield* count(1, "copied.events")).toBe(5);
+    yield* second("START REPLICATION QUEUES copied.events");
     yield* events(0, 15);
 
     // This server would copy 15 of 20 rows, and its own check would pass.
