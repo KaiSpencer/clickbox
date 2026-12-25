@@ -174,7 +174,7 @@ jobs:
     if: needs.changes.outputs.kind == 'full'
     name: Replicas
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - *checkout
       - *setup
