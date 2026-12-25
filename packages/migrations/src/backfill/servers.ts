@@ -1,6 +1,5 @@
 import { Database } from "@clickbox/core";
 import * as Effect from "effect/Effect";
-import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import { fault } from "../changes.ts";
 import { keeperGrant, ReplicaWait, type Cluster } from "../cluster.ts";
@@ -17,7 +16,7 @@ const guide = "See https://clickbox.dev/docs/backfills#replicated-tables";
 // Their values differ between the servers. `outside` has the dictionaries, and
 // others that depend on the configuration of a server.
 const ofServer =
-  /^(hostName|FQDN|fullHostName|serverUUID|(server)?timezone|uptime|version|buildId|revision)$/i;
+  /^(hostName|FQDN|fullHostName|serverUUID|(server)?timezone|uptime|version|buildId|revision|getSetting(OrDefault)?)$/i;
 const named = (value: unknown): string | undefined => {
   if (!value || typeof value !== "object") return undefined;
   const { type, name } = value as Record<string, unknown>;
@@ -34,9 +33,17 @@ const named = (value: unknown): string | undefined => {
 export const refuseServerQueries = Effect.fn("Backfill.refuseServerQueries")(
   function* ({ name, ast, check }: Definition) {
     for (const [file, query] of [
-      ["backfill.sql", ast],
+      ["backfill.sql", ast.select],
       ["verify.sql", check],
     ] as const) {
+      // This can be a table that no wait would cover, or a column. The server
+      // can hide the table from this account, so it cannot tell.
+      const [member] = queryReads(query).memberTables;
+      if (member !== undefined)
+        return yield* fault(
+          name,
+          `${file} has ${member} after IN, which can be a table or a column. The project has replicated tables, so Clickbox must know every table that a job reads. For a table, write IN (SELECT … FROM ${member}). For an array column, write has(${member}, …). ${guide}`,
+        );
       const found = outside(query) ?? named(query);
       if (found)
         return yield* fault(
@@ -89,20 +96,6 @@ export const makeServers = Effect.fn("Backfill.servers")(function* (
     );
   yield* cluster.checkInserts(name);
   const reads = [ast.select, verify].map(queryReads);
-  // A name after IN can also be a column.
-  const members = [...new Set(reads.flatMap((r) => [...r.memberTables]))];
-  const found = members.length
-    ? yield* Schema.decodeUnknownEffect(
-        Schema.Array(Schema.Struct({ name: Schema.String })),
-      )(
-        yield* db.rows(
-          "SELECT name FROM system.tables WHERE database=currentDatabase() AND name IN ({n0:String}" +
-            members.slice(1).map((_, i) => `,{n${i + 1}:String}`) +
-            ")",
-          Object.fromEntries(members.map((m, i) => ["n" + i, m])),
-        ),
-      )
-    : [];
   // A view that lacks rows of its other tables writes too little, for good.
   const { filled, stored } = cluster.throughViews(spec.destination, pending);
   const tables = [
@@ -111,7 +104,6 @@ export const makeServers = Effect.fn("Backfill.servers")(function* (
       ...filled,
       ...stored,
       ...reads.flatMap((r) => [...r.tables]),
-      ...found.map((t) => t.name),
     ]),
   ];
   // Workers take turns, so that only one of them asks Keeper at a time. Once one

@@ -616,7 +616,8 @@ Any server can run any command, so you can pause on one and resume on another. O
 **What Clickbox refuses**
 
 - Tables without a replicated engine, if the database has several replicas. Each server would have other rows.
-- Dictionaries, table functions, other databases, and functions such as `hostName()` that name the server or read its configuration.
+- Dictionaries, table functions, other databases, and functions such as `hostName()` or `getSetting()` that name the server or read its configuration.
+- A name after `IN`, such as `id IN chosen`, because it can be a table or a column. Write `IN (SELECT id FROM chosen)` for a table, and `has(chosen, id)` for an array column.
 - Days of a `DateTime` column without a time zone. Use a column such as `DateTime('UTC')`, or name the zone in `toDate`.
 - Jobs without `"version"` in `backfill.json`. Create them again.
 - `reverify`, and migrations that wait for a backfill. Both are planned.
@@ -632,7 +633,7 @@ Any server can run any command, so you can pause on one and resume on another. O
 
 ### If the history of backfills is not replicated
 
-Clickbox keeps the progress in `clickbox.backfills`, or in a table named like your [journal](configuration.md#project-configuration) with `_backfills` at the end. All servers must share it. If somebody created it without a replicated engine, commands that write stop, and Clickbox never converts it. Make sure that no job is running, then rename it and create a new one:
+Clickbox keeps the progress in `clickbox.backfills`, or in a table named like your [journal](configuration.md#project-configuration) with `_backfills` at the end. All servers must share it. If somebody created it without a replicated engine, commands that write stop, and Clickbox never converts it. Make sure that no job is running. Run `backfill status` for every job on every server and note which ones are verified, because you can't ask the old table later. Then rename it and create a new one:
 
 ```sql
 RENAME TABLE clickbox.backfills TO clickbox.backfills_old;
@@ -650,7 +651,7 @@ The new table knows none of the earlier jobs:
   WHERE project = '…' AND database_name = 'my_db' AND startsWith(path, 'daily_counts/');
   ```
 
-  Do this only if `backfill status` on that server said `verified`, and only once.
+  Do this only if `backfill status` on that server said `verified`, and only once. Afterwards, `backfill status` must say `verified` on every server.
 
 - **An unfinished job** can't continue. Create a new one with an empty destination.
 

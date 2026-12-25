@@ -2244,6 +2244,11 @@ it.live("refuses jobs whose rows depend on the server", () =>
         /backfill\.sql uses function dictGet/,
       ],
       [
+        "member",
+        { verify: "0 NOT IN beside" },
+        /verify\.sql has beside after IN, which can be a table or a column/,
+      ],
+      [
         "plain",
         { verify: "(SELECT count() FROM beside) = 0" },
         /beside uses MergeTree, so only one server has the rows/,
