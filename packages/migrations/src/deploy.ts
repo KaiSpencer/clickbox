@@ -2358,6 +2358,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   if (
     cluster &&
     !repaired &&
+    step.kind !== "insert" &&
     (yield* sharedOutcome(cluster, step, attempt)) === "refused"
   ) {
     const failed = { ...event, phase: "failed" } as const;
@@ -2479,7 +2480,29 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     return { path, attempt, rejected: true, stopped: true };
   }
   if (step.kind === "insert") {
-    yield* insertOutcome(attempt, step.target);
+    // With replicas, this row says that ClickHouse confirmed the INSERT. Each
+    // server that shows it in Keeper also shows the insert.
+    const confirmed =
+      !!cluster &&
+      events.some((e) => e.attempt === attempt && e.phase === "confirmed");
+    if (!confirmed) yield* insertOutcome(attempt, step.target);
+    if (cluster) {
+      if (!confirmed) yield* journal.append({ ...event, phase: "confirmed" });
+      const found = yield* cluster
+        .landed(step, attempt, Date.now() + 2000)
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "InvalidMigration"
+              ? error
+              : fault(
+                  path,
+                  `Cannot check that every replica has these rows. Run GRANT SELECT ON system.zookeeper TO this account. ${error.message} The attempt stays open.`,
+                ),
+          ),
+        );
+      if (found.is === "open")
+        return yield* fault(path, found.reason + lookAgain);
+    }
     yield* journal.append(resolved);
     return { path, attempt };
   }

@@ -90,6 +90,7 @@ import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 import { creates } from "./objects.ts";
 import {
   ActiveCluster,
+  everyRow,
   lookAgain,
   onCluster,
   readHistory,
@@ -105,6 +106,8 @@ export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()
     cause: Schema.Unknown,
     // What to do, if that is known.
     reason: Schema.optional(Schema.String),
+    // ClickHouse confirmed it, but something else is still missing.
+    accepted: Schema.optional(Schema.Boolean),
   },
 ) {}
 
@@ -481,13 +484,33 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const sent = yield* Effect.result(
     nothing || copied
       ? Effect.void
-      : sender.db.command(
+      : (cluster && step.kind === "insert"
+          ? sender.db.withSettings!(everyRow)
+          : sender.db
+        ).command(
           step.sql,
           attempt,
           undefined,
           step.kind === "modifyColumn" || changesParts(step.kind),
         ),
   );
+  // The rows are there, but maybe not on every replica. Every server confirms this
+  // row of the history in Keeper, so after it each one also sees the insert there.
+  const noted = !!cluster && step.kind === "insert" && sent._tag === "Success";
+  if (noted)
+    yield* record("confirmed").pipe(
+      Effect.mapError(
+        (cause) =>
+          new ExecutionUncertain({
+            path: step.path,
+            attempt,
+            cause,
+            accepted: true,
+            reason:
+              "ClickHouse accepted this INSERT, but Clickbox could not confirm that every replica has this in the history. Nothing more was sent. Do not insert the rows again. Make sure that all replicas are online, then run migrate resolve on the server that ran it.",
+          }),
+      ),
+    );
   const shared =
     cluster && !nothing
       ? yield* cluster.outcome(
@@ -498,12 +521,13 @@ const execute = Effect.fn("Migrator.execute")(function* (
         )
       : undefined;
   if (shared?.is === "open") {
-    yield* record("unknown").pipe(Effect.ignore);
+    if (!noted) yield* record("unknown").pipe(Effect.ignore);
     return yield* new ExecutionUncertain({
       path: step.path,
       attempt,
       cause: sent._tag === "Failure" ? sent.failure : undefined,
       reason: shared.reason + (shared.next ?? lookAgain),
+      accepted: sent._tag === "Success",
     });
   }
   // The DDL log can show that it ran although the answer was lost.
@@ -673,7 +697,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
         path: step.path,
         attempt,
         cause,
-        ...(cluster && cause instanceof InvalidMigration
+        ...(noted
+          ? {
+              accepted: true,
+              reason:
+                "Every replica has the rows of this INSERT, but Clickbox could not confirm that in the history. Do not insert the rows again. Make sure that all replicas are online, then run migrate apply again.",
+            }
+          : {}),
+        ...(!noted && cluster && cause instanceof InvalidMigration
           ? {
               reason: `The statement ran, but Clickbox could not record that. ${cause.reason} Then run migrate resolve.`,
             }
@@ -706,7 +737,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       attempt,
       cause: `${step.target} is not empty or not as the migration defines it, so it can be another table.`,
     });
-  yield* record("succeeded").pipe(uncertain);
+  yield* record(noted ? "verified" : "succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
   if (creates(step, "view", "materialized view", "dictionary") && live)
@@ -826,7 +857,13 @@ const finishAccepted = Effect.fn("Migrator.finishAccepted")(function* (
   )
     return;
   const { path, attempt } = result.failure;
-  if (!events.some((e) => e.attempt === attempt && e.phase === "unknown"))
+  if (
+    !events.some(
+      (e) =>
+        e.attempt === attempt &&
+        (e.phase === "unknown" || e.phase === "confirmed"),
+    )
+  )
     return;
   const settled = yield* resolveAttempt(root, attempt);
   if (settled.rejected)
@@ -1164,7 +1201,17 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             : new Map<string, string>();
           return {
             ...(blocked
-              ? { blocked: true, path: blocked.path, attempt: blocked.attempt }
+              ? {
+                  blocked: true,
+                  path: blocked.path,
+                  attempt: blocked.attempt,
+                  ...(history.some(
+                    (e) =>
+                      e.attempt === blocked.attempt && e.phase === "confirmed",
+                  )
+                    ? { accepted: true }
+                    : {}),
+                }
               : {}),
             applied,
             // Only a sensitive plan needs its token. Any other can be pinned.

@@ -141,9 +141,13 @@ const live = Effect.fn("CLI.migrate")(function* (
         summary,
         ...(report.blocked
           ? [
-              "Unknown outcome for attempt " +
-                report.attempt +
-                ". Inspect the target before retrying.",
+              "accepted" in report
+                ? "Not finished: attempt " +
+                  report.attempt +
+                  ". ClickHouse accepted this INSERT, but Clickbox has not recorded that every replica has the rows. Do not insert them again. Run migrate apply or migrate resolve to look again."
+                : "Unknown outcome for attempt " +
+                  report.attempt +
+                  ". Inspect the target before retrying.",
             ]
           : []),
         ...statements.map(
@@ -899,7 +903,9 @@ function diagnostic(error: unknown) {
         : undefined;
     return (
       error.path +
-      ": Unknown outcome for attempt " +
+      (error instanceof ExecutionUncertain && error.accepted
+        ? ": Not finished: attempt "
+        : ": Unknown outcome for attempt ") +
       error.attempt +
       (reason ? " (" + reason + ")" : "") +
       ". " +

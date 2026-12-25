@@ -63,6 +63,27 @@ clickhouse-client --database my_db --query_id '<attempt-id>' --query 'ALTER TABL
 
 If a journal write is not confirmed by every replica, Clickbox stops and does not repeat it, because the row can still be there. Repair the replica, then check `migrate status`.
 
+### An `INSERT` in a project with replicated tables
+
+An `INSERT` is not in that log.
+
+**If the message says "ClickHouse accepted this INSERT",** the rows are written, and only the check that every replica has them is open. `migrate status` says so too, unless Clickbox could not write that to the history. Then it calls the outcome unknown. Do not insert the rows again. Repair the replica that the message names, then run `migrate resolve <attempt-id>` or `migrate apply`, on any server. If the message says that Clickbox could not confirm this in the history, make sure that all replicas are online and run `migrate resolve <attempt-id>` on the server that ran the `INSERT`.
+
+**Otherwise the outcome is unknown.** If the answer was lost, or ClickHouse returned an error, Clickbox does not know which rows were written. A view can fail after the table already has its rows.
+
+1. Wait until the query log flushes, then run `migrate resolve <attempt-id>` on **each** server. Only the one that ran the `INSERT` can prove it, with a finished query in `system.query_log`. Clickbox then checks in Keeper that every replica has the rows, and records the attempt. This needs `SELECT` on `system.query_log` and `system.zookeeper`. If a replica still lacks some, repair it and resolve again. Any server can do that, because the history now has the proof.
+2. If no server has a record, look for the rows, also in the tables that views write to. **If any of them are there, leave the attempt blocked and do not insert them again.**
+3. **If rows can merge or disappear, leave the attempt blocked, although you find none.** This is so if the table, or one that a view writes to, uses an engine such as `ReplicatedSummingMergeTree`, `ReplicatedReplacingMergeTree` or `ReplicatedAggregatingMergeTree`, if it has a `TTL`, or if somebody can have deleted rows or partitions since. The rows of the `INSERT` can then be part of others, and a second one would count them twice. The next step is only for tables with `ReplicatedMergeTree` or its plain form, which keep every row as it was written.
+4. If none are there, first rule out that the request can still arrive, with steps 4.1 to 4.3 of the list before this section. The request can have run in the meantime. So once all servers are back, resolve again on each server, and look for the rows again on every replica, also in the tables that views write to. If any of them are there now, leave the attempt blocked. If not, insert the rows yourself once, on any server, with the attempt ID as the query ID and the exact statement of the migration:
+
+   ```sh
+   clickhouse-client --database my_db --query_id '<attempt-id>' --async_insert 0 --async_insert_max_data_size 0 --wait_for_async_insert 1 --deduplicate_insert disable --materialized_views_ignore_errors 0 --insert_quorum 0 --query "INSERT INTO events VALUES (1, 'a')"
+   ```
+
+   Resolve the attempt on that server, after its query log flushes.
+
+If ClickHouse returned an error and part of the rows are there, `migrate resolve` cannot settle the attempt. This is the same without replicated tables.
+
 ### A stopped change of a replicated table
 
 `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION`, a new `TTL` and a new column type change the definition first. A mutation then changes the stored parts on every replica. `KILL MUTATION` removes that mutation for all of them. A replica that had not finished keeps its old parts, and nothing in Keeper shows this later. So Clickbox leaves the attempt open and sends no later statement. **Do not send the statement again.**

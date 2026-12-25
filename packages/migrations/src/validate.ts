@@ -2005,5 +2005,5 @@ export const validateReplay = (steps: MigrationSteps) =>
 export const validateDeployment = (steps: MigrationSteps) =>
   plainSteps(steps).pipe(
     Effect.flatMap((plain) => validate(plain, "live")),
-    Effect.tap(() => replicatedState(steps, true)),
+    Effect.tap(() => replicatedState(steps)),
   );
