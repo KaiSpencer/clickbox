@@ -3978,6 +3978,9 @@ it.effect("reads the query logs of a cluster", () =>
       "max_result_rows = 1, result_overflow_mode = 'break', max_block_size = 1",
       "aggregate_functions_null_for_empty = 1, readonly = 1",
       "empty_result_for_aggregation_by_empty_set = 1, readonly = 1",
+      // Each value is joined as one row, which these must not leave out.
+      "join_algorithm = 'hash', max_bytes_in_join = 1, join_overflow_mode = 'break'",
+      "join_algorithm = 'hash', max_rows_in_join = 1, join_overflow_mode = 'break'",
       // ClickHouse 26.9 and later refuse this.
       ...(oldAnalyzer ? ["enable_analyzer = 0"] : []),
     ]) {

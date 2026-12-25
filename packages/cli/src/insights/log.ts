@@ -465,16 +465,41 @@ export function merge(all: Usage[]): Usage[] {
 const quote = (text: string) =>
   "'" + text.replace(/[\\']/g, (character) => "\\" + character) + "'";
 
-// Adds a value to the statement.
+/** A value that takes a read of a table. */
+type Part = { name: string; value: string; from: string };
+// Scalar subqueries on one server. On a cluster, ClickHouse 26.4 to 26.7
+// evaluates those on the first server and uses the values for the others. With
+// hostName() in them, that still happens without the new analyzer. Joins do
+// not, but they have limits of their own, which an account can set.
 //
-// Not a scalar subquery: on a cluster, ClickHouse 26.4 to 26.7 evaluates those on
-// the first server and uses the values for the others. With hostName() in them,
-// that still happens without the new analyzer. LEFT, because a setting can make
-// an aggregate return no row. ALL, because a setting can take the default away.
-// UNION ALL would not keep to the account's max_bytes_to_read.
-const joined = (name: string, value: string, from: string) =>
-  `ALL LEFT JOIN (SELECT 1 AS one_${name}, ${value} AS ${name}, ${identity} AS reader_${name}
-  ${from}) AS joined_${name} ON one = one_${name}`;
+// LEFT, because a setting can make an aggregate return no row. ALL, because a
+// setting can take the default away. UNION ALL would not keep to the account's
+// max_bytes_to_read.
+const combine = (parts: Part[], onCluster: boolean) =>
+  onCluster
+    ? {
+        select: `${parts.map(({ name }) => name).join(", ")},
+  arrayStringConcat(arrayDistinct(arrayFilter(reader -> reader != '', [answered, ${parts
+    .map(({ name }) => `ifNull(reader_${name}, '')`)
+    .join(", ")}])), '\\n') AS readers`,
+        from: `
+FROM (SELECT 1 AS one, ${identity} AS answered) AS server
+${parts
+  .map(
+    ({ name, value, from }) =>
+      `ALL LEFT JOIN (SELECT 1 AS one_${name}, ${value} AS ${name}, ${identity} AS reader_${name}
+  ${from}) AS joined_${name} ON one = one_${name}`,
+  )
+  .join("\n")}`,
+      }
+    : {
+        select: parts
+          .map(
+            ({ name, value, from }) => `(SELECT ${value} ${from}) AS ${name}`,
+          )
+          .join(",\n  "),
+        from: "",
+      };
 const allLines = `arrayStringConcat(groupArray(line), '\\n')`;
 
 // One statement, because a load balancer can send two to different servers.
@@ -498,21 +523,51 @@ const statement = (
     AND event_time >= now() - INTERVAL ${window} SECOND
     AND type != 'QueryStart' AND is_initial_query
     AND current_database = ${database === undefined ? "currentDatabase()" : quote(database)}`;
+  const onCluster = database !== undefined;
+  const { select, from } = combine(
+    [
+      {
+        name: "older",
+        value: `min(event_date) > toDate(0) AND min(event_date) < ${day} ? '1' : '0'`,
+        from: "FROM system.query_log",
+      },
+      {
+        name: "start",
+        value: "toString(toUnixTimestamp(min(event_time)))",
+        from: `FROM system.query_log WHERE event_date >= ${day}`,
+      },
+      { name: "logSample", value: logSample, from: fromLogSample },
+      {
+        name: "lines",
+        value: allLines,
+        from: `FROM (
+  SELECT concat(${tag} AS hash, ' ', arrayStringConcat([
+    ${measures(period)
+      .map((value) => `toString(ifNull(${value}, 0))`)
+      .join(",\n    ")}
+  ], ' ')) AS line
+  FROM system.query_log
+  WHERE ${where}
+  GROUP BY hash)`,
+      },
+      ...(untaggedBy
+        ? [
+            {
+              name: "untagged",
+              value: allLines,
+              from: untaggedLines(period, untaggedBy, where, onCluster),
+            },
+          ]
+        : []),
+    ],
+    onCluster,
+  );
   return `SELECT
   hostName() AS name, ${
     database === undefined ? "currentDatabase() AS database, " : ""
   }toString(serverUUID()) AS id, version() AS version,
   toString(toUnixTimestamp(now())) AS now,
-  older, start, logSample, lines, ${untaggedBy ? "" : "'' AS "}untagged,
-  arrayStringConcat(arrayDistinct(arrayFilter(reader -> reader != '', [answered, ${[
-    "older",
-    "start",
-    "logSample",
-    "lines",
-    ...(untaggedBy ? ["untagged"] : []),
-  ]
-    .map((name) => `ifNull(reader_${name}, '')`)
-    .join(", ")}])), '\\n') AS readers,
+  ${select},${untaggedBy ? "" : "\n  '' AS untagged,"}
   ${logging},
   (${isSet("max_execution_time")} AND ${setting("timeout_overflow_mode")} != 'throw')
     OR ((${isSet("max_rows_to_read")} OR ${isSet("max_bytes_to_read")})
@@ -530,25 +585,7 @@ const statement = (
     ? '1' : '0' AS mayStopEarly,
   ${isWithin("max_execution_time", seconds)} ? '1' : '0' AS timeLimit,
   ${isWithin("max_memory_usage", memory)} ? '1' : '0' AS memoryLimit,
-  ${isWithin("max_threads", threads)} ? '1' : '0' AS threadLimit
-FROM (SELECT 1 AS one, ${identity} AS answered) AS server
-${joined("older", `min(event_date) > toDate(0) AND min(event_date) < ${day} ? '1' : '0'`, "FROM system.query_log")}
-${joined("start", "toString(toUnixTimestamp(min(event_time)))", `FROM system.query_log WHERE event_date >= ${day}`)}
-${joined("logSample", logSample, fromLogSample)}
-${joined(
-  "lines",
-  allLines,
-  `FROM (
-  SELECT concat(${tag} AS hash, ' ', arrayStringConcat([
-    ${measures(period)
-      .map((value) => `toString(ifNull(${value}, 0))`)
-      .join(",\n    ")}
-  ], ' ')) AS line
-  FROM system.query_log
-  WHERE ${where}
-  GROUP BY hash
-)`,
-)}${untaggedBy ? "\n" + joined("untagged", allLines, untaggedLines(period, untaggedBy, where, database !== undefined)) : ""}`;
+  ${isWithin("max_threads", threads)} ? '1' : '0' AS threadLimit${from}`;
 };
 // The columns of the statement on each server of a cluster.
 const fields = [
@@ -607,8 +644,8 @@ type Row = Record<
   /** Only without a cluster. */
   database?: string;
   id: string;
-  /** Every server that computed a part of this row. */
-  readers: string;
+  /** Every server that computed a part of this row. Only with a cluster. */
+  readers?: string;
 };
 /** The server that answered before the cluster was read. */
 type Reader = Pick<
