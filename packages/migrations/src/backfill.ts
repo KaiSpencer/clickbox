@@ -891,14 +891,14 @@ const runOn = Effect.fn("Backfill.actionOn")(function* (
   const job = yield* readJob(root, name);
   const id = yield* projectId(root);
   if (!id) return yield* fault(name, "A project ID is required.");
-  const reads = action === "status" || action === "plan";
-  if (shared && !reads) {
+  const copies = action === "run" || action === "resume";
+  if (shared && copies) {
     if (!("ast" in job))
       return yield* fault(
         name,
         'This job has no "version" in backfill.json, and Clickbox runs such jobs only in projects without replicated tables. Create it again with clickbox backfill create. See https://clickbox.dev/docs/backfills#replicated-tables',
       );
-    if (action !== "pause") yield* refuseServerQueries(job);
+    yield* refuseServerQueries(job);
   }
   // resolve only settles an earlier run. So does pause, unless there is none.
   if (!shared && ["run", "resume", "reverify"].includes(action))
@@ -953,14 +953,14 @@ const runOn = Effect.fn("Backfill.actionOn")(function* (
   if ("ast" in job) {
     const objects = yield* inspectSchema(new Set([source, destination]));
     const prepared = yield* planDefinition(job, objects);
-    if (shared && !reads) yield* refuseServerDays(prepared);
+    if (shared && copies) yield* refuseServerDays(prepared);
     const digest = yield* fingerprint(prepared, objects);
     const cluster = yield* ActiveCluster;
     return yield* executeBatches(prepared, {
       id,
       digest,
       servers:
-        cluster && (action === "run" || action === "resume")
+        cluster && copies
           ? yield* makeServers(job, digest, journal, cluster)
           : undefined,
       records,
