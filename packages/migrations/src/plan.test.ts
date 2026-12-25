@@ -126,12 +126,13 @@ test("adoption acknowledges a whole baseline and rejects conflicting evidence", 
 test("the record of a command can arrive after migrate resolve", () => {
   const verified: Event = { ...start, phase: "verified" };
   const unknown: Event = { ...start, phase: "unknown" };
+  const confirmed: Event = { ...start, phase: "confirmed" };
   const failed: Event = { ...start, phase: "failed" };
   for (const events of [
     [success, verified, start],
     [success, unknown, verified, start],
     [verified, verified, start],
-    [unknown, unknown, verified, start],
+    [confirmed, confirmed, unknown, verified, start],
   ])
     expect(Result.getOrThrow(plan([step, next], events))).toEqual([next]);
   for (const events of [
@@ -142,6 +143,8 @@ test("the record of a command can arrive after migrate resolve", () => {
   for (const events of [
     [start, verified, failed],
     [start, start, verified],
+    [start, confirmed],
+    [unknown, unknown, verified, start],
     [verified, success],
     [start, { ...verified, table_ids: "a" }, { ...success, table_ids: "b" }],
     [start, verified, { ...success, attempt: "b" }],

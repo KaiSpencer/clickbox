@@ -979,7 +979,7 @@ const make = (
    *
    * The end counts only from a server that sees the insert in Keeper, because one
    * with a new session can show an older state. The part with the
-   * `unknown` row of the history proves that. It is written only once ClickHouse
+   * `confirmed` row of the history proves that. It is written only once ClickHouse
    * confirmed the insert, by its answer or in the query log.
    */
   const landed = Effect.fn("Cluster.landed")(function* (
@@ -1063,7 +1063,7 @@ const make = (
         }),
       )(
         yield* db.rows(
-          `WITH (SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='unknown') AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, tops, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
+          `WITH (SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='confirmed') AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, tops, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
           { attempt },
         ),
       );

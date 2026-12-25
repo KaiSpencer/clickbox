@@ -10,6 +10,8 @@ export const Event = Schema.Struct({
     "started",
     "succeeded",
     "unknown",
+    // ClickHouse finished an INSERT, but replicas can still lack the rows.
+    "confirmed",
     "failed",
     "adopted",
     "verified",
@@ -92,8 +94,8 @@ const ended = (
   return (
     count("started") === 1 &&
     count(proof) > 0 &&
-    // Two commands can both record an unknown outcome, too.
-    others.every((phase) => phase === "unknown" || count(phase) <= 1) &&
+    // Two commands can both record that an INSERT finished.
+    others.every((phase) => phase === "confirmed" || count(phase) <= 1) &&
     group.every((e) => ["started", proof, ...others].includes(e.phase))
   );
 };
@@ -253,7 +255,7 @@ export function plan<S extends Step>(
       events.every((e) => e.attempt === attempt) &&
       // Two proofs that name different tables cannot both be right.
       new Set(events.flatMap((e) => e.table_ids || [])).size < 2 &&
-      ended(events, "verified", ["unknown", "succeeded"])
+      ended(events, "verified", ["unknown", "confirmed", "succeeded"])
     )
       continue;
     if (

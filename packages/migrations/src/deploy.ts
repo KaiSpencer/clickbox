@@ -2484,10 +2484,10 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
     // server that shows it in Keeper also shows the insert.
     const confirmed =
       !!cluster &&
-      events.some((e) => e.attempt === attempt && e.phase === "unknown");
+      events.some((e) => e.attempt === attempt && e.phase === "confirmed");
     if (!confirmed) yield* insertOutcome(attempt, step.target);
     if (cluster) {
-      if (!confirmed) yield* journal.append({ ...event, phase: "unknown" });
+      if (!confirmed) yield* journal.append({ ...event, phase: "confirmed" });
       const found = yield* cluster
         .landed(step, attempt, Date.now() + 2000)
         .pipe(

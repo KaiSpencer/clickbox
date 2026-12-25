@@ -498,7 +498,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // row of the history in Keeper, so after it each one also sees the insert there.
   const noted = !!cluster && step.kind === "insert" && sent._tag === "Success";
   if (noted)
-    yield* record("unknown").pipe(
+    yield* record("confirmed").pipe(
       Effect.mapError(
         (cause) =>
           new ExecutionUncertain({
@@ -521,8 +521,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
         )
       : undefined;
   if (shared?.is === "open") {
-    // For an INSERT, this row says that ClickHouse confirmed it.
-    if (step.kind !== "insert") yield* record("unknown").pipe(Effect.ignore);
+    if (!noted) yield* record("unknown").pipe(Effect.ignore);
     return yield* new ExecutionUncertain({
       path: step.path,
       attempt,
@@ -662,9 +661,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       error.reason === undefined &&
       (yield* awaitRewrite(step.target, step.column, step.dataType, attempt));
     if (!finished) {
-      // For an INSERT with replicas, this row says that ClickHouse confirmed it.
-      if (!cluster || step.kind !== "insert")
-        yield* record("unknown").pipe(Effect.ignore);
+      yield* record("unknown").pipe(Effect.ignore);
       return yield* new ExecutionUncertain({
         path: step.path,
         attempt,
@@ -860,7 +857,13 @@ const finishAccepted = Effect.fn("Migrator.finishAccepted")(function* (
   )
     return;
   const { path, attempt } = result.failure;
-  if (!events.some((e) => e.attempt === attempt && e.phase === "unknown"))
+  if (
+    !events.some(
+      (e) =>
+        e.attempt === attempt &&
+        (e.phase === "unknown" || e.phase === "confirmed"),
+    )
+  )
     return;
   const settled = yield* resolveAttempt(root, attempt);
   if (settled.rejected)
@@ -1198,7 +1201,17 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             : new Map<string, string>();
           return {
             ...(blocked
-              ? { blocked: true, path: blocked.path, attempt: blocked.attempt }
+              ? {
+                  blocked: true,
+                  path: blocked.path,
+                  attempt: blocked.attempt,
+                  ...(history.some(
+                    (e) =>
+                      e.attempt === blocked.attempt && e.phase === "confirmed",
+                  )
+                    ? { accepted: true }
+                    : {}),
+                }
               : {}),
             applied,
             // Only a sensitive plan needs its token. Any other can be pinned.

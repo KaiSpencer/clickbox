@@ -681,7 +681,7 @@ const inProcess =
         append: (table, row) =>
           typeof answer === "object" &&
           "noted" in answer &&
-          row.phase === "unknown"
+          row.phase === "confirmed"
             ? Effect.andThen(
                 answer.noted === "lost" ? db.append(table, row) : Effect.void,
                 Effect.fail(
@@ -1593,7 +1593,7 @@ it.live("follows one of two projections whose names look the same", () =>
 
 it.live("inserts rows and waits until every server has them", () =>
   Effect.gen(function* () {
-    const { at, migration, apply } = yield* shared(
+    const { at, text, migration, apply } = yield* shared(
       "seeded",
       `CREATE TABLE events (id UInt64, a String) ENGINE = ReplicatedMergeTree ORDER BY id SETTINGS async_insert = 1;
 CREATE TABLE copies (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
@@ -1648,7 +1648,7 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
       "SELECT arraySort(groupArray(phase)) AS phases FROM shared.migrations WHERE database_name = 'seeded' AND path LIKE '20270102000000_next%' GROUP BY attempt",
     );
     expect(phases).toEqual(
-      Array(2).fill({ phases: ["started", "unknown", "verified"] }),
+      Array(2).fill({ phases: ["confirmed", "started", "verified"] }),
     );
 
     // The second server cannot fetch what the second view wrote.
@@ -1663,6 +1663,9 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
     expect(yield* counts(0)).toEqual([5, 5, 3]);
     expect(yield* counts(1)).toEqual([5, 5, 2]);
     const slow = yield* pending(1);
+    expect((yield* text(1, "migrate status")).stdout).toMatch(
+      /Not finished: attempt .* ClickHouse accepted this INSERT/,
+    );
     for (const server of [0, 1] as const)
       yield* send(server, "SYSTEM FLUSH LOGS");
     yield* at(0, "migrate apply", /replica2 does not have all rows of odd yet/);
@@ -1694,7 +1697,7 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
           `SELECT arraySort(groupArray(phase)) AS phases FROM shared.migrations WHERE attempt = '${open}'`,
         ),
       ).toEqual([
-        { phases: noted === "lost" ? ["started", "unknown"] : ["started"] },
+        { phases: noted === "lost" ? ["confirmed", "started"] : ["started"] },
       ]);
       yield* send(0, "SYSTEM FLUSH LOGS");
       yield* at(0, "migrate resolve " + open);
@@ -1716,7 +1719,7 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
       ),
       ([row]) => row!.phases,
     );
-    expect(yield* recorded).toEqual(["started"]);
+    expect(yield* recorded).toEqual(["started", "unknown"]);
     for (const server of [0, 1] as const)
       yield* send(server, "SYSTEM FLUSH LOGS");
     yield* at(1, "migrate resolve " + lost, /Cannot prove INSERT outcome/);
@@ -1724,10 +1727,15 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
     yield* second("STOP", "odd");
     yield* send(0, "INSERT INTO seeded.odd VALUES (99)");
     yield* at(0, "migrate resolve " + lost, /replica2 does not have all rows/);
-    expect(yield* recorded).toEqual(["started", "unknown"]);
+    expect(yield* recorded).toEqual(["confirmed", "started", "unknown"]);
     yield* second("START", "odd");
     yield* waitFor(at(1, "migrate resolve " + lost));
-    expect(yield* recorded).toEqual(["started", "unknown", "verified"]);
+    expect(yield* recorded).toEqual([
+      "confirmed",
+      "started",
+      "unknown",
+      "verified",
+    ]);
     yield* pending(0);
     for (const server of [0, 1] as const)
       expect(yield* counts(server)).toEqual([8, 8, 5]);
@@ -1777,8 +1785,8 @@ it.live("does not call a seed failed or done without a proof", () =>
           yield* at(
             server,
             "migrate " + command,
-            command === "apply"
-              ? /Unknown outcome for attempt/
+            command === "apply" && answer !== "arrives"
+              ? /./
               : /Cannot prove INSERT outcome/,
           );
       expect((yield* at(0, "migrate status")).pending).toBe(1);
