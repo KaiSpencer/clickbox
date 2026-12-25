@@ -1205,11 +1205,12 @@ const make = (
       return open(
         `${before}this server does not show ${changes ? "the last row of the history" : "it"} in Keeper, so Clickbox cannot tell which replicas have the rows.`,
       );
-    // An entry with one of these types brings rows. DROP PARTITION and others take
-    // some away, so with `changes`, every type counts that is not known to keep
-    // the rows. Mutations have their own proof.
+    // An entry with one of these types brings rows. DROP PARTITION, OPTIMIZE with
+    // DEDUPLICATE or CLEANUP and others take some away. So with `changes`, only a
+    // plain merge does not count, whose text has nothing after these lines, and a
+    // mutation, which has its own proof.
     const fetches = changes
-      ? "NOT match(value, '\\n(merge|mutate)\\n')"
+      ? "NOT match(value, '\\nmutate\\n|\\nmerge\\n[^:]*\\ndeduplicate: 0\\n(part_type: \\w+\\n)?$')"
       : "match(value, '\\n(get|attach)\\n')";
     // What each replica still had to fetch when it was past the end of the log.
     // The names in a queue are new after the replica copied another one, so this also

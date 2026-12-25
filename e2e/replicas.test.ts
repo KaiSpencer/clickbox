@@ -1960,6 +1960,7 @@ it.live("copies batches only while every server has all rows", () =>
     const { at, job, migration } = found;
     yield* at(0, "migrate apply");
     yield* jobFiles(found, "copy");
+    yield* jobFiles(found, "none");
     // It has not dropped the view yet, and the new one does not exist.
     yield* migration(
       "20270102000000_later",
@@ -1994,6 +1995,19 @@ it.live("copies batches only while every server has all rows", () =>
     yield* send(0, "ALTER TABLE copied.events DROP PARTITION tuple()");
     yield* stops(/replica2 does not have all rows of events yet/);
     expect(yield* count(1, "copied.events")).toBe(5);
+    yield* second("START REPLICATION QUEUES copied.events");
+    // The same for repeated rows. A plain merge keeps all rows, so it can wait.
+    for (let i = 0; i < 2; i++) yield* events(100, 2);
+    yield* send(1, "SYSTEM SYNC REPLICA copied.events");
+    yield* second("STOP REPLICATION QUEUES copied.events");
+    yield* send(0, "OPTIMIZE TABLE copied.events FINAL");
+    expect(yield* job(1, "run", "none", 1000, "arrives", 1)).toMatchObject({
+      state: "paused",
+      completed: 1,
+    });
+    yield* send(0, "OPTIMIZE TABLE copied.events FINAL DEDUPLICATE");
+    yield* stops(/replica2 does not have all rows of events yet/);
+    expect(yield* count(1, "copied.events")).toBe(4);
     yield* second("START REPLICATION QUEUES copied.events");
     yield* events(0, 15);
 
@@ -2054,7 +2068,8 @@ it.live("copies batches only while every server has all rows", () =>
       expect(yield* count(server, "copied.copies")).toBe(39);
       expect(yield* count(server, "copied.odd")).toBe(19);
     }
-    expect(yield* insertsInto("copied", "copies")).toBe(4);
+    // Four, and one of the job none.
+    expect(yield* insertsInto("copied", "copies")).toBe(5);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
