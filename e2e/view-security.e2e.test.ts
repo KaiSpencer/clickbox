@@ -280,7 +280,7 @@ serverTests("who runs an ordinary view", (it) => {
         const { confirmation } = yield* p.exec(["schema", "restore"]);
         yield* p.at(server.url)(
           ["schema", "restore", "--confirm", confirmation],
-          /ClickHouse created v with SQL SECURITY NONE instead of SQL SECURITY INVOKER/,
+          /ClickHouse created v with SQL SECURITY NONE instead of SQL SECURITY INVOKER.* Of 2 statements, the first 1 ran\./,
         );
         expect(yield* p.rows("EXISTS VIEW x_later")).toEqual([{ result: 0 }]);
       }),

@@ -74,6 +74,7 @@ import { approval } from "./generate.ts";
 import { InvalidMigration } from "./changes.ts";
 import {
   ActiveCluster,
+  byHand,
   lookAgain,
   type Cluster,
   onCluster,
@@ -2180,6 +2181,11 @@ const sharedOutcome = Effect.fn("Migration.sharedOutcome")(function* (
     ),
   );
   // Somebody else can have made the same change while this request is on its way.
+  if (found.is === "missing" && changesParts(step.kind))
+    return yield* fault(
+      step.path,
+      `Keeper has no mutation of this statement. The request may still arrive, or somebody stopped it. See ${byHand} for what to check and how to finish it. No history was recorded.`,
+    );
   if (found.is === "missing" || found.is === "unclear")
     return yield* fault(
       step.path,
@@ -2307,10 +2313,13 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   const path = result.failure.path;
   const index = steps.findIndex((s) => s.path === path);
   const step = steps[index]!;
-  const { rewrites, absent, idle, storedDrops } =
-    yield* validateDeployment(steps);
+  const views = yield* validateDeployment(steps);
+  const { rewrites, absent, idle, storedDrops } = views;
   const cluster = yield* ActiveCluster;
-  if (cluster) yield* cluster.check(path);
+  if (cluster) {
+    yield* cluster.extend(steps, views);
+    yield* cluster.check(path);
+  }
   if (repaired) {
     if (!cluster)
       return yield* fault(
@@ -2431,6 +2440,11 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
         " to finish, then inspect system.mutations before resolving.",
     );
   yield* Effect.fromResult(plan(steps, [...events, resolved]));
+  // Keeper has shown that it is done on every replica.
+  if (changesParts(step.kind) && cluster) {
+    yield* journal.append(resolved);
+    return { path, attempt };
+  }
   if (changesParts(step.kind)) {
     const state = yield* partsState(step, attempt).pipe(
       Effect.mapError((error) =>

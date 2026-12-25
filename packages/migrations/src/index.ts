@@ -310,8 +310,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // The table comes last, because that is how `migrate resolve` finds it.
   const attempt = [
     crypto.randomUUID(),
-    before?.mark,
-    version,
+    // For replicated tables, Keeper has the number, and it is in `version`.
+    version ?? before?.mark,
     identity,
     other,
     old,
@@ -512,6 +512,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
   // After any other one, only the mutation shows it.
   const state =
     parts &&
+    !cluster &&
     result._tag === "Failure" &&
     rejectedGrant(result.failure, step.target, false) === undefined
       ? yield* awaitParts(step, attempt, !!serverException(result.failure))
@@ -628,6 +629,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
     }
     // Without a server exception the rewrite may still be running.
     const finished =
+      // This looks only at one server.
+      !cluster?.changes(step) &&
       live?.rewrites.has(step.path) &&
       step.kind === "modifyColumn" &&
       step.dataType &&
