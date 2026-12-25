@@ -538,7 +538,7 @@ it.live("describes replicated tables, and names what does not work yet", () =>
     yield* clickboxJson(
       ["backfill", "run", "copy", "--ingestion-paused"],
       servers[0] + "/alone",
-      refused,
+      /This job has no .*version.* only in projects without replicated tables/,
       mine.cwd,
     );
     expect(
