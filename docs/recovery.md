@@ -65,14 +65,18 @@ If a journal write is not confirmed by every replica, Clickbox stops and does no
 
 ### An `INSERT` in a project with replicated tables
 
-An `INSERT` is not in that log. If ClickHouse confirmed it but a replica still lacks rows, the message names the replica. If the answer was lost, or ClickHouse returned an error, Clickbox does not know which rows were written. A view can fail after the table already has its rows.
+An `INSERT` is not in that log.
 
-1. Wait until the query log flushes, then run `migrate resolve <attempt-id>` on **each** server. Only the one that ran the `INSERT` can prove it, with a finished query in `system.query_log`. Clickbox then checks in Keeper that every replica has the rows, and records the attempt. If a replica still lacks some, repair it and resolve again on the same server.
+**If the message says "ClickHouse accepted this INSERT",** the rows are written, and only the check that every replica has them is open. `migrate status` still calls the outcome unknown, because it cannot tell the two cases apart. Do not insert the rows again. Repair the replica that the message names, then run `migrate resolve <attempt-id>` or `migrate apply`. If the message says that not every replica confirmed this in the history, repair the replicas and run `migrate resolve <attempt-id>` on the server that ran the `INSERT`.
+
+**Otherwise the outcome is unknown.** If the answer was lost, or ClickHouse returned an error, Clickbox does not know which rows were written. A view can fail after the table already has its rows.
+
+1. Wait until the query log flushes, then run `migrate resolve <attempt-id>` on **each** server. Only the one that ran the `INSERT` can prove it, with a finished query in `system.query_log`. Clickbox then checks in Keeper that every replica has the rows, and records the attempt. This needs `SELECT` on `system.query_log`, `system.parts` and `system.zookeeper`. If a replica still lacks some, repair it and resolve again on the same server. If the table has no rows any more, Clickbox cannot prove this, and the attempt stays open.
 2. If no server has a record, look for the rows, also in the tables that views write to. **If any of them are there, leave the attempt blocked and do not insert them again.**
-3. If none are there, first rule out that the request can still arrive, with steps 4.1 to 4.4 above. Then insert the rows yourself once, on any server, with the attempt ID as the query ID and the exact statement of the migration:
+3. If none are there, first rule out that the request can still arrive, with steps 4.1 to 4.3 above. The request can have run in the meantime. So once all servers are back, resolve again on each server, and look for the rows again on every replica, also in the tables that views write to. If any of them are there now, leave the attempt blocked. If not, insert the rows yourself once, on any server, with the attempt ID as the query ID and the exact statement of the migration:
 
    ```sh
-   clickhouse-client --database my_db --query_id '<attempt-id>' --async_insert 0 --deduplicate_insert disable --query "INSERT INTO events VALUES (1, 'a')"
+   clickhouse-client --database my_db --query_id '<attempt-id>' --async_insert 0 --async_insert_max_data_size 0 --wait_for_async_insert 1 --deduplicate_insert disable --materialized_views_ignore_errors 0 --insert_quorum 0 --query "INSERT INTO events VALUES (1, 'a')"
    ```
 
    Resolve the attempt on that server, after its query log flushes.

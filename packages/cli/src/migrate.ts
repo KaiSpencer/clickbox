@@ -899,7 +899,9 @@ function diagnostic(error: unknown) {
         : undefined;
     return (
       error.path +
-      ": Unknown outcome for attempt " +
+      (error instanceof ExecutionUncertain && error.accepted
+        ? ": Not finished: attempt "
+        : ": Unknown outcome for attempt ") +
       error.attempt +
       (reason ? " (" + reason + ")" : "") +
       ". " +

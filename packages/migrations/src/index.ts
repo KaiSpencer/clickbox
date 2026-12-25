@@ -106,6 +106,8 @@ export class ExecutionUncertain extends Schema.TaggedError<ExecutionUncertain>()
     cause: Schema.Unknown,
     // What to do, if that is known.
     reason: Schema.optional(Schema.String),
+    // ClickHouse confirmed it, but something else is still missing.
+    accepted: Schema.optional(Schema.Boolean),
   },
 ) {}
 
@@ -503,8 +505,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
             path: step.path,
             attempt,
             cause,
+            accepted: true,
             reason:
-              "ClickHouse wrote these rows, but Clickbox could not record that. Do not insert them again, and run migrate resolve.",
+              "ClickHouse accepted this INSERT, but not every replica confirmed that in the history. Nothing more was sent. Do not insert the rows again. Repair the replicas, then run migrate resolve on the server that ran it.",
           }),
       ),
     );
@@ -524,6 +527,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       attempt,
       cause: sent._tag === "Failure" ? sent.failure : undefined,
       reason: shared.reason + (shared.next ?? lookAgain),
+      accepted: sent._tag === "Success",
     });
   }
   // The DDL log can show that it ran although the answer was lost.

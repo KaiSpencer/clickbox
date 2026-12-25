@@ -160,6 +160,7 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
   );
 });
 
+const accepted = "ClickHouse accepted this INSERT.";
 // What the log of a Replicated database says about one statement.
 const inLog = Effect.fn("Cluster.inLog")(function* (
   step: Sent,
@@ -386,9 +387,14 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
 
 /**
  * For seeds. By default, ClickHouse writes nothing if a table recently got the same
- * rows. insert_deduplicate = 0 does not turn that off.
+ * rows. insert_deduplicate = 0 does not turn that off. An account could also ignore
+ * an error in a view, or wait for a quorum.
  */
-export const everyRow = { deduplicate_insert: "disable" };
+export const everyRow = {
+  deduplicate_insert: "disable",
+  materialized_views_ignore_errors: "0",
+  insert_quorum: "0",
+};
 // Settings of the account could hide a replica that failed, or not wait at all.
 const settings = {
   distributed_ddl_output_mode: "throw",
@@ -545,7 +551,11 @@ const make = (
           Effect.mapError((error) =>
             fault(
               pending[0]!.path,
-              `Clickbox sends INSERT with deduplicate_insert = 'disable', so that ClickHouse does not leave out rows that a table already got. It could not check that this account can change the setting. ${error.message}`,
+              `Clickbox sends INSERT with ${Object.entries(everyRow)
+                .map(([name, value]) => `${name} = '${value}'`)
+                .join(
+                  ", ",
+                )}, so that ClickHouse writes all rows or returns an error. It could not check that this account can change these settings. ${error.cause instanceof Error ? error.cause.message.slice(0, 300) : ""}`,
             ),
           ),
         );
@@ -879,6 +889,7 @@ const make = (
   const wait = Effect.fn("Cluster.wait")(function* <E, R>(
     left: Effect.Effect<readonly string[], E, R>,
     until: number,
+    before = "",
   ) {
     let told = false;
     const start = Date.now();
@@ -889,7 +900,7 @@ const make = (
       if (!told && Date.now() - start > 5000) {
         told = true;
         yield* Console.error(
-          `Clickbox: Waiting for all replicas. Replica ${found.join(", and ")}.`,
+          `Clickbox: ${before}Waiting for all replicas. Replica ${found.join(", and ")}.`,
         );
       }
       yield* Effect.sleep("250 millis");
@@ -946,132 +957,191 @@ const make = (
   /**
    * Whether every replica has the rows of an INSERT that has ended well. Each part
    * is an entry in the log of its table. A replica copies the entries into its own
-   * queue, together with its place in the log, and fetches a part before it removes
-   * that entry. So wait until each one is past the present end of the log, and then
-   * for the parts that it has in its queue at that moment. Later inserts do not
-   * matter. The server that answers must have seen the insert in Keeper. Right
-   * after the answer, a row in the history does that, because every server
-   * confirms it there. Later, with `attempt`, its query log must show the insert.
+   * queue, together with its place in the log, and removes one once it has the part.
+   * So wait until each replica is past the present end of the log, and then for the
+   * parts that it has in its queue at that moment. Later inserts do not matter.
+   *
+   * The end counts only from a server that sees the insert in Keeper, because one
+   * with a new session can show an older state. Something newer than the insert
+   * proves that. Right after the answer, it is the part with our `unknown` row of
+   * the history, on any server. Later (`ran`), it is every part that the table has
+   * on the server whose query log shows the insert.
    */
   const landed = Effect.fn("Cluster.landed")(function* (
     step: Sent,
+    attempt: string,
     until: number,
-    attempt?: string,
+    ran = false,
   ): Effect.fn.Return<Outcome, Unread, Database> {
     const db = yield* Database;
     const names = filled(step);
+    const journal = yield* JournalName;
+    const [home, history] = [
+      journal.split(".")[0]!,
+      journal.split(".").at(-1)!,
+    ];
     const tables = yield* rowsOf(
       Schema.Struct({
         name: Schema.String,
         engine: Schema.String,
         root: Schema.String,
-        last: Schema.String,
-        broken: Schema.Number,
+        record: Schema.String,
         members: Schema.Number,
-        ran: Schema.Number,
       }),
     )(
       yield* db.rows(
-        `SELECT t.name AS name, t.engine AS engine, ifNull(r.root,'') AS root, toString(ifNull(r.last,0)) AS last, toUInt8(ifNull(r.broken,0)) AS broken, toUInt32(ifNull((SELECT any(total_replicas) FROM system.database_replicas WHERE database=currentDatabase()),0)) AS members, ${attempt === undefined ? "1" : "toUInt32((SELECT count() FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type='QueryFinish'))"} AS ran FROM system.tables AS t LEFT JOIN (SELECT table, zookeeper_path AS root, log_max_index AS last, is_session_expired OR zookeeper_exception!='' AS broken FROM system.replicas WHERE database=currentDatabase()) AS r ON r.table=t.name WHERE t.database=currentDatabase() AND t.name IN (${names.map(literal).join(",")})`,
-        attempt === undefined ? {} : { attempt },
+        `SELECT t.name AS name, t.engine AS engine, ifNull(r.root,'') AS root, ifNull((SELECT any(zookeeper_path) FROM system.replicas WHERE database={home:String} AND table={history:String}),'') AS record, toUInt32(ifNull((SELECT any(total_replicas) FROM system.database_replicas WHERE database=currentDatabase()),0)) AS members FROM system.tables AS t LEFT JOIN (SELECT table, zookeeper_path AS root FROM system.replicas WHERE database=currentDatabase()) AS r ON r.table=t.name WHERE t.database=currentDatabase() AND t.name IN (${names.map(literal).join(",")})`,
+        { home, history },
       ),
     );
-    if (tables.some((t) => !t.ran))
-      return open(
-        "Another server answered while Clickbox looked for this INSERT. Connect to the server that ran it.",
-      );
-    const roots = new Map<string, { name: string; last: number }>();
+    const roots = new Map<string, string>();
     for (const name of names) {
       const table = tables.find((t) => t.name === name);
-      if (!table?.members || table.broken)
+      if (!table?.members || (isReplicated(table.engine) && !table.root))
         return open(
-          `ClickHouse wrote these rows, but Clickbox cannot see how far the replicas of ${name} are. Check system.replicas on the server.`,
+          `${accepted} But Clickbox cannot see the replicas of ${name}. Check system.replicas on the server.`,
         );
-      if (isReplicated(table.engine)) {
-        if (!table.root)
-          return open(
-            `ClickHouse wrote these rows, but Clickbox cannot see ${name} in system.replicas.`,
-          );
-        roots.set(table.root, { name, last: Number(table.last) });
-      } else if (table.members > 1)
+      if (isReplicated(table.engine)) roots.set(table.root, name);
+      else if (table.members > 1)
         return open(
-          `ClickHouse wrote rows to ${name}, which uses ${table.engine}, so only one server has them.`,
+          `${accepted} But ${name} uses ${table.engine}, so only one server has the rows.`,
         );
     }
     if (!roots.size) return { is: "done" };
-    const members = tables[0]!.members;
+    const { members, record } = tables[0]!;
+    // Not for a plain target, which has no parts in Keeper.
+    const own = [...roots].find(([, name]) => name === step.target)?.[0];
+    const newer = ran ? own : record;
+    if (!newer)
+      return open(
+        `${accepted} But Clickbox cannot find ${ran ? step.target : "the history"} in Keeper.`,
+      );
+    const replicas = (all: readonly string[]) =>
+      Effect.map(
+        keeper(all.flatMap((root) => [root, root + "/replicas"])),
+        (tops) =>
+          all.map((root) => {
+            const found = tops.filter((n) => n.path === root + "/replicas");
+            const total = tops.find(
+              (n) => n.path === root && n.name === "replicas",
+            );
+            return {
+              root,
+              paths: found.map((n) => n.path + "/" + n.name),
+              // As above, a row policy cannot hide any from this number.
+              whole: Number(total?.children) === found.length,
+            };
+          }),
+      );
+    // The last entry of each log, or -1 if it has none.
+    const ends = Effect.gen(function* () {
+      const [at] = yield* replicas([newer]);
+      if (!at?.paths.length) return undefined;
+      // ClickHouse runs the parts in parentheses first, and then reads the logs.
+      const [seen] = yield* rowsOf(
+        Schema.Struct({
+          ran: Schema.Number,
+          parts: Schema.Number,
+          known: Schema.Number,
+          logs: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+          totals: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+        }),
+      )(
+        yield* db.rows(
+          `WITH ${ran ? "(SELECT groupUniqArray(name) FROM system.parts WHERE active AND database=currentDatabase() AND table={target:String})" : `(SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='unknown')`} AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown SELECT ${ran ? "toUInt32((SELECT count() FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type='QueryFinish'))" : "1"} AS ran, toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, groupArrayIf((path, name), endsWith(path, '/log')) AS logs, groupArrayIf((path, toString(numChildren)), name='log') AS totals FROM system.zookeeper WHERE path IN (${[...roots.keys()].flatMap((root) => [literal(root), literal(root + "/log")]).join(",")})`,
+          { attempt, target: step.target },
+        ),
+      );
+      if (!seen?.ran) return "elsewhere" as const;
+      if (!seen.parts || seen.known !== seen.parts) return undefined;
+      const last = new Map<string, number>();
+      for (const root of roots.keys()) {
+        const entries = seen.logs.flatMap(([path, name]) =>
+          path === root + "/log" ? [Number(name.replace("log-", ""))] : [],
+        );
+        const total = seen.totals.find(([path]) => path === root)?.[1];
+        // The target got rows, so its log is not empty. Neither is one with
+        // entries that this account cannot see.
+        if (!entries.length && (root === own || total !== "0"))
+          return undefined;
+        last.set(root, Math.max(-1, ...entries));
+      }
+      return last;
+    });
+    let last = yield* ends;
+    // Another insert or a merge can come between two reads.
+    for (let tries = 1; last === undefined && tries < 20; tries++) {
+      yield* Effect.sleep("250 millis");
+      last = yield* ends;
+    }
+    if (last === "elsewhere")
+      return open(
+        "Another server answered while Clickbox looked for this INSERT. Connect to the server that ran it.",
+      );
+    if (!last)
+      return open(
+        `${accepted} But this server does not show it in Keeper, so Clickbox cannot tell which replicas have the rows.${ran ? " This stays so if the table has no rows any more." : ""}`,
+      );
+    const end = last;
     // What each replica still had to fetch when it was past the end of the log.
     const waits = new Map<string, readonly string[]>();
     const look = Effect.gen(function* () {
-      const tops = yield* keeper(
-        [...roots.keys()].flatMap((root) => [root, root + "/replicas"]),
-      );
-      const paths = [...roots].flatMap(([root, table]) =>
-        tops
-          .filter((n) => n.path === root + "/replicas")
-          .map((n) => ({ ...table, root, replica: n.name })),
-      );
-      const missing = [...roots].flatMap(([root, { name }]) => {
-        const all = paths.filter((p) => p.root === root).length;
-        const total = tops.find(
-          (n) => n.path === root && n.name === "replicas",
-        );
-        return Number(total?.children) !== all
+      const found = yield* replicas([...roots.keys()]);
+      const missing = found.flatMap(({ root, paths, whole }) =>
+        !whole
           ? [
-              `list of ${name} in Keeper is hidden from this account or changing`,
+              `list of ${roots.get(root)} in Keeper is hidden from this account or changing`,
             ]
-          : all < members
-            ? [`not every replica has ${name}`]
-            : [];
-      });
+          : paths.length < members
+            ? [`not every replica has ${roots.get(root)}`]
+            : [],
+      );
       if (missing.length) return missing;
-      const own = (p: (typeof paths)[number]) =>
-        p.root + "/replicas/" + p.replica;
+      const paths = found.flatMap(({ paths }) => paths);
       // One query, because behind a load balancer another server could answer the
-      // next one. ClickHouse runs the parts in parentheses first. So an entry
-      // that is not in the queue any more was in the pointer.
+      // next one. The places go first, so an entry that is not in the queue any
+      // more was in the place.
       const [seen] = yield* rowsOf(
         Schema.Struct({
           places: Schema.Array(
             Schema.Tuple([Schema.String, Schema.String, Schema.String]),
           ),
-          entries: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
-          total: Schema.Number,
+          queue: Schema.Array(
+            Schema.Tuple([Schema.String, Schema.String, Schema.Number]),
+          ),
         }),
       )(
         yield* db.rows(
-          `SELECT (SELECT groupArray((path, name, if(name='log_pointer', value, toString(numChildren)))) FROM system.zookeeper WHERE path IN (${[...paths.map(own), ...roots.keys()].map(literal).join(",")}) AND name IN ('log_pointer','queue','log')) AS places, groupArrayIf((path, name), match(value, '\\n(get|attach)\\n')) AS entries, toUInt32(count()) AS total FROM system.zookeeper WHERE path IN (${paths.map((p) => literal(own(p) + "/queue")).join(",")})`,
+          `SELECT (SELECT groupArray((path, name, if(name='log_pointer', value, toString(numChildren)))) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','queue')) AS places, groupArray((path, name, match(value, '\\n(get|attach)\\n'))) AS queue FROM system.zookeeper WHERE path IN (${paths.map((path) => literal(path + "/queue")).join(",")})`,
         ),
       );
-      const place = (p: (typeof paths)[number], name: string) =>
-        seen?.places.find((n) => n[0] === own(p) && n[1] === name)?.[2];
-      // A row policy could hide the queues.
-      if (
-        !seen ||
-        (!seen.total && paths.some((p) => Number(place(p, "queue")) > 0))
-      )
-        return ["queue in Keeper is hidden from this account or changing"];
-      return paths.flatMap((p) => {
-        const path = own(p);
-        const late = [`${p.replica} does not have all rows of ${p.name} yet`];
-        // The number of the entry that it reads next. A table that has never got a
-        // row has an empty log, and then the last number is also 0.
-        const next = place(p, "log_pointer");
-        const log = seen.places.find((n) => n[0] === p.root)?.[2];
-        if (!next || (!(Number(next) > p.last) && log !== "0")) return late;
-        const queue = seen.entries.flatMap(([at, name]) =>
-          at === path + "/queue" ? [name] : [],
-        );
-        const first = waits.get(path) ?? queue;
-        waits.set(path, first);
-        return first.some((name) => queue.includes(name)) ? late : [];
-      });
+      return found.flatMap(({ root, paths }) =>
+        paths.flatMap((path) => {
+          const place = (name: string) =>
+            Number(
+              seen?.places.find((n) => n[0] === path && n[1] === name)?.[2] ||
+                NaN,
+            );
+          const late = [
+            `${path.slice(path.lastIndexOf("/") + 1)} does not have all rows of ${roots.get(root)} yet`,
+          ];
+          // The number of the entry that it reads next.
+          if (!(place("log_pointer") > end.get(root)!)) return late;
+          const queue = seen!.queue.filter(([at]) => at === path + "/queue");
+          // A row policy could hide some. Or it has just finished one.
+          if (!(queue.length >= place("queue"))) return late;
+          const fetches = queue.flatMap(([, name, is]) => (is ? [name] : []));
+          const first = waits.get(path) ?? fetches;
+          waits.set(path, first);
+          return first.some((name) => fetches.includes(name)) ? late : [];
+        }),
+      );
     });
-    const left = yield* wait(look, until);
+    const left = yield* wait(look, until, accepted + " ");
     return left === undefined
       ? { is: "done" }
       : open(
-          `ClickHouse wrote these rows, but not every replica has them. Replica ${left}. Check its log and system.replication_queue there.`,
+          `${accepted} But not every replica has the rows. Replica ${left}. Check its log and system.replication_queue there.`,
         );
   });
 
@@ -1221,11 +1291,15 @@ const make = (
         return {
           is: rejectedGrant(error, step.target, true) ? "refused" : "unclear",
         } as const;
-      return yield* landed(step, Date.now() + (yield* ReplicaWait)).pipe(
+      return yield* landed(
+        step,
+        attempt,
+        Date.now() + (yield* ReplicaWait),
+      ).pipe(
         Effect.catch((cause) =>
           Effect.succeed(
             open(
-              `ClickHouse wrote these rows, but Clickbox could not check that every replica has them. ${cause.message}`,
+              `${accepted} But Clickbox could not check that every replica has the rows. ${cause.message}`,
             ),
           ),
         ),

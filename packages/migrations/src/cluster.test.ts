@@ -1280,34 +1280,39 @@ type Queue = {
   // The entry of the log that the replica reads next, and what it has to fetch.
   readonly next: number;
   readonly get?: readonly string[];
-  // How many entries Keeper counts, if the account cannot see them.
+  // Entries that Keeper counts, but the account cannot see.
   readonly hidden?: number;
 };
 type Look = readonly [Queue, Queue];
+type End = {
+  // The last entry of the log. Without one, it is empty, or all are hidden.
+  readonly last?: number;
+  readonly total?: number;
+  // The parts that prove that the server sees the insert, and how many it shows.
+  readonly parts?: number;
+  readonly known?: number;
+  readonly ran?: number;
+};
+const everywhere: Look = [{ next: 5 }, { next: 5 }];
 it.live.each<
-  readonly [
-    string,
-    { last: number; empty?: boolean; ran?: number; broken?: number },
-    readonly Look[],
-    "done" | RegExp,
-  ]
+  readonly [string, readonly End[], readonly Look[], "done" | RegExp]
 >([
-  ["every server has them", { last: 4 }, [[{ next: 5 }, { next: 5 }]], "done"],
+  ["every server has them", [{ last: 4 }], [everywhere], "done"],
   [
     "one has not read the log",
-    { last: 4 },
+    [{ last: 4 }],
     [[{ next: 5 }, { next: 4 }]],
-    /replica2 does not have all rows of events yet/,
+    /^ClickHouse accepted this INSERT.* replica2 does not have all rows of events yet/,
   ],
   [
     "one still fetches",
-    { last: 4 },
+    [{ last: 4 }],
     [[{ next: 5 }, { next: 5, get: ["queue-7"] }]],
     /replica2 does not have all rows/,
   ],
   [
     "one is done later, while others insert",
-    { last: 4 },
+    [{ last: 4 }],
     [
       [{ next: 5 }, { next: 4, get: ["queue-6"] }],
       [{ next: 6 }, { next: 6, get: ["queue-7", "queue-8"] }],
@@ -1317,86 +1322,125 @@ it.live.each<
     "done",
   ],
   [
-    "a table that never got rows",
-    { last: 0, empty: true },
-    [[{ next: 0 }, { next: 0 }]],
-    "done",
-  ],
-  [
     "the first entry of a table",
-    { last: 0 },
+    [{ last: 0 }],
     [[{ next: 1 }, { next: 0 }]],
     /replica2 does not have all rows/,
   ],
   [
-    "the queue is hidden",
-    { last: 4 },
-    [[{ next: 5 }, { next: 5, hidden: 1 }]],
-    /queue in Keeper is hidden/,
+    "a part of the queue is hidden",
+    [{ last: 4 }],
+    [[{ next: 5 }, { next: 5, get: [], hidden: 1 }]],
+    /replica2 does not have all rows/,
+  ],
+  // A server with a new session in Keeper can show the state before the insert.
+  [
+    "the server does not show the insert yet",
+    [{ last: 3, known: 0 }, { last: 4 }],
+    [[{ next: 5 }, { next: 4 }]],
+    /replica2 does not have all rows/,
   ],
   [
-    "the server lost Keeper",
-    { last: 4, broken: 1 },
-    [[{ next: 5 }, { next: 5 }]],
-    /cannot see how far the replicas of events are/,
+    "the server never shows it",
+    [{ last: 3, known: 0 }],
+    [everywhere],
+    /does not show it in Keeper/,
+  ],
+  [
+    "nothing is left that proves it",
+    [{ last: 4, parts: 0, known: 0 }],
+    [everywhere],
+    /does not show it in Keeper/,
+  ],
+  [
+    "the log of the table is empty",
+    [{ total: 0 }],
+    [everywhere],
+    /does not show it in Keeper/,
+  ],
+  [
+    "the log of the table is hidden",
+    [{ total: 3 }],
+    [everywhere],
+    /does not show it in Keeper/,
   ],
   [
     "another server answers",
-    { last: 4, ran: 0 },
-    [[{ next: 5 }, { next: 5 }]],
+    [{ last: 4, ran: 0 }],
+    [everywhere],
     /Connect to the server that ran it/,
   ],
-])("waits until every server has the rows: %s", ([, state, looks, wanted]) =>
+])("waits until every server has the rows: %s", ([, ends, looks, wanted]) =>
   Effect.gen(function* () {
     const steps = yield* parse(
       table("events", "ReplicatedMergeTree"),
       "INSERT INTO events VALUES (1);",
     );
+    let end = 0;
     let at = 0;
+    const next = <T>(all: readonly T[], i: number) =>
+      all[Math.min(i, all.length - 1)]!;
     const rows = (sql: string): unknown[] => {
-      if (sql.includes("log_max_index"))
+      if (sql.includes("AS record"))
         return [
           {
             name: "events",
             engine: "ReplicatedMergeTree",
             root: "/t",
-            last: String(state.last),
-            broken: state.broken ?? 0,
+            record: "/j",
             members: 2,
-            ran: state.ran ?? 1,
           },
         ];
-      if (!sql.includes("AS places"))
+      if (sql.includes("AS known")) {
+        const {
+          last,
+          total,
+          parts = 1,
+          known = 1,
+          ran = 1,
+        } = next(ends, end++);
         return [
-          ["/t", "replicas", "2"],
-          ["/t/replicas", "replica1", "0"],
-          ["/t/replicas", "replica2", "0"],
-        ].map(([path, name, children]) => ({
-          path,
-          name,
-          value: "",
-          version: "0",
-          children,
-        }));
-      const look = looks[Math.min(at++, looks.length - 1)]!;
-      const entries = look.flatMap(({ get = [] }, i) =>
-        get.map((name) => [`/t/replicas/replica${i + 1}/queue`, name]),
-      );
+          {
+            ran,
+            parts,
+            known,
+            logs:
+              last === undefined
+                ? []
+                : [["/t/log", "log-" + String(last).padStart(10, "0")]],
+            totals: [["/t", String(total ?? 1)]],
+          },
+        ];
+      }
+      if (!sql.includes("AS places"))
+        return ["/t", "/j"].flatMap((root) =>
+          sql.includes(`'${root}'`)
+            ? [
+                [root, "replicas", "2"],
+                [root + "/replicas", "replica1", "0"],
+                [root + "/replicas", "replica2", "0"],
+              ].map(([path, name, children]) => ({
+                path,
+                name,
+                value: "",
+                version: "0",
+                children,
+              }))
+            : [],
+        );
+      const look = next(looks, at++);
+      const path = (i: number) => `/t/replicas/replica${i + 1}`;
       return [
         {
-          places: [
-            ["/t", "log", state.empty ? "0" : "9"],
-            ...look.flatMap(({ next, get = [], hidden = 0 }, i) => [
-              [`/t/replicas/replica${i + 1}`, "log_pointer", String(next)],
-              [
-                `/t/replicas/replica${i + 1}`,
-                "queue",
-                String(get.length + hidden),
-              ],
-            ]),
-          ],
-          entries,
-          total: entries.length,
+          places: look.flatMap(({ next, get = [], hidden = 0 }, i) => [
+            [path(i), "log_pointer", String(next)],
+            // One more that is no fetch.
+            [path(i), "queue", String(get.length + hidden + 1)],
+          ]),
+          queue: look.flatMap(({ get = [] }, i) => [
+            ...get.map((name) => [path(i) + "/queue", name, 1]),
+            [path(i) + "/queue", "queue-0", 0],
+          ]),
         },
       ];
     };
@@ -1408,7 +1452,7 @@ it.live.each<
       { steps, external: [] },
       "id",
       Effect.flatMap(ActiveCluster, (c) =>
-        c!.landed(steps[1]!, Date.now() + (looks.length - 1) * 400, "mine"),
+        c!.landed(steps[1]!, "mine", Date.now() + (looks.length - 1) * 400),
       ),
     ).pipe(Effect.provideService(Database, db));
     if (wanted === "done") expect(found).toEqual({ is: "done" });

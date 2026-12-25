@@ -667,7 +667,9 @@ type Answer =
   // The answer is lost before the other server has run the statement.
   | "early"
   | { other: string }
-  | { after: Effect.Effect<void, unknown> };
+  | { after: Effect.Effect<void, unknown> }
+  // Whether the row of the history that follows a seed gets there.
+  | { noted: "never sent" | "lost" };
 const inProcess =
   (url: string, wait: number, answer: Answer) =>
   <A, E, R>(command: Effect.Effect<A, E, R>) =>
@@ -676,9 +678,27 @@ const inProcess =
       const broken = (db: DatabaseShape): DatabaseShape => ({
         ...db,
         withSettings: (more) => broken(db.withSettings!(more)),
+        append: (table, row) =>
+          typeof answer === "object" &&
+          "noted" in answer &&
+          row.phase === "unknown"
+            ? Effect.andThen(
+                answer.noted === "lost" ? db.append(table, row) : Effect.void,
+                Effect.fail(
+                  new DatabaseError({
+                    operation: "append",
+                    cause: new Error("socket hang up"),
+                  }),
+                ),
+              )
+            : db.append(table, row),
         command: (sql, id, ...rest) => {
           // Only a statement that changes the schema has an ID.
-          if (id === undefined || answer === "arrives")
+          if (
+            id === undefined ||
+            answer === "arrives" ||
+            (typeof answer === "object" && "noted" in answer)
+          )
             return db.command(sql, id, ...rest);
           if (typeof answer === "object" && "after" in answer)
             return Effect.tap(db.command(sql, id, ...rest), () =>
@@ -1586,7 +1606,7 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
     for (const server of [0, 1] as const) {
       yield* send(
         server,
-        "CREATE USER seeder IDENTIFIED BY 'clickbox' SETTINGS async_insert = 1, wait_for_async_insert = 0, async_insert_busy_timeout_max_ms = 5000, async_insert_busy_timeout_min_ms = 5000, deduplicate_insert = 'enable'",
+        "CREATE USER seeder IDENTIFIED BY 'clickbox' SETTINGS async_insert = 1, wait_for_async_insert = 0, async_insert_busy_timeout_max_ms = 5000, async_insert_busy_timeout_min_ms = 5000, deduplicate_insert = 'enable', materialized_views_ignore_errors = 1, insert_quorum = 3",
       );
       for (const grant of [
         "ALL ON seeded.*",
@@ -1651,6 +1671,33 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
     yield* waitFor(at(0, "migrate apply"));
     yield* pending(0);
 
+    // Without the row that every server confirms, nothing shows that a server is
+    // up to date. So this stops before it looks at the replicas.
+    for (const [i, noted] of (["never sent", "lost"] as const).entries()) {
+      yield* next(`INSERT INTO events VALUES (${2 * i + 10}, 'n')`);
+      expect(yield* Effect.flip(apply(1000, { noted }))).toMatchObject({
+        _tag: "ExecutionUncertain",
+        accepted: true,
+        reason: expect.stringMatching(
+          /^ClickHouse accepted this INSERT, but not every replica confirmed/,
+        ),
+      });
+      const open = yield* pending(1);
+      expect(
+        yield* rows(
+          0,
+          `SELECT arraySort(groupArray(phase)) AS phases FROM shared.migrations WHERE attempt = '${open}'`,
+        ),
+      ).toEqual([
+        { phases: noted === "lost" ? ["started", "unknown"] : ["started"] },
+      ]);
+      yield* send(0, "SYSTEM FLUSH LOGS");
+      yield* at(0, "migrate resolve " + open);
+      yield* pending(0);
+    }
+    for (const server of [0, 1] as const)
+      expect(yield* counts(server)).toEqual([7, 7, 3]);
+
     // Only the server that got it can prove it after a lost answer.
     yield* next("INSERT INTO events VALUES (5, 'd')");
     expect(yield* Effect.flip(apply(1000, "lost"))).toMatchObject({
@@ -1663,17 +1710,29 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
     yield* at(0, "migrate resolve " + lost);
     yield* pending(0);
     for (const server of [0, 1] as const)
-      expect(yield* counts(server)).toEqual([6, 6, 4]);
+      expect(yield* counts(server)).toEqual([8, 8, 4]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.live("does not call a seed failed or done without a proof", () =>
   Effect.gen(function* () {
+    for (const server of [0, 1] as const)
+      yield* send(
+        server,
+        "CREATE USER careless IDENTIFIED BY 'clickbox' SETTINGS materialized_views_ignore_errors = 1",
+      );
     for (const [name, answer] of [
       ["seedfails", "arrives"],
       ["seedunsent", "never sent"],
     ] as const) {
       const { at, migration, apply } = yield* shared(name, events);
+      for (const server of [0, 1] as const)
+        for (const grant of [
+          `ALL ON ${name}.*`,
+          "CREATE TABLE, INSERT, SELECT, SHOW ON shared.*",
+          "SELECT ON system.*",
+        ])
+          yield* send(server, `GRANT ${grant} TO careless`);
       yield* at(0, "migrate apply");
       // One that Clickbox does not manage, and that fails after the table has the rows.
       if (name === "seedfails")
@@ -1685,7 +1744,9 @@ it.live("does not call a seed failed or done without a proof", () =>
         "20270102000000_seed",
         "INSERT INTO events VALUES (7, 'a');\n",
       );
-      expect(yield* Effect.flip(apply(1000, answer))).toMatchObject({
+      expect(
+        yield* Effect.flip(apply(1000, answer, undefined, "careless")),
+      ).toMatchObject({
         _tag: "ExecutionUncertain",
       });
       for (const server of [0, 1] as const)
@@ -1717,6 +1778,8 @@ it.live("does not call a seed failed or done without a proof", () =>
             query_id: attempt,
             clickhouse_settings: {
               async_insert: 0,
+              async_insert_max_data_size: 0,
+              wait_for_async_insert: 1,
               deduplicate_insert: "disable",
             } as Record<string, string | number>,
           });
