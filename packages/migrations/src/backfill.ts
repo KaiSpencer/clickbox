@@ -13,7 +13,13 @@ import { parseSql } from "@clickbox/core/parser";
 import { editorTokens, migrationStatements } from "@clickbox/core/lexer";
 import { resolve } from "node:path";
 import { checkReplicas } from "./replicas.ts";
-import { ActiveCluster, isShared, onCluster, readHistory } from "./cluster.ts";
+import {
+  ActiveCluster,
+  isShared,
+  onCluster,
+  readHistory,
+  type Cluster,
+} from "./cluster.ts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
@@ -729,6 +735,27 @@ export const checkUnfinished = Effect.fn("Backfill.checkUnfinished")(function* (
     );
 });
 
+/**
+ * The tables that a job has filled, also through views that are gone by now. They
+ * have the names that they have right before this step.
+ */
+export const filledBy = Effect.fn("Backfill.filledBy")(function* (
+  root: string,
+  steps: MigrationSteps,
+  step: MigrationSteps[number],
+  cluster: Cluster,
+) {
+  const { spec } = yield* readJob(root, step.requires!);
+  const before = steps.slice(0, steps.indexOf(step));
+  const names = new Set(
+    cluster.throughViews(spec.destination, step.path, true).filled,
+  );
+  for (const s of before)
+    if (s.kind === "renameTable" && names.has(s.target)) names.add(s.to);
+  const active = activeTables(before);
+  return [...names].filter((name) => active.has(name));
+});
+
 export const gate = Effect.fn("Backfill.gate")(function* (
   root: string,
   id: string | undefined,
@@ -891,8 +918,9 @@ const runOn = Effect.fn("Backfill.actionOn")(function* (
   const job = yield* readJob(root, name);
   const id = yield* projectId(root);
   if (!id) return yield* fault(name, "A project ID is required.");
-  const copies = action === "run" || action === "resume";
-  if (shared && copies) {
+  // These read rows that every server must have.
+  const waits = ["run", "resume", "reverify"].includes(action);
+  if (shared && waits) {
     if (!("ast" in job))
       return yield* fault(
         name,
@@ -901,8 +929,7 @@ const runOn = Effect.fn("Backfill.actionOn")(function* (
     yield* refuseServerQueries(job);
   }
   // resolve only settles an earlier run. So does pause, unless there is none.
-  if (!shared && ["run", "resume", "reverify"].includes(action))
-    yield* checkReplicas({ project: true, jobs: true });
+  if (!shared && waits) yield* checkReplicas({ project: true, jobs: true });
   const db = yield* Database;
   const journal = jobJournal(id);
   const migrations = yield* MigrationJournal.pipe(
@@ -953,15 +980,22 @@ const runOn = Effect.fn("Backfill.actionOn")(function* (
   if ("ast" in job) {
     const objects = yield* inspectSchema(new Set([source, destination]));
     const prepared = yield* planDefinition(job, objects);
-    if (shared && copies) yield* refuseServerDays(prepared);
+    if (shared && waits) yield* refuseServerDays(prepared);
     const digest = yield* fingerprint(prepared, objects);
     const cluster = yield* ActiveCluster;
     return yield* executeBatches(prepared, {
       id,
       digest,
       servers:
-        cluster && copies
-          ? yield* makeServers(job, digest, journal, cluster, pending[0]?.path)
+        cluster && waits
+          ? yield* makeServers(
+              job,
+              digest,
+              journal,
+              cluster,
+              pending[0]?.path,
+              action === "reverify",
+            )
           : undefined,
       records,
       pauses,
@@ -1208,11 +1242,6 @@ const runAction = Effect.fn("Backfill.action")(function* (
   const steps = yield* load(root);
   const external = yield* externalSteps(root);
   const shared = yield* isShared({ steps, external });
-  if (shared && action === "reverify")
-    yield* fault(
-      name,
-      "Clickbox cannot run backfill reverify yet in a project that has replicated tables. Nothing was changed. See https://clickbox.dev/docs/backfills#replicated-tables",
-    );
   const reads = action === "status" || action === "plan";
   // Which tables a batch also fills through views.
   const views = shared && !reads ? yield* validateDeployment(steps) : undefined;

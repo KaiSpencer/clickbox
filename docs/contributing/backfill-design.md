@@ -132,6 +132,7 @@ Any server of a project with replicated tables can answer any query. A server th
 - **Queued entries** of every type count, except mutations and plain merges. A `DROP PARTITION` or an `OPTIMIZE … DEDUPLICATE` that waits in a queue changes the rows as much as a missing part. So the rule names what keeps the rows, and anything else in the text of an entry makes it count. The text is the same on 26.3 and 26.12.
 - **A batch has no quorum**, and is sent with `everyRow`, like a seed. If all replicas can't confirm its `succeeded` row, the job stops: no second row, no wait, no new attempt. Batches that other workers have already started still finish. The outcome then needs `resolve` on the server that ran it.
 - **Two runs at once** are safe for the same reason as on one server. All replicas confirm the `started` row before the run reads the rows of others, so at least one of two runs sees the other.
+- **`reverify` waits like a run**, before anything is read and before the final check. Its `.ready` rows change nothing about the state of the job, so a wait that ends leaves no result.
 - **Workers take turns to wait**, so that only one of them asks Keeper at a time. If one gives up, the others stop too, instead of waiting for the same replica.
 - **`enable_parallel_replicas = 0`**, because a query would otherwise read from several servers.
 

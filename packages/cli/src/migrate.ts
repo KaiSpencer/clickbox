@@ -545,21 +545,21 @@ const execute = Effect.fn("CLI.execute")(function* (
   const advise = Effect.gen(function* () {
     const steps = yield* load(root);
     const external = yield* externalSteps(root);
-    if (
-      yield* adviseCluster(
-        { steps, external },
-        job ? "backfill run" : undefined,
-        job,
-      )
-    )
-      return;
-    const id = yield* projectId(root);
     // These also read the history of the backfills that migrations wait for.
     const jobs =
       job ||
       !!rebuild ||
       ((action === "plan" || action === "rebase") &&
         steps.some((step) => step.requires));
+    if (
+      yield* adviseCluster(
+        { steps, external },
+        job ? "backfill run" : undefined,
+        jobs,
+      )
+    )
+      return;
+    const id = yield* projectId(root);
     yield* adviseReplicas({ project: !!id, jobs });
   }).pipe(
     Effect.provide(Database.connection(undefined, "read")),
@@ -845,17 +845,19 @@ const execute = Effect.fn("CLI.execute")(function* (
       data,
       text: data.stopped
         ? `ClickHouse did not finish ${data.path}, because it failed or somebody stopped it. No rows changed. Correct the cause if there is one, then run clickbox migrate apply to send it again.`
-        : data.rejected
-          ? "ClickHouse rejected " +
-            data.path +
-            " and " +
-            (data.swap ? "changed" : "created") +
-            " nothing. " +
-            correction(data.pinned) +
-            ", then run clickbox migrate apply."
-          : data.repaired
-            ? `Recorded ${data.path}, because you confirmed that every replica is repaired. Clickbox did not prove it.`
-            : "Verified " + data.path,
+        : data.unsent
+          ? `Recorded that ${data.path} was not sent. Run clickbox migrate apply.`
+          : data.rejected
+            ? "ClickHouse rejected " +
+              data.path +
+              " and " +
+              (data.swap ? "changed" : "created") +
+              " nothing. " +
+              correction(data.pinned) +
+              ", then run clickbox migrate apply."
+            : data.repaired
+              ? `Recorded ${data.path}, because you confirmed that every replica is repaired. Clickbox did not prove it.`
+              : "Verified " + data.path,
     };
   }
   if (action === "adopt") {
