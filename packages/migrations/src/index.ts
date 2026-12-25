@@ -6,7 +6,13 @@ import {
   serverException,
   startAttempt,
 } from "./attempt.ts";
-import { checkUnfinished, gate, jobsWithoutFiles, safely } from "./backfill.ts";
+import {
+  checkUnfinished,
+  filledBy,
+  gate,
+  jobsWithoutFiles,
+  safely,
+} from "./backfill.ts";
 import {
   altersInPlace,
   changesParts,
@@ -68,6 +74,7 @@ import * as Schema from "effect/Schema";
 import {
   type Event,
   correction,
+  neverSent,
   pinned,
   plan,
   rejectedCollection,
@@ -213,6 +220,12 @@ const execute = Effect.fn("Migrator.execute")(function* (
         path: step.path,
         reason: `Not every replica has the earlier changes of ${step.target} yet. This statement was not sent. Check system.replication_queue on each server, then run migrate apply again.`,
       });
+  }
+  // A view that lacks rows of its other tables writes too little, for good.
+  if (cluster && step.kind === "insert") {
+    const { stored } = cluster.throughViews(step.target, step.path);
+    if (stored.length)
+      yield* cluster.ready(step, stored, "This INSERT was not sent, because ");
   }
   // Such a view deletes the rows of its table.
   const table =
@@ -890,13 +903,6 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       jobs: pending.some((step) => step.requires),
     });
   else if (pending.length) {
-    const waits = pending.find((step) => step.requires);
-    if (waits)
-      return yield* new InvalidMigration({
-        path: waits.path,
-        reason:
-          "This migration waits for a backfill, and Clickbox does not support that with replicated tables yet.",
-      });
     const obstacle = yield* cluster.obstacle(pending);
     if (obstacle) return yield* new InvalidMigration(obstacle);
     yield* cluster.start(pending);
@@ -1014,7 +1020,17 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
     if (!waits(now, i)) continue;
     completed.push(...(yield* executePending(now.slice(start, i), live)));
     start = i;
-    const blocker = yield* gate(root, id, steps, [step]);
+    const applied = `${completed.length} statements applied. `;
+    let blocker = yield* gate(root, id, steps, [step]);
+    if (cluster && !blocker) {
+      yield* cluster.ready(
+        step,
+        yield* filledBy(root, steps, step, cluster),
+        `${applied}Backfill ${step.requires} is verified, but `,
+      );
+      // This server can have had older definitions until now.
+      blocker = yield* gate(root, id, steps, [step]);
+    }
     if (blocker) {
       const stop = approved.views?.stops.get(i);
       const outdated = stop
@@ -1023,8 +1039,8 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       return yield* new InvalidMigration({
         path: blocker.path,
         reason:
-          completed.length +
-          " statements applied. Waiting for verified backfill. " +
+          applied +
+          "Waiting for verified backfill. " +
           (blocker.reason ?? "Run clickbox backfill plan " + blocker.job) +
           outdated,
       });
@@ -1140,7 +1156,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             ? steps.slice(steps.findIndex((s) => s.path === blocked.path))
             : yield* Effect.fromResult(result);
           const rejected = new Set(
-            history.filter((e) => e.phase === "failed").map((e) => e.path),
+            history
+              .filter(
+                (e) => e.phase === "failed" && !e.attempt.startsWith(neverSent),
+              )
+              .map((e) => e.path),
           );
           const stated = statedBy(history);
           if (preview) yield* checkBaseline(pending);

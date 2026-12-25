@@ -2245,7 +2245,7 @@ it.live("refuses jobs whose rows depend on the server", () =>
       "choosy",
       copySchema.replace("(id UInt64)", "(id UInt64, at DateTime)"),
     );
-    const { at, migration, fs, dir } = found;
+    const { at } = found;
     yield* at(0, "migrate apply");
     yield* send(
       0,
@@ -2281,20 +2281,136 @@ it.live("refuses jobs whose rows depend on the server", () =>
       yield* at(1, `backfill run ${name} --ingestion-paused`, reason);
       yield* at(1, `backfill status ${name}`);
     }
-    yield* jobFiles(found, "copy");
-    yield* at(
-      0,
-      "backfill reverify copy --ingestion-paused",
-      /cannot run backfill reverify yet/,
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("lets a migration wait until every server has a backfill", () =>
+  Effect.gen(function* () {
+    const found = yield* shared(
+      "released",
+      copySchema +
+        "CREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1;\n",
     );
-    yield* at(0, "backfill run copy --ingestion-paused");
-    yield* migration("20270102000000_after", "DROP TABLE events;\n");
+    const { at, job, apply, migration, fs, dir } = found;
+    yield* at(0, "migrate apply");
+    yield* jobFiles(found, "copy");
+    yield* send(
+      0,
+      "INSERT INTO released.events SELECT number FROM numbers(40)",
+    );
+    // The view fills its table with the job, and is gone before the check.
+    yield* migration(
+      "20270102000000_later",
+      "ALTER TABLE events ADD COLUMN extra String;\nDROP VIEW to_odd;\n",
+    );
+    yield* migration("20270103000000_after", "DROP TABLE events;\n");
     yield* fs.writeFileString(
-      join(dir, "migrations", "20270102000000_after", "requires.json"),
+      join(dir, "migrations", "20270103000000_after", "requires.json"),
       JSON.stringify({ backfill: "copy" }),
     );
-    yield* at(0, "migrate apply", /waits for a backfill/);
-    expect(yield* count(1, "choosy.copies")).toBe(9);
+    const stops = Effect.fnUntraced(function* (reason: RegExp) {
+      const { token } = yield* at(0, "migrate plan");
+      expect(yield* Effect.flip(apply(1000, "arrives", token))).toMatchObject({
+        reason: expect.stringMatching(reason),
+      });
+      expect(yield* count(0, "released.events")).toBe(40);
+      // No attempt is open.
+      expect(yield* at(1, "migrate status")).toMatchObject({ pending: 1 });
+      expect(yield* at(1, "migrate status")).not.toHaveProperty("blocked");
+    });
+    expect(yield* at(0, "backfill run copy --ingestion-paused")).toMatchObject({
+      state: "verified",
+    });
+    yield* stops(
+      /^2 statements applied\. Waiting for verified backfill\. Reverify with clickbox backfill reverify copy/,
+    );
+
+    // The last server to answer lacks rows, so its check would count too few.
+    const fetches = (action: "STOP" | "START", table: string) =>
+      send(1, `SYSTEM ${action} FETCHES released.${table}`);
+    yield* fetches("STOP", "copies");
+    yield* send(0, "INSERT INTO released.copies VALUES (1000)");
+    const before = yield* phasesOf("released", "copy");
+    expect(yield* Effect.flip(job(1, "reverify", "copy", 1000))).toMatchObject({
+      reason: expect.stringMatching(
+        /replica2 does not have all rows of copies yet.* Then run clickbox backfill reverify copy --ingestion-paused\. It inserts nothing\./,
+      ),
+    });
+    expect(yield* phasesOf("released", "copy")).toEqual(before);
+    yield* fetches("START", "copies");
+    expect(
+      yield* at(1, "backfill reverify copy --ingestion-paused"),
+    ).toMatchObject({ state: "verified" });
+    expect(yield* insertsInto("released", "copies")).toBe(4);
+
+    // Verified, but a server that was away does not have everything.
+    for (const table of ["copies", "odd"]) {
+      yield* fetches("STOP", table);
+      yield* send(0, `INSERT INTO released.${table} VALUES (1001)`);
+      yield* stops(
+        new RegExp(
+          `^0 statements applied\\. Backfill copy is verified, but not every replica has the rows\\. Replica replica2 does not have all rows of ${table} yet.* Then run migrate apply again\\.$`,
+        ),
+      );
+      yield* fetches("START", table);
+    }
+    const { token } = yield* at(1, "migrate plan");
+    yield* at(1, "migrate apply --confirm " + token);
+    for (const server of [0, 1] as const) {
+      expect(yield* at(server, "migrate status")).toMatchObject({ pending: 0 });
+      expect(yield* count(server, "released.copies")).toBe(42);
+      expect(yield* count(server, "released.odd")).toBe(21);
+    }
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("sends a seed only once its views can read all rows", () =>
+  Effect.gen(function* () {
+    const { at, apply, migration } = yield* shared(
+      "joined",
+      copySchema +
+        "CREATE TABLE sides (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_copies TO copies AS SELECT events.id AS id FROM events INNER JOIN sides ON sides.id = events.id;\n",
+    );
+    yield* at(0, "migrate apply");
+    yield* migration(
+      "20270102000000_seed",
+      "INSERT INTO events VALUES (1), (2);\n",
+    );
+    // This server would write no rows through the view, without an error.
+    yield* send(0, "SYSTEM STOP FETCHES joined.sides");
+    yield* send(1, "INSERT INTO joined.sides VALUES (1), (2)");
+    expect(yield* Effect.flip(apply(1000))).toMatchObject({
+      _tag: "InvalidMigration",
+      reason: expect.stringMatching(
+        /^This INSERT was not sent, because not every replica has the rows\. Replica replica1 does not have all rows of sides yet.* Then run migrate apply again\.$/,
+      ),
+    });
+    const status = yield* at(1, "migrate status");
+    expect(status).toMatchObject({ pending: 1 });
+    expect(status).not.toHaveProperty("blocked");
+    expect(yield* insertsInto("joined", "events")).toBe(0);
+    yield* send(0, "SYSTEM START FETCHES joined.sides");
+    // Rows of this wait can be missing. They never stand for a statement.
+    for (const phase of ["started", "failed"])
+      for (const noted of ["never sent", "lost"] as const) {
+        expect(yield* Effect.flip(apply(1000, { noted, phase }))).toMatchObject(
+          {
+            reason: expect.stringMatching(
+              /^This INSERT was not sent, because Clickbox could not confirm a row of the history\./,
+            ),
+          },
+        );
+        const status = yield* at(1, "migrate status");
+        expect(status).toMatchObject({ pending: 1 });
+        expect(status).not.toHaveProperty("blocked");
+        expect(status.statements.at(-1)).not.toHaveProperty("rejected");
+      }
+    expect(yield* insertsInto("joined", "events")).toBe(0);
+    yield* at(0, "migrate apply");
+    for (const server of [0, 1] as const)
+      for (const table of ["events", "copies"])
+        expect(yield* count(server, "joined." + table)).toBe(2);
+    expect(yield* insertsInto("joined", "events")).toBe(1);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -2346,6 +2462,15 @@ CREATE MATERIALIZED VIEW to_counts TO counts AS SELECT id, count() AS n FROM eve
           (action === "pause" ? "" : " --ingestion-paused"),
         plain,
       );
+    yield* migration(
+      "20270103000000_gated",
+      "ALTER TABLE events ADD COLUMN extra String;\n",
+    );
+    yield* fs.writeFileString(
+      join(dir, "migrations", "20270103000000_gated", "requires.json"),
+      JSON.stringify({ backfill: "totals" }),
+    );
+    yield* at(1, "migrate apply", plain);
     const renew = Effect.gen(function* () {
       yield* send(0, `RENAME TABLE ${history} TO ${history}_old`);
       yield* send(
@@ -2379,6 +2504,12 @@ CREATE MATERIALIZED VIEW to_counts TO counts AS SELECT id, count() AS n FROM eve
       "backfill run totals --ingestion-paused",
       /Use an empty isolated destination/,
     );
+    // A migration does not know either that the job was verified.
+    yield* at(
+      1,
+      "migrate apply",
+      /0 statements applied\. Waiting for verified backfill\. Run clickbox backfill plan totals/,
+    );
     yield* send(
       0,
       `INSERT INTO ${history} SELECT * FROM ${history}_old WHERE database_name = 'filled' AND startsWith(path, 'totals/')`,
@@ -2387,6 +2518,8 @@ CREATE MATERIALIZED VIEW to_counts TO counts AS SELECT id, count() AS n FROM eve
       expect(yield* at(server, "backfill status totals")).toMatchObject({
         state: "verified",
       });
+    yield* at(1, "migrate apply");
+    expect(yield* columnsOf(0, "filled.events")).toBe("id,day,kind,n,extra");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

@@ -287,3 +287,19 @@ test("only --repaired leaves the UUID with an attempt that has a version", () =>
     Result.getOrThrow(plan([step], [...events, verified("a:v4:b", table_ids)])),
   ).toEqual([]);
 });
+test("rows of a wait never block, also if one is missing or late", () => {
+  const wait = { ...start, attempt: "ready-1", digest: "earlier" };
+  const end: Event = { ...wait, phase: "failed" };
+  for (const rows of [[wait], [end], [wait, end]] as Event[][]) {
+    expect(plan([step], rows)).toEqual(Result.succeed([step]));
+    for (const history of [
+      [...rows, start, success],
+      [start, success, ...rows],
+    ])
+      expect(plan([step, next], history)).toEqual(Result.succeed([next]));
+    // It does not hide an attempt that is open.
+    expect(Result.flip(plan([step], [...rows, start]))).toEqual(
+      Result.succeed(new UnresolvedAttempt({ path: step.path, attempt: "a" })),
+    );
+  }
+});

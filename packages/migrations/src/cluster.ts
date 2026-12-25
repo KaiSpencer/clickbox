@@ -10,10 +10,11 @@ import {
   backfillTable,
   JournalName,
   JournalReplicas,
+  MigrationJournal,
   SharedJournal,
 } from "./journal.ts";
 import { singleSteps, type SingleStep } from "./model.ts";
-import { rejectedGrant } from "./plan.ts";
+import { neverSent, rejectedGrant } from "./plan.ts";
 import { readParts } from "./projection-parts.ts";
 import { isCloud } from "./replicas.ts";
 import { isReplicated, replicatedState } from "./replicated.ts";
@@ -566,15 +567,16 @@ const make = (
   /**
    * The tables that get rows from an insert, also through the views that exist
    * before the statement with this path, or after all of them. `stored` has those
-   * whose rows these views also read, such as the other side of a join.
+   * whose rows these views also read, such as the other side of a join. With `ever`,
+   * views count that were dropped or replaced in the meantime.
    */
-  const throughViews = (target: string, path?: string) => {
+  const throughViews = (target: string, path?: string, ever = false) => {
     const active = new Map<string, ViewEdges>();
     for (const s of steps) {
       if (s.path === path) break;
       const edges = views?.get(s.path);
       if (s.kind === "dropView") active.delete(s.target);
-      else if (edges) active.set(s.target, edges);
+      else if (edges) active.set(ever ? s.path : s.target, edges);
     }
     const filled = new Set([target]);
     const stored = new Set<string>();
@@ -671,6 +673,7 @@ const make = (
   });
   /** What to check before the first statement. */
   const start = Effect.fn("Cluster.start")(function* (pending: MigrationSteps) {
+    jobs ||= pending.some((step) => step.requires);
     yield* checkPlain(pending);
     yield* checkAll(pending);
   });
@@ -694,13 +697,13 @@ const make = (
             : `Clickbox cannot run ${other.kind === "insert" ? "the copy of a rebuild" : "EXCHANGE TABLES"} yet in a project that has replicated tables, also not for other tables such as ${other.target}. Leave it out of the migration. ${guide}`,
       };
     const step = pending.find(
-      (s) => state.alters.has(s.path) || s.kind === "insert",
+      (s) => state.alters.has(s.path) || s.kind === "insert" || s.requires,
     );
     if (!step || (yield* (yield* Database).granted!(keeperGrant)))
       return undefined;
     return {
       path: step.path,
-      reason: `${step.kind === "insert" ? `This inserts rows into ${step.target}, and only Keeper shows when every replica has them.` : `This changes the replicated table ${step.target}, and only Keeper shows when every replica has the change.`} Run GRANT ${keeperGrant} TO the account that applies migrations. It can then read everything that ClickHouse keeps in Keeper. ${guide}`,
+      reason: `${step.requires ? `This waits for backfill ${step.requires}, and only Keeper shows when every replica has its rows.` : step.kind === "insert" ? `This inserts rows into ${step.target}, and only Keeper shows when every replica has them.` : `This changes the replicated table ${step.target}, and only Keeper shows when every replica has the change.`} Run GRANT ${keeperGrant} TO the account that applies migrations. It can then read everything that ClickHouse keeps in Keeper. ${guide}`,
     };
   });
 
@@ -1031,7 +1034,12 @@ const make = (
     }: {
       readonly journal: string;
       readonly attempt: string;
-      readonly phase: "confirmed" | "succeeded" | "accepted" | "verified";
+      readonly phase:
+        | "confirmed"
+        | "succeeded"
+        | "accepted"
+        | "verified"
+        | "failed";
       readonly changes?: boolean;
     },
     until: number,
@@ -1318,6 +1326,53 @@ const make = (
           `${before}not every replica has the rows. Replica ${left}. Check its log${changes ? "," : " and"} system.replication_queue${changes ? " and system.mutations" : ""} there.`,
         );
   });
+  /**
+   * Waits until every replica has all rows that these tables have now, before a
+   * statement that needs them. Only a new row of the history can show that. So this
+   * records a start and at once that nothing was sent. `plan` ignores both, also if only
+   * one arrives, and older versions ignore the pair.
+   */
+  const ready = Effect.fn("Cluster.ready")(function* (
+    step: Pick<Step, "path" | "digest">,
+    names: readonly string[],
+    before: string,
+  ) {
+    const journal = yield* MigrationJournal;
+    const row = {
+      path: step.path,
+      digest: step.digest,
+      attempt: neverSent + crypto.randomUUID(),
+    };
+    yield* check(step.path);
+    yield* journal.prepare;
+    for (const phase of ["started", "failed"] as const)
+      yield* journal
+        .append({ ...row, phase })
+        .pipe(
+          Effect.mapError((error) =>
+            fault(
+              step.path,
+              `${before}Clickbox could not confirm a row of the history. ${error.message} Nothing was sent. Make sure that all replicas are online, then run migrate apply again.`,
+            ),
+          ),
+        );
+    const result = yield* complete(
+      names,
+      {
+        journal: yield* JournalName,
+        attempt: row.attempt,
+        phase: "failed",
+        changes: true,
+      },
+      Date.now() + (yield* ReplicaWait),
+      before,
+    );
+    if (result.is === "open")
+      return yield* fault(
+        step.path,
+        result.reason + " Then run migrate apply again.",
+      );
+  });
   /** The same for a seed that has ended well. */
   const landed = Effect.fnUntraced(function* (
     step: Sent,
@@ -1537,6 +1592,7 @@ const make = (
     follow,
     arrived,
     landed,
+    ready,
     complete,
     throughViews,
     checkInserts,

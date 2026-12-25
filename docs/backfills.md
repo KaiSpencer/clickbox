@@ -607,6 +607,8 @@ Backfills also run in a project with [replicated tables](migration-reference.md#
 
 Any server can run any command, so you can pause on one and resume on another. Only `resolve` has to run on the server that got the batch, because only that one has it in its query log. Then `resume` works on any of them.
 
+`reverify` waits in the same way. If the wait ends, the state of the job stays as it was. A migration that [waits for the job](#make-a-migration-wait-for-a-backfill) also waits until every replica has all rows of the destination and of the tables that views filled from it. A replica can have been away since the job was verified, and a `DROP TABLE` after it can't be undone.
+
 **Before you start**
 
 - Every replica must be online, and none may be added or removed during a run.
@@ -620,7 +622,6 @@ Any server can run any command, so you can pause on one and resume on another. O
 - A name after `IN`, such as `id IN chosen`, because it can be a table or a column. Write `IN (SELECT id FROM chosen)` for a table, and `has(chosen, id)` for an array column.
 - Days of a `DateTime` column without a time zone. Use a column such as `DateTime('UTC')`, or name the zone in `toDate`.
 - Jobs without `"version"` in `backfill.json`. Create them again.
-- `reverify`, and migrations that wait for a backfill. Both are planned.
 
 **What it can't see**
 
@@ -644,7 +645,7 @@ ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt);
 
 The new table knows none of the earlier jobs:
 
-- **A verified job** counts as never started. Don't run it again, because its destination has the rows. A migration that waits for it would wait again. To keep the job, copy its rows. Run this on the server where the job ran, with the ID from `migrations/.clickbox.json`, the target database and the name of the job:
+- **A verified job** counts as never started. Don't run it again, because its destination has the rows. A migration that waits for it and is not applied yet stops with `Waiting for verified backfill`, even if it would have run before. One that is already applied doesn't change. To keep the job, copy its rows. Run this on the server where the job ran, with the ID from `migrations/.clickbox.json`, the target database and the name of the job:
 
   ```sql
   INSERT INTO clickbox.backfills

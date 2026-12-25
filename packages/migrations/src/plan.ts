@@ -104,8 +104,12 @@ const ended = (
 export const zonePrefix = "v2/zone/";
 export const isZone = (e: Event) =>
   e.path.startsWith(zonePrefix) || e.path.includes("/" + zonePrefix);
+/** Attempts that only wait for the replicas. No statement ever has such an ID. */
+export const neverSent = "ready-";
 export const withoutRejections = (history: readonly Event[]) =>
   [...Map.groupBy(history, (e) => e.attempt).values()].flatMap((group) => {
+    // Also if one of its rows is missing or arrives late.
+    if (group[0]!.attempt.startsWith(neverSent)) return [];
     // Without a start, the insert of a zone was never sent.
     const rows = group.filter((e) => !isZone(e));
     const first = rows[0];

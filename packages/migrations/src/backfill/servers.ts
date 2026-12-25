@@ -74,8 +74,11 @@ export const makeServers = Effect.fn("Backfill.servers")(function* (
   cluster: Cluster,
   // The first migration that is not applied yet. Its views do not exist.
   pending: string | undefined,
+  again: boolean,
 ) {
-  const next = ` Then run clickbox backfill resume ${name}. It goes on from there and inserts nothing twice.`;
+  const next = again
+    ? ` Then run clickbox backfill reverify ${name} --ingestion-paused. It inserts nothing.`
+    : ` Then run clickbox backfill resume ${name}. It goes on from there and inserts nothing twice.`;
   // Names a replica that is offline, instead of waiting for it.
   const check = cluster
     .check(name)
