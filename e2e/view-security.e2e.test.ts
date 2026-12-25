@@ -32,9 +32,10 @@ const project = Effect.gen(function* () {
   const p = yield* fixture;
   yield* p.command("INSERT INTO events VALUES (1), (2)");
   const owner = yield* role(p.url, [`SELECT ON ${p.database}.events`]);
-  // ClickHouse does not drop a user who runs a view.
+  // ClickHouse does not drop a user who runs a view. Without SYNC, it can still
+  // count the view for some milliseconds.
   yield* Effect.addFinalizer(() =>
-    Effect.ignore(p.command("DROP VIEW IF EXISTS v")),
+    Effect.ignore(p.command("DROP VIEW IF EXISTS v SYNC")),
   );
   const reader = yield* role(p.url, [`SELECT ON ${p.database}.v`]);
   const client = yield* connect(reader.url);
