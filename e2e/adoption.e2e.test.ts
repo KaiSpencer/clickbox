@@ -436,7 +436,7 @@ serverTests("Adopting existing databases", (it) => {
             );
             yield* replay(
               ["migrate", "apply"],
-              /Cannot verify materialized view DEFINER cb_missing_definer|The user cb_missing_definer, who has to run secure, does not exist/,
+              /The user cb_missing_definer, who has to run (secure|counts), does not exist/,
             );
             expect(yield* definitions(target.client, target.name)).toEqual([]);
             yield* fs.writeFileString(file, baseline);

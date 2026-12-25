@@ -1,21 +1,12 @@
 import { type Reviewed, type SingleStep, singleSteps } from "./model.ts";
 import type { MigrationSteps } from "./source.ts";
-import { securityNote } from "./view-security.ts";
 import { noDelete, type ViewEdges } from "./validate.ts";
 
 function warning(step: SingleStep, reviewed: Reviewed) {
   const { kind, path } = step;
   const replacing = reviewed.replacing.get(path)?.does;
   const ordinary = reviewed.ordinary.get(path);
-  // Also after DROP VIEW, so that a change is named wherever it happens.
-  const security =
-    ordinary?.runs &&
-    securityNote(
-      step.target,
-      ordinary.runs.from,
-      ordinary.runs.to,
-      ordinary.reads?.tables ?? [],
-    );
+  const security = reviewed.security.get(path)?.text;
   const unseen = [...(reviewed.unseen.get(path) ?? [])];
   if (kind === "dictionary")
     return `${reviewed.replacedDictionaries.has(path) ? "ClickHouse has to load the dictionary again. While its source is down, inserts and queries that use it fail. Stored rows keep the values that were looked up when they were inserted. " : ""}Clickbox has not contacted the source. To test it after applying, run SYSTEM RELOAD DICTIONARY ${step.target}.`;

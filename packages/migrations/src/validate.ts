@@ -10,11 +10,18 @@ import {
   misreadView,
   ordinaryParts,
 } from "./definition.ts";
-import { leavesOut, securityProblem } from "./view-security.ts";
+import {
+  leavesOut,
+  materializedNote,
+  materializedRuns,
+  securityNote,
+  securityProblem,
+} from "./view-security.ts";
 import * as Schema from "effect/Schema";
 import { InvalidMigration } from "./changes.ts";
 import type {
   OrdinaryStep,
+  SecurityNote,
   ReplacedDictionary,
   Replacing,
   Reviewed,
@@ -412,11 +419,6 @@ const ordinaryView = Schema.is(
   }),
 );
 
-export const viewDefiner = (ast: unknown) =>
-  writingView(ast) || storedView(ast)
-    ? ast.sql_security?.definer?.username.name
-    : undefined;
-
 const refusedTable = (ast: unknown) => unsupported(createClauses(ast, engines));
 const refusedAlter = (ast: unknown) => unsupported(alterClauses(ast));
 const refusedView = (ast: unknown) => unsupported(viewClauses(ast, localName));
@@ -759,8 +761,10 @@ const validate = Effect.fn("Migration.validate")(function* (
   const storedDrops = new Set<string>();
   const engineOf = new Map<string, string>();
   const ordinary = new Map<string, OrdinaryStep>();
-  // Who runs each ordinary view that any earlier statement created.
+  // Who runs each view that any earlier statement created, also if it was dropped.
   const runs = new Map<string, string>();
+  const runsMaterialized = new Map<string, string>();
+  const security = new Map<string, SecurityNote>();
   const replacedDictionaries = new Map<string, ReplacedDictionary>();
   const unseen = new Map<string, Set<string>>();
   const undeletable = new Map<string, boolean>();
@@ -780,6 +784,7 @@ const validate = Effect.fn("Migration.validate")(function* (
     refreshing,
     replacing,
     ordinary,
+    security,
     replacedDictionaries,
     unseen,
     absent,
@@ -1592,8 +1597,9 @@ const validate = Effect.fn("Migration.validate")(function* (
               )
             : reads,
           replaces,
-          runs: { from, to },
         });
+        const says = securityNote(target, from, to, reads.tables);
+        if (says) security.set(step.path, says);
         return true;
       }
       if (!creates(step, "materialized view")) {
@@ -1952,6 +1958,12 @@ const validate = Effect.fn("Migration.validate")(function* (
         destination,
         ...(broken && { broken }),
       });
+      if (!alters) {
+        const from = runsMaterialized.get(step.target);
+        const says = yield* materializedNote(step.target, from, step.sql);
+        runsMaterialized.set(step.target, yield* materializedRuns(step.sql));
+        if (says) security.set(step.path, says);
+      }
       return true;
     }).pipe(
       Effect.mapError((error) =>

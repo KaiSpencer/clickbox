@@ -123,6 +123,22 @@ async function sweepDatabases(client: ClickHouseClient) {
     console.log(`Dropped test databases older than 24 hours: ${old.length}.`);
 }
 
+export async function dropUser(client: ClickHouseClient, name: string) {
+  try {
+    await client.command({ query: "DROP USER IF EXISTS " + name });
+  } catch (error) {
+    // After CREATE OR REPLACE VIEW, ClickHouse 26.3 counts its definer as in
+    // use until the server restarts. Elsewhere a view really is left over.
+    if ((error as { type?: string }).type !== "HAVE_DEPENDENT_OBJECTS")
+      throw error;
+    const [server] = await rows<{ version: string }>(
+      client,
+      "SELECT version() AS version",
+    );
+    if (!server?.version.startsWith("26.3.")) throw error;
+  }
+}
+
 async function sweepUsers(client: ClickHouseClient) {
   const old = (
     await rows<{ name: string }>(
@@ -132,8 +148,7 @@ async function sweepUsers(client: ClickHouseClient) {
   )
     .map((row) => row.name)
     .filter(expired(stampedUser, Date.now()));
-  for (const name of old)
-    await client.command({ query: "DROP USER IF EXISTS " + name });
+  for (const name of old) await dropUser(client, name);
   if (old.length)
     console.log(`Dropped test users older than 24 hours: ${old.length}.`);
 }

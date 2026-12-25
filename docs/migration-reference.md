@@ -11,7 +11,7 @@ Hand-written and generated migrations follow the same admission rules. Both the 
 - **Swapping two tables.** `EXCHANGE TABLES a AND b`, in a hand-written migration. See [swapping two tables](#swapping-two-tables).
 - **Integer widening.** Same signedness only, on ordinary non-key MergeTree columns. Keep the default unchanged while widening and change it separately. Use a replacement column and a verified backfill for other conversions.
 - **Ordinary views.** `CREATE VIEW`, `CREATE OR REPLACE VIEW` and `DROP VIEW`. See [ordinary views](#ordinary-views).
-- **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. Adoption can also take over [one without](existing-database.md#materialized-views-without-a-to-table). See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). Adoption keeps `DEFINER` and `SQL SECURITY` exactly as rendered. Review the saved identity and its privileges on each target. Deployment checks named accounts in `system.users` before sending DDL. A hand-written `CURRENT_USER` binds to the deploying account.
+- **Materialized views.** Incremental materialized views, and views with `REFRESH`, all with an explicit `TO` destination. Adoption can also take over [one without](existing-database.md#materialized-views-without-a-to-table). See [view queries](#view-queries), [views with a schedule](#views-with-a-schedule) and [views that replace their table](#views-that-replace-their-table). They can say [who runs them](#who-runs-a-materialized-view).
 - **Dictionaries.** `CREATE DICTIONARY` in a migration or in `schema/`, and `CREATE OR REPLACE DICTIONARY` and `DROP DICTIONARY` in a migration. See [dictionaries](#dictionaries).
 - **Data.** `INSERT … VALUES` with literal rows, for seed data.
 - **Replication.** `ReplicatedMergeTree` and its variants, in a `Replicated` database on servers that you run yourself. Clickbox refuses distributed DDL such as `ON CLUSTER`. See [replicated tables](#replicated-tables). On [ClickHouse Cloud](#clickhouse-cloud), write the plain engines.
@@ -299,6 +299,32 @@ Only rows inserted later use the new query. Rows already in the `TO` table keep 
 
 Every column that the query returns must exist in the `TO` table. ClickHouse checks this for a new view, but not for `MODIFY QUERY`: it then drops the values of a misspelled column on every insert, without an error. Clickbox refuses such a query. It also refuses one that leaves the view unable to write, even if a later statement in the migration would fix that. `migrate plan` and `migrate apply` also stop if an unmanaged view on the server would lead the view back to its own source table.
 
+### Who runs a materialized view
+
+ClickHouse can run the query of a view with the rights of one user. Write the clause after the `TO` table and the column list:
+
+```sql
+CREATE MATERIALIZED VIEW counts TO totals DEFINER = pipeline SQL SECURITY DEFINER AS
+SELECT id FROM events WHERE id IN (SELECT id FROM users);
+```
+
+| Clause | Whose rights ClickHouse checks |
+| --- | --- |
+| None, without `REFRESH` | Whoever inserts into `events` needs `SELECT` on the other tables that the query reads, here `users`. Without it, their inserts fail. Nobody needs rights on `totals` |
+| `DEFINER = pipeline SQL SECURITY DEFINER` | Those of `pipeline`, who needs `SELECT` on every table that the query reads and `INSERT` on `totals`. Without them, every insert into `events` fails, or every refresh |
+| `DEFINER = CURRENT_USER SQL SECURITY DEFINER`, or none with `REFRESH` | The same for the account that deploys the view |
+| `SQL SECURITY NONE` | Nobody's |
+
+If the view [replaces its table](#views-that-replace-their-table), the user needs `SELECT`, `INSERT`, `CREATE TABLE` and `DROP TABLE` on the whole database. Otherwise ClickHouse refuses to create the view.
+
+- `migrate plan` and `ci` name the user, the rights that they need and any change of the clause. Clickbox does not check these rights.
+- A view that is dropped and created again without its clause loses it. Clickbox does not refuse that, unlike for [ordinary views](#ordinary-views), but `migrate plan` says what it means for your inserts, and `apply` repeats it when it asks for approval. `migrate generate` and `schema push` stop if the view in `schema/` has lost its clause. To remove it on purpose, write the migration by hand.
+- `schema diff` reports a changed clause, in `--json` as `runs`. If the migration leaves the user to the deploying account, Clickbox cannot tell whether somebody chose another user on the server later, so it does not report that. It does report a change to `SQL SECURITY NONE` and, without `REFRESH`, a clause that is gone. Name the user if you want every change reported.
+- If the migrations name a user and `schema/` now leaves it to the deploying account, `schema push` creates the view again for the account that pushes. While the two differ, a push by another account creates it again for that one, so the view can go back and forth between accounts. To stop that, name the user in `schema/` too, or run `migrate generate` and apply the migration.
+- Before the first statement, `apply` checks that a named user exists and that your account may use the clause, as for [ordinary views](#ordinary-views). It also stops if a view without `REFRESH` has no clause and the server setting `ignore_empty_sql_security_in_create_view_query` is off, because ClickHouse would then add one.
+
+Clickbox does not check who runs a view whose user name has escapes, such as `"de\x66ault"`, or whose column list has no types, such as `(id)`. `migrate plan` says so if it has a clause. `SQL SECURITY INVOKER` and a user with a host are not supported. To change the clause, drop the view and create it again. Rows inserted in between do not reach it, so pause writes first.
+
 ### Views with a schedule
 
 A view with `REFRESH … APPEND TO` runs its whole query on a schedule and adds the rows to its `TO` table:
@@ -318,7 +344,7 @@ SELECT today() AS day, count() AS events FROM events;
 
 **Changes.** `ALTER TABLE v MODIFY REFRESH … APPEND` and `ALTER TABLE v MODIFY QUERY …` change the view in place, and `migrate generate` writes them. Neither runs the query at once, and rows that are already stored stay as they are. Write the whole schedule, because `MODIFY REFRESH` also removes the settings and dependencies that you leave out. `migrate apply` needs `--confirm` for both.
 
-**User.** ClickHouse records the user who creates the view as its `DEFINER` and runs the query as that user. Unless your migration names a `DEFINER`, Clickbox does not compare it, so another deploying user is not reported as drift.
+**User.** A view with a schedule runs with the rights of the account that creates it, unless it names another user or has `SQL SECURITY NONE`. See [who runs a materialized view](#who-runs-a-materialized-view).
 
 ### Views that replace their table
 

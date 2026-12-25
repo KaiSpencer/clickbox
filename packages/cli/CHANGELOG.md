@@ -1,5 +1,32 @@
 # clickbox-cli
 
+## 0.12.0
+
+### Minor Changes
+
+- 578c26f: `migrate generate --drop-view` can drop a materialized view without a `TO` table. This deletes its rows, so `migrate plan` says how many rows and bytes each view has, and the approval covers exactly that view and its internal table. It refuses this in a self-hosted `Replicated` database, where other replicas can hold other rows. If someone dropped the view already, `migrate apply` and `schema accept --drop-view` can record that, but only if its internal table is gone too.
+- bcb9879: Record existing replicated tables and changes made to them by hand. `migrate adopt --apply` and `schema accept` now work in projects with replicated tables, from any server, because all replicas share one history. Both need `SELECT` on `system.zookeeper` and stop, before they write anything, if a replica does not have the current definition of a table. `schema accept` still refuses a column of a replicated table with a new type. Backfills and rebuilds do not work with these tables yet.
+
+  `migrate plan` now also warns about a view that may have missed rows if a pending migration drops or changes that view.
+
+- 64d5787: Apply migrations with replicated tables, in a `Replicated` database on servers that you run yourself. `migrate apply` creates, changes, renames and drops them, together with views and dictionaries, and all replicas share one migration history. It reports an `ALTER` as done only when every replica has the change, which needs `SELECT` on `system.zookeeper`. After a lost answer, `migrate resolve` finds out from Keeper what happened. Seeds, changes that rewrite rows, backfills and rebuilds do not work with these tables yet.
+- 5a4f64e: Use replicated tables in `external/`. `schema pull --external` accepts them, and views can read them. Before `migrate apply` creates a materialized view in a project with replicated tables, or changes its query, it checks that every replicated table the view reads has exactly the replicas of the database. A replica outside the database would get rows that the view never sees. It also refuses a view that joins or refreshes from an external table with different rows on each server. `migrate plan` warns about new and existing views.
+- 452ba37: Notice a stopped change of a replicated table. If somebody runs `KILL MUTATION` while `DROP COLUMN`, `RENAME COLUMN`, `DROP INDEX`, `DROP PROJECTION` or a new `TTL` still changes stored parts, `migrate apply` and `migrate resolve` no longer report the statement as done, because a replica can still have the old parts. The attempt stays open, and the recovery guide says how to check and repair each replica. After that, `migrate resolve <attempt-id> --repaired` records the statement without sending it again. `migrate status` shows that a person confirmed it.
+- 93aade7: Correct replicated tables with `schema restore` and `schema push`, from any server. After each statement, they wait until every replica has the change, and stop before the next one if a replica does not. The approval also covers the set of replicas, so preview again after adding or removing a server. With `--confirm`, both need `SELECT` on `system.zookeeper`. If one of them stops halfway, the message says how many statements ran on every server and how to check each server.
+- 7269293: Manage ordinary views with `DEFINER = user SQL SECURITY DEFINER`, `SQL SECURITY INVOKER` or `SQL SECURITY NONE`, also when you adopt a database. The clause decides who can read the rows behind a view, so it never changes silently. `migrate plan`, `ci` and `schema diff` name the old and the new clause. A statement that creates a view again without its clause is refused, because ClickHouse would remove the clause without an error. To remove it, write `SQL SECURITY INVOKER` once. Before the first statement, `apply` checks that the user exists and that your account has the grant for the clause.
+
+### Patch Changes
+
+- d8c99a1: `migrate apply` works again for a table or view that uses `sipHash64Keyed`, `sipHash128Keyed` or `sipHash128ReferenceKeyed`. On ClickHouse 26.3, 26.8 and 26.12, `apply` failed after it had created such an object and then refused every later migration, because the server shows `[HIDDEN]` instead of the key and Clickbox took that for a change. ClickHouse 26.4 and 26.7 show the key and were not affected.
+
+  If you are stuck there, upgrade and run `migrate apply` again. The object was created correctly, so you do not need to change your migrations or the database. If anything else in the definition differs, `schema diff` still shows it.
+
+  If you followed the earlier advice and keep such a view outside your migrations, you can manage it again: drop the view by hand, then create it with a new migration. New rows that arrive while a materialized view is missing do not reach its table, so stop the inserts first.
+
+- c05f167: `migrate apply` no longer deletes the rows of a materialized view that took the name of one from your migrations. If a run created a view and then dropped it, someone could replace the view in between with one that has no `TO` table, and `DROP VIEW` deleted its rows without an approval. Clickbox now checks right before every `DROP VIEW` that the view still writes to a `TO` table.
+
+  It also compares the UUID of a table or view right before every statement that changes, renames or drops it. If someone replaced it, `apply` stops and that statement is not sent. Before, `DROP TABLE` or `DROP COLUMN` could reach the new table, and other changes could end with an unknown outcome. Databases with the `Ordinary` engine have no UUIDs, so Clickbox cannot detect a replacement of the same kind there.
+
 ## 0.11.0
 
 ### Minor Changes

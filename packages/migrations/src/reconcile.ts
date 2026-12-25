@@ -36,7 +36,12 @@ import {
 } from "./definition.ts";
 import { serverException } from "./attempt.ts";
 import { checkStated, lastViews } from "./view-security.ts";
-import { checkDefiners, checkDeployer } from "./view-rights.ts";
+import {
+  checkDefiners,
+  checkDeployer,
+  keepNamed,
+  withClauseOf,
+} from "./view-rights.ts";
 import {
   additions,
   notReady,
@@ -629,15 +634,23 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         );
     // The live state may already match the desired definitions.
     // Compare ordinary views as they are: drift gave them the recorded types.
+    const before = actual;
+    // The same for who runs a materialized view: where the migrations leave that
+    // open, drift took the name out, and schema/ can have it.
     actual = yield* alignLive(
       db,
       desired,
       source,
-      actual.map(
-        (t) =>
-          (t.engine === "View" && live.find((l) => l.name === t.name)) || t,
-      ),
+      yield* Effect.forEach(actual, (t) => {
+        const found = live.find((l) => l.name === t.name);
+        return !found || objectOf(t.engine) === "table"
+          ? Effect.succeed(t)
+          : t.engine === "View"
+            ? Effect.succeed(found)
+            : withClauseOf(t, found);
+      }),
     );
+    actual = yield* keepNamed(before, actual);
   }
   // Plan with what the server shows, so that a hidden key alone changes nothing.
   // A view or dictionary with another change is created again as a whole, which

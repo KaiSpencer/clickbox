@@ -9,7 +9,7 @@ import { backfillTable, JournalName } from "@clickbox/migrations/journal";
 import { createMigration } from "@clickbox/migrations/source";
 import { clickboxJson, root } from "./fixtures.ts";
 import { TestServer } from "clickbox/testing/effect";
-import { serverUrl, userName } from "./setup.ts";
+import { dropUser, serverUrl, userName } from "./setup.ts";
 import { basename, dirname, join } from "node:path";
 
 export const connect = (url: string) =>
@@ -99,16 +99,7 @@ export const role = Effect.fn("Fixture.role")(function* (
         query: `CREATE USER ${name} IDENTIFIED BY '${password}'`,
       }),
     ),
-    () =>
-      Effect.promise(() =>
-        admin
-          .command({ query: "DROP USER IF EXISTS " + name })
-          .catch((error) => {
-            // After CREATE OR REPLACE VIEW, ClickHouse 26.3 counts its
-            // definer as in use until the server restarts.
-            if (error?.type !== "HAVE_DEPENDENT_OBJECTS") throw error;
-          }),
-      ),
+    () => Effect.promise(() => dropUser(admin, name)),
   );
   for (const grant of grants)
     yield* Effect.tryPromise(() =>
