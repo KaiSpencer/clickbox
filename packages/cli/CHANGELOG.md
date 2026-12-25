@@ -1,5 +1,15 @@
 # clickbox-cli
 
+## 0.14.0
+
+### Minor Changes
+
+- 5b4d6ff: `backfill reverify` and migrations that wait for a backfill now work in projects with replicated tables. Right before such a migration runs, Clickbox waits until every replica has all rows of the backfill, also those that views wrote. A seed now waits for the tables that views on its target join, because a server that lags would leave out rows of the view without an error.
+
+### Patch Changes
+
+- 6fb47b4: Fix wrong numbers from `clickbox insights --cluster` on ClickHouse 26.4, 26.5, 26.6 and 26.7. The numbers of one server were shown for every server of the cluster, without a warning, so totals, p95 and comparisons were wrong. Run the command again if you used it on one of these versions. Clickbox now also stops with an error if ClickHouse returns the numbers of one server for another one.
+
 ## 0.13.0
 
 ### Minor Changes
