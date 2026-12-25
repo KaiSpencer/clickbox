@@ -502,7 +502,7 @@ const feeding = Effect.gen(function* () {
       Effect.as("stored"),
       Effect.catch((error) => Effect.succeed(String(error.cause))),
     );
-  return { ...p, owner, account, insert };
+  return { ...p, owner, account, writer, insert };
 });
 
 serverTests("who runs a materialized view", (it) => {
@@ -516,14 +516,31 @@ serverTests("who runs a materialized view", (it) => {
         yield* p.clean;
         expect(yield* p.insert(1)).toBe("stored");
         yield* p.addMigration("lost", `DROP VIEW mv;\n${materialized("")}`);
-        const text = `mv loses ${clause}. Whoever inserts into events then needs SELECT on users. Without it, their inserts fail.`;
+        const text = `mv loses ${clause}. Whoever inserts into events then needs SELECT on events, users. Without it, their inserts fail.`;
         const plan = yield* p.exec(["migrate", "plan"]);
         expect(plan.confirmation).toBeTruthy();
         expect(plan.statements.at(-1).warning).toContain(text);
         yield* p.exec(["migrate", "apply"], RegExp(text + ".*--confirm"));
         yield* p.apply();
         yield* p.clean;
-        expect(yield* p.insert(2)).toMatch(/SELECT\S* ON \S+\.users/);
+        // ClickHouse names one table at a time, and versions start with another.
+        const denied = /necessary to have the grant SELECT/;
+        const grant = (table: string) =>
+          admin(`GRANT SELECT ON ${p.database}.${table} TO ${p.writer.name}`);
+        expect(yield* p.insert(2)).toMatch(denied);
+        yield* grant("users");
+        expect(yield* p.insert(2)).toMatch(/SELECT\S* ON \S+\.events/);
+        yield* grant("events");
+        expect(yield* p.insert(2)).toBe("stored");
+        // Also if the query reads nothing but the inserted rows.
+        yield* p.migrate(
+          "DROP VIEW mv",
+          "CREATE MATERIALIZED VIEW mv TO totals AS SELECT id FROM events",
+        );
+        yield* admin(
+          `REVOKE SELECT ON ${p.database}.events FROM ${p.writer.name}`,
+        );
+        expect(yield* p.insert(3)).toMatch(/SELECT\S* ON \S+\.events/);
       }),
   );
 

@@ -310,7 +310,7 @@ SELECT id FROM events WHERE id IN (SELECT id FROM users);
 
 | Clause | Whose rights ClickHouse checks |
 | --- | --- |
-| None, without `REFRESH` | Whoever inserts into `events` needs `SELECT` on the other tables that the query reads, here `users`. Without it, their inserts fail. Nobody needs rights on `totals` |
+| None, without `REFRESH` | Whoever inserts into `events` needs `SELECT` on every table that the query reads, here `events` and `users`. Without it, their inserts fail. Nobody needs rights on `totals` |
 | `DEFINER = pipeline SQL SECURITY DEFINER` | Those of `pipeline`, who needs `SELECT` on every table that the query reads and `INSERT` on `totals`. Without them, every insert into `events` fails, or every refresh |
 | `DEFINER = CURRENT_USER SQL SECURITY DEFINER`, or none with `REFRESH` | The same for the account that deploys the view |
 | `SQL SECURITY NONE` | Nobody's |
@@ -444,7 +444,7 @@ Always name the user: Clickbox refuses `CURRENT_USER`, `SQL SECURITY DEFINER` wi
 
 Before the first statement, `apply` checks that the user exists, and that your account may use the clause. That needs `SET DEFINER ON reporting`, or `ALLOW SQL SECURITY NONE ON *.*`. If it cannot read `system.users`, it says so and leaves the check to ClickHouse. It also stops if your account has another value for `default_normal_view_sql_security` than `INVOKER`, unless it can see in `system.server_settings` that the server ignores that. Then write the clause in every view.
 
-To change the clause, replace the view. `ALTER TABLE … MODIFY SQL SECURITY` is not supported. On ClickHouse 26.3, `DROP USER` may then still refuse the former definer as in use, until the server restarts.
+To change the clause, replace the view. `ALTER TABLE … MODIFY SQL SECURITY` is not supported. On ClickHouse 26.3 to 26.6, `DROP USER` may then still refuse the former definer as in use, until the server restarts.
 
 **Views that Clickbox does not manage.** `plan` and `apply` stop before a view is dropped or replaced if an unmanaged object reads it, as described in [checks on dependent objects](#checks-on-dependent-objects).
 
