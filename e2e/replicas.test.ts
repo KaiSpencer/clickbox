@@ -3938,14 +3938,38 @@ it.effect("reads the query logs of a cluster", () =>
       compared: true,
       limits: true,
     });
-    // This account cannot reset its setting.
+    // This account cannot reset its setting, except on ClickHouse 26.4, which
+    // accepts DEFAULT for it. Then nothing is hidden.
+    const constant = "log_queries_min_type = 'QUERY_FINISH' CONST";
+    yield* send(0, "ALTER USER insights SETTINGS " + constant);
+    const resets = yield* Effect.promise(async () => {
+      const client = createClient({ url });
+      try {
+        await client.command({
+          query: "SELECT 1 SETTINGS log_queries_min_type = DEFAULT",
+        });
+        return true;
+      } catch (error) {
+        expect(error).toMatchObject({ code: "452" });
+        return false;
+      } finally {
+        await client.close();
+      }
+    });
     const fixed = yield* shown(
-      "log_queries_min_type = 'QUERY_FINISH' CONST",
+      constant,
       "log_queries_min_type = 'EXCEPTION_WHILE_PROCESSING'",
     );
     expect(fixed).toMatchObject({ compared: false, limits: true });
-    expect(fixed.notes).toContain(hidden);
+    if (resets) {
+      expect(fixed.notes).toContain("failed queries");
+      expect(fixed.notes).not.toContain(hidden);
+    } else expect(fixed.notes).toContain(hidden);
 
+    const [year, month] = (yield* json()).servers[0].version
+      .split(".")
+      .map(Number);
+    const oldAnalyzer = year === 26 && month < 9;
     // Accounts that get one row, or part of a result, still get every server.
     for (const settings of [
       "limit = 1",
@@ -3953,12 +3977,17 @@ it.effect("reads the query logs of a cluster", () =>
       "distributed_group_by_no_merge = 2",
       "max_result_rows = 1, result_overflow_mode = 'break', max_block_size = 1",
       "aggregate_functions_null_for_empty = 1, readonly = 1",
+      "empty_result_for_aggregation_by_empty_set = 1, readonly = 1",
+      // ClickHouse 26.9 and later refuse this.
+      ...(oldAnalyzer ? ["enable_analyzer = 0"] : []),
     ]) {
       yield* send(0, "ALTER USER insights SETTINGS " + settings);
       expect(yield* json("pair"), settings).toMatchObject({
         compared: true,
         servers: [{ name: "replica1" }, { name: "replica2" }],
-        queries: [{ runs: 60, previous: { runs: 60 } }],
+        queries: [
+          { runs: 60, totalMs: 9000, previous: { runs: 60, totalMs: 6000 } },
+        ],
       });
     }
     yield* send(0, "ALTER USER insights SETTINGS NONE");
@@ -3990,8 +4019,13 @@ it.effect("reads the query logs of a cluster", () =>
       complete: true,
       queries: [{ runs: 60, previous: null, newVersionSince: null }],
     });
-    expect(shorter.notes.join("\n")).toContain(
-      "because the shortest log of these servers starts at",
+    // The first server has runs of ten days ago.
+    const start =
+      /because the shortest log of these servers starts at (\S+) (\S+) UTC/.exec(
+        shorter.notes.join("\n"),
+      )!;
+    expect(Date.parse(`${start[1]}T${start[2]}Z`)).toBeGreaterThan(
+      Date.now() - 2 * 86_400_000,
     );
 
     yield* Effect.tryPromise(() =>
