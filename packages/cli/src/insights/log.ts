@@ -378,7 +378,7 @@ const untaggedLines = (
   onCluster: boolean,
 ) => {
   const now = isCurrent(period);
-  return `(SELECT arrayStringConcat(groupArray(line), '\\n') FROM (
+  return `FROM (
   SELECT concat(toString(normalized_query_hash), ' ',
     ifNull(toString(anyIf(query_kind, query_kind NOT IN ('', 'None'))), ''), ' ',
     arrayStringConcat([
@@ -395,7 +395,7 @@ const untaggedLines = (
   }
   ORDER BY ${mostExpensive[by]}${now}) DESC, normalized_query_hash
   LIMIT ${mostUntagged + 1}
-))`;
+)`;
 };
 function parseUntagged(line: string): Untagged {
   const [hash, kind, ...rest] = line.split(" ");
@@ -426,10 +426,11 @@ const setForLogging = `(SELECT arrayStringConcat(groupArrayIf(name, changed), ' 
   FROM system.settings WHERE name IN (${loggingSettings.map((name) => `'${name}'`).join(", ")}))`;
 const logging = `${setting("log_queries")} IN ('1', 'true') ? '1' : '0' AS logQueries,
   ${setting("log_queries_probability")} AS logProbability,
-  (SELECT ifNull(countIf(changed), 0) = 2 FROM system.settings
-    WHERE name IN ('log_queries', 'log_queries_probability')) ? '1' : '0' AS logSample,
   toString(toFloat64(getSetting('log_queries_min_query_duration_ms'))) AS logMinMs,
   ${setting("log_queries_min_type")} AS logMinType`;
+const logSample = `ifNull(countIf(changed), 0) = 2 ? '1' : '0'`;
+const fromLogSample = `FROM system.settings
+    WHERE name IN ('log_queries', 'log_queries_probability')`;
 
 /** Adds up what the servers of a cluster logged for the same hash. */
 export function merge(all: Usage[]): Usage[] {
@@ -464,6 +465,43 @@ export function merge(all: Usage[]): Usage[] {
 const quote = (text: string) =>
   "'" + text.replace(/[\\']/g, (character) => "\\" + character) + "'";
 
+/** A value that takes a read of a table. */
+type Part = { name: string; value: string; from: string };
+// Scalar subqueries on one server. On a cluster, ClickHouse 26.4 to 26.7
+// evaluates those on the first server and uses the values for the others. With
+// hostName() in them, that still happens without the new analyzer. Joins do
+// not, but they have limits of their own, which an account can set.
+//
+// LEFT, because a setting can make an aggregate return no row. ALL, because a
+// setting can take the default away. UNION ALL would not keep to the account's
+// max_bytes_to_read.
+const combine = (parts: Part[], onCluster: boolean) =>
+  onCluster
+    ? {
+        select: `${parts.map(({ name }) => name).join(", ")},
+  arrayStringConcat(arrayDistinct(arrayFilter(reader -> reader != '', [answered, ${parts
+    .map(({ name }) => `ifNull(reader_${name}, '')`)
+    .join(", ")}])), '\\n') AS readers`,
+        from: `
+FROM (SELECT 1 AS one, ${identity} AS answered) AS server
+${parts
+  .map(
+    ({ name, value, from }) =>
+      `ALL LEFT JOIN (SELECT 1 AS one_${name}, ${value} AS ${name}, ${identity} AS reader_${name}
+  ${from}) AS joined_${name} ON one = one_${name}`,
+  )
+  .join("\n")}`,
+      }
+    : {
+        select: parts
+          .map(
+            ({ name, value, from }) => `(SELECT ${value} ${from}) AS ${name}`,
+          )
+          .join(",\n  "),
+        from: "",
+      };
+const allLines = `arrayStringConcat(groupArray(line), '\\n')`;
+
 // One statement, because a load balancer can send two to different servers.
 // Everything is text, because settings of the account change how JSON shows
 // numbers and tuples. event_date is the partition and sorting key, so older
@@ -485,15 +523,51 @@ const statement = (
     AND event_time >= now() - INTERVAL ${window} SECOND
     AND type != 'QueryStart' AND is_initial_query
     AND current_database = ${database === undefined ? "currentDatabase()" : quote(database)}`;
+  const onCluster = database !== undefined;
+  const { select, from } = combine(
+    [
+      {
+        name: "older",
+        value: `min(event_date) > toDate(0) AND min(event_date) < ${day} ? '1' : '0'`,
+        from: "FROM system.query_log",
+      },
+      {
+        name: "start",
+        value: "toString(toUnixTimestamp(min(event_time)))",
+        from: `FROM system.query_log WHERE event_date >= ${day}`,
+      },
+      { name: "logSample", value: logSample, from: fromLogSample },
+      {
+        name: "lines",
+        value: allLines,
+        from: `FROM (
+  SELECT concat(${tag} AS hash, ' ', arrayStringConcat([
+    ${measures(period)
+      .map((value) => `toString(ifNull(${value}, 0))`)
+      .join(",\n    ")}
+  ], ' ')) AS line
+  FROM system.query_log
+  WHERE ${where}
+  GROUP BY hash)`,
+      },
+      ...(untaggedBy
+        ? [
+            {
+              name: "untagged",
+              value: allLines,
+              from: untaggedLines(period, untaggedBy, where, onCluster),
+            },
+          ]
+        : []),
+    ],
+    onCluster,
+  );
   return `SELECT
   hostName() AS name, ${
     database === undefined ? "currentDatabase() AS database, " : ""
   }toString(serverUUID()) AS id, version() AS version,
   toString(toUnixTimestamp(now())) AS now,
-  (SELECT min(event_date) > toDate(0) AND min(event_date) < ${day}
-    ? '1' : '0' FROM system.query_log) AS older,
-  (SELECT toString(toUnixTimestamp(min(event_time)))
-    FROM system.query_log WHERE event_date >= ${day}) AS start,
+  ${select},${untaggedBy ? "" : "\n  '' AS untagged,"}
   ${logging},
   (${isSet("max_execution_time")} AND ${setting("timeout_overflow_mode")} != 'throw')
     OR ((${isSet("max_rows_to_read")} OR ${isSet("max_bytes_to_read")})
@@ -511,18 +585,7 @@ const statement = (
     ? '1' : '0' AS mayStopEarly,
   ${isWithin("max_execution_time", seconds)} ? '1' : '0' AS timeLimit,
   ${isWithin("max_memory_usage", memory)} ? '1' : '0' AS memoryLimit,
-  ${isWithin("max_threads", threads)} ? '1' : '0' AS threadLimit,
-  (SELECT arrayStringConcat(groupArray(line), '\\n') FROM (
-  SELECT concat(${tag} AS hash, ' ', arrayStringConcat([
-    ${measures(period)
-      .map((value) => `toString(ifNull(${value}, 0))`)
-      .join(",\n    ")}
-  ], ' ')) AS line
-  FROM system.query_log
-  WHERE ${where}
-  GROUP BY hash
-)) AS lines,
-  ${untaggedBy ? untaggedLines(period, untaggedBy, where, database !== undefined) : "''"} AS untagged`;
+  ${isWithin("max_threads", threads)} ? '1' : '0' AS threadLimit${from}`;
 };
 // The columns of the statement on each server of a cluster.
 const fields = [
@@ -532,17 +595,18 @@ const fields = [
   "now",
   "older",
   "start",
+  "logSample",
+  "lines",
+  "untagged",
+  "readers",
   "logQueries",
   "logProbability",
-  "logSample",
   "logMinMs",
   "logMinType",
   "mayStopEarly",
   "timeLimit",
   "memoryLimit",
   "threadLimit",
-  "lines",
-  "untagged",
 ] as const;
 // A view, because reading the table itself through a cluster takes access to
 // all of its columns, also the ones with SQL text. Each server adds up its own.
@@ -580,6 +644,8 @@ type Row = Record<
   /** Only without a cluster. */
   database?: string;
   id: string;
+  /** Every server that computed a part of this row. Only with a cluster. */
+  readers?: string;
 };
 /** The server that answered before the cluster was read. */
 type Reader = Pick<
@@ -610,6 +676,8 @@ function untagged(rows: Row[]) {
 }
 
 const identify = (row: Row) => row.name + " " + row.id;
+// ClickHouse 26.4 to 26.7 can use what one server computed for the others.
+const isMixed = (row: Row) => row.readers !== identify(row);
 
 export const readLog = Effect.fn("Insights.readLog")(function* (
   period: number,
@@ -721,6 +789,12 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
         return attempt;
       }),
     );
+    if (cluster !== undefined && found.some(isMixed))
+      return yield* Effect.fail(
+        new LogError(
+          `ClickHouse returned numbers of one server of cluster ${cluster} for another one, so none are shown. Run the command without --cluster to read one server.`,
+        ),
+      );
     if (!found.length)
       return yield* Effect.fail(
         new LogError(`No server of cluster ${cluster} answered.`),
@@ -820,7 +894,8 @@ export const readLog = Effect.fn("Insights.readLog")(function* (
   // The other servers have a current database and settings of their own.
   const [first] = (yield* read(
     `SELECT currentDatabase() AS database, ${identity} AS reader,
-  ${setForLogging} AS sent, ${logging}`,
+  ${setForLogging} AS sent, ${logging},
+  (SELECT ${logSample} ${fromLogSample}) AS logSample`,
     {},
   ).pipe(
     // Nothing of the cluster was used yet.

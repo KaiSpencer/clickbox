@@ -753,6 +753,59 @@ it.live.each([
   }),
 );
 
+it.live("shows no numbers that another server of the cluster computed", () =>
+  Effect.gen(function* () {
+    let readers: string[] = [];
+    const server = yield* Effect.acquireRelease(
+      Effect.callback<ReturnType<typeof createServer>>((resume) => {
+        const http = createServer((request, response) => {
+          let body = "";
+          request.on("data", (chunk) => (body += chunk));
+          request.on("end", () => {
+            const servers = readers.map((read, i) =>
+              JSON.stringify({ name: "ch-" + i, id: "id", readers: read }),
+            );
+            response.end(
+              JSON.stringify({
+                data: [
+                  body.includes("clusterAllReplicas")
+                    ? { servers: servers.join("\n"), skips: "0", sent: "" }
+                    : { database: "app", reader: "ch-0 id", sent: "" },
+                ],
+              }),
+            );
+          });
+        });
+        http.listen(0, "127.0.0.1", () => resume(Effect.succeed(http)));
+      }),
+      (http) =>
+        Effect.sync(() => {
+          http.closeAllConnections();
+          http.close();
+        }),
+    );
+    const { port } = server.address() as AddressInfo;
+    const read = readLog(3600, "pair").pipe(
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromUnknown({
+            CLICKBOX_URL: `http://127.0.0.1:${port}/app`,
+          }),
+        ),
+      ),
+    );
+    readers = ["ch-0 id", "ch-1 id"];
+    expect((yield* read).servers).toHaveLength(2);
+    // All of the second row, or only a part of it.
+    for (const second of ["ch-0 id", "ch-0 id\nch-1 id"]) {
+      readers = ["ch-0 id", second];
+      expect((yield* Effect.flip(read)).message).toContain(
+        "returned numbers of one server of cluster pair for another one",
+      );
+    }
+  }),
+);
+
 it.live("reads a table only from the server whose log it read", () =>
   Effect.gen(function* () {
     let requests = 0;

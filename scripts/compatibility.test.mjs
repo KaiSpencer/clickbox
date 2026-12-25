@@ -1,6 +1,6 @@
 import { test } from "vitest";
 import assert from "node:assert/strict";
-import { matrix, releases, validate } from "./compatibility.mjs";
+import { matrix, releases, replicaJobs, validate } from "./compatibility.mjs";
 import { issueUpdate, proposal } from "./compatibility-report.mjs";
 import range from "../compatibility.json" with { type: "json" };
 
@@ -29,6 +29,18 @@ test("resolves requested releases and deduplicates a stable alias", async () => 
   for (const job of pr)
     if (range.pins[job.tag])
       assert.equal(job.expected, range.pins[job.tag].version);
+});
+test("tests two servers on every supported release", async () => {
+  const resolve = (tag) => tag;
+  const tags = (jobs) => jobs.map(({ tag }) => tag);
+  const supported = releases(range.minimum, range.testedThrough);
+  for (const pr of [false, true])
+    assert.deepEqual(
+      tags(replicaJobs(await matrix("", resolve, pr))),
+      supported,
+    );
+  const head = await matrix("head", resolve);
+  assert.deepEqual(tags(replicaJobs(head, "head")), ["head"]);
 });
 test("only proposes consecutive verified releases and keeps shared pins", () => {
   const current = {

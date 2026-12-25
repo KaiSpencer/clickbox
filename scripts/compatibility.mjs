@@ -146,6 +146,10 @@ export async function matrix(request, resolve = resolveTag, pr = false) {
   return [...jobs.values()];
 }
 
+/** Two servers for each supported series, but not for the canaries. */
+export const replicaJobs = (jobs, request) =>
+  jobs.filter(({ tag }) => request || !["latest", "head"].includes(tag));
+
 if (import.meta.main) {
   const [action, request] = process.argv.slice(2);
   sync(range, action === "sync");
@@ -161,11 +165,7 @@ if (import.meta.main) {
     );
     const outputs = [
       "jobs=" + JSON.stringify(jobs),
-      // Two servers for each, so a nightly run tests only the pinned series.
-      "replicas=" +
-        JSON.stringify(
-          jobs.filter(({ tag }) => request || Object.hasOwn(range.pins, tag)),
-        ),
+      "replicas=" + JSON.stringify(replicaJobs(jobs, request)),
       "reference=" + range.reference,
       "maximum=" + range.testedThrough,
     ];

@@ -1056,6 +1056,17 @@ export default [
         const { stdout: asNull } = p.start(["--json"], nulls.url);
         expect(JSON.parse(asNull).queries).toEqual(both.queries);
 
+        // One server is read without joins, so their limits do not matter.
+        const joins = yield* p.account;
+        yield* Effect.promise(() =>
+          p.admin.command({
+            query: `ALTER USER ${joins.name} SETTINGS join_algorithm='hash', max_bytes_in_join=1, join_overflow_mode='throw'`,
+          }),
+        );
+        const unjoined = p.start(["--json"], joins.url);
+        expect(unjoined.status, unjoined.stdout + unjoined.stderr).toBe(0);
+        expect(JSON.parse(unjoined.stdout).queries).toEqual(both.queries);
+
         // Both periods are too much for this account, but one is not.
         const other = yield* p.account;
         const [{ rows }] = (yield* Effect.promise(async () =>
