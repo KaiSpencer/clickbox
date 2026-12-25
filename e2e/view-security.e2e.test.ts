@@ -532,6 +532,10 @@ serverTests("who runs a materialized view", (it) => {
         expect(yield* p.insert(2)).toMatch(/SELECT\S* ON \S+\.events/);
         yield* grant("events");
         expect(yield* p.insert(2)).toBe("stored");
+        yield* admin(
+          `REVOKE SELECT ON ${p.database}.users FROM ${p.writer.name}`,
+        );
+        expect(yield* p.insert(2)).toMatch(/SELECT\S* ON \S+\.users/);
         // Also if the query reads nothing but the inserted rows.
         yield* p.migrate(
           "DROP VIEW mv",
