@@ -67,7 +67,7 @@ If a journal write is not confirmed by every replica, Clickbox stops and does no
 
 An `INSERT` is not in that log.
 
-**If the message says "ClickHouse accepted this INSERT",** the rows are written, and only the check that every replica has them is open. `migrate status` says so too. Do not insert the rows again. Repair the replica that the message names, then run `migrate resolve <attempt-id>` or `migrate apply`, on any server. If the message says that Clickbox could not confirm this in the history, make sure that all replicas are online and run `migrate resolve <attempt-id>` on the server that ran the `INSERT`.
+**If the message says "ClickHouse accepted this INSERT",** the rows are written, and only the check that every replica has them is open. `migrate status` says so too, unless Clickbox could not write that to the history. Then it calls the outcome unknown. Do not insert the rows again. Repair the replica that the message names, then run `migrate resolve <attempt-id>` or `migrate apply`, on any server. If the message says that Clickbox could not confirm this in the history, make sure that all replicas are online and run `migrate resolve <attempt-id>` on the server that ran the `INSERT`.
 
 **Otherwise the outcome is unknown.** If the answer was lost, or ClickHouse returned an error, Clickbox does not know which rows were written. A view can fail after the table already has its rows.
 
