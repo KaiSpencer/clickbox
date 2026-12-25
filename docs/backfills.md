@@ -603,7 +603,7 @@ Rows that expired or were deleted in the source won't be in the new destination.
 
 ## Replicated tables
 
-Backfills also run in a project with [replicated tables](migration-reference.md#replicated-tables). A server copies only the rows that it already has, and a check on the same server doesn't notice what is missing. So before every batch and every check, Clickbox waits until every replica has all rows of the tables involved, their current definition, and no unfinished mutation such as `ALTER TABLE … DELETE`. These are the source, the destination, other tables that your two queries read, and the tables that views fill from the destination. The wait ends after five minutes, and the message names the replica. Fix it, then run `resume`. It goes on from there and inserts nothing twice.
+Backfills also run in a project with [replicated tables](migration-reference.md#replicated-tables). A server copies only the rows that it already has, and a check on the same server doesn't notice what is missing. So before every batch and every check, Clickbox waits until every replica has all rows of the tables involved, their current definition, and no unfinished mutation such as `ALTER TABLE … DELETE`. These are the source, the destination, other tables that your two queries read, the tables that views fill from the destination, and the other tables that those views read. The wait ends after five minutes, and the message names the replica. Fix it, then run `resume`. It goes on from there and inserts nothing twice.
 
 Any server can run any command, so you can pause on one and resume on another. Only `resolve` has to run on the server that got the batch, because only that one has it in its query log. Then `resume` works on any of them.
 
@@ -623,7 +623,7 @@ Any server can run any command, so you can pause on one and resume on another. O
 
 **What it can't see**
 
-- Other expressions that follow the time zone of the server, such as `toHour(ts)` or reading a time from text. Name a time zone in them, or make sure that all servers use the same one. The same goes for `ALIAS` columns and SQL functions of your own that use a dictionary or the server.
+- Other expressions that follow the time zone of the server, such as `toHour(ts)` or reading a time from text. Name a time zone in them, or make sure that all servers use the same one. The same goes for `ALIAS` columns, SQL functions of your own and views on the destination, if they use a dictionary or the server.
 - A mutation that somebody stopped with `KILL MUTATION`. Some replicas can have applied it and others not, for good, and nothing shows that later. If this may have happened, compare the servers. Run this on each one, with your tables:
 
   ```sql

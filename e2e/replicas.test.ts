@@ -1955,11 +1955,16 @@ it.live("copies batches only while every server has all rows", () =>
     const found = yield* shared(
       "copied",
       copySchema +
-        "CREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1;\n",
+        "CREATE TABLE sides (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_odd TO odd AS SELECT copies.id AS id FROM copies INNER JOIN sides ON sides.id = copies.id % 2;\n",
     );
-    const { at, job } = found;
+    const { at, job, migration } = found;
     yield* at(0, "migrate apply");
     yield* jobFiles(found, "copy");
+    // It has not dropped the view yet, and the new one does not exist.
+    yield* migration(
+      "20270102000000_later",
+      "DROP VIEW to_odd;\nCREATE TABLE later (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;\nCREATE MATERIALIZED VIEW to_later TO later AS SELECT id FROM copies;\n",
+    );
     const events = (from: number, n: number) =>
       send(
         0,
@@ -1997,6 +2002,13 @@ it.live("copies batches only while every server has all rows", () =>
     yield* stops(/Replica replica2 has not finished a mutation of events/);
     expect(yield* phasesOf("copied", "copy")).toEqual([]);
     yield* second("START MERGES copied.events");
+
+    // The view would leave out rows for good, although the copy is complete.
+    yield* second("STOP FETCHES copied.sides");
+    yield* send(0, "INSERT INTO copied.sides VALUES (1)");
+    yield* stops(/replica2 does not have all rows of sides yet/);
+    expect(yield* phasesOf("copied", "copy")).toEqual([]);
+    yield* second("START FETCHES copied.sides");
 
     // The batch is inserted, and only its check has to wait.
     for (const [i, table] of (["copies", "odd"] as const).entries()) {

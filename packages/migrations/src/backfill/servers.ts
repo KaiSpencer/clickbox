@@ -65,6 +65,8 @@ export const makeServers = Effect.fn("Backfill.servers")(function* (
   digest: string,
   journal: ReturnType<typeof jobJournal>,
   cluster: Cluster,
+  // The first migration that is not applied yet. Its views do not exist.
+  pending: string | undefined,
 ) {
   const next = ` Then run clickbox backfill resume ${name}. It goes on from there and inserts nothing twice.`;
   // Names a replica that is offline, instead of waiting for it.
@@ -101,10 +103,13 @@ export const makeServers = Effect.fn("Backfill.servers")(function* (
         ),
       )
     : [];
+  // A view that lacks rows of its other tables writes too little, for good.
+  const { filled, stored } = cluster.throughViews(spec.destination, pending);
   const tables = [
     ...new Set([
       spec.source,
-      ...cluster.filled({ target: spec.destination }),
+      ...filled,
+      ...stored,
       ...reads.flatMap((r) => [...r.tables]),
       ...found.map((t) => t.name),
     ]),

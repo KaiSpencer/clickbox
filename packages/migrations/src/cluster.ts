@@ -564,26 +564,29 @@ const make = (
     }
   });
   /**
-   * The tables that get rows from an insert, also through views of the migrations.
-   * Without a path, it comes after all statements.
+   * The tables that get rows from an insert, also through the views that exist
+   * before the statement with this path, or after all of them. `stored` has those
+   * whose rows these views also read, such as the other side of a join.
    */
-  const filled = (step: {
-    readonly target: string;
-    readonly path?: string;
-  }) => {
+  const throughViews = (target: string, path?: string) => {
     const active = new Map<string, ViewEdges>();
     for (const s of steps) {
-      if (s.path === step.path) break;
+      if (s.path === path) break;
       const edges = views?.get(s.path);
       if (s.kind === "dropView") active.delete(s.target);
       else if (edges) active.set(s.target, edges);
     }
-    const tables = new Set([step.target]);
-    for (const table of tables)
-      for (const { source, destination, refresh } of active.values())
-        if (source === table && !refresh) tables.add(destination);
-    return [...tables];
+    const filled = new Set([target]);
+    const stored = new Set<string>();
+    for (const table of filled)
+      for (const edges of active.values())
+        if (edges.source === table && !edges.refresh) {
+          filled.add(edges.destination);
+          for (const name of edges.stored) stored.add(name);
+        }
+    return { filled: [...filled], stored: [...stored] };
   };
+  const filled = (step: Sent) => throughViews(step.target, step.path).filled;
   /** An account can be forbidden to change a setting. */
   const checkInserts = Effect.fn("Cluster.checkInserts")(function* (
     path: string,
@@ -1063,6 +1066,10 @@ const make = (
           `${before}Clickbox cannot see the replicas of ${name}. Check system.replicas on the server.`,
         );
       if (isReplicated(table.engine)) roots.set(table.root, name);
+      else if (table.members > 1 && table.engine === "View")
+        return open(
+          `${before}${name} is a view, and Clickbox can only check tables. Read its tables directly.`,
+        );
       else if (table.members > 1)
         return open(
           `${before}${name} uses ${table.engine}, so only one server has the rows.`,
@@ -1524,7 +1531,7 @@ const make = (
     arrived,
     landed,
     complete,
-    filled,
+    throughViews,
     checkInserts,
     position,
     versionBefore,

@@ -961,7 +961,7 @@ const runOn = Effect.fn("Backfill.actionOn")(function* (
       digest,
       servers:
         cluster && copies
-          ? yield* makeServers(job, digest, journal, cluster)
+          ? yield* makeServers(job, digest, journal, cluster, pending[0]?.path)
           : undefined,
       records,
       pauses,
