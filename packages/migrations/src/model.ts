@@ -532,10 +532,10 @@ export type ReplacedDictionary = {
 export type OrdinaryStep = {
   readonly reads?: Reads;
   readonly replaces: boolean;
-  // Who runs the query after a CREATE, and who did in the last statement that
-  // created a view with this name, also if it was dropped since.
-  readonly runs?: { readonly from: string | undefined; readonly to: string };
 };
+// Who runs a view after a CREATE, in words, and whether that differs from the last
+// statement that created a view with this name, also if it was dropped since.
+export type SecurityNote = { readonly text: string; readonly changes: boolean };
 export type Reviewed = {
   // Type changes that rewrite stored values.
   rewrites: ReadonlySet<string>;
@@ -549,6 +549,7 @@ export type Reviewed = {
   replacing: ReadonlyMap<string, Replacing>;
   // Statements on ordinary views, with what a new one reads.
   ordinary: ReadonlyMap<string, OrdinaryStep>;
+  security: ReadonlyMap<string, SecurityNote>;
   // Statements that replace a dictionary, with what uses it at that point, and
   // whether the new definition takes something away from who uses the old one.
   replacedDictionaries: ReadonlyMap<string, ReplacedDictionary>;

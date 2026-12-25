@@ -90,15 +90,15 @@ serverTests("values that ClickHouse hides", (it) => {
         "CREATE VIEW b (x String) AS SELECT * FROM remote('127.0.0.1', 'system', 'one', 'u', 'PWD')",
         "CREATE VIEW c AS SELECT HMAC('sha256', 'a', 'PWD') AS x",
         "CREATE VIEW d AS SELECT encrypt('aes-128-ecb', 'a', 'PWD3456789abcdef') AS x",
-        "CREATE VIEW e AS SELECT sipHash64Keyed((toUInt64(987), toUInt64(987)), 'a') AS x",
+        "CREATE VIEW e AS SELECT sipHash64Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), 'a') AS x",
         "CREATE TABLE f (x String) ENGINE = URL('http://user:PWD@127.0.0.1/x', CSV)",
         "CREATE TABLE g (x String) ENGINE = MySQL('127.0.0.1:3306', 'db', 't', 'u', 'PWD')",
         "CREATE DICTIONARY h (id UInt64, x String) PRIMARY KEY id SOURCE(HTTP(URL 'http://user:PWD@127.0.0.1/x' FORMAT 'TSV')) LAYOUT(FLAT()) LIFETIME(0)",
-        "CREATE VIEW i AS SELECT sipHash128Keyed((toUInt64(987), toUInt64(987)), 'a') AS x",
-        "CREATE VIEW j AS SELECT sipHash128ReferenceKeyed((toUInt64(987), toUInt64(987)), 'a') AS x",
+        "CREATE VIEW i AS SELECT sipHash128Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), 'a') AS x",
+        "CREATE VIEW j AS SELECT sipHash128ReferenceKeyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), 'a') AS x",
       );
       const found = yield* rows(
-        "SELECT name, position(create_table_query, '[HIDDEN]') > 0 AS hides, match(create_table_query, 'PWD|987') AS shows FROM system.tables WHERE database = currentDatabase() ORDER BY name",
+        "SELECT name, position(create_table_query, '[HIDDEN]') > 0 AS hides, match(create_table_query, 'PWD|1987654321098765') AS shows FROM system.tables WHERE database = currentDatabase() ORDER BY name",
       );
       expect(found).toEqual(
         [..."abcdefghij"].map((name) => ({
@@ -143,13 +143,13 @@ serverTests("values that ClickHouse hides", (it) => {
   it.effect("an unchanged object with a key is no drift", () =>
     Effect.gen(function* () {
       const p = yield* project;
-      const keyed = (key = 987) =>
+      const keyed = (key = 1987654321098765) =>
         `toString(sipHash64Keyed((toUInt64(${key}), toUInt64(${key})), s))`;
       const values = [
         hmac(),
         keyed(),
-        "hex(sipHash128Keyed((toUInt64(987), toUInt64(987)), s))",
-        "hex(sipHash128ReferenceKeyed((toUInt64(987), toUInt64(987)), s))",
+        "hex(sipHash128Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), s))",
+        "hex(sipHash128ReferenceKeyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), s))",
       ];
       yield* p.applied(
         table(values.map((v, i) => `, h${i} String DEFAULT ${v}`).join("")),
@@ -170,13 +170,14 @@ serverTests("values that ClickHouse hides", (it) => {
       // Another change is still found, and then nothing takes the declared key
       // for the one on the server.
       yield* p.run(
-        view(keyed(988))
+        view(keyed(1987654321098766))
           .replace("CREATE VIEW v", "CREATE OR REPLACE VIEW v1")
           .replace("SELECT id,", "SELECT id + 1 AS id,"),
       );
       const [change, ...others] = yield* changes;
       expect([change?.name, others]).toEqual(["v1", []]);
-      if (yield* showsMore(p.rows)) expect(change!.after).toContain("988");
+      if (yield* showsMore(p.rows))
+        expect(change!.after).toContain("1987654321098766");
       else {
         expect(change!.after).toContain("sipHash64Keyed('[HIDDEN]', s)");
         const before = yield* p.state;
@@ -232,10 +233,10 @@ serverTests("values that ClickHouse hides", (it) => {
       const p = yield* project;
       const keyed = (key: number) =>
         `toString(sipHash64Keyed((toUInt64(${key}), toUInt64(${key})), s))`;
-      yield* p.applied(table(), target, writes(keyed(987)));
+      yield* p.applied(table(), target, writes(keyed(1987654321098765)));
       yield* p.addMigration(
         "key",
-        `ALTER TABLE m MODIFY QUERY SELECT id, ${keyed(988)} AS h FROM t`,
+        `ALTER TABLE m MODIFY QUERY SELECT id, ${keyed(1987654321098766)} AS h FROM t`,
       );
       const { confirmation, token } = yield* p.exec(["migrate", "plan"]);
       const lossy = yield* proxy(p.url, {
@@ -268,16 +269,23 @@ serverTests("values that ClickHouse hides", (it) => {
   for (const [name, statements, changes] of [
     [
       "v",
-      ["CREATE VIEW b AS SELECT id, s FROM t", "CREATE " + reader(987)],
       [
-        "CREATE OR REPLACE " + reader(988),
+        "CREATE VIEW b AS SELECT id, s FROM t",
+        "CREATE " + reader(1987654321098765),
+      ],
+      [
+        "CREATE OR REPLACE " + reader(1987654321098766),
         "CREATE OR REPLACE VIEW b AS SELECT id, s, 1 AS n FROM t",
       ],
     ],
     [
       "r",
-      [refreshes(987)],
-      ["DROP VIEW r", refreshes(988), "ALTER TABLE d ADD COLUMN extra String"],
+      [refreshes(1987654321098765)],
+      [
+        "DROP VIEW r",
+        refreshes(1987654321098766),
+        "ALTER TABLE d ADD COLUMN extra String",
+      ],
     ],
   ] as const)
     it.effect(`accept does not write the declared key of ${name}`, () =>
@@ -288,7 +296,7 @@ serverTests("values that ClickHouse hides", (it) => {
         yield* p.run(...changes);
         const before = yield* p.state;
         const error = yield* p.refused([name], ["schema", "accept", ...loose]);
-        expect(error).not.toContain("987");
+        expect(error).not.toContain("1987654321098765");
         expect(yield* p.state).toEqual(before);
       }),
     );
@@ -300,19 +308,19 @@ serverTests("values that ClickHouse hides", (it) => {
         `toString(sipHash64Keyed((toUInt64(${key}), toUInt64(${key})), s))`;
       const sql = (key: number, rest = "") =>
         table(`, h String DEFAULT ${keyed(key)}${rest}`);
-      yield* p.applied(sql(987));
+      yield* p.applied(sql(1987654321098765));
       yield* p.run(
-        `ALTER TABLE t MODIFY COLUMN h String DEFAULT ${keyed(988)}`,
+        `ALTER TABLE t MODIFY COLUMN h String DEFAULT ${keyed(1987654321098766)}`,
       );
       yield* p.fs.makeDirectory(join(p.dir, "schema"));
-      yield* p.file("schema/t.sql", sql(987, ", extra String"));
+      yield* p.file("schema/t.sql", sql(1987654321098765, ", extra String"));
       if (yield* showsMore(p.rows)) return;
       const result = yield* p.exec(["schema", "push", ...loose]);
       expect(result.sql).toEqual(["ALTER TABLE t ADD COLUMN extra String;"]);
       expect(result.changes[0].before).toContain(
         "sipHash64Keyed('[HIDDEN]', s)",
       );
-      expect(result.changes[0].before).not.toContain("987");
+      expect(result.changes[0].before).not.toContain("1987654321098765");
     }),
   );
 
@@ -320,7 +328,7 @@ serverTests("values that ClickHouse hides", (it) => {
     Effect.gen(function* () {
       const p = yield* project;
       const keyed =
-        "toString(sipHash64Keyed((toUInt64(987), toUInt64(987)), s))";
+        "toString(sipHash64Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), s))";
       const events = (rest = "") =>
         `CREATE TABLE events (id UInt64, s String, h String DEFAULT ${keyed}${rest}) ENGINE = MergeTree ORDER BY (id, ${keyed})`;
       yield* p.applied(
@@ -362,7 +370,7 @@ serverTests("values that ClickHouse hides", (it) => {
     Effect.gen(function* () {
       const p = yield* project;
       const keyed =
-        "toString(sipHash64Keyed((toUInt64(987), toUInt64(987)), s))";
+        "toString(sipHash64Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), s))";
       yield* p.run(table(`, h String DEFAULT ${keyed}`));
       yield* p.fs.makeDirectory(join(p.dir, "external"));
       yield* p.file("external/t.sql", table(`, h String DEFAULT ${keyed}`));
@@ -376,7 +384,7 @@ serverTests("values that ClickHouse hides", (it) => {
   it.effect("a table with a hidden key can be rebuilt", () =>
     Effect.gen(function* () {
       const keyed =
-        "toString(sipHash64Keyed((toUInt64(987), toUInt64(987)), toString(id)))";
+        "toString(sipHash64Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), toString(id)))";
       const definition = (order: string) =>
         `(id UInt32, day Date, v String DEFAULT ${keyed}) ENGINE = MergeTree PARTITION BY day ORDER BY ${order}`;
       const p = yield* created({
@@ -391,7 +399,7 @@ serverTests("values that ClickHouse hides", (it) => {
     Effect.gen(function* () {
       const p = yield* project;
       const hash = (of: string) =>
-        `sipHash64Keyed((toUInt64(987), toUInt64(987)), ${of})`;
+        `sipHash64Keyed((toUInt64(1987654321098765), toUInt64(1987654321098765)), ${of})`;
       const events = (name: string, h = "h", rest = "") =>
         `CREATE TABLE ${name} (id UInt64, s String, ${h} UInt64 DEFAULT ${hash("s")} TTL toDateTime(id) + INTERVAL ${hash("id")} % 2 + 9 YEAR${rest}) ENGINE = MergeTree ORDER BY id TTL toDateTime(id) + INTERVAL 1 YEAR DELETE WHERE ${hash("id")} = 1`;
       yield* p.applied(events("events"));
@@ -404,7 +412,9 @@ serverTests("values that ClickHouse hides", (it) => {
       const extra = `, extra UInt64 DEFAULT ${hash("id")}`;
       yield* p.file("schema/events.sql", events("events", "h", extra));
       expect(yield* confirmed("schema", "push")).toEqual([
-        expect.stringMatching(/^ALTER TABLE events ADD COLUMN extra .*987/),
+        expect.stringMatching(
+          /^ALTER TABLE events ADD COLUMN extra .*1987654321098765/,
+        ),
       ]);
       expect(yield* confirmed("schema", "restore")).toEqual([
         "ALTER TABLE events DROP COLUMN extra;",
@@ -417,7 +427,7 @@ serverTests("values that ClickHouse hides", (it) => {
       if (!(yield* showsMore(p.rows)))
         expect(
           JSON.stringify(yield* p.exec([...accept, ...loose])),
-        ).not.toContain("987");
+        ).not.toContain("1987654321098765");
       expect(yield* confirmed(...accept)).toEqual([
         "ALTER TABLE events RENAME COLUMN h TO g;",
       ]);

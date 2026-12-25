@@ -61,7 +61,7 @@ import {
   type StoredDrop,
 } from "./stored-drops.ts";
 import { keepsFailing, partsState } from "./projection-parts.ts";
-import { validateDeployment, viewDefiner } from "./validate.ts";
+import { validateDeployment } from "./validate.ts";
 import {
   clashes,
   declaredColumns,
@@ -1843,24 +1843,6 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   // and get an approval of their own, but whatever refuses them does so here.
   now: MigrationSteps = pending,
 ) {
-  for (const step of pending) {
-    if (!creates(step, "materialized view")) continue;
-    const user = viewDefiner(yield* parseSql(step.sql));
-    if (!user) continue;
-    const db = yield* Database;
-    const missing = fault(
-      step.path,
-      "Cannot verify materialized view DEFINER " +
-        user +
-        ". Check the target account and system.users visibility before deploying.",
-    );
-    if (
-      !(yield* db
-        .rows("SELECT 1 FROM system.users WHERE name = {user:String}", { user })
-        .pipe(Effect.mapError(() => missing))).length
-    )
-      return yield* missing;
-  }
   yield* checkDefiners(pending);
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
