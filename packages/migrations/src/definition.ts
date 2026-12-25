@@ -348,6 +348,27 @@ const sameShape = Effect.fn("Definition.sameShape")(function* (
   return left === right;
 });
 
+// CREATE MATERIALIZED VIEW v TO t (a) AS SELECT id gets the columns (`a` UInt32)
+// and the query SELECT id AS a. Since 26.8 the server also keeps (a) after the
+// columns, where it adds nothing. This finds it if it has exactly their names.
+function repeatedNames(tokens: readonly EditorToken[], sql: string) {
+  const start = ["CREATE", "MATERIALIZED", "VIEW", undefined, "TO"];
+  if (start.some((w, i) => w && upper(tokens[i]) !== w)) return undefined;
+  const list = columnList(tokens, Buffer.from(sql), 6);
+  if (!list?.columns.length || tokens[list.end]?.text !== "(") return undefined;
+  // Only the columns always have quotes. Leave those that a name needs.
+  const plain = (name: string) => name.replace(/^`([a-z_]\w*)`$/i, "$1");
+  const names = list.columns.flatMap((c, i) => [
+    i ? "," : "(",
+    plain(tokens[c.at]!.text),
+  ]);
+  const end = list.end + names.length + 1;
+  const found = tokens.slice(list.end, end).map((t) => plain(t.text));
+  if (!tokens[end] || found.join("\n") !== [...names, ")"].join("\n"))
+    return undefined;
+  return { start: list.end, end };
+}
+
 export const sameDefinition = Effect.fn("Definition.same")(function* (
   a: string,
   b: string,
@@ -355,12 +376,19 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
 ) {
   if (a === b) return true;
   const split = Effect.fn("Definition.split")(function* (sql: string) {
-    const tokens = yield* editorTokens(sql);
+    const all = yield* editorTokens(sql);
+    const names = repeatedNames(all, sql);
+    const tokens = names
+      ? [...all.slice(0, names.start), ...all.slice(names.end)]
+      : all;
     const settings = storageSettings(tokens);
     const rest = settings
       ? [...tokens.slice(0, settings.start), ...tokens.slice(settings.end)]
       : tokens;
     return {
+      sql: names
+        ? splice(sql, [all[names.start]!.begin, all[names.end]!.begin], "")
+        : sql,
       rest: words(rest),
       settings: new Map(settings?.entries.map((e) => [e.name, e.value])),
     };
@@ -372,7 +400,7 @@ export const sameDefinition = Effect.fn("Definition.same")(function* (
     [...left.settings].every(([k, v]) => right.settings.get(k) === v) &&
     (sameTokens(left.rest, right.rest, rendering) ||
       (sameTokens(left.rest, right.rest, rendering, true) &&
-        (yield* sameShape(a, b))))
+        (yield* sameShape(left.sql, right.sql))))
   );
 });
 
@@ -391,7 +419,7 @@ function columnList(
   open: number,
 ) {
   let end = open;
-  const columns: { name: string; type: string }[] = [];
+  const columns: { name: string; type: string; at: number }[] = [];
   if (tokens[open]?.text === "(") {
     let depth = 0;
     let name = open + 1;
@@ -407,6 +435,7 @@ function columnList(
         columns.push({
           name: markedName(first.text.replaceAll("`", "")),
           type: bytes.toString("utf8", type.begin, tokens[end - 1]!.end),
+          at: name,
         });
         name = end + 1;
       }
