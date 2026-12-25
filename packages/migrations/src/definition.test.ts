@@ -22,6 +22,7 @@ import {
   storageSettings,
   storedParts,
   viewParts,
+  withSecurity,
   withGlobalWith,
   withoutInjected,
   withStorage,
@@ -30,6 +31,8 @@ import type { MigrationSteps } from "./source.ts";
 
 const table = (tail: string, columns = "`id` UInt32") =>
   `CREATE TABLE t (${columns}) ENGINE = MergeTree ORDER BY id${tail};`;
+const fed = (rest: string, select = "a, b") =>
+  `CREATE MATERIALIZED VIEW v TO t ${rest} AS SELECT ${select} FROM s;`;
 const injected =
   "auto_statistics_types = '', default_compression_codec = 'LZ4'";
 const inferred = { replayed: "first", versions: "inferred" } as const;
@@ -264,6 +267,62 @@ it.effect.each([
     table("", "`s` String DEFAULT 'a  b'"),
     false,
   ],
+  // 26.3 does not store the list of names after the columns.
+  ...(
+    [
+      ["with the names of its columns", "(a, b_1)", true],
+      ["with quotes around them", "(`a`, `b_1`)", true],
+      ["with other names", "(a, c)", false],
+      ["with a name in another case", "(A, b_1)", false],
+      ["with the names in another order", "(b_1, a)", false],
+      ["with fewer names", "(a)", false],
+      ["with more names", "(a, b_1, c)", false],
+    ] as const
+  ).map(
+    ([kind, names, same]) =>
+      [
+        "a view " + kind,
+        fed("(`a` UInt32, `b_1` UInt8) " + names),
+        fed("(`a` UInt32, `b_1` UInt8)"),
+        same,
+      ] as const,
+  ),
+  [
+    "a view with a name that needs quotes",
+    fed("(`a b` UInt32, `c\\`d` UInt8) (`a b`, `c\\`d`)"),
+    fed("(`a b` UInt32, `c\\`d` UInt8)"),
+    true,
+  ],
+  [
+    "a view with another name that needs quotes",
+    fed("(`a b` UInt32) (`a  b`)"),
+    fed("(`a b` UInt32)"),
+    false,
+  ],
+  [
+    "a view with names and another query",
+    fed("(`a` UInt32) (a)", "id AS a"),
+    fed("(`a` UInt32)", "id"),
+    false,
+  ],
+  [
+    "a view with names and another type",
+    fed("(`a` UInt32) (a)"),
+    fed("(`a` UInt64)"),
+    false,
+  ],
+  [
+    "a view with names and another clause",
+    fed("(`a` UInt32) (a) DEFINER = x SQL SECURITY DEFINER"),
+    fed("(`a` UInt32) DEFINER = y SQL SECURITY DEFINER"),
+    false,
+  ],
+  [
+    "a view with names and with parentheses that group nothing",
+    fed("(`a` UInt32) (a)", "((id) + 1) AS a"),
+    fed("(`a` UInt32)", "id + 1 AS a"),
+    true,
+  ],
 ] as const)("compares %s", ([, a, b, same]) =>
   Effect.gen(function* () {
     expect(yield* sameDefinition(a, b, inferred)).toBe(same);
@@ -272,6 +331,28 @@ it.effect.each([
       yield* sameDefinition(b, a, { ...inferred, replayed: "second" }),
     ).toBe(same);
   }),
+);
+
+it.effect.each(["DEFINER", "AS", "SQL", "EMPTY", "COMMENT"])(
+  "reads who runs a view with a column called %s",
+  (name) =>
+    Effect.gen(function* () {
+      for (const names of ["", ` (${name})`]) {
+        const list = `(\`${name}\` UInt32)${names}`;
+        const plain = fed(list, `id AS ${name}`);
+        const parts = yield* viewParts(plain);
+        expect(parts?.securityAt).toEqual([]);
+        expect(parts).toMatchObject({
+          empty: false,
+          select: `SELECT id AS ${name} FROM s`,
+        });
+        const clause = "DEFINER = u SQL SECURITY DEFINER";
+        const stated = fed(`${list} ${clause}`, `id AS ${name}`);
+        expect(yield* withSecurity(plain, clause)).toBe(stated);
+        expect((yield* viewParts(stated))?.security).toBe(clause);
+        expect(yield* withSecurity(stated, "")).toBe(plain);
+      }
+    }),
 );
 
 it.effect("compares nested aggregate state types", () =>

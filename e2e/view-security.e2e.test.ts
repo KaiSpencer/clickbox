@@ -11,7 +11,6 @@ import {
   fixture,
   role,
   serverTests,
-  since,
 } from "./server.ts";
 
 const REPLACE = /^CREATE OR REPLACE VIEW/;
@@ -227,21 +226,36 @@ serverTests("who runs an ordinary view", (it) => {
           `ALTER USER ${account.name} SETTINGS default_normal_view_sql_security = 'DEFINER'`,
         );
         const deployer = p.at(account.url);
-        const dir = yield* p.addMigration("view", view(""));
-        yield* deployer(
-          ["migrate", "apply"],
-          /v does not say who runs it, and this account has default_normal_view_sql_security = DEFINER.* Write SQL SECURITY INVOKER/,
+        // This server ignores the setting. Since 27.1, every account can see that.
+        const client = yield* connect(account.url);
+        const sees = yield* Effect.tryPromise(() =>
+          client.command({
+            query: "SELECT name FROM system.server_settings FORMAT Null",
+          }),
+        ).pipe(
+          Effect.as(true),
+          Effect.catch((error) =>
+            /Not enough privileges/.test(String(error.cause))
+              ? Effect.succeed(false)
+              : Effect.fail(error),
+          ),
         );
+        const dir = yield* p.addMigration("view", view(""));
+        if (!sees)
+          yield* deployer(
+            ["migrate", "apply"],
+            /v does not say who runs it, and this account has default_normal_view_sql_security = DEFINER.* Write SQL SECURITY INVOKER/,
+          );
         yield* p.fs.remove(join(p.migrations, dir), { recursive: true });
         yield* p.addMigration("view", view(invoker));
         yield* deployer(["migrate", "apply"]);
         yield* p.clean;
-        // This server ignores the setting, and now the account can see that.
         yield* p.addMigration("other", "CREATE VIEW definer AS SELECT 1 AS x");
-        yield* deployer(
-          ["migrate", "apply"],
-          /definer does not say who runs it/,
-        );
+        if (!sees)
+          yield* deployer(
+            ["migrate", "apply"],
+            /definer does not say who runs it/,
+          );
         yield* admin(
           `GRANT SELECT ON system.server_settings TO ${account.name}`,
         );
@@ -727,9 +741,6 @@ serverTests("who runs a materialized view", (it) => {
       Effect.gen(function* () {
         const p = yield* feeding;
         yield* p.migrate(materialized(""));
-        // 26.3 stores a view without its list of names, so there `apply`
-        // reports a difference for any view with one.
-        const keepsNames = yield* since(p.rows, "26.8");
         for (const clause of [
           'DEFINER = "de\\x66ault" SQL SECURITY DEFINER',
           "(id) DEFINER = default SQL SECURITY DEFINER",
@@ -745,7 +756,6 @@ serverTests("who runs a materialized view", (it) => {
           const plan = yield* deployer(["migrate", "plan"]);
           expect(plan.statements.at(-1).warning).toContain(says);
           yield* deployer(["migrate", "apply"], RegExp(says + ".*--confirm"));
-          if (clause.startsWith("(") && !keepsNames) continue;
           // Who has the grant can still apply it.
           yield* p.apply();
           yield* p.clean;

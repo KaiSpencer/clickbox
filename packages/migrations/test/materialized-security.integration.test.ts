@@ -381,6 +381,35 @@ it.effect.each<readonly [string, string, string | undefined, boolean]>([
       );
     }),
 );
+// Every account can read the server setting since ClickHouse 27.1.
+it.effect.each<readonly [string, string | undefined, boolean]>([
+  ["DEFINER", "0", false],
+  ["DEFINER", undefined, false],
+  ["DEFINER", "1", true],
+  ["INVOKER", "0", true],
+])(
+  "checks an ordinary view if the account has %s and the server says %j",
+  ([uses, ignores, passes]) =>
+    Effect.gen(function* () {
+      const steps = yield* history([["CREATE VIEW o AS SELECT 1 AS x"]]);
+      const db = Layer.succeed(Database)({
+        rows: (sql) =>
+          sql.includes("system.settings")
+            ? Effect.succeed([{ value: uses }])
+            : ignores === undefined
+              ? Effect.fail(new Error("denied") as never)
+              : Effect.succeed([{ value: ignores }]),
+        command: () => Effect.die("unexpected write"),
+        append: () => Effect.die("unexpected write"),
+      });
+      const exit = yield* Effect.exit(
+        checkDeployer(steps).pipe(Effect.provide(db)),
+      );
+      expect(String(passes ? exit._tag : exit)).toMatch(
+        passes ? "Success" : /o does not say who runs it.*= DEFINER/,
+      );
+    }),
+);
 it.effect.each([
   view("DEFINER = b SQL SECURITY DEFINER"),
   view('DEFINER = "\\x62" SQL SECURITY DEFINER'),
