@@ -1,5 +1,24 @@
 # clickbox-cli
 
+## 0.13.0
+
+### Minor Changes
+
+- c3bc4f3: `migrate plan`, `ci` and the approval message of `apply` now say who runs a materialized view with `DEFINER` or `SQL SECURITY`, which rights that user needs, and what it means for your inserts if a view is created again without its clause. `migrate generate` and `schema push` stop if the view in `schema/` has lost its clause. `apply` stops before the first statement if your account lacks the grant for the clause, or if the server would add a clause to a view that has none. If your account cannot read `system.users`, `apply` now says so and continues, where it used to stop.
+
+  This also fixes a view without `REFRESH` that has `DEFINER = CURRENT_USER`, or `SQL SECURITY DEFINER` without a user. If an account other than `default` deployed it, `apply` failed with "Target verification failed", and `schema diff` reported the view as changed. Databases in that state are clean after the upgrade, without any other step.
+
+- ece7c19: Run backfills in projects with replicated tables. `backfill create`, `run`, `resume`, `pause` and `resolve` now work there. Any server can run them, but only the server that got a batch can `resolve` it. Before every batch and every check, Clickbox waits until all replicas have all rows and no unfinished mutation, because a server that lags would copy fewer rows without an error. `reverify` and migrations that wait for a backfill do not work with replicated tables yet.
+- 6ca55ee: Change stored rows of replicated tables. `migrate apply` now widens integer columns and runs `MATERIALIZE PROJECTION` and `CLEAR PROJECTION` on replicated tables, and waits until every replica has finished. `migrate resolve` finds out from Keeper what happened after a lost answer. If somebody stopped a projection statement with `KILL MUTATION`, run it by hand and then resolve the attempt. `schema accept --allow-rewrite` records a wider integer type once every replica has changed its stored values.
+
+  `schema push` and `schema restore` now also say how many statements ran if the check after creating an ordinary view fails.
+
+- 78af206: Insert seed rows in projects with replicated tables. `migrate apply` now sends `INSERT … VALUES` there and waits until every replica has the rows, also those that managed views write to other tables. A second seed with the same rows writes them again, although ClickHouse leaves out repeated inserts into replicated tables by default. After a lost answer, `migrate resolve` on the server that ran the statement can prove it. Once a migration has such a statement, every person and CI job that runs `migrate` on the project needs this version. Clickbox 0.12 stops with an error and sends nothing.
+
+### Patch Changes
+
+- 0cc4723: On ClickHouse 26.3, a materialized view with column names but no types, such as `CREATE MATERIALIZED VIEW v TO t (id) AS …`, no longer makes `migrate apply` fail with "Target verification failed". `schema diff` reported the view as changed, although only its stored text differs. Databases in that state are clean after the upgrade, without any other step.
+
 ## 0.12.0
 
 ### Minor Changes
