@@ -355,13 +355,10 @@ function repeatedNames(tokens: readonly EditorToken[], sql: string) {
   const start = ["CREATE", "MATERIALIZED", "VIEW", undefined, "TO"];
   if (start.some((w, i) => w && upper(tokens[i]) !== w)) return undefined;
   const list = columnList(tokens, Buffer.from(sql), 6);
-  if (!list?.columns.length || tokens[list.end]?.text !== "(") return undefined;
+  if (!list?.names.length || tokens[list.end]?.text !== "(") return undefined;
   // Only the columns always have quotes. Leave those that a name needs.
   const plain = (name: string) => name.replace(/^`([a-z_]\w*)`$/i, "$1");
-  const names = list.columns.flatMap((c, i) => [
-    i ? "," : "(",
-    plain(tokens[c.at]!.text),
-  ]);
+  const names = list.names.flatMap((name, i) => [i ? "," : "(", plain(name)]);
   const end = list.end + names.length + 1;
   const found = tokens.slice(list.end, end).map((t) => plain(t.text));
   if (!tokens[end] || found.join("\n") !== [...names, ")"].join("\n"))
@@ -412,14 +409,16 @@ const userName = (user: string) =>
 export const writtenUser = (name: string) =>
   /^(?!CURRENT_USER$)[a-z_]\w*$/i.test(name) ? name : "`" + name + "`";
 
-// The names and types in the parentheses at a token, and the token after them.
+// The names and types in the parentheses at a token, the names as they are
+// written, and the token after them.
 function columnList(
   tokens: readonly EditorToken[],
   bytes: Buffer,
   open: number,
 ) {
   let end = open;
-  const columns: { name: string; type: string; at: number }[] = [];
+  const columns: { name: string; type: string }[] = [];
+  const names: string[] = [];
   if (tokens[open]?.text === "(") {
     let depth = 0;
     let name = open + 1;
@@ -435,15 +434,15 @@ function columnList(
         columns.push({
           name: markedName(first.text.replaceAll("`", "")),
           type: bytes.toString("utf8", type.begin, tokens[end - 1]!.end),
-          at: name,
         });
+        names.push(first.text);
         name = end + 1;
       }
       if (!depth) break;
     }
     end++;
   }
-  return { columns, end };
+  return { columns, names, end };
 }
 
 /** Leaves it to the account that creates the view. The server writes its name. */
