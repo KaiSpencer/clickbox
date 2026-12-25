@@ -161,6 +161,20 @@ const keeper = Effect.fn("Cluster.keeper")(function* (
 });
 
 const accepted = "ClickHouse accepted this INSERT.";
+// The path of a list in Keeper, how many entries it has, and its last change.
+const Listed = Schema.Tuple([Schema.String, Schema.String, Schema.String]);
+/**
+ * Whether a list that was read after its size has all entries from that moment. A
+ * row policy can hide some, and an entry that came later must not make up for one.
+ * The third value of an entry is the transaction that created it.
+ */
+const lists = (
+  top: typeof Listed.Type | undefined,
+  entries: readonly (readonly [string, string, string, ...unknown[]])[],
+) =>
+  !!top &&
+  entries.filter(([, , created]) => BigInt(created) <= BigInt(top[2]))
+    .length === Number(top[1]);
 // What the log of a Replicated database says about one statement.
 const inLog = Effect.fn("Cluster.inLog")(function* (
   step: Sent,
@@ -1009,12 +1023,10 @@ const make = (
     }
     if (!roots.size) return { is: "done" };
     const { members, record } = tables[0]!;
-    // Not for a plain target, which has no parts in Keeper.
     const own = [...roots].find(([, name]) => name === step.target)?.[0];
-    const newer = ran ? own : record;
-    if (!newer)
+    if (!ran && !record)
       return open(
-        `${accepted} But Clickbox cannot find ${ran ? step.target : "the history"} in Keeper.`,
+        `${accepted} But Clickbox cannot find the history in Keeper.`,
       );
     const replicas = (all: readonly string[]) =>
       Effect.map(
@@ -1033,38 +1045,59 @@ const make = (
             };
           }),
       );
-    // The last entry of each log, or -1 if it has none.
+    const partsOf = (paths: readonly string[]) =>
+      paths.map((path) => literal(path + "/parts")).join(",");
+    const within = [...roots.values()].map(literal).join(",");
+    // The last entry of each log. A table without entries is left out.
     const ends = Effect.gen(function* () {
-      const [at] = yield* replicas([newer]);
-      if (!at?.paths.length) return undefined;
-      // ClickHouse runs the parts in parentheses first, and then reads the logs.
+      const all = yield* replicas(ran ? [...roots.keys()] : [record]);
+      const paths = all.flatMap((at) => at.paths);
+      if (!paths.length) return undefined;
+      // ClickHouse runs the parts in parentheses first. Each one uses the one
+      // before, so they run in this order: what shows that the insert is over, the
+      // same in Keeper, the size of the logs, and then the logs.
       const [seen] = yield* rowsOf(
         Schema.Struct({
           ran: Schema.Number,
-          parts: Schema.Number,
+          mine: Schema.Array(Schema.String),
           known: Schema.Number,
-          logs: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
-          totals: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+          tops: Schema.Array(Listed),
+          logs: Schema.Array(
+            Schema.Tuple([Schema.String, Schema.String, Schema.String]),
+          ),
         }),
       )(
         yield* db.rows(
-          `WITH ${ran ? "(SELECT groupUniqArray(name) FROM system.parts WHERE active AND database=currentDatabase() AND table={target:String})" : `(SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='unknown')`} AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown SELECT ${ran ? "toUInt32((SELECT count() FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type='QueryFinish'))" : "1"} AS ran, toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, groupArrayIf((path, name), endsWith(path, '/log')) AS logs, groupArrayIf((path, toString(numChildren)), name='log') AS totals FROM system.zookeeper WHERE path IN (${[...roots.keys()].flatMap((root) => [literal(root), literal(root + "/log")]).join(",")})`,
-          { attempt, target: step.target },
+          `WITH ${
+            ran
+              ? `(SELECT count() FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type='QueryFinish') AS ended, (SELECT groupUniqArray(concat(transform(table, [${within}], [${[...roots.keys()].map(literal).join(",")}], ''), ' ', name)) FROM system.parts WHERE ended>0 AND active AND database=currentDatabase() AND table IN (${within}))`
+              : `1 AS ended, (SELECT groupUniqArray(concat({record:String}, ' ', _part)) FROM ${journal} WHERE attempt={attempt:String} AND phase='unknown')`
+          } AS mine, (SELECT uniqExact(replaceRegexpOne(path, '/replicas/[^/]+/parts$', ''), name) FROM system.zookeeper WHERE path IN (${partsOf(paths)}) AND has(mine, concat(replaceRegexpOne(path, '/replicas/[^/]+/parts$', ''), ' ', name))) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops SELECT toUInt32(ended) AS ran, mine, toUInt32(shown) AS known, tops, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
+          { attempt, record },
         ),
       );
       if (!seen?.ran) return "elsewhere" as const;
-      if (!seen.parts || seen.known !== seen.parts) return undefined;
+      const { mine, known, tops, logs } = seen;
+      if (known !== mine.length) return undefined;
+      // Nothing is left of the rows, or of the row in the history. A plain target
+      // has no parts in Keeper.
+      const needed = ran ? own : record;
+      if (needed && !mine.some((part) => part.startsWith(needed + " ")))
+        return undefined;
       const last = new Map<string, number>();
       for (const root of roots.keys()) {
-        const entries = seen.logs.flatMap(([path, name]) =>
-          path === root + "/log" ? [Number(name.replace("log-", ""))] : [],
-        );
-        const total = seen.totals.find(([path]) => path === root)?.[1];
-        // The target got rows, so its log is not empty. Neither is one with
-        // entries that this account cannot see.
-        if (!entries.length && (root === own || total !== "0"))
+        const entries = logs.filter(([path]) => path === root + "/log");
+        const top = tops.find(([path]) => path === root);
+        // The target got rows, so its log is not empty.
+        if (!lists(top, entries) || (!entries.length && root === own))
           return undefined;
-        last.set(root, Math.max(-1, ...entries));
+        if (entries.length)
+          last.set(
+            root,
+            Math.max(
+              ...entries.map(([, name]) => Number(name.replace("log-", ""))),
+            ),
+          );
       }
       return last;
     });
@@ -1086,7 +1119,8 @@ const make = (
     // What each replica still had to fetch when it was past the end of the log.
     const waits = new Map<string, readonly string[]>();
     const look = Effect.gen(function* () {
-      const found = yield* replicas([...roots.keys()]);
+      if (!end.size) return [];
+      const found = yield* replicas([...end.keys()]);
       const missing = found.flatMap(({ root, paths, whole }) =>
         !whole
           ? [
@@ -1100,37 +1134,38 @@ const make = (
       const paths = found.flatMap(({ paths }) => paths);
       // One query, because behind a load balancer another server could answer the
       // next one. The places go first, so an entry that is not in the queue any
-      // more was in the place.
+      // more was in the place. Then the size of the queues, and the queues.
       const [seen] = yield* rowsOf(
         Schema.Struct({
-          places: Schema.Array(
-            Schema.Tuple([Schema.String, Schema.String, Schema.String]),
-          ),
+          places: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+          tops: Schema.Array(Listed),
           queue: Schema.Array(
-            Schema.Tuple([Schema.String, Schema.String, Schema.Number]),
+            Schema.Tuple([
+              Schema.String,
+              Schema.String,
+              Schema.String,
+              Schema.Number,
+            ]),
           ),
         }),
       )(
         yield* db.rows(
-          `SELECT (SELECT groupArray((path, name, if(name='log_pointer', value, toString(numChildren)))) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','queue')) AS places, groupArray((path, name, match(value, '\\n(get|attach)\\n'))) AS queue FROM system.zookeeper WHERE path IN (${paths.map((path) => literal(path + "/queue")).join(",")})`,
+          `WITH (SELECT groupArray((path, value)) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name='log_pointer') AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops SELECT places, tops, groupArray((path, name, toString(czxid), match(value, '\\n(get|attach)\\n'))) AS queue FROM system.zookeeper WHERE path IN (${paths.map((path) => literal(path + "/queue")).join(",")})`,
         ),
       );
       return found.flatMap(({ root, paths }) =>
         paths.flatMap((path) => {
-          const place = (name: string) =>
-            Number(
-              seen?.places.find((n) => n[0] === path && n[1] === name)?.[2] ||
-                NaN,
-            );
+          const next = seen?.places.find(([at]) => at === path)?.[1] || NaN;
           const late = [
             `${path.slice(path.lastIndexOf("/") + 1)} does not have all rows of ${roots.get(root)} yet`,
           ];
           // The number of the entry that it reads next.
-          if (!(place("log_pointer") > end.get(root)!)) return late;
+          if (!(Number(next) > end.get(root)!)) return late;
           const queue = seen!.queue.filter(([at]) => at === path + "/queue");
-          // A row policy could hide some. Or it has just finished one.
-          if (!(queue.length >= place("queue"))) return late;
-          const fetches = queue.flatMap(([, name, is]) => (is ? [name] : []));
+          const top = seen!.tops.find(([at]) => at === path);
+          // Or it has just finished one.
+          if (!lists(top, queue)) return late;
+          const fetches = queue.flatMap(([, name, , is]) => (is ? [name] : []));
           const first = waits.get(path) ?? fetches;
           waits.set(path, first);
           return first.some((name) => fetches.includes(name)) ? late : [];

@@ -507,7 +507,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
             cause,
             accepted: true,
             reason:
-              "ClickHouse accepted this INSERT, but not every replica confirmed that in the history. Nothing more was sent. Do not insert the rows again. Repair the replicas, then run migrate resolve on the server that ran it.",
+              "ClickHouse accepted this INSERT, but Clickbox could not confirm that every replica has this in the history. Nothing more was sent. Do not insert the rows again. Make sure that all replicas are online, then run migrate resolve on the server that ran it.",
           }),
       ),
     );
@@ -697,7 +697,14 @@ const execute = Effect.fn("Migrator.execute")(function* (
         path: step.path,
         attempt,
         cause,
-        ...(cluster && cause instanceof InvalidMigration
+        ...(noted
+          ? {
+              accepted: true,
+              reason:
+                "Every replica has the rows of this INSERT, but Clickbox could not confirm that in the history. Do not insert the rows again. Make sure that all replicas are online, then run migrate apply again.",
+            }
+          : {}),
+        ...(!noted && cluster && cause instanceof InvalidMigration
           ? {
               reason: `The statement ran, but Clickbox could not record that. ${cause.reason} Then run migrate resolve.`,
             }

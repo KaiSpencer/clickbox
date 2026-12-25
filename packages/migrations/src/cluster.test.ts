@@ -1282,12 +1282,16 @@ type Queue = {
   readonly get?: readonly string[];
   // Entries that Keeper counts, but the account cannot see.
   readonly hidden?: number;
+  // Entries that came after Keeper gave the size of the queue.
+  readonly later?: readonly string[];
 };
 type Look = readonly [Queue, Queue];
 type End = {
   // The last entry of the log. Without one, it is empty, or all are hidden.
   readonly last?: number;
   readonly total?: number;
+  // Entries that came after Keeper gave the size of the log.
+  readonly later?: number;
   // The parts that prove that the server sees the insert, and how many it shows.
   readonly parts?: number;
   readonly known?: number;
@@ -1333,6 +1337,18 @@ it.live.each<
     [[{ next: 5 }, { next: 5, get: [], hidden: 1 }]],
     /replica2 does not have all rows/,
   ],
+  [
+    "a new entry comes while a part of the queue is hidden",
+    [{ last: 4 }],
+    [[{ next: 5 }, { next: 5, hidden: 1, later: ["queue-9"] }]],
+    /replica2 does not have all rows/,
+  ],
+  [
+    "a new entry comes",
+    [{ last: 4 }],
+    [[{ next: 5 }, { next: 5, later: ["queue-9"] }]],
+    "done",
+  ],
   // A server with a new session in Keeper can show the state before the insert.
   [
     "the server does not show the insert yet",
@@ -1361,6 +1377,18 @@ it.live.each<
   [
     "the log of the table is hidden",
     [{ total: 3 }],
+    [everywhere],
+    /does not show it in Keeper/,
+  ],
+  [
+    "the last entry of the log is hidden",
+    [{ last: 3, total: 2 }],
+    [everywhere],
+    /does not show it in Keeper/,
+  ],
+  [
+    "a new entry comes while one of the log is hidden",
+    [{ last: 3, total: 2, later: 5 }],
     [everywhere],
     /does not show it in Keeper/,
   ],
@@ -1398,17 +1426,25 @@ it.live.each<
           parts = 1,
           known = 1,
           ran = 1,
+          later,
         } = next(ends, end++);
         return [
           {
             ran,
-            parts,
+            mine: parts ? ["/j all_0_0_0"] : [],
             known,
-            logs:
-              last === undefined
+            logs: [last, later].flatMap((n, i) =>
+              n === undefined
                 ? []
-                : [["/t/log", "log-" + String(last).padStart(10, "0")]],
-            totals: [["/t", String(total ?? 1)]],
+                : [
+                    [
+                      "/t/log",
+                      "log-" + String(n).padStart(10, "0"),
+                      String(10 + i),
+                    ],
+                  ],
+            ),
+            tops: [["/t", String(total ?? 1), "10"]],
           },
         ];
       }
@@ -1432,14 +1468,17 @@ it.live.each<
       const path = (i: number) => `/t/replicas/replica${i + 1}`;
       return [
         {
-          places: look.flatMap(({ next, get = [], hidden = 0 }, i) => [
-            [path(i), "log_pointer", String(next)],
-            // One more that is no fetch.
-            [path(i), "queue", String(get.length + hidden + 1)],
+          places: look.map(({ next }, i) => [path(i), String(next)]),
+          // One more that is no fetch.
+          tops: look.map(({ get = [], hidden = 0 }, i) => [
+            path(i),
+            String(get.length + hidden + 1),
+            "10",
           ]),
-          queue: look.flatMap(({ get = [] }, i) => [
-            ...get.map((name) => [path(i) + "/queue", name, 1]),
-            [path(i) + "/queue", "queue-0", 0],
+          queue: look.flatMap(({ get = [], later = [] }, i) => [
+            ...get.map((name) => [path(i) + "/queue", name, "9", 1]),
+            ...later.map((name) => [path(i) + "/queue", name, "11", 0]),
+            [path(i) + "/queue", "queue-0", "8", 0],
           ]),
         },
       ];

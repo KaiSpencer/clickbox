@@ -1679,7 +1679,7 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
         _tag: "ExecutionUncertain",
         accepted: true,
         reason: expect.stringMatching(
-          /^ClickHouse accepted this INSERT, but not every replica confirmed/,
+          /^ClickHouse accepted this INSERT, but Clickbox could not confirm/,
         ),
       });
       const open = yield* pending(1);
