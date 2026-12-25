@@ -4,16 +4,16 @@
   "testedThrough": "26.12",
   "pins": {
     "26.3": {
-      "version": "26.3.84.3",
-      "digest": "sha256:cc22f0708c1dd15ba2f43bcda44d4fd5de40ad2d3fa1a2237d387eb31307ed8c"
+      "version": "26.3.85.2",
+      "digest": "sha256:60aadc8d1d0a0ca166512d0d89e1f80d253101c423586405d99118bb5576e5c4"
     },
     "26.8": {
-      "version": "26.8.74.6",
-      "digest": "sha256:c6b206e985659854706fa3b3f2d2c65811f0992401e759b409c569f2ac01715a"
+      "version": "26.8.75.5",
+      "digest": "sha256:2f548b4632e55e93297649ce2f2a0ce3074b75cace2a8e160dc44d42674634e2"
     },
     "26.12": {
-      "version": "26.12.5.12",
-      "digest": "sha256:30aaf1793584875cc525690af0bb7c8efe96523fc1346e03a29fd9345e1a292d"
+      "version": "26.12.7.8",
+      "digest": "sha256:66f19bae0ad009625f8b474cf0946ab483b7b74303e4e7db310e1e477f12e050"
     }
   },
   "embedded": {
