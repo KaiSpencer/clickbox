@@ -1107,7 +1107,12 @@ const make = (
       );
     const end = last;
     // What each replica still had to fetch when it was past the end of the log.
-    const waits = new Map<string, readonly string[]>();
+    // The names in a queue are new after the replica copied another one, so this also
+    // keeps the last change of its `is_lost`.
+    const waits = new Map<
+      string,
+      { readonly lost: string; readonly names: readonly string[] }
+    >();
     const look = Effect.gen(function* () {
       const found = yield* replicas([...roots.keys()]);
       const missing = found.flatMap(({ root, paths, whole }) =>
@@ -1123,10 +1128,19 @@ const make = (
       const paths = found.flatMap(({ paths }) => paths);
       // One query, because behind a load balancer another server could answer the
       // next one. The places go first, so an entry that is not in the queue any
-      // more was in the place. Then the size of the queues, and the queues.
+      // more was in the place. Then the size of the queues, the queues, and again
+      // whether a replica was lost in the meantime.
       const [seen] = yield* rowsOf(
         Schema.Struct({
-          places: Schema.Array(Listed),
+          places: Schema.Array(
+            Schema.Tuple([
+              Schema.String,
+              Schema.String,
+              Schema.String,
+              Schema.String,
+            ]),
+          ),
+          after: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
           tops: Schema.Array(Listed),
           queue: Schema.Array(
             Schema.Tuple([
@@ -1139,13 +1153,14 @@ const make = (
         }),
       )(
         yield* db.rows(
-          `WITH (SELECT groupArray((path, name, value)) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','is_lost')) AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops SELECT places, tops, groupArray((path, name, toString(czxid), match(value, '\\n(get|attach)\\n'))) AS queue FROM system.zookeeper WHERE path IN (${paths.map((path) => literal(path + "/queue")).join(",")})`,
+          `WITH (SELECT groupArray((path, name, value, toString(mzxid))) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','is_lost')) AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops, (SELECT groupArray((path, name, toString(czxid), match(value, '\\n(get|attach)\\n'))) FROM system.zookeeper WHERE notEmpty(tops) AND path IN (${paths.map((path) => literal(path + "/queue")).join(",")})) AS queue SELECT places, tops, queue, groupArray((path, toString(mzxid))) AS after FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name='is_lost'`,
         ),
       );
       const place = (path: string, name: string) =>
-        seen?.places.find((n) => n[0] === path && n[1] === name)?.[2];
+        seen?.places.find((n) => n[0] === path && n[1] === name);
       // The number of the entry that a replica reads next.
-      const next = (path: string) => Number(place(path, "log_pointer") || NaN);
+      const next = (path: string) =>
+        Number(place(path, "log_pointer")?.[2] || NaN);
       return found.flatMap(({ root, paths }) =>
         paths.flatMap((path) => {
           const late = [
@@ -1154,7 +1169,13 @@ const make = (
           if (!(next(path) > end.get(root)!)) return late;
           // One that was away for too long copies the queue of another replica, but
           // moves its place in the log before that.
-          if (place(path, "is_lost") !== "0") return late;
+          const [, , lost, changed] = place(path, "is_lost") ?? [];
+          if (
+            lost !== "0" ||
+            !changed ||
+            seen!.after.find(([at]) => at === path)?.[1] !== changed
+          )
+            return late;
           // Or it has just finished one.
           const queue = listed(
             seen!.tops.find(([at]) => at === path),
@@ -1162,9 +1183,10 @@ const make = (
           );
           if (!queue) return late;
           const fetches = queue.flatMap(([, name, , is]) => (is ? [name] : []));
-          const first = waits.get(path) ?? fetches;
-          waits.set(path, first);
-          return first.some((name) => fetches.includes(name)) ? late : [];
+          const known = waits.get(path);
+          const names = known?.lost === changed ? known.names : fetches;
+          waits.set(path, { lost: changed, names });
+          return names.some((name) => fetches.includes(name)) ? late : [];
         }),
       );
     });

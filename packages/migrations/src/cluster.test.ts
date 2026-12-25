@@ -1286,6 +1286,8 @@ type Queue = {
   readonly later?: readonly string[];
   // It was away for too long, and has not copied the queue of another one yet.
   readonly lost?: boolean | "hidden";
+  // How often it has copied one, before this look and after it began.
+  readonly copied?: readonly [number, number];
 };
 type Look = readonly [Queue, Queue];
 type End = {
@@ -1394,6 +1396,25 @@ it.live.each<
     "it is hidden whether one copied the queue of another replica",
     [{ last: 4 }],
     [[{ next: 5 }, { next: 5, lost: "hidden" }]],
+    /replica2 does not have all rows/,
+  ],
+  // Its entries then have new names.
+  [
+    "one copied the queue of another replica between two looks",
+    [{ last: 4 }],
+    [
+      [{ next: 5 }, { next: 5, get: ["queue-7"] }],
+      [{ next: 5 }, { next: 5, get: ["queue-20"], copied: [1, 1] }],
+    ],
+    /replica2 does not have all rows/,
+  ],
+  [
+    "one copied the queue of another replica during a look",
+    [{ last: 4 }],
+    [
+      [{ next: 5 }, { next: 5, get: ["queue-7"] }],
+      [{ next: 5 }, { next: 5, copied: [0, 1] }],
+    ],
     /replica2 does not have all rows/,
   ],
   // ClickHouse removes entries that are only in the queues.
@@ -1506,11 +1527,15 @@ it.live.each<
       const path = (i: number) => `/t/replicas/replica${i + 1}`;
       return [
         {
-          places: look.flatMap(({ next, lost }, i) => [
-            [path(i), "log_pointer", String(next)],
+          places: look.flatMap(({ next, lost, copied = [0, 0] }, i) => [
+            [path(i), "log_pointer", String(next), "1"],
             ...(lost === "hidden"
               ? []
-              : [[path(i), "is_lost", lost ? "1" : "0"]]),
+              : [[path(i), "is_lost", lost ? "1" : "0", String(copied[0])]]),
+          ]),
+          after: look.map(({ copied = [0, 0] }, i) => [
+            path(i),
+            String(copied[1]),
           ]),
           // One more that is no fetch.
           tops: look.map(({ get = [], hidden = 0 }, i) => [
