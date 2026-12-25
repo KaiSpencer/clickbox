@@ -1,7 +1,7 @@
 name: clickbox-e2e
 services:
   clickhouse:
-    image: ${CLICKBOX_E2E_IMAGE:-clickhouse/clickhouse-server:26.8@sha256:c6b206e985659854706fa3b3f2d2c65811f0992401e759b409c569f2ac01715a}
+    image: ${CLICKBOX_E2E_IMAGE:-clickhouse/clickhouse-server:26.8@sha256:2f548b4632e55e93297649ce2f2a0ce3074b75cace2a8e160dc44d42674634e2}
     environment:
       CLICKHOUSE_PASSWORD: clickbox
       CLICKHOUSE_DB: clickbox_test
@@ -33,7 +33,7 @@ services:
   # Only the server upgrade test starts this service. See docs/contributing/testing.md.
   clickhouse-upgrade:
     profiles: [upgrade]
-    image: ${CLICKBOX_E2E_UPGRADE_IMAGE:-clickhouse/clickhouse-server:26.3@sha256:cc22f0708c1dd15ba2f43bcda44d4fd5de40ad2d3fa1a2237d387eb31307ed8c}
+    image: ${CLICKBOX_E2E_UPGRADE_IMAGE:-clickhouse/clickhouse-server:26.3@sha256:60aadc8d1d0a0ca166512d0d89e1f80d253101c423586405d99118bb5576e5c4}
     environment:
       CLICKHOUSE_PASSWORD: clickbox
     volumes:
