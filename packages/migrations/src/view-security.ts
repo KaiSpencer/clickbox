@@ -7,7 +7,7 @@ import {
   ordinaryParts,
   writtenUser,
 } from "./definition.ts";
-import { queryReads, storedSources, trigger } from "./facts.ts";
+import { queryReads, trigger } from "./facts.ts";
 import type { SecurityNote } from "./model.ts";
 import { creates } from "./objects.ts";
 import type { MigrationSteps } from "./source.ts";
@@ -169,16 +169,11 @@ export const materializedNote = Effect.fn("ViewSecurity.materializedNote")(
     const { select } = (yield* parseSql(sql)) as { readonly select?: unknown };
     const { tables } = queryReads(select);
     const source = trigger(select) ?? "its source";
-    const others = parts?.refresh
-      ? [...tables]
-      : storedSources(select, source, tables);
     const destination =
       parts && "destination" in parts ? parts.destination : view;
     const means =
       to === nobody
-        ? others.length
-          ? `Whoever inserts into ${source} then needs SELECT on ${listed(others)}. Without it, their inserts fail.`
-          : `Its query reads nothing but the inserted rows, so whoever inserts into ${source} needs no other rights.`
+        ? `Whoever inserts into ${source} then needs SELECT on ${listed(tables)}. Without it, their inserts fail.`
         : to === "SQL SECURITY NONE"
           ? `ClickHouse checks nobody's rights on ${listed(tables)} and ${destination}.`
           : `ClickHouse runs it with the rights of ${to === deployer ? deployer : userIn(to)}, who needs ${

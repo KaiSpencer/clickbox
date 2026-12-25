@@ -48,7 +48,7 @@ const history = (migrations: readonly (readonly string[])[]) =>
 const rights = (user: string, fails: string) =>
   `ClickHouse runs it with the rights of ${user}, who needs SELECT on events, users and INSERT on totals. Without them, ${fails} fail.`;
 const inserter =
-  "Whoever inserts into events then needs SELECT on users. Without it, their inserts fail.";
+  "Whoever inserts into events then needs SELECT on events, users. Without it, their inserts fail.";
 it.effect("says who runs a materialized view, and what a change does", () =>
   Effect.gen(function* () {
     const last = Effect.fnUntraced(function* (...migrations: string[][]) {
@@ -74,7 +74,7 @@ it.effect("says who runs a materialized view, and what a change does", () =>
       [[[view()], [drop, view()]], ""],
       [
         [[view(a, { rest: "" })], [drop, view("", { rest: "" })]],
-        `v loses ${a}. Its query reads nothing but the inserted rows, so whoever inserts into events needs no other rights.`,
+        `v loses ${a}. Whoever inserts into events then needs SELECT on events. Without it, their inserts fail.`,
       ],
       // The stored rows of the source need the right too.
       [
