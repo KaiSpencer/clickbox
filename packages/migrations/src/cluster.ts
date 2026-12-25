@@ -1023,7 +1023,6 @@ const make = (
     }
     if (!roots.size) return { is: "done" };
     const { members, record } = tables[0]!;
-    const own = [...roots].find(([, name]) => name === step.target)?.[0];
     if (!record)
       return open(
         `${accepted} But Clickbox cannot find the history in Keeper.`,
@@ -1045,7 +1044,7 @@ const make = (
             };
           }),
       );
-    // The last entry of each log. A table without entries is left out.
+    // The last entry of each log, if it has any.
     const ends = Effect.gen(function* () {
       const [at] = yield* replicas([record]);
       if (!at?.paths.length) return undefined;
@@ -1074,8 +1073,7 @@ const make = (
           seen.tops.find(([path]) => path === root),
           seen.logs.filter(([path]) => path === root + "/log"),
         );
-        // The target got rows, so its log is not empty.
-        if (!entries || (!entries.length && root === own)) return undefined;
+        if (!entries) return undefined;
         if (entries.length)
           last.set(
             root,
@@ -1100,8 +1098,7 @@ const make = (
     // What each replica still had to fetch when it was past the end of the log.
     const waits = new Map<string, readonly string[]>();
     const look = Effect.gen(function* () {
-      if (!end.size) return [];
-      const found = yield* replicas([...end.keys()]);
+      const found = yield* replicas([...roots.keys()]);
       const missing = found.flatMap(({ root, paths, whole }) =>
         !whole
           ? [
@@ -1118,7 +1115,7 @@ const make = (
       // more was in the place. Then the size of the queues, and the queues.
       const [seen] = yield* rowsOf(
         Schema.Struct({
-          places: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
+          places: Schema.Array(Listed),
           tops: Schema.Array(Listed),
           queue: Schema.Array(
             Schema.Tuple([
@@ -1131,17 +1128,27 @@ const make = (
         }),
       )(
         yield* db.rows(
-          `WITH (SELECT groupArray((path, value)) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name='log_pointer') AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops SELECT places, tops, groupArray((path, name, toString(czxid), match(value, '\\n(get|attach)\\n'))) AS queue FROM system.zookeeper WHERE path IN (${paths.map((path) => literal(path + "/queue")).join(",")})`,
+          `WITH (SELECT groupArray((path, name, value)) FROM system.zookeeper WHERE path IN (${paths.map(literal).join(",")}) AND name IN ('log_pointer','is_lost')) AS places, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE notEmpty(places) AND path IN (${paths.map(literal).join(",")}) AND name='queue') AS tops SELECT places, tops, groupArray((path, name, toString(czxid), match(value, '\\n(get|attach)\\n'))) AS queue FROM system.zookeeper WHERE path IN (${paths.map((path) => literal(path + "/queue")).join(",")})`,
         ),
       );
-      return found.flatMap(({ root, paths }) =>
-        paths.flatMap((path) => {
-          const next = seen?.places.find(([at]) => at === path)?.[1] || NaN;
+      const place = (path: string, name: string) =>
+        seen?.places.find((n) => n[0] === path && n[1] === name)?.[2];
+      // The number of the entry that a replica reads next.
+      const next = (path: string) => Number(place(path, "log_pointer") || NaN);
+      return found.flatMap(({ root, paths }) => {
+        // ClickHouse can remove an entry once every replica has copied it to its
+        // queue. Then the replica that is the furthest shows where the log ended.
+        const furthest = Math.max(...paths.map(next));
+        if (!end.has(root) && !Number.isNaN(furthest))
+          end.set(root, furthest - 1);
+        return paths.flatMap((path) => {
           const late = [
             `${path.slice(path.lastIndexOf("/") + 1)} does not have all rows of ${roots.get(root)} yet`,
           ];
-          // The number of the entry that it reads next.
-          if (!(Number(next) > end.get(root)!)) return late;
+          if (!(next(path) > (end.get(root) ?? NaN))) return late;
+          // One that was away for too long copies the queue of another replica, but
+          // moves its place in the log before that.
+          if (place(path, "is_lost") === "1") return late;
           // Or it has just finished one.
           const queue = listed(
             seen!.tops.find(([at]) => at === path),
@@ -1152,8 +1159,8 @@ const make = (
           const first = waits.get(path) ?? fetches;
           waits.set(path, first);
           return first.some((name) => fetches.includes(name)) ? late : [];
-        }),
-      );
+        });
+      });
     });
     const left = yield* wait(look, until, accepted + " ");
     return left === undefined

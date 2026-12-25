@@ -1284,6 +1284,8 @@ type Queue = {
   readonly hidden?: number;
   // Entries that came after Keeper gave the size of the queue.
   readonly later?: readonly string[];
+  // It was away for too long, and has not copied the queue of another one yet.
+  readonly lost?: boolean;
 };
 type Look = readonly [Queue, Queue];
 type End = {
@@ -1368,10 +1370,29 @@ it.live.each<
     /does not show it in Keeper/,
   ],
   [
-    "the log of the table is empty",
+    "nothing was ever written",
     [{ total: 0 }],
-    [everywhere],
-    /does not show it in Keeper/,
+    [[{ next: 0 }, { next: 0 }]],
+    "done",
+  ],
+  // ClickHouse removes entries that are only in the queues.
+  [
+    "the log is empty, but one still fetches",
+    [{ total: 0 }],
+    [[{ next: 5 }, { next: 5, get: ["queue-7"] }]],
+    /replica2 does not have all rows/,
+  ],
+  [
+    "the log is empty, but one has not read it",
+    [{ total: 0 }],
+    [[{ next: 5 }, { next: 3 }]],
+    /replica2 does not have all rows/,
+  ],
+  [
+    "one has not copied the queue of another replica yet",
+    [{ last: 4 }],
+    [[{ next: 5 }, { next: 5, lost: true }]],
+    /replica2 does not have all rows/,
   ],
   [
     "the log of the table is hidden",
@@ -1453,7 +1474,10 @@ it.live.each<
       const path = (i: number) => `/t/replicas/replica${i + 1}`;
       return [
         {
-          places: look.map(({ next }, i) => [path(i), String(next)]),
+          places: look.flatMap(({ next, lost }, i) => [
+            [path(i), "log_pointer", String(next)],
+            [path(i), "is_lost", lost ? "1" : "0"],
+          ]),
           // One more that is no fetch.
           tops: look.map(({ get = [], hidden = 0 }, i) => [
             path(i),

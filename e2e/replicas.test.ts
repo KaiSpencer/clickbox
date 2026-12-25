@@ -1597,7 +1597,9 @@ it.live("inserts rows and waits until every server has them", () =>
       "seeded",
       `CREATE TABLE events (id UInt64, a String) ENGINE = ReplicatedMergeTree ORDER BY id SETTINGS async_insert = 1;
 CREATE TABLE copies (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
-CREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+CREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id SETTINGS min_replicated_logs_to_keep = 0, cleanup_delay_period = 1, cleanup_delay_period_random_add = 0, max_cleanup_delay_period = 1;
+CREATE TABLE never (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW to_never TO never AS SELECT id FROM events WHERE id > 1000;
 CREATE MATERIALIZED VIEW to_copies TO copies AS SELECT id FROM events;
 CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1;
 `,
@@ -1726,6 +1728,19 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
     // The query log proves the insert, but the second server lacks rows of a view.
     yield* second("STOP", "odd");
     yield* send(0, "INSERT INTO seeded.odd VALUES (99)");
+    // ClickHouse removes the entry from the log, although it is not fetched yet.
+    yield* waitFor(
+      Effect.flatMap(
+        rows<{ n: string }>(
+          0,
+          "SELECT toString(count()) AS n FROM system.zookeeper WHERE path = (SELECT any(zookeeper_path) || '/log' FROM system.replicas WHERE database = 'seeded' AND table = 'odd')",
+        ),
+        ([log]) =>
+          log?.n === "0"
+            ? Effect.void
+            : Effect.fail(new Error(`The log has ${log?.n} entries.`)),
+      ),
+    );
     yield* at(0, "migrate resolve " + lost, /replica2 does not have all rows/);
     expect(yield* recorded).toEqual(["confirmed", "started", "unknown"]);
     yield* second("START", "odd");
