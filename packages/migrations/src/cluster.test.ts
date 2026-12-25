@@ -1285,7 +1285,7 @@ type Queue = {
   // Entries that came after Keeper gave the size of the queue.
   readonly later?: readonly string[];
   // It was away for too long, and has not copied the queue of another one yet.
-  readonly lost?: boolean;
+  readonly lost?: boolean | "hidden";
 };
 type Look = readonly [Queue, Queue];
 type End = {
@@ -1297,6 +1297,8 @@ type End = {
   // The parts that prove that the server sees the insert, and how many it shows.
   readonly parts?: number;
   readonly known?: number;
+  // The entry that each replica reads next.
+  readonly places?: readonly number[];
 };
 const everywhere: Look = [{ next: 5 }, { next: 5 }];
 it.live.each<
@@ -1371,9 +1373,28 @@ it.live.each<
   ],
   [
     "nothing was ever written",
-    [{ total: 0 }],
+    [{ total: 0, places: [0, 0] }],
     [[{ next: 0 }, { next: 0 }]],
     "done",
+  ],
+  // Another server answers the second query, with an older state of Keeper.
+  [
+    "the log is empty, and an old state shows no fetch",
+    [{ total: 0, places: [6, 6] }],
+    [everywhere],
+    /does not have all rows/,
+  ],
+  [
+    "the log is empty, and the place of one is hidden",
+    [{ total: 0, places: [6] }],
+    [[{ next: 6 }, { next: 6 }]],
+    /does not show it in Keeper/,
+  ],
+  [
+    "it is hidden whether one copied the queue of another replica",
+    [{ last: 4 }],
+    [[{ next: 5 }, { next: 5, lost: "hidden" }]],
+    /replica2 does not have all rows/,
   ],
   // ClickHouse removes entries that are only in the queues.
   [
@@ -1434,11 +1455,22 @@ it.live.each<
           },
         ];
       if (sql.includes("AS known")) {
-        const { last, total, parts = 1, known = 1, later } = next(ends, end++);
+        const {
+          last,
+          total,
+          parts = 1,
+          known = 1,
+          later,
+          places = [5, 5],
+        } = next(ends, end++);
         return [
           {
             parts,
             known,
+            places: places.map((n, i) => [
+              `/t/replicas/replica${i + 1}`,
+              String(n),
+            ]),
             logs: [last, later].flatMap((n, i) =>
               n === undefined
                 ? []
@@ -1476,7 +1508,9 @@ it.live.each<
         {
           places: look.flatMap(({ next, lost }, i) => [
             [path(i), "log_pointer", String(next)],
-            [path(i), "is_lost", lost ? "1" : "0"],
+            ...(lost === "hidden"
+              ? []
+              : [[path(i), "is_lost", lost ? "1" : "0"]]),
           ]),
           // One more that is no fetch.
           tops: look.map(({ get = [], hidden = 0 }, i) => [

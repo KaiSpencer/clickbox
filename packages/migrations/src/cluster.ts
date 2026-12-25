@@ -1044,43 +1044,54 @@ const make = (
             };
           }),
       );
-    // The last entry of each log, if it has any.
+    // The last entry of each log. ClickHouse can remove an entry once every replica
+    // has copied it to its queue. So if a log is empty, the replica that is the
+    // furthest shows where it ended.
     const ends = Effect.gen(function* () {
-      const [at] = yield* replicas([record]);
+      const [at, ...tables] = yield* replicas([record, ...roots.keys()]);
       if (!at?.paths.length) return undefined;
+      const each = tables.flatMap(({ paths }) => paths);
+      if (!each.length) return undefined;
       // ClickHouse runs the parts in parentheses first. Each one uses the one
       // before, so they run in this order: the row of the history, the same row in
-      // Keeper, the size of the logs, and then the logs.
+      // Keeper, the size of the logs, the places of the replicas, and then the logs.
       const [seen] = yield* rowsOf(
         Schema.Struct({
           parts: Schema.Number,
           known: Schema.Number,
           tops: Schema.Array(Listed),
+          places: Schema.Array(Schema.Tuple([Schema.String, Schema.String])),
           logs: Schema.Array(
             Schema.Tuple([Schema.String, Schema.String, Schema.String]),
           ),
         }),
       )(
         yield* db.rows(
-          `WITH (SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='confirmed') AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, tops, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
+          `WITH (SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='confirmed') AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops, (SELECT groupArray((path, value)) FROM system.zookeeper WHERE notEmpty(tops) AND name='log_pointer' AND path IN (${each.map(literal).join(",")})) AS places SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, tops, places, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
           { attempt },
         ),
       );
       if (!seen?.parts || seen.known !== seen.parts) return undefined;
       const last = new Map<string, number>();
-      for (const root of roots.keys()) {
+      for (const { root, paths, whole } of tables) {
         const entries = listed(
           seen.tops.find(([path]) => path === root),
           seen.logs.filter(([path]) => path === root + "/log"),
         );
         if (!entries) return undefined;
-        if (entries.length)
-          last.set(
-            root,
-            Math.max(
+        // The numbers of the entries that the replicas read next.
+        const next = paths.map((path) =>
+          Number(seen.places.find(([at]) => at === path)?.[1] || NaN),
+        );
+        const end = entries.length
+          ? Math.max(
               ...entries.map(([, name]) => Number(name.replace("log-", ""))),
-            ),
-          );
+            )
+          : whole && paths.length >= members
+            ? Math.max(...next) - 1
+            : NaN;
+        if (Number.isNaN(end)) return undefined;
+        last.set(root, end);
       }
       return last;
     });
@@ -1135,20 +1146,15 @@ const make = (
         seen?.places.find((n) => n[0] === path && n[1] === name)?.[2];
       // The number of the entry that a replica reads next.
       const next = (path: string) => Number(place(path, "log_pointer") || NaN);
-      return found.flatMap(({ root, paths }) => {
-        // ClickHouse can remove an entry once every replica has copied it to its
-        // queue. Then the replica that is the furthest shows where the log ended.
-        const furthest = Math.max(...paths.map(next));
-        if (!end.has(root) && !Number.isNaN(furthest))
-          end.set(root, furthest - 1);
-        return paths.flatMap((path) => {
+      return found.flatMap(({ root, paths }) =>
+        paths.flatMap((path) => {
           const late = [
             `${path.slice(path.lastIndexOf("/") + 1)} does not have all rows of ${roots.get(root)} yet`,
           ];
-          if (!(next(path) > (end.get(root) ?? NaN))) return late;
+          if (!(next(path) > end.get(root)!)) return late;
           // One that was away for too long copies the queue of another replica, but
           // moves its place in the log before that.
-          if (place(path, "is_lost") === "1") return late;
+          if (place(path, "is_lost") !== "0") return late;
           // Or it has just finished one.
           const queue = listed(
             seen!.tops.find(([at]) => at === path),
@@ -1159,8 +1165,8 @@ const make = (
           const first = waits.get(path) ?? fetches;
           waits.set(path, first);
           return first.some((name) => fetches.includes(name)) ? late : [];
-        });
-      });
+        }),
+      );
     });
     const left = yield* wait(look, until, accepted + " ");
     return left === undefined
