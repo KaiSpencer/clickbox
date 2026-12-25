@@ -2376,6 +2376,7 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   if (
     cluster &&
     !repaired &&
+    step.kind !== "insert" &&
     (yield* sharedOutcome(cluster, step, attempt)) === "refused"
   ) {
     const failed = { ...event, phase: "failed" } as const;
@@ -2498,6 +2499,25 @@ const settleAttempt = Effect.fn("Migration.settle")(function* (
   }
   if (step.kind === "insert") {
     yield* insertOutcome(attempt, step.target);
+    if (cluster) {
+      const found = yield* cluster
+        .landed(step, 0, attempt)
+        .pipe(
+          Effect.mapError((error) =>
+            error._tag === "InvalidMigration"
+              ? error
+              : fault(
+                  path,
+                  `Cannot check that every replica has these rows. Run GRANT SELECT ON system.zookeeper TO this account. ${error.message} No history was recorded.`,
+                ),
+          ),
+        );
+      if (found.is === "open")
+        return yield* fault(
+          path,
+          found.reason + lookAgain + " No history was recorded.",
+        );
+    }
     yield* journal.append(resolved);
     return { path, attempt };
   }

@@ -283,7 +283,7 @@ it.effect("deploys what changes only the definition", () =>
   }),
 );
 
-it.effect("deploys what rewrites the parts of a table", () =>
+it.effect("deploys rows and what rewrites the parts of a table", () =>
   Effect.gen(function* () {
     const steps = yield* parse(
       table("ReplicatedMergeTree"),
@@ -291,25 +291,9 @@ it.effect("deploys what rewrites the parts of a table", () =>
       "ALTER TABLE events ADD PROJECTION p (SELECT id ORDER BY ver);",
       "ALTER TABLE events MATERIALIZE PROJECTION p;",
       "ALTER TABLE events CLEAR PROJECTION p;",
+      "INSERT INTO events VALUES (1, 1, 1);",
     );
     const { rewrites } = yield* validateDeployment(steps);
     expect([...rewrites]).toEqual([steps[1]!.path]);
   }),
-);
-
-it.effect.each([
-  ["INSERT INTO events VALUES (1, 1, 1);", /^Clickbox cannot insert rows/],
-] as const)(
-  "does not deploy what writes stored rows yet: %s",
-  ([sql, expected]) =>
-    Effect.gen(function* () {
-      const steps = yield* parse(
-        table("ReplicatedMergeTree"),
-        ...sql.split("; ").map((s) => s.replace(/;?$/, ";")),
-      );
-      yield* validateReplay(steps);
-      expect(yield* Effect.flip(validateDeployment(steps))).toMatchObject({
-        reason: expect.stringMatching(expected),
-      });
-    }),
 );

@@ -677,7 +677,7 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 - A server that joined just now can lack part of the history. Commands that read the history, such as `migrate status` and `migrate apply`, then wait up to five seconds and stop with an error, until that server has all of it.
 - Clickbox never converts a journal. If `clickbox` already is another kind of database, create one with another name and set [`journal`](configuration.md#project-configuration) to a table in it. The error of `migrate apply` prints the statement.
 - The account needs `SELECT` on `system.clusters`, `system.database_replicas` and `system.replicas`.
-- To change an existing replicated table with `ALTER`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate adopt --apply`, and `schema accept`, `restore` and `push` with `--confirm`, need it too, if the project manages a replicated table. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement. We recommend it even if you do not use `ALTER`, because fewer attempts then stay blocked after an error or a lost answer.
+- To change an existing replicated table with `ALTER`, for `INSERT`, and for `migrate resolve`, the account also needs `SELECT` on `system.zookeeper`. `migrate adopt --apply`, and `schema accept`, `restore` and `push` with `--confirm`, need it too, if the project manages a replicated table. `migrate plan` warns if a pending change needs it, and `migrate apply` stops before the first statement. We recommend it even if you do not use `ALTER`, because fewer attempts then stay blocked after an error or a lost answer.
 
 **Why Clickbox reads Keeper.** ClickHouse can report an `ALTER` as done on every replica while one of them still has the old columns. Only Keeper shows when each one has the change. An application that you deploy right after `migrate apply` could otherwise fail on that server.
 
@@ -688,6 +688,8 @@ Six engines work: `ReplicatedMergeTree`, and the `Replacing`, `Summing`, `Aggreg
 Any replica can run a command. Before each statement, Clickbox checks that all replicas of the database and of the journal are online and up to date. If one is not, or if a replica was added or removed during the run, it stops and names it. To remove a replica that no longer exists, use `SYSTEM DROP DATABASE REPLICA`.
 
 After an `ALTER`, Clickbox waits up to five minutes until every replica has the new definition and has changed its stored parts. If one does not get there, `apply` stops and says which one and what it still lacks. ClickHouse has accepted the statement, so nothing needs to be sent again. Repair the replica, then run `migrate resolve <attempt-id>`, which sends no statement, or `migrate apply`, which then also runs the migrations that are left. A wider column type or `MATERIALIZE PROJECTION` can take longer than that for a large table. Then run one of them once the work is done. See [recovery](recovery.md#replicated-tables).
+
+After an `INSERT`, Clickbox waits in the same way until every replica has fetched the rows, also those that views of your migrations wrote to other replicated tables. Rows that others insert in the meantime do not prolong this. By default, ClickHouse leaves out rows if a replicated table recently got exactly the same ones. Clickbox turns that off with `deduplicate_insert = 'disable'`, so a second seed with the same rows writes them again, as on a table without replicas. The account must be allowed to change this setting. An `INSERT` also needs `SELECT` on `system.zookeeper`.
 
 Each replica loads a dictionary by itself, so its rows can differ between them until the next reload.
 
@@ -706,18 +708,14 @@ A table in [`external/`](existing-database.md#tables-you-do-not-manage) can be r
 
 ### What does not work yet
 
-`migrate plan`, `migrate apply`, `migrate status` and `ci` refuse a migration that does one of these to a replicated table:
-
-- **`INSERT`.** Insert the rows yourself.
-
-In such a project, `migrate apply` does not send `INSERT`, `EXCHANGE TABLES`, `MATERIALIZE PROJECTION` and `CLEAR PROJECTION` for other tables either, because it could not find out what became of them after an error.
+In a project with replicated tables, `migrate apply` does not send `EXCHANGE TABLES`, `MATERIALIZE PROJECTION` and `CLEAR PROJECTION` for other tables, because it could not find out what became of them after an error.
 
 These commands refuse a project or database with replicated tables, also if the only one is in `external/`, and change nothing. They still do after the last one is dropped, because the migration history stays shared:
 
 - all `backfill` commands except `status`, and migrations that wait for a backfill
 - all `rebuild` commands that create or copy a table
 
-`schema accept`, `schema restore` and `schema push` work. `restore` and `push` refuse a column with a new type, as they do without replicated tables, and also `INSERT`. See [drift with replicated tables](drift.md#replicated-tables).
+`schema accept`, `schema restore` and `schema push` work. `restore` and `push` refuse a column with a new type, as they do without replicated tables. See [drift with replicated tables](drift.md#replicated-tables).
 
 Replicated tables in an `Atomic` database, `ON CLUSTER` and `Distributed` tables are not supported.
 

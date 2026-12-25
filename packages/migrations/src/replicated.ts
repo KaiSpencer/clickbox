@@ -148,12 +148,10 @@ const altersTable = (kind: string) =>
 
 /**
  * The replicated tables that exist after these steps, with their engines, the
- * other tables, and the statements that alter a replicated one. With `deploy`,
- * also refuses what Clickbox does not deploy to a replicated table yet.
+ * other tables, and the statements that alter a replicated one.
  */
 export const replicatedState = Effect.fn("Replicated.state")(function* (
   steps: MigrationSteps,
-  deploy = false,
   // The project has one in external/, so its plain tables matter too.
   beside = false,
 ) {
@@ -162,8 +160,10 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
   const alters = new Set<string>();
   // The statements that put a plain table or its rows on one server only.
   const local = new Map<string, string>();
+  // For each INSERT, the plain tables at that point.
+  const besides = new Map<string, ReadonlySet<string>>();
   // Whether there ever was one.
-  const state = { tables, plain, alters, local, ever: beside };
+  const state = { tables, plain, alters, local, besides, ever: beside };
   if (!beside && !hasReplicated(steps)) return state;
   for (const step of effective(steps)) {
     const engine = tables.get(step.target);
@@ -192,20 +192,8 @@ export const replicatedState = Effect.fn("Replicated.state")(function* (
       if (engine) tables.set(step.to, engine);
       if (plain.delete(step.target)) plain.add(step.to);
     }
-    if (step.kind === "insert" && plain.has(step.target))
-      local.set(step.path, step.target);
+    if (step.kind === "insert") besides.set(step.path, new Set(plain));
     if (engine && altersTable(step.kind)) alters.add(step.path);
-    if (engine && deploy) {
-      const reason =
-        step.kind === "insert"
-          ? "insert rows into a replicated table yet. Leave INSERT out of the migration and insert the rows yourself"
-          : undefined;
-      if (reason)
-        return yield* fault(
-          step.path,
-          `Clickbox cannot ${reason}. This is about ${step.target}, which uses ${engine}. See https://clickbox.dev/docs/migration-reference#replicated-tables`,
-        );
-    }
     if (step.kind === "exchangeTables") {
       if (engine || tables.has(step.to))
         return yield* fault(

@@ -90,6 +90,7 @@ import { ExactJournals, MigrationJournal, recordsTables } from "./journal.ts";
 import { creates } from "./objects.ts";
 import {
   ActiveCluster,
+  everyRow,
   lookAgain,
   onCluster,
   readHistory,
@@ -481,13 +482,32 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const sent = yield* Effect.result(
     nothing || copied
       ? Effect.void
-      : sender.db.command(
+      : (cluster && step.kind === "insert"
+          ? sender.db.withSettings!(everyRow)
+          : sender.db
+        ).command(
           step.sql,
           attempt,
           undefined,
           step.kind === "modifyColumn" || changesParts(step.kind),
         ),
   );
+  // The rows are there, but maybe not on every replica. Every server confirms this
+  // row of the history in Keeper, so after it each one also sees the insert there.
+  const noted = !!cluster && step.kind === "insert" && sent._tag === "Success";
+  if (noted)
+    yield* record("unknown").pipe(
+      Effect.mapError(
+        (cause) =>
+          new ExecutionUncertain({
+            path: step.path,
+            attempt,
+            cause,
+            reason:
+              "ClickHouse wrote these rows, but Clickbox could not record that. Do not insert them again, and run migrate resolve.",
+          }),
+      ),
+    );
   const shared =
     cluster && !nothing
       ? yield* cluster.outcome(
@@ -498,7 +518,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
         )
       : undefined;
   if (shared?.is === "open") {
-    yield* record("unknown").pipe(Effect.ignore);
+    if (!noted) yield* record("unknown").pipe(Effect.ignore);
     return yield* new ExecutionUncertain({
       path: step.path,
       attempt,
@@ -706,7 +726,7 @@ const execute = Effect.fn("Migrator.execute")(function* (
       attempt,
       cause: `${step.target} is not empty or not as the migration defines it, so it can be another table.`,
     });
-  yield* record("succeeded").pipe(uncertain);
+  yield* record(noted ? "verified" : "succeeded").pipe(uncertain);
   // Nobody approved it, but a later statement must still find this one.
   if (created) live?.identities.set(step.target, created);
   if (creates(step, "view", "materialized view", "dictionary") && live)

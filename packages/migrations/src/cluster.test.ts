@@ -13,6 +13,7 @@ import {
 } from "./cluster.ts";
 import { parseChanges } from "./generate.ts";
 import { JournalReplicas, MigrationJournal, SharedJournal } from "./journal.ts";
+import type { MigrationSteps } from "./source.ts";
 import { validateDeployment } from "./validate.ts";
 
 // The table had version 4 before the statement.
@@ -988,13 +989,12 @@ it.live.each<readonly [string, string, boolean]>([
   }).pipe(Effect.provide(keeper([none]))),
 );
 
-it.live("sends no rows, because the DDL log proves nothing about them", () =>
+it.live("swaps no tables, because the DDL log proves nothing about that", () =>
   Effect.gen(function* () {
     const steps = yield* parse(
       table("events", "ReplicatedMergeTree"),
       table("plain", "MergeTree"),
       table("other", "MergeTree"),
-      "INSERT INTO plain VALUES (1);",
       "EXCHANGE TABLES plain AND other;",
     );
     const active = yield* onCluster(
@@ -1002,13 +1002,9 @@ it.live("sends no rows, because the DDL log proves nothing about them", () =>
       "id",
       ActiveCluster,
     );
-    for (const [at, reason] of [
-      [3, /cannot run INSERT yet/],
-      [4, /cannot run EXCHANGE TABLES yet/],
-    ] as const)
-      expect(yield* active!.obstacle(steps.slice(at))).toMatchObject({
-        reason: expect.stringMatching(reason),
-      });
+    expect(yield* active!.obstacle(steps.slice(3))).toMatchObject({
+      reason: expect.stringMatching(/cannot run EXCHANGE TABLES yet/),
+    });
     expect(yield* active!.obstacle(steps.slice(0, 3))).toBeUndefined();
   }).pipe(Effect.provide(keeper([none]))),
 );
@@ -1188,6 +1184,28 @@ it.live("writes no history once a replica was added", () =>
   }),
 );
 
+// Each view of these tests reads one table and writes to another.
+const writes = (steps: MigrationSteps) =>
+  new Map(
+    steps.flatMap((step) => {
+      const [, to, from] =
+        / TO (\w+) AS SELECT id FROM (\w+)/.exec(step.sql) ?? [];
+      return to && from
+        ? [
+            [
+              step.path,
+              {
+                source: from,
+                sources: [from],
+                stored: [],
+                members: [],
+                destination: to,
+              },
+            ] as const,
+          ]
+        : [];
+    }),
+  );
 it.live.each<readonly [string, readonly string[], boolean]>([
   [
     "one that a later statement drops",
@@ -1213,6 +1231,26 @@ it.live.each<readonly [string, readonly string[], boolean]>([
     ["INSERT INTO old VALUES (1);", "DROP TABLE old;"],
     true,
   ],
+  [
+    "rows that a view writes to one from before",
+    [
+      "CREATE MATERIALIZED VIEW v TO old AS SELECT id FROM events;",
+      "INSERT INTO events VALUES (1);",
+      "DROP VIEW v;",
+      "DROP TABLE old;",
+    ],
+    true,
+  ],
+  [
+    "a view that is gone before the rows",
+    [
+      "CREATE MATERIALIZED VIEW v TO old AS SELECT id FROM events;",
+      "DROP VIEW v;",
+      "INSERT INTO events VALUES (1);",
+      "DROP TABLE old;",
+    ],
+    false,
+  ],
 ])("creates and fills no plain table: %s", ([, pending, refused]) =>
   Effect.gen(function* () {
     const { db } = healthy(["a", "b"]);
@@ -1222,9 +1260,10 @@ it.live.each<readonly [string, readonly string[], boolean]>([
       ...pending,
     );
     const start = onCluster(
-      { steps, external: [] },
+      { steps, external: [], views: writes(steps) },
       "id",
-      Effect.flatMap(ActiveCluster, (c) => c!.start(steps.slice(2))),
+      // The checks of the views themselves need a server.
+      Effect.flatMap(ActiveCluster, (c) => c!.checkPlain(steps.slice(2))),
     ).pipe(Effect.provideService(Database, db));
     const result = yield* Effect.result(start);
     expect(result._tag).toBe(refused ? "Failure" : "Success");
@@ -1233,6 +1272,150 @@ it.live.each<readonly [string, readonly string[], boolean]>([
         reason: expect.stringMatching(
           /has no replicated engine, and app has 2/,
         ),
+      });
+  }),
+);
+
+type Queue = {
+  // The entry of the log that the replica reads next, and what it has to fetch.
+  readonly next: number;
+  readonly get?: readonly string[];
+  // How many entries Keeper counts, if the account cannot see them.
+  readonly hidden?: number;
+};
+type Look = readonly [Queue, Queue];
+it.live.each<
+  readonly [
+    string,
+    { last: number; empty?: boolean; ran?: number; broken?: number },
+    readonly Look[],
+    "done" | RegExp,
+  ]
+>([
+  ["every server has them", { last: 4 }, [[{ next: 5 }, { next: 5 }]], "done"],
+  [
+    "one has not read the log",
+    { last: 4 },
+    [[{ next: 5 }, { next: 4 }]],
+    /replica2 does not have all rows of events yet/,
+  ],
+  [
+    "one still fetches",
+    { last: 4 },
+    [[{ next: 5 }, { next: 5, get: ["queue-7"] }]],
+    /replica2 does not have all rows/,
+  ],
+  [
+    "one is done later, while others insert",
+    { last: 4 },
+    [
+      [{ next: 5 }, { next: 4, get: ["queue-6"] }],
+      [{ next: 6 }, { next: 6, get: ["queue-7", "queue-8"] }],
+      [{ next: 9 }, { next: 9, get: ["queue-8", "queue-9"] }],
+      [{ next: 9 }, { next: 9, get: ["queue-9", "queue-10"] }],
+    ],
+    "done",
+  ],
+  [
+    "a table that never got rows",
+    { last: 0, empty: true },
+    [[{ next: 0 }, { next: 0 }]],
+    "done",
+  ],
+  [
+    "the first entry of a table",
+    { last: 0 },
+    [[{ next: 1 }, { next: 0 }]],
+    /replica2 does not have all rows/,
+  ],
+  [
+    "the queue is hidden",
+    { last: 4 },
+    [[{ next: 5 }, { next: 5, hidden: 1 }]],
+    /queue in Keeper is hidden/,
+  ],
+  [
+    "the server lost Keeper",
+    { last: 4, broken: 1 },
+    [[{ next: 5 }, { next: 5 }]],
+    /cannot see how far the replicas of events are/,
+  ],
+  [
+    "another server answers",
+    { last: 4, ran: 0 },
+    [[{ next: 5 }, { next: 5 }]],
+    /Connect to the server that ran it/,
+  ],
+])("waits until every server has the rows: %s", ([, state, looks, wanted]) =>
+  Effect.gen(function* () {
+    const steps = yield* parse(
+      table("events", "ReplicatedMergeTree"),
+      "INSERT INTO events VALUES (1);",
+    );
+    let at = 0;
+    const rows = (sql: string): unknown[] => {
+      if (sql.includes("log_max_index"))
+        return [
+          {
+            name: "events",
+            engine: "ReplicatedMergeTree",
+            root: "/t",
+            last: String(state.last),
+            broken: state.broken ?? 0,
+            members: 2,
+            ran: state.ran ?? 1,
+          },
+        ];
+      if (!sql.includes("AS places"))
+        return [
+          ["/t", "replicas", "2"],
+          ["/t/replicas", "replica1", "0"],
+          ["/t/replicas", "replica2", "0"],
+        ].map(([path, name, children]) => ({
+          path,
+          name,
+          value: "",
+          version: "0",
+          children,
+        }));
+      const look = looks[Math.min(at++, looks.length - 1)]!;
+      const entries = look.flatMap(({ get = [] }, i) =>
+        get.map((name) => [`/t/replicas/replica${i + 1}/queue`, name]),
+      );
+      return [
+        {
+          places: [
+            ["/t", "log", state.empty ? "0" : "9"],
+            ...look.flatMap(({ next, get = [], hidden = 0 }, i) => [
+              [`/t/replicas/replica${i + 1}`, "log_pointer", String(next)],
+              [
+                `/t/replicas/replica${i + 1}`,
+                "queue",
+                String(get.length + hidden),
+              ],
+            ]),
+          ],
+          entries,
+          total: entries.length,
+        },
+      ];
+    };
+    const db = {
+      rows: (sql: string) => Effect.sync(() => rows(sql)),
+      withSettings: () => db,
+    } as unknown as DatabaseShape;
+    const found = yield* onCluster(
+      { steps, external: [] },
+      "id",
+      Effect.flatMap(ActiveCluster, (c) =>
+        c!.landed(steps[1]!, Date.now() + (looks.length - 1) * 400, "mine"),
+      ),
+    ).pipe(Effect.provideService(Database, db));
+    if (wanted === "done") expect(found).toEqual({ is: "done" });
+    else
+      expect(found).toMatchObject({
+        is: "open",
+        reason: expect.stringMatching(wanted),
       });
   }),
 );

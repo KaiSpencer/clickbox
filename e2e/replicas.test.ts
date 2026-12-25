@@ -1571,6 +1571,168 @@ it.live("follows one of two projections whose names look the same", () =>
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+it.live("inserts rows and waits until every server has them", () =>
+  Effect.gen(function* () {
+    const { at, migration, apply } = yield* shared(
+      "seeded",
+      `CREATE TABLE events (id UInt64, a String) ENGINE = ReplicatedMergeTree ORDER BY id SETTINGS async_insert = 1;
+CREATE TABLE copies (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+CREATE TABLE odd (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
+CREATE MATERIALIZED VIEW to_copies TO copies AS SELECT id FROM events;
+CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1;
+`,
+    );
+    // Its settings would queue the rows and leave out those of a second seed.
+    for (const server of [0, 1] as const) {
+      yield* send(
+        server,
+        "CREATE USER seeder IDENTIFIED BY 'clickbox' SETTINGS async_insert = 1, wait_for_async_insert = 0, async_insert_busy_timeout_max_ms = 5000, async_insert_busy_timeout_min_ms = 5000, deduplicate_insert = 'enable'",
+      );
+      for (const grant of [
+        "ALL ON seeded.*",
+        "CREATE TABLE, INSERT, SELECT, SHOW ON shared.*",
+        "SELECT ON system.*",
+      ])
+        yield* send(server, `GRANT ${grant} TO seeder`);
+    }
+    const counts = Effect.fnUntraced(function* (server: 0 | 1) {
+      const found = [];
+      for (const table of ["events", "copies", "odd"])
+        found.push(yield* count(server, "seeded." + table));
+      return found;
+    });
+    const second = (action: "STOP" | "START", table: string) =>
+      send(1, `SYSTEM ${action} FETCHES seeded.${table}`);
+    const pending = Effect.fnUntraced(function* (n: number) {
+      const status = yield* at(1, "migrate status");
+      expect(status.pending).toBe(n);
+      return status.attempt as string;
+    });
+    let day = 1;
+    const next = (...sql: string[]) =>
+      migration(
+        `202701${String(++day).padStart(2, "0")}000000_next`,
+        sql.map((s) => s + ";\n").join(""),
+      );
+    yield* at(0, "migrate apply");
+
+    // Both seeds write the same rows.
+    const seed = "INSERT INTO events VALUES (1, 'a'), (2, 'b')";
+    yield* next(seed, seed);
+    yield* at(0, "migrate apply", undefined, "seeder");
+    for (const server of [0, 1] as const)
+      expect(yield* counts(server)).toEqual([4, 4, 2]);
+    yield* pending(0);
+    const phases = yield* rows<{ phases: string[] }>(
+      1,
+      "SELECT arraySort(groupArray(phase)) AS phases FROM shared.migrations WHERE database_name = 'seeded' AND path LIKE '20270102000000_next%' GROUP BY attempt",
+    );
+    expect(phases).toEqual(
+      Array(2).fill({ phases: ["started", "unknown", "verified"] }),
+    );
+
+    // The second server cannot fetch what the second view wrote.
+    yield* second("STOP", "odd");
+    yield* next("INSERT INTO events VALUES (3, 'c')");
+    expect(yield* Effect.flip(apply(1000))).toMatchObject({
+      _tag: "ExecutionUncertain",
+      reason: expect.stringMatching(
+        /replica2 does not have all rows of odd yet/,
+      ),
+    });
+    expect(yield* counts(0)).toEqual([5, 5, 3]);
+    expect(yield* counts(1)).toEqual([5, 5, 2]);
+    const slow = yield* pending(1);
+    for (const server of [0, 1] as const)
+      yield* send(server, "SYSTEM FLUSH LOGS");
+    yield* at(0, "migrate apply", /replica2 does not have all rows of odd yet/);
+    yield* at(1, "migrate resolve " + slow, /Cannot prove INSERT outcome/);
+    yield* second("START", "odd");
+    yield* waitFor(at(0, "migrate apply"));
+    yield* pending(0);
+
+    // Only the server that got it can prove it after a lost answer.
+    yield* next("INSERT INTO events VALUES (5, 'd')");
+    expect(yield* Effect.flip(apply(1000, "lost"))).toMatchObject({
+      _tag: "ExecutionUncertain",
+    });
+    const lost = yield* pending(1);
+    for (const server of [0, 1] as const)
+      yield* send(server, "SYSTEM FLUSH LOGS");
+    yield* at(1, "migrate resolve " + lost, /Cannot prove INSERT outcome/);
+    yield* at(0, "migrate resolve " + lost);
+    yield* pending(0);
+    for (const server of [0, 1] as const)
+      expect(yield* counts(server)).toEqual([6, 6, 4]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("does not call a seed failed or done without a proof", () =>
+  Effect.gen(function* () {
+    for (const [name, answer] of [
+      ["seedfails", "arrives"],
+      ["seedunsent", "never sent"],
+    ] as const) {
+      const { at, migration, apply } = yield* shared(name, events);
+      yield* at(0, "migrate apply");
+      // One that Clickbox does not manage, and that fails after the table has the rows.
+      if (name === "seedfails")
+        yield* send(
+          0,
+          `CREATE MATERIALIZED VIEW default.fails ENGINE = Memory AS SELECT throwIf(id = 7) AS x FROM ${name}.events`,
+        );
+      yield* migration(
+        "20270102000000_seed",
+        "INSERT INTO events VALUES (7, 'a');\n",
+      );
+      expect(yield* Effect.flip(apply(1000, answer))).toMatchObject({
+        _tag: "ExecutionUncertain",
+      });
+      for (const server of [0, 1] as const)
+        yield* send(server, "SYSTEM FLUSH LOGS");
+      const { attempt } = yield* at(1, "migrate status");
+      for (const server of [0, 1] as const)
+        for (const command of ["apply", "resolve " + attempt])
+          yield* at(
+            server,
+            "migrate " + command,
+            command === "apply" && answer !== "arrives"
+              ? /./
+              : /Cannot prove INSERT outcome/,
+          );
+      expect((yield* at(0, "migrate status")).pending).toBe(1);
+      expect(
+        yield* count(
+          0,
+          `system.query_log WHERE type = 'QueryStart' AND query_id = '${attempt}'`,
+        ),
+      ).toBe(answer === "arrives" ? 1 : 0);
+      if (answer === "arrives") continue;
+      // As the recovery guide says, once the request can no longer arrive.
+      yield* Effect.tryPromise(async () => {
+        const client = createClient({ url: servers[1], database: name });
+        try {
+          await client.command({
+            query: "INSERT INTO events VALUES (7, 'a')",
+            query_id: attempt,
+            clickhouse_settings: {
+              async_insert: 0,
+              deduplicate_insert: "disable",
+            } as Record<string, string | number>,
+          });
+        } finally {
+          await client.close();
+        }
+      });
+      yield* send(1, "SYSTEM FLUSH LOGS");
+      yield* at(0, "migrate resolve " + attempt, /Cannot prove INSERT outcome/);
+      yield* at(1, "migrate resolve " + attempt);
+      expect((yield* at(0, "migrate status")).pending).toBe(0);
+    }
+    yield* send(0, "DROP TABLE default.fails");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.live("changes the type of stored values on every server", () =>
   Effect.gen(function* () {
     const { at, text, migration, apply } = yield* shared(
