@@ -1295,7 +1295,6 @@ type End = {
   // The parts that prove that the server sees the insert, and how many it shows.
   readonly parts?: number;
   readonly known?: number;
-  readonly ran?: number;
 };
 const everywhere: Look = [{ next: 5 }, { next: 5 }];
 it.live.each<
@@ -1363,7 +1362,7 @@ it.live.each<
     /does not show it in Keeper/,
   ],
   [
-    "nothing is left that proves it",
+    "the history does not have the row",
     [{ last: 4, parts: 0, known: 0 }],
     [everywhere],
     /does not show it in Keeper/,
@@ -1392,12 +1391,6 @@ it.live.each<
     [everywhere],
     /does not show it in Keeper/,
   ],
-  [
-    "another server answers",
-    [{ last: 4, ran: 0 }],
-    [everywhere],
-    /Connect to the server that ran it/,
-  ],
 ])("waits until every server has the rows: %s", ([, ends, looks, wanted]) =>
   Effect.gen(function* () {
     const steps = yield* parse(
@@ -1420,18 +1413,10 @@ it.live.each<
           },
         ];
       if (sql.includes("AS known")) {
-        const {
-          last,
-          total,
-          parts = 1,
-          known = 1,
-          ran = 1,
-          later,
-        } = next(ends, end++);
+        const { last, total, parts = 1, known = 1, later } = next(ends, end++);
         return [
           {
-            ran,
-            mine: parts ? ["/j all_0_0_0"] : [],
+            parts,
             known,
             logs: [last, later].flatMap((n, i) =>
               n === undefined
@@ -1477,7 +1462,7 @@ it.live.each<
           ]),
           queue: look.flatMap(({ get = [], later = [] }, i) => [
             ...get.map((name) => [path(i) + "/queue", name, "9", 1]),
-            ...later.map((name) => [path(i) + "/queue", name, "11", 0]),
+            ...later.map((name) => [path(i) + "/queue", name, "11", 1]),
             [path(i) + "/queue", "queue-0", "8", 0],
           ]),
         },

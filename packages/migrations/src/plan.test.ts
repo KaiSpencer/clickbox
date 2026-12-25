@@ -131,6 +131,7 @@ test("the record of a command can arrive after migrate resolve", () => {
     [success, verified, start],
     [success, unknown, verified, start],
     [verified, verified, start],
+    [unknown, unknown, verified, start],
   ])
     expect(Result.getOrThrow(plan([step, next], events))).toEqual([next]);
   for (const events of [

@@ -521,7 +521,8 @@ const execute = Effect.fn("Migrator.execute")(function* (
         )
       : undefined;
   if (shared?.is === "open") {
-    if (!noted) yield* record("unknown").pipe(Effect.ignore);
+    // For an INSERT, this row says that ClickHouse confirmed it.
+    if (step.kind !== "insert") yield* record("unknown").pipe(Effect.ignore);
     return yield* new ExecutionUncertain({
       path: step.path,
       attempt,
@@ -661,7 +662,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
       error.reason === undefined &&
       (yield* awaitRewrite(step.target, step.column, step.dataType, attempt));
     if (!finished) {
-      yield* record("unknown").pipe(Effect.ignore);
+      // For an INSERT with replicas, this row says that ClickHouse confirmed it.
+      if (!cluster || step.kind !== "insert")
+        yield* record("unknown").pipe(Effect.ignore);
       return yield* new ExecutionUncertain({
         path: step.path,
         attempt,

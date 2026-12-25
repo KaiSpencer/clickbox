@@ -164,17 +164,19 @@ const accepted = "ClickHouse accepted this INSERT.";
 // The path of a list in Keeper, how many entries it has, and its last change.
 const Listed = Schema.Tuple([Schema.String, Schema.String, Schema.String]);
 /**
- * Whether a list that was read after its size has all entries from that moment. A
- * row policy can hide some, and an entry that came later must not make up for one.
- * The third value of an entry is the transaction that created it.
+ * The entries that a list had when its size was read, before the list itself. None
+ * if some are missing, because a row policy can hide them. An entry that came later
+ * must not make up for one. The third value of an entry is the transaction that
+ * created it.
  */
-const lists = (
+const listed = <E extends readonly [string, string, string, ...unknown[]]>(
   top: typeof Listed.Type | undefined,
-  entries: readonly (readonly [string, string, string, ...unknown[]])[],
-) =>
-  !!top &&
-  entries.filter(([, , created]) => BigInt(created) <= BigInt(top[2]))
-    .length === Number(top[1]);
+  entries: readonly E[],
+) => {
+  if (!top) return undefined;
+  const then = entries.filter(([, , at]) => BigInt(at) <= BigInt(top[2]));
+  return then.length === Number(top[1]) ? then : undefined;
+};
 // What the log of a Replicated database says about one statement.
 const inLog = Effect.fn("Cluster.inLog")(function* (
   step: Sent,
@@ -976,16 +978,14 @@ const make = (
    * parts that it has in its queue at that moment. Later inserts do not matter.
    *
    * The end counts only from a server that sees the insert in Keeper, because one
-   * with a new session can show an older state. Something newer than the insert
-   * proves that. Right after the answer, it is the part with our `unknown` row of
-   * the history, on any server. Later (`ran`), it is every part that the table has
-   * on the server whose query log shows the insert.
+   * with a new session can show an older state. The part with the
+   * `unknown` row of the history proves that. It is written only once ClickHouse
+   * confirmed the insert, by its answer or in the query log.
    */
   const landed = Effect.fn("Cluster.landed")(function* (
     step: Sent,
     attempt: string,
     until: number,
-    ran = false,
   ): Effect.fn.Return<Outcome, Unread, Database> {
     const db = yield* Database;
     const names = filled(step);
@@ -1024,7 +1024,7 @@ const make = (
     if (!roots.size) return { is: "done" };
     const { members, record } = tables[0]!;
     const own = [...roots].find(([, name]) => name === step.target)?.[0];
-    if (!ran && !record)
+    if (!record)
       return open(
         `${accepted} But Clickbox cannot find the history in Keeper.`,
       );
@@ -1045,21 +1045,16 @@ const make = (
             };
           }),
       );
-    const partsOf = (paths: readonly string[]) =>
-      paths.map((path) => literal(path + "/parts")).join(",");
-    const within = [...roots.values()].map(literal).join(",");
     // The last entry of each log. A table without entries is left out.
     const ends = Effect.gen(function* () {
-      const all = yield* replicas(ran ? [...roots.keys()] : [record]);
-      const paths = all.flatMap((at) => at.paths);
-      if (!paths.length) return undefined;
+      const [at] = yield* replicas([record]);
+      if (!at?.paths.length) return undefined;
       // ClickHouse runs the parts in parentheses first. Each one uses the one
-      // before, so they run in this order: what shows that the insert is over, the
-      // same in Keeper, the size of the logs, and then the logs.
+      // before, so they run in this order: the row of the history, the same row in
+      // Keeper, the size of the logs, and then the logs.
       const [seen] = yield* rowsOf(
         Schema.Struct({
-          ran: Schema.Number,
-          mine: Schema.Array(Schema.String),
+          parts: Schema.Number,
           known: Schema.Number,
           tops: Schema.Array(Listed),
           logs: Schema.Array(
@@ -1068,29 +1063,19 @@ const make = (
         }),
       )(
         yield* db.rows(
-          `WITH ${
-            ran
-              ? `(SELECT count() FROM system.query_log WHERE query_id={attempt:String} AND is_initial_query AND type='QueryFinish') AS ended, (SELECT groupUniqArray(concat(transform(table, [${within}], [${[...roots.keys()].map(literal).join(",")}], ''), ' ', name)) FROM system.parts WHERE ended>0 AND active AND database=currentDatabase() AND table IN (${within}))`
-              : `1 AS ended, (SELECT groupUniqArray(concat({record:String}, ' ', _part)) FROM ${journal} WHERE attempt={attempt:String} AND phase='unknown')`
-          } AS mine, (SELECT uniqExact(replaceRegexpOne(path, '/replicas/[^/]+/parts$', ''), name) FROM system.zookeeper WHERE path IN (${partsOf(paths)}) AND has(mine, concat(replaceRegexpOne(path, '/replicas/[^/]+/parts$', ''), ' ', name))) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops SELECT toUInt32(ended) AS ran, mine, toUInt32(shown) AS known, tops, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
-          { attempt, record },
+          `WITH (SELECT groupUniqArray(_part) FROM ${journal} WHERE attempt={attempt:String} AND phase='unknown') AS mine, (SELECT uniqExact(name) FROM system.zookeeper WHERE path IN (${at.paths.map((path) => literal(path + "/parts")).join(",")}) AND has(mine, name)) AS shown, (SELECT groupArray((path, toString(numChildren), toString(pzxid))) FROM system.zookeeper WHERE shown=length(mine) AND name='log' AND path IN (${[...roots.keys()].map(literal).join(",")})) AS tops SELECT toUInt32(length(mine)) AS parts, toUInt32(shown) AS known, tops, groupArray((path, name, toString(czxid))) AS logs FROM system.zookeeper WHERE path IN (${[...roots.keys()].map((root) => literal(root + "/log")).join(",")})`,
+          { attempt },
         ),
       );
-      if (!seen?.ran) return "elsewhere" as const;
-      const { mine, known, tops, logs } = seen;
-      if (known !== mine.length) return undefined;
-      // Nothing is left of the rows, or of the row in the history. A plain target
-      // has no parts in Keeper.
-      const needed = ran ? own : record;
-      if (needed && !mine.some((part) => part.startsWith(needed + " ")))
-        return undefined;
+      if (!seen?.parts || seen.known !== seen.parts) return undefined;
       const last = new Map<string, number>();
       for (const root of roots.keys()) {
-        const entries = logs.filter(([path]) => path === root + "/log");
-        const top = tops.find(([path]) => path === root);
+        const entries = listed(
+          seen.tops.find(([path]) => path === root),
+          seen.logs.filter(([path]) => path === root + "/log"),
+        );
         // The target got rows, so its log is not empty.
-        if (!lists(top, entries) || (!entries.length && root === own))
-          return undefined;
+        if (!entries || (!entries.length && root === own)) return undefined;
         if (entries.length)
           last.set(
             root,
@@ -1107,13 +1092,9 @@ const make = (
       yield* Effect.sleep("250 millis");
       last = yield* ends;
     }
-    if (last === "elsewhere")
-      return open(
-        "Another server answered while Clickbox looked for this INSERT. Connect to the server that ran it.",
-      );
     if (!last)
       return open(
-        `${accepted} But this server does not show it in Keeper, so Clickbox cannot tell which replicas have the rows.${ran ? " This stays so if the table has no rows any more." : ""}`,
+        `${accepted} But this server does not show it in Keeper, so Clickbox cannot tell which replicas have the rows.`,
       );
     const end = last;
     // What each replica still had to fetch when it was past the end of the log.
@@ -1161,10 +1142,12 @@ const make = (
           ];
           // The number of the entry that it reads next.
           if (!(Number(next) > end.get(root)!)) return late;
-          const queue = seen!.queue.filter(([at]) => at === path + "/queue");
-          const top = seen!.tops.find(([at]) => at === path);
           // Or it has just finished one.
-          if (!lists(top, queue)) return late;
+          const queue = listed(
+            seen!.tops.find(([at]) => at === path),
+            seen!.queue.filter(([at]) => at === path + "/queue"),
+          );
+          if (!queue) return late;
           const fetches = queue.flatMap(([, name, , is]) => (is ? [name] : []));
           const first = waits.get(path) ?? fetches;
           waits.set(path, first);

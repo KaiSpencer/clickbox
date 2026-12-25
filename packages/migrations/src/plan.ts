@@ -92,7 +92,8 @@ const ended = (
   return (
     count("started") === 1 &&
     count(proof) > 0 &&
-    others.every((phase) => count(phase) <= 1) &&
+    // Two commands can both record an unknown outcome, too.
+    others.every((phase) => phase === "unknown" || count(phase) <= 1) &&
     group.every((e) => ["started", proof, ...others].includes(e.phase))
   );
 };

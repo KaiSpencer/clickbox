@@ -1666,7 +1666,12 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
     for (const server of [0, 1] as const)
       yield* send(server, "SYSTEM FLUSH LOGS");
     yield* at(0, "migrate apply", /replica2 does not have all rows of odd yet/);
-    yield* at(1, "migrate resolve " + slow, /Cannot prove INSERT outcome/);
+    // The history shows that ClickHouse confirmed it, so any server can check.
+    yield* at(
+      1,
+      "migrate resolve " + slow,
+      /replica2 does not have all rows of odd yet/,
+    );
     yield* second("START", "odd");
     yield* waitFor(at(0, "migrate apply"));
     yield* pending(0);
@@ -1704,13 +1709,28 @@ CREATE MATERIALIZED VIEW to_odd TO odd AS SELECT id FROM copies WHERE id % 2 = 1
       _tag: "ExecutionUncertain",
     });
     const lost = yield* pending(1);
+    const recorded = Effect.map(
+      rows<{ phases: string[] }>(
+        0,
+        `SELECT arraySort(groupArray(phase)) AS phases FROM shared.migrations WHERE attempt = '${lost}'`,
+      ),
+      ([row]) => row!.phases,
+    );
+    expect(yield* recorded).toEqual(["started"]);
     for (const server of [0, 1] as const)
       yield* send(server, "SYSTEM FLUSH LOGS");
     yield* at(1, "migrate resolve " + lost, /Cannot prove INSERT outcome/);
-    yield* at(0, "migrate resolve " + lost);
+    // The query log proves the insert, but the second server lacks rows of a view.
+    yield* second("STOP", "odd");
+    yield* send(0, "INSERT INTO seeded.odd VALUES (99)");
+    yield* at(0, "migrate resolve " + lost, /replica2 does not have all rows/);
+    expect(yield* recorded).toEqual(["started", "unknown"]);
+    yield* second("START", "odd");
+    yield* waitFor(at(1, "migrate resolve " + lost));
+    expect(yield* recorded).toEqual(["started", "unknown", "verified"]);
     yield* pending(0);
     for (const server of [0, 1] as const)
-      expect(yield* counts(server)).toEqual([8, 8, 4]);
+      expect(yield* counts(server)).toEqual([8, 8, 5]);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -1757,8 +1777,8 @@ it.live("does not call a seed failed or done without a proof", () =>
           yield* at(
             server,
             "migrate " + command,
-            command === "apply" && answer !== "arrives"
-              ? /./
+            command === "apply"
+              ? /Unknown outcome for attempt/
               : /Cannot prove INSERT outcome/,
           );
       expect((yield* at(0, "migrate status")).pending).toBe(1);
