@@ -22,6 +22,7 @@ import {
   storageSettings,
   storedParts,
   viewParts,
+  withSecurity,
   withGlobalWith,
   withoutInjected,
   withStorage,
@@ -330,6 +331,28 @@ it.effect.each([
       yield* sameDefinition(b, a, { ...inferred, replayed: "second" }),
     ).toBe(same);
   }),
+);
+
+it.effect.each(["DEFINER", "AS", "SQL", "EMPTY", "COMMENT"])(
+  "reads who runs a view with a column called %s",
+  (name) =>
+    Effect.gen(function* () {
+      for (const names of ["", ` (${name})`]) {
+        const list = `(\`${name}\` UInt32)${names}`;
+        const plain = fed(list, `id AS ${name}`);
+        const parts = yield* viewParts(plain);
+        expect(parts?.securityAt).toEqual([]);
+        expect(parts).toMatchObject({
+          empty: false,
+          select: `SELECT id AS ${name} FROM s`,
+        });
+        const clause = "DEFINER = u SQL SECURITY DEFINER";
+        const stated = fed(`${list} ${clause}`, `id AS ${name}`);
+        expect(yield* withSecurity(plain, clause)).toBe(stated);
+        expect((yield* viewParts(stated))?.security).toBe(clause);
+        expect(yield* withSecurity(stated, "")).toBe(plain);
+      }
+    }),
 );
 
 it.effect("compares nested aggregate state types", () =>

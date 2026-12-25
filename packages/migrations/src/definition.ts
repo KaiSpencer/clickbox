@@ -350,20 +350,28 @@ const sameShape = Effect.fn("Definition.sameShape")(function* (
 
 // CREATE MATERIALIZED VIEW v TO t (a) AS SELECT id gets the columns (`a` UInt32)
 // and the query SELECT id AS a. Since 26.8 the server also keeps (a) after the
-// columns, where it adds nothing. This finds it if it has exactly their names.
-function repeatedNames(tokens: readonly EditorToken[], sql: string) {
-  const start = ["CREATE", "MATERIALIZED", "VIEW", undefined, "TO"];
-  if (start.some((w, i) => w && upper(tokens[i]) !== w)) return undefined;
-  const list = columnList(tokens, Buffer.from(sql), 6);
-  if (!list?.names.length || tokens[list.end]?.text !== "(") return undefined;
+// columns, where it adds nothing. If it has exactly their names, this returns
+// the token after it.
+function afterRepeatedNames(
+  tokens: readonly EditorToken[],
+  list: NonNullable<ReturnType<typeof columnList>>,
+) {
+  if (!list.names.length) return undefined;
   // Only the columns always have quotes. Leave those that a name needs.
   const plain = (name: string) => name.replace(/^`([a-z_]\w*)`$/i, "$1");
   const names = list.names.flatMap((name, i) => [i ? "," : "(", plain(name)]);
   const end = list.end + names.length + 1;
   const found = tokens.slice(list.end, end).map((t) => plain(t.text));
-  if (!tokens[end] || found.join("\n") !== [...names, ")"].join("\n"))
-    return undefined;
-  return { start: list.end, end };
+  return tokens[end] && found.join("\n") === [...names, ")"].join("\n")
+    ? end
+    : undefined;
+}
+function repeatedNames(tokens: readonly EditorToken[], sql: string) {
+  const start = ["CREATE", "MATERIALIZED", "VIEW", undefined, "TO"];
+  if (start.some((w, i) => w && upper(tokens[i]) !== w)) return undefined;
+  const list = columnList(tokens, Buffer.from(sql), 6);
+  const end = list && afterRepeatedNames(tokens, list);
+  return end && { start: list.end, end };
 }
 
 export const sameDefinition = Effect.fn("Definition.same")(function* (
@@ -669,7 +677,11 @@ export const viewParts = Effect.fn("Definition.viewParts")(function* (
   if (!list) return undefined;
   const { columns, end } = list;
   if (!tokens[end]) return undefined;
-  const { as, ...found } = clausesBefore(tokens, end);
+  // A column can have the name DEFINER or AS.
+  const { as, ...found } = clausesBefore(
+    tokens,
+    afterRepeatedNames(tokens, list) ?? end,
+  );
   const select = tokens[as + 1];
   if (!select) return undefined;
   if (tokens.at(-1)!.text === ";") tokens.pop();

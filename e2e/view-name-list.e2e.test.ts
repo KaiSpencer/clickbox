@@ -107,4 +107,29 @@ serverTests("Materialized views with a list of names", (it) => {
       expect(yield* p.reconcile("push")).toEqual([]);
     }),
   );
+
+  // That word also starts a clause.
+  it.effect("reads a column called DEFINER", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      const totals =
+        "CREATE TABLE named (DEFINER UInt32) ENGINE = MergeTree ORDER BY DEFINER";
+      const named = (clause: string) =>
+        `CREATE MATERIALIZED VIEW mv TO named (DEFINER) ${clause}AS SELECT id FROM events`;
+      yield* p.file("schema/named.sql", totals + ";");
+      yield* p.save(named(""));
+      yield* p.migrate(totals, named(""));
+      yield* p.clean;
+      expect(yield* p.reconcile("push")).toEqual([]);
+      yield* p.command(drop + " SYNC");
+      yield* p.command(named("SQL SECURITY NONE "));
+      yield* p.exec(
+        ["schema", "diff"],
+        /"runs":{"from":"no clause","to":"SQL SECURITY NONE"}/,
+      );
+      yield* p.exec(["schema", "push"], /mv has SQL SECURITY NONE/);
+      yield* p.reconcile("restore");
+      yield* p.clean;
+    }),
+  );
 });
