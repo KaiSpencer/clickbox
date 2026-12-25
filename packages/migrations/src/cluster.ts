@@ -373,7 +373,7 @@ const inspect = Effect.fn("Cluster.inspect")(function* (
   if (histories.some((t) => t.engine !== "ReplicatedMergeTree"))
     return yield* fault(
       path,
-      `All replicas must share the history of the backfills, and ${home}.${batches} is not replicated, so each server has rows of its own. Clickbox never converts it. Rename it with RENAME TABLE ${home}.${batches} TO ${home}.${batches}_old. The next run creates a new one, which knows none of the earlier jobs. https://clickbox.dev/docs/backfills#replicated-tables says how to keep verified jobs.`,
+      `All replicas must share the history of the backfills, and ${home}.${batches} is not replicated, so each server has rows of its own. Clickbox never converts it. Make sure that no job is running, then run RENAME TABLE ${home}.${batches} TO ${home}.${batches}_old, and CREATE TABLE ${home}.${batches} AS ${home}.${batches}_old ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt). The new one knows none of the earlier jobs. https://clickbox.dev/docs/backfills#if-the-history-of-backfills-is-not-replicated says how to keep those that are verified.`,
     );
   const { names: members, place } = yield* replicasOf(target.name, path);
   if (members.length > 1 && plain !== undefined)

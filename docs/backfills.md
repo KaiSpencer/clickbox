@@ -257,7 +257,7 @@ Each batch can use several ClickHouse threads, so set `max_threads`, `max_memory
 Parallel jobs have two extra rules, which Clickbox checks before it starts.
 
 - The job copies matching columns including the range column, or groups by that column and writes its count.
-- The destination is a `Memory` or `MergeTree` table that no other view reads from.
+- The destination is a `Memory`, `MergeTree` or `ReplicatedMergeTree` table that no other view reads from.
 
 Use `--concurrency` for this, not several `run` commands. If two runs of one job overlap, each one checks before every insert that no other run has written that batch or finished the job, and stops if so. Version 0.8.0 and earlier do not check this and can write rows twice.
 
@@ -601,6 +601,61 @@ A migration that waits for a stopped job stays blocked, so let it wait for the n
 
 Rows that expired or were deleted in the source won't be in the new destination. Neither will rows that something other than the view wrote to the old one. So keep the old tables and their views until you are sure that you don't need them. Until then you can drop the new ones at any time and begin again under other names.
 
+## Replicated tables
+
+Backfills also run in a project with [replicated tables](migration-reference.md#replicated-tables). A server copies only the rows that it already has, and a check on the same server doesn't notice what is missing. So before every batch and every check, Clickbox waits until every replica has all rows of the tables involved, their current definition, and no unfinished mutation such as `ALTER TABLE … DELETE`. These are the source, the destination, other tables that your two queries read, and the tables that views fill from the destination. The wait ends after five minutes, and the message names the replica. Fix it, then run `resume`. It goes on from there and inserts nothing twice.
+
+Any server can run any command, so you can pause on one and resume on another. Only `resolve` has to run on the server that got the batch, because only that one has it in its query log. Then `resume` works on any of them.
+
+**Before you start**
+
+- Every replica must be online, and none may be added or removed during a run.
+- Stop your writers, then flush the asynchronous inserts **on every server**. Each one has its own queue, and Clickbox can't see rows that still wait in one.
+- The account needs `SELECT` on `system.zookeeper`, `system.clusters`, `system.database_replicas` and `system.replicas`. It must also be allowed to change `enable_parallel_replicas`, `deduplicate_insert`, `materialized_views_ignore_errors` and `insert_quorum`.
+
+**What Clickbox refuses**
+
+- Tables without a replicated engine, if the database has several replicas. Each server would have other rows.
+- Dictionaries, table functions, other databases, and functions such as `hostName()` that name the server or read its configuration.
+- Days of a `DateTime` column without a time zone. Use a column such as `DateTime('UTC')`, or name the zone in `toDate`.
+- Jobs without `"version"` in `backfill.json`. Create them again.
+- `reverify`, and migrations that wait for a backfill. Both are planned.
+
+**What it can't see**
+
+- Other expressions that follow the time zone of the server, such as `toHour(ts)` or reading a time from text. Name a time zone in them, or make sure that all servers use the same one. The same goes for `ALIAS` columns and SQL functions of your own that use a dictionary or the server.
+- A mutation that somebody stopped with `KILL MUTATION`. Some replicas can have applied it and others not, for good, and nothing shows that later. If this may have happened, compare the servers. Run this on each one, with your tables:
+
+  ```sql
+  SELECT count(), sum(cityHash64(*)) FROM events;
+  ```
+
+### If the history of backfills is not replicated
+
+Clickbox keeps the progress in `clickbox.backfills`, or in a table named like your [journal](configuration.md#project-configuration) with `_backfills` at the end. All servers must share it. If somebody created it without a replicated engine, commands that write stop, and Clickbox never converts it. Make sure that no job is running, then rename it and create a new one:
+
+```sql
+RENAME TABLE clickbox.backfills TO clickbox.backfills_old;
+CREATE TABLE clickbox.backfills AS clickbox.backfills_old
+ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt);
+```
+
+The new table knows none of the earlier jobs:
+
+- **A verified job** counts as never started. Don't run it again, because its destination has the rows. A migration that waits for it would wait again. To keep the job, copy its rows. Run this on the server where the job ran, with the ID from `migrations/.clickbox.json`, the target database and the name of the job:
+
+  ```sql
+  INSERT INTO clickbox.backfills
+  SELECT * FROM clickbox.backfills_old
+  WHERE project = '…' AND database_name = 'my_db' AND startsWith(path, 'daily_counts/');
+  ```
+
+  Do this only if `backfill status` on that server said `verified`, and only once.
+
+- **An unfinished job** can't continue. Create a new one with an empty destination.
+
+The same goes for jobs of an earlier journal, if you had to choose a new one for replicated tables. Use the names of both tables in these statements.
+
 ## Write a job yourself
 
 For a plain copy or a more complex query, write the three files under `backfills/<job>/`. This job copies IDs in batches of 1,000.
@@ -680,4 +735,4 @@ Jobs with no `"version"` in `backfill.json` use the original format. They run on
 {"source":"events","destination":"copies","from":1,"to":4,"batchSize":2,"requires":"20261218120000_create_copies"}
 ```
 
-These jobs still work. Finish them with their original files. Don't convert a job that has started, and don't reuse its destination for another job.
+These jobs still work, except in projects with [replicated tables](#replicated-tables). Finish them with their original files. Don't convert a job that has started, and don't reuse its destination for another job.

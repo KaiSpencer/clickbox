@@ -738,7 +738,7 @@ In a project with replicated tables, `migrate apply` does not send `EXCHANGE TAB
 
 These commands refuse a project or database with replicated tables, also if the only one is in `external/`, and change nothing. They still do after the last one is dropped, because the migration history stays shared:
 
-- all `backfill` commands except `status`, and migrations that wait for a backfill
+- `backfill reverify`, and migrations that wait for a [backfill](backfills.md#replicated-tables)
 - all `rebuild` commands that create or copy a table
 
 `schema accept`, `schema restore` and `schema push` work. `restore` and `push` refuse a column with a new type, as they do without replicated tables. See [drift with replicated tables](drift.md#replicated-tables).

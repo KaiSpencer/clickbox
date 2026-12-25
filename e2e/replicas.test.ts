@@ -2306,7 +2306,14 @@ CREATE MATERIALIZED VIEW to_counts TO counts AS SELECT id, count() AS n FROM eve
           (action === "pause" ? "" : " --ingestion-paused"),
         plain,
       );
-    yield* send(0, `RENAME TABLE ${history} TO ${history}_old`);
+    const renew = Effect.gen(function* () {
+      yield* send(0, `RENAME TABLE ${history} TO ${history}_old`);
+      yield* send(
+        0,
+        `CREATE TABLE ${history} AS ${history}_old ENGINE = ReplicatedMergeTree ORDER BY (project, database_name, path, attempt)`,
+      );
+    });
+    yield* renew;
     expect(
       yield* at(0, "backfill run totals --ingestion-paused --batches 1"),
     ).toMatchObject({ state: "paused", completed: 1 });
@@ -2324,6 +2331,22 @@ CREATE MATERIALIZED VIEW to_counts TO counts AS SELECT id, count() AS n FROM eve
         ),
       ).toEqual(expect.arrayContaining([{ n: "20" }, { n: "60" }]));
     }
+    // As the guide says, a verified job can move to another history.
+    yield* send(0, `DROP TABLE ${history}_old SYNC`);
+    yield* renew;
+    yield* at(
+      0,
+      "backfill run totals --ingestion-paused",
+      /Use an empty isolated destination/,
+    );
+    yield* send(
+      0,
+      `INSERT INTO ${history} SELECT * FROM ${history}_old WHERE database_name = 'filled' AND startsWith(path, 'totals/')`,
+    );
+    for (const server of [0, 1] as const)
+      expect(yield* at(server, "backfill status totals")).toMatchObject({
+        state: "verified",
+      });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

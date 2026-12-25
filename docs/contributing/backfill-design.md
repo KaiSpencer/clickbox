@@ -67,7 +67,7 @@ This part is a list, so look at it for every new ClickHouse version: search `sys
 
 **The settings of 26.12, checked once.** All of its settings were read for those that change which rows a plain `SELECT` returns. The ones above and the limits, filters and masks in `safeSettings` are the result. Left out on purpose:
 
-- `apply_mutations_on_fly` decides whether rows of an unfinished `DELETE` still count. Both answers are the same for a batch and its check.
+- `apply_mutations_on_fly` decides whether rows of an unfinished `DELETE` still count. On one server, both answers are the same for a batch and its check. Several servers can differ, so a job there waits until no mutation is unfinished. See [Replicated tables](#replicated-tables).
 - `filter`, `select` and `page` rewrite only queries that return rows to the client. A job then stops with an error, because its checks can't be read. 26.3 doesn't know them, so they can't be set there.
 - Settings that skip parts or granules, such as `use_statistics_for_part_pruning`, are covered by the comparison.
 - Settings for `Distributed` tables, data lakes and files.
@@ -120,6 +120,18 @@ A job can require a migration, and a later migration can require verified comple
 For a changed transformation, offer supported options to preserve existing results, rebuild history, run a new version alongside the old one or write custom SQL. Explain why a strategy is unavailable when its prerequisites cannot be met.
 
 Start with paused ingestion or a demonstrably isolated range. Later support continuous ingestion with a verified cutoff, isolated destinations and custom strategies. For an isolated destination, account for writes during the rebuild before switching readers. Never infer a safe cutoff from event time alone.
+
+## Replicated tables
+
+Any server of a project with replicated tables can answer any query. A server that lags copies fewer rows without an error, and its own check passes. This was tried on 26.3, 26.8 and 26.12, for missing rows and for an unfinished `DELETE`. `backfill/servers.ts` has what a job does about that, and `complete` in `cluster.ts` has the proof, which seeds use too. [Migration design](migration-design.md) explains how it reads Keeper.
+
+- **The evidence must be newer than what it proves.** `complete` needs a row of the history that the answering server shows in Keeper. For the source, the run writes one itself (`<job>.ready`) after ingestion was paused. A row of an earlier run would say nothing about rows that came since. For the destination and the tables behind its views, it is the `succeeded` row of the batch. The final check has a `.ready` row of its own, because several workers can finish in another order than they wrote. These rows are outside `<job>/`, so they never change the state of a job.
+- **The wait comes before the attempt.** If a replica stays behind, no batch is open and `resume` goes on.
+- **Mutations and definitions** are compared in the same way: the last mutation and the version of each table, read with the same evidence, and then the numbers that each replica has reached. Both only grow. A killed mutation is gone from Keeper and can't be found.
+- **A batch has no quorum**, and is sent with `everyRow`, like a seed. If all replicas can't confirm its `succeeded` row, the job stops: no second row, no wait, no other batch. The outcome then needs `resolve` on the server that ran it.
+- **Two runs at once** are safe for the same reason as on one server. All replicas confirm the `started` row before the run reads the rows of others, so at least one of two runs sees the other.
+- **Workers take turns to wait**, so that only one of them asks Keeper at a time. If one gives up, the others stop too, instead of waiting for the same replica.
+- **`enable_parallel_replicas = 0`**, because a query would otherwise read from several servers.
 
 ## Execution boundaries
 
