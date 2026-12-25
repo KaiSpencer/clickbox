@@ -56,6 +56,8 @@ A file runs its tests in order, so one long file sets the shortest possible run.
 
 In CI, the time of all tests in a job, divided by its four workers, largely determines how long that job takes. In a run measured in December 2026, no single file was long enough to matter. Vitest assigns a file to a job by a hash of its path, so a rename can move it to the other job. The log of each E2E job lists every file with its time.
 
+The tests on two servers are split in the same way, into definitions ([replicas.test.ts](../../e2e/replicas.test.ts)) and rows ([replicas-rows.test.ts](../../e2e/replicas-rows.test.ts)). Each file starts both servers and their Keeper again, so the files run one after the other on one machine, and each on its own runner in CI. In December 2026, both took about four minutes. A new test runs with its file. If you add a file, name it `replicas-*.test.ts` and check how the jobs are balanced. The run of all versions does not split them, because its jobs with one server take longer and need the same runners.
+
 ### The gauntlet
 
 The `e2e/gauntlet*.e2e.test.ts` files take one project with the strangest SQL that Clickbox accepts through one command after another, to find features that break each other. Their schema, queries and seed are in [gauntlet](../../e2e/gauntlet). Expected values come from [a model](../../e2e/gauntlet/model.ts) that computes them without ClickHouse. `gauntlet-gaps.e2e.test.ts` lists what Clickbox still refuses. When you fix a gap, its test fails: delete it and use that SQL in the gauntlet.

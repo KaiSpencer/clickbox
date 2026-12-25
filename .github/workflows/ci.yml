@@ -168,18 +168,23 @@ jobs:
       - name: Upgrade minimum to reference under a live project
         run: nub run test:upgrade
 
-  # Owns its Compose services, so it needs no other job.
+  # Owns its Compose services, so it needs no other job. Each part runs other
+  # files, on servers of its own.
   replicas:
     needs: changes
     if: needs.changes.outputs.kind == 'full'
-    name: Replicas
+    name: Replicas (${{ matrix.shard }})
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 15
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1/2, 2/2]
     steps:
       - *checkout
       - *setup
       - *install
-      - run: nub run test:replicas
+      - run: nub run test:replicas --shard=${{ matrix.shard }}
 
   # The same steps as the release workflow, which only runs on main.
   # scripts/release-diff.mjs lists what they depend on.
