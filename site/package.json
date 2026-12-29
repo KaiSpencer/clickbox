@@ -4,6 +4,7 @@
   "type": "module",
   "scripts": {
     "dev": "node dev.ts",
+    "record": "node recordings/record.ts",
     "build": "node build.ts",
     "test": "vitest run --config vitest.config.ts && node --test engine.test.mjs impact.test.mjs inference.test.mjs",
     "test:browser": "node --test browser.test.mjs"
@@ -43,6 +44,7 @@
     "@effect/vitest": "4.2.1",
     "@resvg/resvg-js": "2.6.2",
     "chdb": "3.6.0",
+    "gifenc": "1.0.3",
     "playwright": "1.66.1",
     "vite": "8.4.4",
     "vitest": "5.1.2"
