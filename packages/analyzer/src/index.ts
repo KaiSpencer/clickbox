@@ -174,7 +174,17 @@ export const describeView = Effect.fn("Analyzer.describeView")(function* (
   return yield* decodeColumns(yield* db.rows(query, query_params));
 });
 
-const analyzeParsed = Effect.fn("Analyzer.analyze")(function* (
+const analyzeParsed = (sql: string, tree: unknown) =>
+  describeParsed(sql, tree).pipe(
+    Effect.mapError((error) => {
+      if (!(error instanceof DatabaseError)) return error;
+      const identifier = plainName(error);
+      return identifier === undefined
+        ? error
+        : new DatabaseError({ ...error, cause: error.cause, identifier });
+    }),
+  );
+const describeParsed = Effect.fn("Analyzer.analyze")(function* (
   sql: string,
   tree: unknown,
 ) {
@@ -296,7 +306,7 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     );
     const unrelated = !replaced.length;
     if (isDefinite(failure) || (unrelated && (same || choice === usual)))
-      return { reason };
+      return { reason, error: failure };
     const names = unrelated ? sampled : replaced;
     let complete = true;
     for (const attempted of otherSamples.keys()) {
@@ -309,25 +319,27 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
       if (!Object.keys(sample).length) break;
       const { rows, error } = yield* attempt({ ...sample, ...choice });
       if (rows) return { reason: undefined, rows };
-      if (isDefinite(error)) return { reason: error.reason! };
+      if (isDefinite(error)) return { reason: error.reason!, error };
     }
     // Clickbox has always described the usual choice, and needs samples that
     // work for it. The others must not add an error that a sample can cause.
     return {
       reason: (unrelated && complete) || choice === usual ? reason : undefined,
+      error: failure,
     };
   });
   if (same && (isDefinite(same) || limits.has(same.reason!)))
     return yield* same;
-  const mistakes: { choice: Choice; reason: string }[] = [];
+  const mistakes: { choice: Choice; reason: string; error: DatabaseError }[] =
+    [];
   for (const result of results) {
     if (!result.error) continue;
     if (limits.has(result.error.reason!)) {
       if (result.choice === usual) return yield* result.error;
       continue;
     }
-    const { reason, rows } = yield* mistake(result.choice, result.error);
-    if (reason) mistakes.push({ choice: result.choice, reason });
+    const { reason, rows, error } = yield* mistake(result.choice, result.error);
+    if (reason) mistakes.push({ choice: result.choice, reason, error });
     if (rows) retried.push({ choice: result.choice, rows });
     // Without `same`, one mistake is enough.
     if (reason && (!same || reason !== same.reason)) break;
@@ -340,11 +352,17 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
     return yield* same;
   const found =
     mistakes.find(({ reason }) => reason !== same?.reason) ?? mistakes[0];
-  if (found)
+  if (found) {
+    const name = plainName(found.error);
     return yield* new InvalidQuery({
-      cause: found.reason + " when " + describeChoice(found.choice, params),
+      cause:
+        found.reason +
+        (name === undefined ? "" : " " + name) +
+        " when " +
+        describeChoice(found.choice, params),
       schema: true,
     });
+  }
   const decoded = [];
   const typed = sampled.some((name) => types.has(name));
   let unsupported = false;
@@ -423,6 +441,11 @@ function unknownName(cause: unknown) {
     ?.slice(1)
     .find((name) => name !== undefined)
     ?.replace(/\\(.)|`(?=`)/gs, "$1");
+}
+// The unknown name, if a message can show it without quotes.
+function plainName({ reason, cause }: DatabaseError) {
+  const name = reason === "UNKNOWN_IDENTIFIER" ? unknownName(cause) : undefined;
+  return name !== undefined && /^[\w.]+$/.test(name) ? name : undefined;
 }
 // The check itself could not run.
 const unavailable = new Set([

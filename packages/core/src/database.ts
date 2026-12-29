@@ -9,6 +9,8 @@ export class DatabaseError extends Schema.TaggedError<DatabaseError>()(
     operation: Schema.String,
     reason: Schema.optional(Schema.String),
     cause: Schema.Unknown,
+    // The name in an analyzed query that ClickHouse does not know.
+    identifier: Schema.optional(Schema.String),
   },
 ) {}
 

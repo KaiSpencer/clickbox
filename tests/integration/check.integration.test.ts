@@ -195,7 +195,7 @@ it.live(
           {
             file: "queries/a.sql",
             code: "CB1003",
-            message: "UNKNOWN_IDENTIFIER",
+            message: "UNKNOWN_IDENTIFIER id",
           },
         ],
       });
@@ -231,7 +231,7 @@ it.live("reports the parameter values that break a query", () =>
         {
           file: "queries/b.sql",
           code: "CB1003",
-          message: "UNKNOWN_IDENTIFIER when all is false",
+          message: "UNKNOWN_IDENTIFIER x when all is false",
         },
         { file: "queries/d.sql", code: "CB1002" },
       ],

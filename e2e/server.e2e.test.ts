@@ -315,7 +315,7 @@ serverTests("ClickHouse Server", (it) => {
               file: "compatibility/rejected/unknown.sql",
               code: "CB1003",
               severity: "error",
-              message: "UNKNOWN_IDENTIFIER",
+              message: "UNKNOWN_IDENTIFIER missing",
             });
             expect(report.diagnostics).toContainEqual(
               expect.objectContaining({
