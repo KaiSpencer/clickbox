@@ -1845,6 +1845,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   now: MigrationSteps = pending,
 ) {
   yield* checkDefiners(pending);
+  const cluster = yield* ActiveCluster;
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
   const unsupported = pending.find((s) => s.kind === "storedView");
@@ -1863,11 +1864,17 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     const identities = new Map<string, string>();
     if (!sensitive && !(pin && now.length))
       return { token: undefined, identities, sensitive };
-    const target = yield* deploymentIdentity(
+    const found = yield* deploymentIdentity(
       project,
       managed,
       new Set(replacedBy(applied).values()),
     );
+    // Without a history, this would name the server that answered. All replicas
+    // share the approval, so it names them and the database instead.
+    const target =
+      cluster && !events.length
+        ? { ...found, identity: cluster.checked() ?? "unknown" }
+        : found;
     for (const row of target.objects)
       if (
         Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(

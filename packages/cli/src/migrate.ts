@@ -802,11 +802,13 @@ const execute = Effect.fn("CLI.execute")(function* (
           ? "Review and pass --confirm " + data.confirmation
           : "identitiesAccepted" in data && data.identitiesAccepted
             ? "Recorded table identities. Run schema diff to review remaining changes."
-            : data.sql.length
-              ? "path" in data && "guidance" in data
-                ? "Created " + data.path + "\n" + data.guidance
-                : "Verified"
-              : "No changes",
+            : "blocked" in data && data.blocked
+              ? "Nothing was sent. Solve what would stop this command, then preview again."
+              : data.sql.length
+                ? "path" in data && "guidance" in data
+                  ? "Created " + data.path + "\n" + data.guidance
+                  : "Verified"
+                : "No changes",
       ].join("\n"),
     };
   }

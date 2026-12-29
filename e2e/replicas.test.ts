@@ -388,6 +388,7 @@ it.live("describes replicated tables, and names what does not work yet", () =>
     expect(early, early.stderr).toMatchObject({ exitCode: 0 });
     expect(early.stderr).toMatch(/schema push --confirm would stop\. /);
     expect(early.stderr).toMatch(plain);
+    expect(early.stdout).not.toContain("--confirm");
     yield* clickboxJson(
       ["schema", "push", "--confirm", "any"],
       servers[0] + "/alone",
@@ -573,7 +574,15 @@ CREATE TABLE brief (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
     const plan = yield* text(0, "migrate plan", "applier");
     expect(plan).toMatchObject({ exitCode: 0 });
     expect(own(plan.stderr)).not.toContain("Clickbox:");
-    const first = yield* at(0, "migrate apply", undefined, "applier");
+    // There is no history to name yet, so the approval names the replicas.
+    const { token } = yield* at(1, "migrate plan");
+    expect(token).toMatch(/^[0-9a-f]{20}$/);
+    const first = yield* at(
+      0,
+      "migrate apply --confirm " + token,
+      undefined,
+      "applier",
+    );
     expect(first.applied).toHaveLength(5);
     for (const server of [0, 1] as const) {
       expect((yield* at(server, "migrate status")).applied).toBe(5);
@@ -2149,11 +2158,15 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     const warned = yield* text(0, push + " --json");
     expect(warned.stderr).toMatch(several);
     const last = yield* end;
-    yield* at(
-      0,
-      `${push} --confirm ${JSON.parse(warned.stdout).confirmation}`,
-      several,
+    // No approval of this preview could work.
+    expect(JSON.parse(warned.stdout)).toMatchObject({
+      blocked: true,
+      confirmation: null,
+    });
+    expect((yield* text(0, push)).stdout).toMatch(
+      /Nothing was sent\. Solve what would stop this command/,
     );
+    yield* at(0, `${push} --confirm any`, several);
     expect(yield* end).toBe(last);
     yield* fs.remove(join(schema, "plain.sql"));
 
