@@ -43,7 +43,7 @@ The key can be a parameter, as in `dictGet('countries', 'name', {code:String}) A
 
 A list page or dashboard often has filters that a user can leave empty. Give each one a `Nullable` parameter and let the condition pass when the value is `null`. For a list of values, let an empty array pass. Save this one as `queries/list-activity.sql`.
 
-```sql
+```sql Run
 SELECT user_id, occurred_at, action
 FROM activity
 WHERE workspace_id = {workspaceId:UInt64}
@@ -94,7 +94,7 @@ Set `countryMissing` to `true` and `country` to `null` to get only the rows with
 
 A column name can't be an ordinary parameter. Name the orders that you offer in an [`Enum` parameter](types.md#enum-parameters) and give each one a line in `ORDER BY`. The last line is the default order. Save this one as `queries/sort-activity.sql`.
 
-```sql
+```sql Run
 WITH {sort:Enum('newest', 'oldest', 'user')} AS sort_by
 SELECT user_id, occurred_at, action
 FROM activity
@@ -129,7 +129,7 @@ Give the alias a name that no column has. Here `sort_by` would hide a column cal
 
 To offer several columns in both directions, use two parameters and a line for each pair. The last line covers `occurred_at` with `desc`.
 
-```sql
+```sql Run
 WITH
   {sort:Enum('occurred_at', 'user_id')} AS sort_by,
   {dir:Enum('asc', 'desc')} AS sort_dir

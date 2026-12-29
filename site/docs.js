@@ -109,6 +109,17 @@ export function initDocs(root) {
       button.onclick = () => chooseClient(button);
     for (const button of article.querySelectorAll(".copy"))
       button.onclick = () => copyCode(button);
+    for (const button of article.querySelectorAll(".run")) {
+      let runner;
+      button.hidden = false;
+      button.onclick = async () => {
+        runner ??= import("./src/DocsRunner.ts").then(({ createRunner }) =>
+          createRunner(button.closest(".block")),
+        );
+        hideHint();
+        await (await runner).run();
+      };
+    }
     // One tab stop per snippet. Arrow keys move between its annotated tokens.
     for (const pre of article.querySelectorAll(".block pre")) {
       const tokens = [...pre.querySelectorAll("[data-hint]")];

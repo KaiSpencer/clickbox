@@ -265,8 +265,139 @@
   header b {
     color: #81bafa;
   }
-  .copy {
+  .copy,
+  .run {
     margin-left: auto;
+  }
+  .run + .copy {
+    margin-left: 6px;
+  }
+  .run {
+    gap: 5px;
+    color: #ffda56;
+  }
+  .run:hover {
+    background: transparent;
+    color: white;
+  }
+  .replaced {
+    display: none;
+  }
+  .run-editor {
+    .cm-editor {
+      outline: 1px solid #55574f;
+      outline-offset: -1px;
+    }
+    .cm-editor.cm-focused {
+      outline: 2px solid #ffda56;
+      outline-offset: -2px;
+    }
+    .cm-scroller {
+      font:
+        13px/1.65 Plex,
+        monospace;
+    }
+    .cm-content {
+      padding: 16px 0;
+      caret-color: white;
+    }
+    .cm-line {
+      padding: 0 20px;
+    }
+    .cm-selectionBackground,
+    .cm-content ::selection {
+      background: #655b32 !important;
+    }
+    .cm-tooltip {
+      background: #343631;
+      border: 1px solid #61645a;
+      border-radius: 8px;
+      color: #f5f4ea;
+    }
+    .cm-tooltip-autocomplete [aria-selected] {
+      background: #ffda67;
+      color: #181916;
+    }
+    .sql-tip {
+      max-width: min(470px, 85vw);
+      padding: 9px 12px;
+      font: 13px/1.55 Plex;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+  }
+  .run-params {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px 18px;
+    padding: 14px 20px;
+    border-top: 1px solid #40403d;
+    label {
+      display: grid;
+      gap: 3px;
+      font-size: 13px;
+    }
+    small {
+      color: #aaaca4;
+      font-size: 12px;
+      overflow-wrap: anywhere;
+    }
+    input {
+      min-width: 0;
+      width: 180px;
+      padding: 5px 9px;
+      border: 1px solid #55574f;
+      border-radius: 6px;
+      background: #191a19;
+      color: white;
+      font: 13px/1.5 Plex;
+    }
+  }
+  .run-params:empty,
+  .run-results:empty {
+    display: none;
+  }
+  .run-results {
+    max-height: 320px;
+    overflow: auto;
+    border-top: 1px solid #40403d;
+    table {
+      margin: 0;
+      font: 13px/1.5 Plex;
+    }
+    th small {
+      display: block;
+      color: #aaaca4;
+      font-weight: 400;
+    }
+    th,
+    td {
+      border-color: #40403d;
+      background: transparent;
+      color: #eee;
+    }
+  }
+  .run-footer {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-height: 43px;
+    padding: 6px 20px;
+    border-top: 1px solid #40403d;
+    font-size: 13px;
+  }
+  .run-status {
+    margin: 0;
+    font-size: 13px;
+    color: #abe3b4;
+    overflow-wrap: anywhere;
+  }
+  .run-status.error {
+    color: #ffa198;
+  }
+  .run-reset {
+    margin-left: auto;
+    color: #bfc0ba;
   }
   .copy svg:first-child {
     color: #bfc0ba;

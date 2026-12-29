@@ -23,7 +23,7 @@ CREATE TABLE events (
 
 Save a query as `queries/events.sql`. `{workspaceId:UInt64}` is a parameter that your code will pass in.
 
-```sql
+```sql Run
 SELECT id, name
 FROM events
 WHERE workspace_id = {workspaceId:UInt64}

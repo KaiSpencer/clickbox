@@ -2,7 +2,7 @@
 
 Import a `.sql` file and Clickbox infers its parameter and row types from your ClickHouse schema. There is no code generation step and nothing extra to commit. The SQL file stays the source of truth.
 
-```sql
+```sql Run
 -- queries/get-stats.sql
 SELECT name, count() AS total
 FROM events
