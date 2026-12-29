@@ -46,6 +46,9 @@
     padding: 31px 24px 40px 0;
     border-right: 1px solid var(--border);
   }
+  [hidden] {
+    display: none !important;
+  }
   button,
   a {
     color: inherit;

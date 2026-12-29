@@ -88,14 +88,23 @@ export function createRunner(block: HTMLElement) {
     editing,
     original,
     () => {
-      revision++;
       // The copy button reads this element.
       code.textContent = editor.state.doc.toString();
-      reset.hidden = code.textContent === original;
-      say("Edited. Run it again to see the result.");
+      edited();
     },
     "Edit this example",
   );
+  // Also drops the response of a run that is still going.
+  function edited() {
+    revision++;
+    reset.hidden =
+      code.textContent === original &&
+      [...inputs].every(
+        ([name, { value, dataset }]) =>
+          value === sampleValue(name, dataset.type!),
+      );
+    say("Edited. Run it again to see the result.");
+  }
   function say(text: string, failed = false) {
     status.textContent = text;
     status.classList.toggle("error", failed);
@@ -110,6 +119,7 @@ export function createRunner(block: HTMLElement) {
         input = element("input");
         input.dataset.type = type;
         input.value = sampleValue(name, type);
+        input.oninput = edited;
         if (type.startsWith("Nullable(")) input.placeholder = "NULL";
         inputs.set(name, input);
       }
@@ -155,6 +165,7 @@ export function createRunner(block: HTMLElement) {
     }
   }
   reset.onclick = () => {
+    inputs.clear();
     editor.dispatch({
       changes: { from: 0, to: editor.state.doc.length, insert: original },
     });

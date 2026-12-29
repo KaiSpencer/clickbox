@@ -1502,13 +1502,33 @@ test("a docs example can be edited, rerun, copied and reset", async () => {
     await block.getByText("3 rows from sample data").waitFor();
     assert.match(words(await block.locator("th").nth(1).innerText()), /UInt64/);
 
+    assert.equal(await block.locator(".run-reset").isVisible(), false);
+
+    const edited = block.getByText("Edited. Run it again to see the result.");
     await block.locator("input").fill("42");
+    await edited.waitFor();
     await block.locator("input").press("Enter");
     await block.getByText("1 row from sample data").waitFor();
+    await block.locator(".run-reset").click();
+    await block.getByText("3 rows from sample data").waitFor();
+    assert.equal(await block.locator("input").inputValue(), "7");
+    assert.equal(await block.locator(".run-reset").isVisible(), false);
+
+    // An edit during a run drops that run's result.
+    await block.evaluate(async (block) => {
+      block.querySelector(".run").click();
+      const status = block.querySelector(".run-status");
+      while (status.textContent !== "Running…") await Promise.resolve();
+      const input = block.querySelector("input");
+      input.value = "42";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await page.evaluate(() => window.demoRequest({ sql: "SELECT 1" }));
+    assert.equal(await edited.isVisible(), true);
 
     const sql = "SELECT nmae FROM events";
     await edit(page, ".run-editor", sql);
-    await block.getByText("Edited. Run it again to see the result.").waitFor();
+    await edited.waitFor();
     await page.keyboard.press("ControlOrMeta+Enter");
     await block.locator(".run-status.error").waitFor();
     assert.match(await status.innerText(), /nmae/);
