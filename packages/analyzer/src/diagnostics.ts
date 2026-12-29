@@ -30,6 +30,7 @@ export function diagnostic(error: unknown): AnalysisDiagnostic {
       code: error.reason && isSchemaReason(error.reason) ? "CB1003" : "CB3002",
       message:
         (error.reason ?? "Database unavailable") +
+        (error.identifier === undefined ? "" : " " + error.identifier) +
         (refused ? ". " + refused : ""),
     };
   }

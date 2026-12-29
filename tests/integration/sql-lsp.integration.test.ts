@@ -317,7 +317,7 @@ it.live(
       yield* Effect.promise(() =>
         expect
           .poll(() => reports.get(version)?.[0]?.message)
-          .toContain("UNKNOWN_IDENTIFIER"),
+          .toContain("UNKNOWN_IDENTIFIER missing"),
       );
       const sorted =
         "WITH {sort:Enum('id', 'name')} AS s SELECT id FROM events ORDER BY if(s = 'name', NAME, '')";
@@ -325,7 +325,7 @@ it.live(
       yield* Effect.promise(() =>
         expect
           .poll(() => reports.get(version)?.[0]?.message)
-          .toContain('UNKNOWN_IDENTIFIER when sort is "name"'),
+          .toContain('UNKNOWN_IDENTIFIER nme when sort is "name"'),
       );
       yield* edit(sorted.replace("s = 'name'", "s = 'nme'"));
       yield* Effect.promise(() =>

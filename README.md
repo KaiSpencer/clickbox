@@ -31,6 +31,15 @@ Import `.sql` files directly. Clickbox infers parameters and result types withou
 
 Get completion, column types on hover, diagnostics, quick fixes and formatting in your `.sql` files. The extension uses the Clickbox CLI installed in your project.
 
+<p align="center">
+  <a href="https://marketplace.visualstudio.com/items?itemName=clickbox.clickbox-sql">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/vscode-dark.gif" />
+      <img src="docs/assets/vscode-light.gif" width="820" alt="Editing a query in VS Code. Completion adds the title column, hovering over SELECT shows the TypeScript row, a quick fix corrects a misspelled column, and Go to Definition opens the migration that created the table." />
+    </picture>
+  </a>
+</p>
+
 [Install Clickbox SQL ↗](https://marketplace.visualstudio.com/items?itemName=clickbox.clickbox-sql) · [Editor guide](https://clickbox.dev/docs/editor)
 
 ### SQL schemas and migrations
