@@ -37,6 +37,14 @@ ORDER BY id DESC
 export async function vscode(theme: string): Promise<Shot[]> {
   // The path of the profile's socket must be short.
   const profile = mkdtempSync(join(tmpdir(), "cb-"));
+  try {
+    return await open(theme, profile);
+  } finally {
+    rmSync(profile, { recursive: true, force: true });
+  }
+}
+
+async function open(theme: string, profile: string) {
   const settings = {
     "workbench.colorTheme": theme === "dark" ? "Dark Modern" : "Light Modern",
     "workbench.startupEditor": "none",
@@ -67,9 +75,9 @@ export async function vscode(theme: string): Promise<Shot[]> {
     "extensions.autoCheckUpdates": false,
     "git.enabled": false,
   };
-  mkdirSync(join(profile, "user/User"), { recursive: true });
+  mkdirSync(join(profile, "user-data/User"), { recursive: true });
   writeFileSync(
-    join(profile, "user/User/settings.json"),
+    join(profile, "user-data/User/settings.json"),
     JSON.stringify(settings),
   );
   const project = new Project("vscode-" + theme, {
@@ -88,15 +96,22 @@ export async function vscode(theme: string): Promise<Shot[]> {
     join(root, "packages/cli"),
     join(project.root, "node_modules/clickbox-cli"),
   );
-  const env: Record<string, string> = {};
+  // A portable VS Code ignores --user-data-dir. This makes it use the same
+  // folder instead of your profile. Its other variables could also select yours.
+  const env: Record<string, string> = { VSCODE_PORTABLE: profile };
   for (const [name, value] of Object.entries(process.env))
-    if (value && name !== "ELECTRON_RUN_AS_NODE" && name !== "CLICKBOX_URL")
+    if (
+      value &&
+      !name.toUpperCase().startsWith("VSCODE_") &&
+      name !== "ELECTRON_RUN_AS_NODE" &&
+      name !== "CLICKBOX_URL"
+    )
       env[name] = value;
   const code = await _electron.launch({
     executablePath: app,
     env,
     args: [
-      "--user-data-dir=" + join(profile, "user"),
+      "--user-data-dir=" + join(profile, "user-data"),
       "--extensions-dir=" + join(profile, "extensions"),
       "--extensionDevelopmentPath=" + join(root, "editors/vscode"),
       "--disable-workspace-trust",
@@ -119,7 +134,6 @@ export async function vscode(theme: string): Promise<Shot[]> {
     });
   } finally {
     await code.close();
-    rmSync(profile, { recursive: true, force: true });
   }
 }
 
