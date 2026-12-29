@@ -190,6 +190,46 @@ layer(Database.chdb, { excludeTestServices: true })(
             "SELECT nope FROM orders WHERE if({a:Bool}, id = 1, id = 2)",
           ),
         ).toEqual({ code: "CB1003", message: "UNKNOWN_IDENTIFIER nope" });
+        // Each branch has a mistake of its own.
+        expect(
+          yield* fails("SELECT if({b:Bool}, foo, bar) AS x FROM orders"),
+        ).toEqual({
+          code: "CB1003",
+          message: expect.stringMatching(
+            /^UNKNOWN_IDENTIFIER (foo when b is true|bar when b is false)$/,
+          ),
+        });
+      }),
+    );
+
+    it.effect("names an unknown column only if it needs no quotes", () =>
+      Effect.gen(function* () {
+        const { fails } = yield* setup;
+        for (const [name, shown] of [
+          ["nope", " nope"],
+          ["o.nope", " o.nope"],
+          ["`1234`", ""],
+          ["o.`1234`", ""],
+          ["`foo..bar`", ""],
+          ["`foo bar`", ""],
+          ["`a\\\\b`", ""],
+          ["o.`a\\\\b`", ""],
+          ["`foo' cannot be bar`", ""],
+          ["o.`foo' cannot be bar`", ""],
+          ["o.`foo`` bar`", ""],
+        ]) {
+          expect(yield* fails(`SELECT ${name} FROM orders o`), name).toEqual({
+            code: "CB1003",
+            message: "UNKNOWN_IDENTIFIER" + shown,
+          });
+          expect(
+            yield* fails(`SELECT if({b:Bool}, ${name}, 1) AS x FROM orders o`),
+            name,
+          ).toEqual({
+            code: "CB1003",
+            message: `UNKNOWN_IDENTIFIER${shown} when b is true`,
+          });
+        }
       }),
     );
 

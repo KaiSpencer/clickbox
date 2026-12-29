@@ -280,7 +280,12 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   // sample gets past it for some of them.
   const same =
     first?.error &&
-    results.every(({ error }) => error?.reason === first.error.reason)
+    results.every(
+      ({ error }) =>
+        error !== undefined &&
+        error.reason === first.error.reason &&
+        plainName(error) === plainName(first.error),
+    )
       ? first.error
       : undefined;
   const shaped = sampled.some((name) => shapes.has(name));
@@ -437,15 +442,20 @@ function unknownName(cause: unknown) {
     /^(?:Unknown expression (?:or function )?identifier|Identifier) (?:`((?:\\.|``|[^`\\])+)`|'(.+?)' cannot be |(.+?) nested path )/s.exec(
       message,
     );
-  return names
-    ?.slice(1)
-    .find((name) => name !== undefined)
-    ?.replace(/\\(.)|`(?=`)/gs, "$1");
+  if (!names) return;
+  const [, escaped, quoted, compound] = names;
+  if (escaped !== undefined) return escaped.replace(/\\(.)|`(?=`)/gs, "$1");
+  // The other two are not escaped. A name with these words in it could end at
+  // any of them.
+  const end = quoted === undefined ? " nested path " : "' cannot be ";
+  return message.split(end).length === 2 ? (quoted ?? compound) : undefined;
 }
 // The unknown name, if a message can show it without quotes.
 function plainName({ reason, cause }: DatabaseError) {
   const name = reason === "UNKNOWN_IDENTIFIER" ? unknownName(cause) : undefined;
-  return name !== undefined && /^[\w.]+$/.test(name) ? name : undefined;
+  return name !== undefined && /^[a-z_]\w*(?:\.[a-z_]\w*)*$/i.test(name)
+    ? name
+    : undefined;
 }
 // The check itself could not run.
 const unavailable = new Set([
