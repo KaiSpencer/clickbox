@@ -1108,7 +1108,8 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     );
   }
   if (!confirm || !result.sql.length) {
-    const blocked = !!result.sql.length && !accept && stops;
+    // Also without changes, because an old definition can hide them.
+    const blocked = !accept && stops;
     return {
       ...result,
       ...(blocked && { blocked }),

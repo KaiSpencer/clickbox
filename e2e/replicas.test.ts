@@ -2145,6 +2145,22 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     yield* clean;
     expect((yield* at(0, flags)).changes).toEqual([]);
 
+    // A server that is behind can also look as if nothing changed.
+    yield* queue("STOP");
+    yield* run("ALTER TABLE events ADD COLUMN unseen String");
+    const unaware = yield* text(1, flags + " --json");
+    expect(unaware.stderr).toMatch(behind);
+    expect(JSON.parse(unaware.stdout)).toMatchObject({
+      sql: [],
+      blocked: true,
+    });
+    expect((yield* text(1, flags)).stdout).not.toContain("No changes");
+    yield* queue("START");
+    yield* run("SYSTEM SYNC REPLICA events", 1);
+    yield* run("ALTER TABLE events DROP COLUMN unseen");
+    yield* run("SYSTEM SYNC REPLICA events", 1);
+    yield* clean;
+
     // From schema/, with a new table and a view that writes to it.
     const schema = join(dir, "schema");
     yield* fs.makeDirectory(schema, { recursive: true });
