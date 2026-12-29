@@ -60,7 +60,8 @@ import {
   tableIdentity,
   tableUuid,
 } from "./deploy.ts";
-import { Database } from "@clickbox/core";
+import { Database, refusedSetting } from "@clickbox/core";
+import { fault } from "./changes.ts";
 import { review } from "./review.ts";
 import { validateDeployment, type ViewEdges } from "./validate.ts";
 import * as Context from "effect/Context";
@@ -497,8 +498,9 @@ const execute = Effect.fn("Migrator.execute")(function* (
   const sent = yield* Effect.result(
     nothing || copied
       ? Effect.void
-      : (cluster && step.kind === "insert"
-          ? sender.db.withSettings!(everyRow)
+      : (step.kind === "insert"
+          ? (sender.db.withSettings?.(cluster ? everyRow : viewErrors) ??
+            sender.db)
           : sender.db
         ).command(
           step.sql,
@@ -886,6 +888,30 @@ const finishAccepted = Effect.fn("Migrator.finishAccepted")(function* (
         "ClickHouse refused this statement in an earlier run and changed nothing. Correct the cause, then run migrate apply again.",
     });
 });
+// An account can ignore errors in views. A seed would then leave rows out of the
+// table of a view, and nothing would say so.
+const viewErrors = { materialized_views_ignore_errors: "0" };
+// Before anything is recorded, or a seed that the server refuses would stay open.
+const checkViewErrors = Effect.fn("Migrator.checkViewErrors")(function* (
+  pending: MigrationSteps,
+) {
+  const seed = pending.find((step) => step.kind === "insert" && !step.copy);
+  const db = yield* Database;
+  if (!seed || !db.withSettings) return;
+  yield* db
+    .withSettings(viewErrors)
+    .rows("SELECT 1")
+    .pipe(
+      Effect.mapError((error) =>
+        refusedSetting(error)
+          ? fault(
+              seed.path,
+              "This account ignores errors in materialized views, so an INSERT could leave rows out of the table of a view without an error, and the server does not let Clickbox change that. Set materialized_views_ignore_errors = 0 for the account or in its settings profile, or allow the change there. Nothing was sent.",
+            )
+          : error,
+      ),
+    );
+});
 const applyLive = Effect.fn("Migrator.applyLive")(function* (
   root: string,
   steps: MigrationSteps,
@@ -901,7 +927,7 @@ const applyLive = Effect.fn("Migrator.applyLive")(function* (
       project: !!id,
       // A prerequisite is read from the history of the backfills.
       jobs: pending.some((step) => step.requires),
-    });
+    }).pipe(Effect.andThen(checkViewErrors(pending)));
   else if (pending.length) {
     const obstacle = yield* cluster.obstacle(pending);
     if (obstacle) return yield* new InvalidMigration(obstacle);
@@ -1171,6 +1197,21 @@ function makeMigrator(lock: Semaphore.Semaphore) {
           const missingJobs = preview
             ? yield* jobsWithoutFiles(root, id, now)
             : [];
+          const cluster = yield* ActiveCluster;
+          // The first approval names the replicas, so there is none without them.
+          // Any later one is shown with the warnings of the command: the account
+          // that applies it can have more rights than this one.
+          let approvable = true;
+          if (cluster && preview && pending.length && !history.length) {
+            yield* cluster
+              .check(pending[0]!.path)
+              .pipe(Effect.timeout("8 seconds"), Effect.ignore);
+            approvable = !!cluster.checked();
+            if (!approvable)
+              yield* Console.error(
+                "Clickbox: This plan shows no approval, because the first one names all replicas, and their check did not pass. Solve that, then run migrate plan again.",
+              );
+          }
           const approved = preview
             ? yield* preflight(
                 root,
@@ -1235,8 +1276,9 @@ function makeMigrator(lock: Semaphore.Semaphore) {
               : {}),
             applied,
             // Only a sensitive plan needs its token. Any other can be pinned.
-            confirmation: approved?.sensitive ? approved.token : undefined,
-            token: approved?.token,
+            confirmation:
+              approvable && approved?.sensitive ? approved.token : undefined,
+            token: approvable ? approved?.token : undefined,
             blocker: preview
               ? ((yield* gate(root, id, steps, now)) ??
                 (copyStop && {

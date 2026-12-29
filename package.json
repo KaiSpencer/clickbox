@@ -40,6 +40,7 @@
     "changeset": "changeset",
     "version:packages": "changeset version && node scripts/extension.ts changelog && oxfmt --write packages/clickbox/package.json packages/clickbox/CHANGELOG.md packages/cli/package.json packages/cli/CHANGELOG.md editors/vscode/package.json editors/vscode/CHANGELOG.md",
     "dev:site": "cd site && nub run dev",
+    "record:demos": "nub run build:tools && cd site && nub run record",
     "preview:site": "node scripts/preview-site.ts",
     "build:site": "cd site && nub run build",
     "test:site": "cd site && nub run test",

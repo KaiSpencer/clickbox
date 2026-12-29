@@ -1,0 +1,214 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  :root {
+    --bg: #181917;
+    --pane: #1e1f1d;
+    --bar: #252623;
+    --fg: #ecece8;
+    --dim: #9a9b94;
+    --line: #393a36;
+    --accent: #ffd84d;
+    --on-accent: #181917;
+    --select: #5a4a16;
+    --keyword: #ffd84d;
+    --type: #8cc8ff;
+    --string: #8fdcae;
+    --number: #f0a978;
+    --error: #ff8177;
+    --ok: #8fdcae;
+  }
+  :root.light {
+    --bg: #fafaf8;
+    --pane: #ffffff;
+    --bar: #efefeb;
+    --fg: #191a18;
+    --dim: #6a6c66;
+    --line: #dedfd9;
+    --accent: #ffd84d;
+    --on-accent: #191a18;
+    --select: #ffe998;
+    --keyword: #8a5a00;
+    --type: #1660a8;
+    --string: #1d7446;
+    --number: #a8480f;
+    --error: #c42b1c;
+    --ok: #1d7446;
+  }
+  * {
+    box-sizing: border-box;
+    margin: 0;
+  }
+  body {
+    width: 820px;
+    background: var(--bg);
+    color: var(--fg);
+    font:
+      14px/21px Plex,
+      monospace;
+    font-variant-ligatures: none;
+  }
+  #caption {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 48px;
+    padding: 0 16px;
+    font:
+      600 17px/1 Inter,
+      sans-serif;
+    letter-spacing: -0.01em;
+  }
+  #caption b {
+    display: grid;
+    place-items: center;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 13px;
+  }
+  #panes {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    border-block: 1px solid var(--line);
+    background: var(--pane);
+  }
+  .pane + .pane {
+    border-left: 1px solid var(--line);
+  }
+  .pane header {
+    height: 32px;
+    padding: 0 14px;
+    background: var(--bar);
+    color: var(--dim);
+    font:
+      13px/32px Plex,
+      monospace;
+    box-shadow: inset 0 2px transparent;
+  }
+  .pane.focus header {
+    color: var(--fg);
+    box-shadow: inset 0 2px var(--accent);
+  }
+  .code {
+    position: relative;
+    height: 228px;
+    margin: 8px 0 8px 14px;
+    white-space: pre;
+  }
+  .code i {
+    position: absolute;
+    height: 21px;
+  }
+  .caret {
+    width: 2px;
+    background: var(--fg);
+  }
+  .select {
+    background: var(--select);
+  }
+  .code span {
+    position: relative;
+  }
+  .squiggle {
+    text-decoration: underline wavy var(--error) 1.5px;
+    text-underline-offset: 3px;
+    color: transparent;
+  }
+  .problem {
+    position: absolute;
+    right: 14px;
+    bottom: 0;
+    left: 0;
+    padding: 6px 10px;
+    border-left: 3px solid var(--error);
+    background: var(--bar);
+    color: var(--error);
+    font-size: 13px;
+    line-height: 19px;
+    white-space: normal;
+  }
+  .batch {
+    display: grid;
+    grid-template-columns: 7ch 1fr 8ch;
+    gap: 14px;
+    align-items: center;
+    height: 36px;
+    margin-right: 14px;
+    color: var(--dim);
+  }
+  .batch b {
+    height: 14px;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+  }
+  .batch em {
+    font-style: normal;
+  }
+  .batch.copying,
+  .batch.verified {
+    color: var(--fg);
+  }
+  .batch.copying b {
+    border-color: var(--accent);
+    background: var(--select);
+  }
+  .batch.verified b {
+    border-color: var(--ok);
+    background: var(--ok);
+  }
+  .batch.verified em {
+    color: var(--ok);
+  }
+  #terminal {
+    height: 226px;
+    padding: 8px 16px;
+    overflow: hidden;
+    white-space: pre-wrap;
+  }
+  #terminal .dim,
+  #terminal .prompt {
+    color: var(--dim);
+  }
+  #terminal .error {
+    color: var(--error);
+  }
+  #terminal .ok {
+    color: var(--ok);
+  }
+  #terminal u {
+    display: inline-block;
+    width: 8px;
+    height: 17px;
+    background: var(--accent);
+    vertical-align: -3px;
+  }
+  .hljs-keyword {
+    color: var(--keyword);
+  }
+  .hljs-type,
+  .hljs-title,
+  .hljs-variable.constant_ {
+    color: var(--type);
+  }
+  .hljs-string {
+    color: var(--string);
+  }
+  .hljs-number {
+    color: var(--number);
+  }
+</style>
+<div id="caption"></div>
+<div id="panes">
+  <section class="pane">
+    <header></header>
+    <div class="code"></div>
+  </section>
+  <section class="pane">
+    <header></header>
+    <div class="code"></div>
+  </section>
+</div>
+<div id="terminal"></div>

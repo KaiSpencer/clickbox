@@ -407,6 +407,8 @@ const zero = "00000000-0000-0000-0000-000000000000";
 // replicated table metadata, so prefer the journal table's UUID.
 export const targetIdentity = Effect.fn("Journal.identity")(function* (
   project?: string,
+  // Names the target while there is no journal, instead of this server.
+  fallback?: string,
 ) {
   const db = yield* Database;
   const journal = project ? yield* JournalName : "_clickbox_migrations";
@@ -427,5 +429,8 @@ export const targetIdentity = Effect.fn("Journal.identity")(function* (
     ),
   );
   const uuid = row.journal[0];
-  return { target: uuid && uuid !== zero ? uuid : row.server, db: row.db };
+  return {
+    target: uuid && uuid !== zero ? uuid : (fallback ?? row.server),
+    db: row.db,
+  };
 });

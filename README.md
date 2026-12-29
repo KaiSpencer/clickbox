@@ -11,7 +11,12 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/clickbox.gif" width="820" alt="Adding AS label in SQL makes TypeScript flag row.name. Changing it to row.label clears the error." />
+  <a href="https://clickbox.dev/playground/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/rename-dark.gif" />
+      <img src="docs/assets/rename-light.gif" width="820" alt="Renaming a column in the schema. Clickbox generates the migration and reports the query that still uses the old name. TypeScript then flags row.name in app.ts, and changing it to row.title clears the error." />
+    </picture>
+  </a>
 </p>
 
 ## Features
@@ -37,6 +42,15 @@ Define your schema in native ClickHouse SQL. Adopt an existing database, generat
 ### Materialized views and backfills
 
 Backfill historical rows in batches, resume interrupted jobs and verify the results before your next migration.
+
+<p align="center">
+  <a href="https://clickbox.dev/playground/?demo=backfills">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/assets/backfill-dark.gif" />
+      <img src="docs/assets/backfill-light.gif" width="820" alt="Backfilling 60 million events into a new materialized view, one month at a time. Ctrl+C stops the job after two months. Resuming copies the other four, and every batch is verified." />
+    </picture>
+  </a>
+</p>
 
 [Try a backfill ↗](https://clickbox.dev/playground/?demo=backfills) · [Read the backfill guide](https://clickbox.dev/docs/backfills)
 
