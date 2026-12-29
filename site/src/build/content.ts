@@ -25,6 +25,8 @@ const snippets = new Map<string, string>(
 );
 const copy =
   '<button aria-label="Copy code" class="copy">' + icon("copy") + "</button>";
+// Shown once the page's script can handle it.
+const run = `<button class="run" hidden>${icon("play")} Run</button>`;
 const labels: Record<string, string> = {
   sh: "Terminal",
   text: "Output",
@@ -33,16 +35,18 @@ const labels: Record<string, string> = {
   js: "JavaScript",
   json: "JSON",
 };
-// A fence such as `text Usage` names its own label after the language.
+// A fence such as `text Usage` names its own label after the language. `sql Run`
+// adds a button that runs the query on the playground's sample tables.
 function block(text: string, info = "", label?: string) {
   const [lang = "", ...title] = info.split(" ");
-  label ??= title.join(" ") || labels[lang] || lang;
+  const runs = lang === "sql" && title[0] === "Run";
+  label ??= (!runs && title.join(" ")) || labels[lang] || lang;
   const html =
     snippets.get(text) ??
     hljs.highlight(text, {
       language: hljs.getLanguage(lang) ? lang : "plaintext",
     }).value;
-  return `<div class="block"><header>${label}${copy}</header><pre><code>${html}</code></pre></div>`;
+  return `<div class="block"><header>${label}${runs ? run : ""}${copy}</header><pre><code>${html}</code></pre></div>`;
 }
 const tabs = await Effect.runPromise(
   HtmlServer.renderToHtml(Examples, {}, { static: true }),
@@ -56,7 +60,7 @@ const demo = samples
   .map(([sql, promise, effect], i) => {
     const [path, , , row] = examples[i]!;
     const file = path.split("/").pop() + ".sql";
-    return `<div class="sample" role="tabpanel" aria-labelledby="example-tab-${i}" id="sample-${i}" ${i ? "hidden" : ""}>${block(sql.text, "sql", icon("database") + file)}${clients(promise.text, effect.text, "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
+    return `<div class="sample" role="tabpanel" aria-labelledby="example-tab-${i}" id="sample-${i}" ${i ? "hidden" : ""}>${block(sql.text, "sql Run", icon("database") + file)}${clients(promise.text, effect.text, "<b>TS</b> app.ts")}<div class="result">Illustrative row type <code>{ ${row} }</code></div></div>`;
   })
   .join("");
 const servers = JSON.parse(read("../compatibility.json"));

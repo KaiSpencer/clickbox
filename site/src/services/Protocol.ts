@@ -4,7 +4,7 @@ type Operations = {
   impact: (data: Extract<Request, { files: unknown }>) => unknown;
   annotate: (data: Extract<Request, { action: "annotate" }>) => unknown;
   batch: (batch: number) => unknown;
-  run: (sql: string, bindings: Record<string, string>) => unknown;
+  run: (sql: string, bindings: Record<string, string | null>) => unknown;
   infer: (sql: string, code?: string) => unknown;
   lookup: (sql: string, method: "hover" | "completion", at: number) => unknown;
 };

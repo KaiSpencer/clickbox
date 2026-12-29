@@ -1455,3 +1455,100 @@ test("docs expose hints on touch screens and keep long types scrollable", async 
     await context.close();
   }
 });
+
+test("every docs example with a Run button returns sample rows", async () => {
+  const guides = readdirSync(site + "dist/hosted/docs")
+    .filter((file) => file.endsWith(".html"))
+    .map((file) => "/docs/" + file.slice(0, -5));
+  const context = await newContext();
+  let ran = 0;
+  try {
+    const page = await context.newPage();
+    for (const path of ["/docs/", ...guides]) {
+      await page.goto(base + path);
+      if (!(await page.locator(".run").count())) continue;
+      await page.locator("#code-hint").waitFor({ state: "attached" });
+      for (const block of await page
+        .locator(".block:visible", { has: page.locator(".run") })
+        .all()) {
+        await block.locator(".run").click();
+        await block
+          .getByText(/^[1-9]\d* rows? from sample data$/)
+          .waitFor({ timeout: 60_000 });
+        ran++;
+      }
+    }
+  } finally {
+    await context.close();
+  }
+  assert.ok(ran >= 7, "Ran " + ran);
+});
+
+test("a docs example can be edited, rerun, copied and reset", async () => {
+  const context = await newContext({ viewport: { width: 375, height: 800 } });
+  try {
+    const page = await context.newPage();
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        value: { writeText: async (text) => void (window.copied = text) },
+      });
+    });
+    await page.goto(base + "/docs/imports");
+    await page.locator("#code-hint").waitFor({ state: "attached" });
+    assert.equal(page.workers().length, 0);
+    const block = page.locator(".block", { has: page.locator(".run") });
+    const status = block.locator(".run-status");
+    await block.locator(".run").click();
+    await block.getByText("3 rows from sample data").waitFor();
+    assert.match(words(await block.locator("th").nth(1).innerText()), /UInt64/);
+
+    assert.equal(await block.locator(".run-reset").isVisible(), false);
+
+    const edited = block.getByText("Edited. Run it again to see the result.");
+    await block.locator("input").fill("42");
+    await edited.waitFor();
+    await block.locator("input").press("Enter");
+    await block.getByText("1 row from sample data").waitFor();
+    assert.equal(await block.locator("input:focus").count(), 1);
+    await block.locator(".run-reset").click();
+    await block.getByText("3 rows from sample data").waitFor();
+    assert.equal(await block.locator("input").inputValue(), "7");
+    assert.equal(await block.locator(".run-reset").isVisible(), false);
+
+    // An edit during a run drops that run's result.
+    await block.evaluate(async (block) => {
+      block.querySelector(".run").click();
+      const status = block.querySelector(".run-status");
+      while (status.textContent !== "Running…") await Promise.resolve();
+      const input = block.querySelector("input");
+      input.value = "42";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await page.evaluate(() => window.demoRequest({ sql: "SELECT 1" }));
+    assert.equal(await edited.isVisible(), true);
+
+    const sql = "SELECT nmae FROM events";
+    await edit(page, ".run-editor", sql);
+    await edited.waitFor();
+    await page.keyboard.press("ControlOrMeta+Enter");
+    await block.locator(".run-status.error").waitFor();
+    assert.match(await status.innerText(), /nmae/);
+    assert.equal(await block.locator("table").count(), 0);
+    await block.locator(".copy").click();
+    assert.equal(await page.evaluate(() => window.copied), sql);
+
+    await edit(
+      page,
+      ".run-editor",
+      "INSERT INTO events (id) SELECT {id:UInt64}",
+    );
+    await block.locator(".run").click();
+    await block.getByText(/Only SELECT runs here/).waitFor();
+
+    await block.locator(".run-reset").click();
+    await block.getByText("3 rows from sample data").waitFor();
+    assert.equal(await overflow(page), 0);
+  } finally {
+    await context.close();
+  }
+});

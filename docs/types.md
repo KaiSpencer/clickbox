@@ -46,7 +46,7 @@ Use `as const` for tuple literals stored in variables. Map values are arrays of 
 
 Declare a parameter as an `Enum` to accept only the names you list.
 
-```sql
+```sql Run
 SELECT user_id, occurred_at
 FROM activity
 WHERE workspace_id = {workspaceId:UInt64}

@@ -214,7 +214,10 @@ export async function run(sql, bindings) {
       "Bulk inserts require the RowBinary client. Try a typed INSERT SELECT.",
     );
   const values = Object.fromEntries(
-    [...params.keys()].map((k) => [k, bindings[k] ?? ""]),
+    [...params.keys()].map((k) => [
+      k,
+      bindings[k] === undefined ? "" : bindings[k],
+    ]),
   );
   const statement = inspectQuery(sql, Parser.parse(sql).ast);
   const data = await rows(statement.text, values, "JSONStringsEachRow");
