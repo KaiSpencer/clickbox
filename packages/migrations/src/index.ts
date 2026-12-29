@@ -103,7 +103,6 @@ import {
   onCluster,
   readHistory,
   type Project,
-  warnStop,
 } from "./cluster.ts";
 import * as Result from "effect/Result";
 
@@ -1199,24 +1198,18 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             ? yield* jobsWithoutFiles(root, id, now)
             : [];
           const cluster = yield* ActiveCluster;
-          // Whether apply gets as far as the approval. A first one also names the
-          // replicas that this finds.
+          // The first approval names the replicas, so there is none without them.
+          // Any later one is shown with the warnings of the command: the account
+          // that applies it can have more rights than this one.
           let approvable = true;
-          if (cluster && preview && pending.length) {
-            approvable = false;
-            // The command itself makes this check too, and warns.
+          if (cluster && preview && pending.length && !history.length) {
             yield* cluster
               .check(pending[0]!.path)
               .pipe(Effect.timeout("8 seconds"), Effect.ignore);
-            if (cluster.checked())
-              yield* cluster.checkPlain(pending).pipe(
-                Effect.tap(() => Effect.sync(() => (approvable = true))),
-                warnStop("migrate apply"),
-              );
-            // The check of the command can have passed, a moment earlier.
+            approvable = !!cluster.checked();
             if (!approvable)
               yield* Console.error(
-                "Clickbox: This plan shows no approval, because the check of the replicas and tables did not pass. Solve that, then run migrate plan again.",
+                "Clickbox: This plan shows no approval, because the first one names all replicas, and their check did not pass. Solve that, then run migrate plan again.",
               );
           }
           const approved = preview

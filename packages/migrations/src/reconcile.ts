@@ -446,7 +446,16 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   const shared = !!cluster;
   const hold = cluster?.hold(action);
   const unchanged = hold && confirm ? yield* hold : Effect.void;
-  if (hold && !confirm) yield* hold.pipe(warnStop(command + " --confirm"));
+  // Whether this preview can be wrong, or no approval of it could work.
+  let stops = false as boolean;
+  const trusted = <A, E extends object, R>(check: Effect.Effect<A, E, R>) => {
+    stops = true;
+    return check.pipe(
+      Effect.tap(() => Effect.sync(() => (stops = false))),
+      warnStop(command + " --confirm"),
+    );
+  };
+  if (hold && !confirm) yield* trusted(hold);
   if (!cluster)
     yield* (confirm ? checkReplicas : adviseReplicas)({ project: true });
   const db = yield* Database;
@@ -989,8 +998,6 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       `View ${view} replaces this table on every refresh, which can undo this change. Review and drop that view first.`,
     );
   let drops: MigrationSteps = [];
-  // Whether no approval of this preview could work, also not later.
-  let stops = false;
   let others: Effect.Success<ReturnType<typeof reviewDictionaries>>;
   if (cluster && !verified.sql.length) yield* cluster.advise(steps, []);
   if (verified.sql.length) {
@@ -1013,13 +1020,9 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         else {
           const later = command + " --confirm";
           // Otherwise the first check has already said what is wrong.
-          if (cluster.replicas()) {
-            stops = true;
-            yield* cluster.checkPlain(parsed).pipe(
-              Effect.tap(() => Effect.sync(() => (stops = false))),
-              warnStop(later),
-            );
-          }
+          if (!stops) yield* trusted(cluster.checkPlain(parsed));
+          else if (cluster.replicas())
+            yield* cluster.checkPlain(parsed).pipe(warnStop(later));
           yield* cluster.advise(all, parsed, later);
         }
       }
@@ -1105,11 +1108,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
     );
   }
   if (!confirm || !result.sql.length) {
-    const blocked =
-      !!result.sql.length &&
-      !!cluster &&
-      !accept &&
-      (stops || !cluster.checked());
+    const blocked = !!result.sql.length && !accept && stops;
     return {
       ...result,
       ...(blocked && { blocked }),

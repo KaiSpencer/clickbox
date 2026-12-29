@@ -659,15 +659,11 @@ DROP TABLE kept;
       "20261203000000_plain",
       "CREATE TABLE plain (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
     );
-    const several =
-      /plain has no replicated engine, and applied has 2 replicas/;
-    yield* at(0, "migrate apply", several);
-    // So the plan warns once, and shows no approval.
-    const useless = yield* text(0, "migrate plan --json");
-    expect(useless).toMatchObject({ exitCode: 0 });
-    expect(useless.stderr.split("has no replicated engine")).toHaveLength(2);
-    expect(useless.stderr).toMatch(/This plan shows no approval, because/);
-    expect(JSON.parse(useless.stdout)).not.toHaveProperty("token");
+    yield* at(
+      0,
+      "migrate apply",
+      /plain has no replicated engine, and applied has 2 replicas/,
+    );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -2131,7 +2127,13 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     const behind = /replica2 still has an older definition of events/;
     for (const server of [0, 1] as const)
       yield* at(server, `${flags} --confirm ${confirmation}`, behind);
-    expect((yield* text(1, flags)).stderr).toMatch(behind);
+    // This preview comes from the old definition, so nobody should approve it.
+    const outdated = yield* text(1, flags + " --json");
+    expect(outdated.stderr).toMatch(behind);
+    expect(JSON.parse(outdated.stdout)).toMatchObject({
+      blocked: true,
+      confirmation: null,
+    });
     expect(yield* end).toBe(before);
     yield* queue("START");
     yield* run("SYSTEM SYNC REPLICA events", 1);
@@ -2239,7 +2241,7 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
 // The approval has no journal to name yet, and any server can answer.
 it.live("pushes the first replicated table through any server", () =>
   Effect.gen(function* () {
-    const { at, dir, fs } = yield* shared("pushed", "");
+    const { at, text, dir, fs } = yield* shared("pushed", "");
     // It keeps the project ID, without any migration.
     yield* fs.remove(join(dir, "migrations", "20261201000000_initial"), {
       recursive: true,
@@ -2258,6 +2260,17 @@ it.live("pushes the first replicated table through any server", () =>
     const { token } = yield* at(0, "migrate plan");
     expect(token).toMatch(/^[0-9a-f]{20}$/);
     expect((yield* at(1, "migrate plan")).token).toBe(token);
+    // The first approval cannot name the replicas if the check fails.
+    yield* fs.writeFileString(
+      join(planned, "migration.sql"),
+      "CREATE TABLE plain (id UInt64) ENGINE = MergeTree ORDER BY id;\n" +
+        events,
+    );
+    const useless = yield* text(0, "migrate plan --json");
+    expect(useless).toMatchObject({ exitCode: 0 });
+    expect(useless.stderr.split("has no replicated engine")).toHaveLength(2);
+    expect(useless.stderr).toMatch(/This plan shows no approval, because/);
+    expect(JSON.parse(useless.stdout)).not.toHaveProperty("token");
     yield* fs.remove(planned, { recursive: true });
     const { confirmation } = yield* at(0, "schema push");
     expect((yield* at(1, "schema push")).confirmation).toBe(confirmation);
