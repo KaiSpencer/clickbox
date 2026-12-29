@@ -2,6 +2,8 @@
 
 ClickHouse SQL editing for projects that use [Clickbox](https://clickbox.dev/).
 
+![Editing a query in VS Code. Completion adds the title column, hovering over SELECT shows the TypeScript row, a quick fix corrects a misspelled column, and Go to Definition opens the migration that created the table.](https://raw.githubusercontent.com/KaiSpencer/clickbox/main/docs/assets/vscode-dark.gif)
+
 - **Completion** for tables, columns, aliases and typed parameters
 - **Hover** for column types, and the TypeScript row on the outer `SELECT`
 - **Diagnostics and quick fixes** for misspelled columns and mismatched parameter types

@@ -184,3 +184,25 @@ export async function draw(page: Page, state: State) {
     { state, html },
   );
 }
+
+// Puts a caption above a screenshot instead of the drawn panes.
+export async function drawShot(
+  page: Page,
+  { step, caption, png }: { step: number; caption: string; png: Buffer },
+) {
+  await page.evaluate(
+    async ({ step, caption, png }) => {
+      const number = document.createElement("b");
+      number.textContent = String(step);
+      document.querySelector("#caption")!.replaceChildren(number, caption);
+      const image = new Image();
+      image.src = "data:image/png;base64," + png;
+      image.style.cssText = "display: block; width: 100%";
+      await image.decode();
+      document.querySelector("#terminal")?.remove();
+      document.querySelector("#panes")!.replaceChildren(image);
+      document.querySelector<HTMLElement>("#panes")!.style.display = "block";
+    },
+    { step, caption, png: png.toString("base64") },
+  );
+}
