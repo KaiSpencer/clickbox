@@ -204,3 +204,36 @@ it.effect.each([
     ).toContain(stored(expected ?? written));
   }),
 );
+
+// Servers before 26.8 leave the parentheses around one name out.
+it.effect.each([
+  ["SummingMergeTree((n))", "SummingMergeTree(n)"],
+  ["SummingMergeTree((`a b`))", "SummingMergeTree(`a b`)"],
+  ["ReplacingMergeTree((ver), (gone))", "ReplacingMergeTree(ver, gone)"],
+  [`SharedSummingMergeTree(${keeper}, (n))`, "SummingMergeTree(n)"],
+  [
+    `ReplicatedSummingMergeTree(${keeper}, (n))`,
+    "ReplicatedSummingMergeTree(n)",
+  ],
+  [
+    "ReplicatedSummingMergeTree('/t', 'r', (n))",
+    "ReplicatedSummingMergeTree('/t', 'r', n)",
+  ],
+  // These say something else, or are no engine of Clickbox.
+  ["SummingMergeTree((n, m))"],
+  ["SummingMergeTree(tuple(n))"],
+  ["SummingMergeTree(f(n))"],
+  ["Buffer((n))"],
+  ["SummingMergeTree"],
+] as const)("reads one name in parentheses in %s", ([engine, expected]) =>
+  Effect.gen(function* () {
+    const rest = " PARTITION BY (id) ORDER BY (id)";
+    const { sql } = yield* portable(
+      "CREATE TABLE d.t (`n` UInt64 DEFAULT (1)) ENGINE = " + engine + rest,
+      "d",
+    );
+    expect(sql).toBe(
+      `CREATE TABLE t (\`n\` UInt64 DEFAULT (1)) ENGINE = ${expected ?? engine}${rest};`,
+    );
+  }),
+);

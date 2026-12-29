@@ -1,3 +1,4 @@
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createClient } from "@clickhouse/client";
 import { expect } from "vitest";
@@ -10,7 +11,7 @@ import { proofs } from "@clickbox/migrations/cluster";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseChanges } from "@clickbox/migrations/generate";
 import { clickbox, clickboxJson } from "./fixtures.ts";
-import { held } from "./proxy.ts";
+import { held, proxy } from "./proxy.ts";
 import {
   columnsOf,
   compose,
@@ -388,6 +389,7 @@ it.live("describes replicated tables, and names what does not work yet", () =>
     expect(early, early.stderr).toMatchObject({ exitCode: 0 });
     expect(early.stderr).toMatch(/schema push --confirm would stop\. /);
     expect(early.stderr).toMatch(plain);
+    expect(early.stdout).not.toContain("--confirm");
     yield* clickboxJson(
       ["schema", "push", "--confirm", "any"],
       servers[0] + "/alone",
@@ -573,7 +575,15 @@ CREATE TABLE brief (id UInt64) ENGINE = ReplicatedMergeTree ORDER BY id;
     const plan = yield* text(0, "migrate plan", "applier");
     expect(plan).toMatchObject({ exitCode: 0 });
     expect(own(plan.stderr)).not.toContain("Clickbox:");
-    const first = yield* at(0, "migrate apply", undefined, "applier");
+    // There is no history to name yet, so the approval names the replicas.
+    const { token } = yield* at(1, "migrate plan");
+    expect(token).toMatch(/^[0-9a-f]{20}$/);
+    const first = yield* at(
+      0,
+      "migrate apply --confirm " + token,
+      undefined,
+      "applier",
+    );
     expect(first.applied).toHaveLength(5);
     for (const server of [0, 1] as const) {
       expect((yield* at(server, "migrate status")).applied).toBe(5);
@@ -1569,6 +1579,28 @@ it.live("records existing tables, and changes made by hand", () =>
     expect(yield* files).toEqual(before);
     expect(yield* recorded).toBe(history);
     yield* queue("START");
+    yield* send(1, "SYSTEM SYNC REPLICA taken.events");
+    // The connection breaks at the last look at the replicas, when the file is
+    // there and nothing is recorded.
+    const net = yield* proxy(url(0), {
+      rules: [
+        {
+          match: ({ sql }) =>
+            sql.includes("FROM system.clusters") &&
+            readdirSync(migrations).some((name) => !had.has(name)),
+          fault: "close",
+        },
+      ],
+    });
+    const had = new Set(yield* fs.readDirectory(migrations));
+    const cut = yield* text(net.url, "schema accept --confirm " + confirmation);
+    expect(cut.exitCode).toBe(1);
+    expect(cut.stdout + cut.stderr).toMatch(
+      /could not check the replicas again.*Nothing was recorded\. Delete \S+_accept_drift first/,
+    );
+    expect(yield* recorded).toBe(history);
+    const [left] = (yield* files).filter((name) => !had.has(name));
+    yield* fs.remove(join(migrations, left!), { recursive: true });
     yield* waitFor(at(0, "schema accept --confirm " + confirmation));
     yield* send(1, "SYSTEM SYNC REPLICA taken.events");
     yield* clean;
@@ -2095,7 +2127,13 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     const behind = /replica2 still has an older definition of events/;
     for (const server of [0, 1] as const)
       yield* at(server, `${flags} --confirm ${confirmation}`, behind);
-    expect((yield* text(1, flags)).stderr).toMatch(behind);
+    // This preview comes from the old definition, so nobody should approve it.
+    const outdated = yield* text(1, flags + " --json");
+    expect(outdated.stderr).toMatch(behind);
+    expect(JSON.parse(outdated.stdout)).toMatchObject({
+      blocked: true,
+      confirmation: null,
+    });
     expect(yield* end).toBe(before);
     yield* queue("START");
     yield* run("SYSTEM SYNC REPLICA events", 1);
@@ -2106,6 +2144,22 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     yield* at(1, `${flags} --confirm ${next.confirmation}`);
     yield* clean;
     expect((yield* at(0, flags)).changes).toEqual([]);
+
+    // A server that is behind can also look as if nothing changed.
+    yield* queue("STOP");
+    yield* run("ALTER TABLE events ADD COLUMN unseen String");
+    const unaware = yield* text(1, flags + " --json");
+    expect(unaware.stderr).toMatch(behind);
+    expect(JSON.parse(unaware.stdout)).toMatchObject({
+      sql: [],
+      blocked: true,
+    });
+    expect((yield* text(1, flags)).stdout).not.toContain("No changes");
+    yield* queue("START");
+    yield* run("SYSTEM SYNC REPLICA events", 1);
+    yield* run("ALTER TABLE events DROP COLUMN unseen");
+    yield* run("SYSTEM SYNC REPLICA events", 1);
+    yield* clean;
 
     // From schema/, with a new table and a view that writes to it.
     const schema = join(dir, "schema");
@@ -2149,11 +2203,15 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
     const warned = yield* text(0, push + " --json");
     expect(warned.stderr).toMatch(several);
     const last = yield* end;
-    yield* at(
-      0,
-      `${push} --confirm ${JSON.parse(warned.stdout).confirmation}`,
-      several,
+    // No approval of this preview could work.
+    expect(JSON.parse(warned.stdout)).toMatchObject({
+      blocked: true,
+      confirmation: null,
+    });
+    expect((yield* text(0, push)).stdout).toMatch(
+      /Nothing was sent\. Solve what would stop this command/,
     );
+    yield* at(0, `${push} --confirm any`, several);
     expect(yield* end).toBe(last);
     yield* fs.remove(join(schema, "plain.sql"));
 
@@ -2199,7 +2257,7 @@ CREATE DICTIONARY names (id UInt64, n UInt64 DEFAULT 0) PRIMARY KEY id SOURCE(CL
 // The approval has no journal to name yet, and any server can answer.
 it.live("pushes the first replicated table through any server", () =>
   Effect.gen(function* () {
-    const { at, dir, fs } = yield* shared("pushed", "");
+    const { at, text, dir, fs } = yield* shared("pushed", "");
     // It keeps the project ID, without any migration.
     yield* fs.remove(join(dir, "migrations", "20261201000000_initial"), {
       recursive: true,
@@ -2211,6 +2269,25 @@ it.live("pushes the first replicated table through any server", () =>
     for (const server of [0, 1] as const) yield* replica(server, "unused");
     yield* fs.makeDirectory(join(dir, "schema"), { recursive: true });
     yield* fs.writeFileString(join(dir, "schema", "events.sql"), events);
+    // The same for a plan.
+    const planned = join(dir, "migrations", "20261201000000_planned");
+    yield* fs.makeDirectory(planned);
+    yield* fs.writeFileString(join(planned, "migration.sql"), events);
+    const { token } = yield* at(0, "migrate plan");
+    expect(token).toMatch(/^[0-9a-f]{20}$/);
+    expect((yield* at(1, "migrate plan")).token).toBe(token);
+    // The first approval cannot name the replicas if the check fails.
+    yield* fs.writeFileString(
+      join(planned, "migration.sql"),
+      "CREATE TABLE plain (id UInt64) ENGINE = MergeTree ORDER BY id;\n" +
+        events,
+    );
+    const useless = yield* text(0, "migrate plan --json");
+    expect(useless).toMatchObject({ exitCode: 0 });
+    expect(useless.stderr.split("has no replicated engine")).toHaveLength(2);
+    expect(useless.stderr).toMatch(/This plan shows no approval, because/);
+    expect(JSON.parse(useless.stdout)).not.toHaveProperty("token");
+    yield* fs.remove(planned, { recursive: true });
     const { confirmation } = yield* at(0, "schema push");
     expect((yield* at(1, "schema push")).confirmation).toBe(confirmation);
     yield* at(1, "schema push --confirm " + confirmation);

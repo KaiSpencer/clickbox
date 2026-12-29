@@ -4,7 +4,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   align,
   asShown,
@@ -446,7 +446,16 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   const shared = !!cluster;
   const hold = cluster?.hold(action);
   const unchanged = hold && confirm ? yield* hold : Effect.void;
-  if (hold && !confirm) yield* hold.pipe(warnStop(command + " --confirm"));
+  // Whether this preview can be wrong, or no approval of it could work.
+  let stops = false as boolean;
+  const trusted = <A, E extends object, R>(check: Effect.Effect<A, E, R>) => {
+    stops = true;
+    return check.pipe(
+      Effect.tap(() => Effect.sync(() => (stops = false))),
+      warnStop(command + " --confirm"),
+    );
+  };
+  if (hold && !confirm) yield* trusted(hold);
   if (!cluster)
     yield* (confirm ? checkReplicas : adviseReplicas)({ project: true });
   const db = yield* Database;
@@ -457,18 +466,30 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   // not show whether the row is there. `undo` is for one that was not sent.
   const append = (event: Event, next: string, undo = "") => {
     const notSent = <E>(error: E) =>
-      shared && error instanceof InvalidMigration
+      (shared || undo) && error instanceof InvalidMigration
         ? fault(action, `${error.reason} Nothing was recorded.${undo}`)
         : error;
     return Effect.andThen(
-      Effect.mapError(unchanged, notSent),
+      Effect.mapError(unchanged, (error) =>
+        error instanceof InvalidMigration
+          ? notSent(error)
+          : fault(
+              action,
+              `Clickbox could not check the replicas again${error._tag === "DatabaseError" && error.reason ? ` (${error.reason})` : ""}. Nothing was recorded.${undo}`,
+            ),
+      ),
       Effect.mapError(journal.append(event), (error) =>
         shared && error._tag === "DatabaseError"
           ? fault(
               event.path,
               `Not every replica confirmed this in the history, so it may be there or still arrive. Clickbox does not write it again. ${next} ${error.message}`,
             )
-          : notSent(error),
+          : undo && !(error instanceof InvalidMigration)
+            ? fault(
+                event.path,
+                `ClickHouse did not confirm this in the history, so it may be there or still arrive${error._tag === "DatabaseError" && error.reason ? ` (${error.reason})` : ""}. Clickbox does not write it again. ${next}`,
+              )
+            : notSent(error),
       ),
     );
   };
@@ -999,7 +1020,8 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         else {
           const later = command + " --confirm";
           // Otherwise the first check has already said what is wrong.
-          if (cluster.replicas())
+          if (!stops) yield* trusted(cluster.checkPlain(parsed));
+          else if (cluster.replicas())
             yield* cluster.checkPlain(parsed).pipe(warnStop(later));
           yield* cluster.advise(all, parsed, later);
         }
@@ -1085,8 +1107,15 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       )).values(),
     );
   }
-  if (!confirm || !result.sql.length)
-    return { ...result, confirmation: result.sql.length ? token : null };
+  if (!confirm || !result.sql.length) {
+    // Also without changes, because an old definition can hide them.
+    const blocked = !accept && stops;
+    return {
+      ...result,
+      ...(blocked && { blocked }),
+      confirmation: result.sql.length && !blocked ? token : null,
+    };
+  }
   if (result.destructive && !options.destructive)
     return yield* fault(
       action,
@@ -1095,56 +1124,59 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   if (accept) {
     yield* sameDictionaries("Nothing was written. Preview again.");
     yield* unchanged;
+    // Before the file, which nothing would use if this fails. A shared project has
+    // its history already. Even IF NOT EXISTS would move the end of the DDL log, if
+    // the journal is in this database.
+    if (!shared) yield* journal.prepare;
     const path = yield* createMigration(
       root,
       "accept_drift",
       result.sql.join("\n\n") + "\n",
     );
-    const latest = yield* load(root);
-    const appended = latest.slice(steps.length);
-    const step = appended[0]!;
-    if (
-      appended.length !== result.sql.length ||
-      appended.some(
-        (s, i) => s.sql.trim() !== result.sql[i] || s.digest !== step.digest,
-      ) ||
-      differences(
-        desired,
-        yield* align(
+    const remove = `Delete ${dirname(path)}`;
+    const { appended, step, ids } = yield* Effect.gen(function* () {
+      const latest = yield* load(root);
+      const appended = latest.slice(steps.length);
+      const step = appended[0]!;
+      if (
+        appended.length !== result.sql.length ||
+        appended.some(
+          (s, i) => s.sql.trim() !== result.sql[i] || s.digest !== step.digest,
+        ) ||
+        differences(
           desired,
-          yield* asShown(yield* replay.at(latest), desired),
-          latest,
-          "second",
-        ),
-      ).length
-    )
-      return yield* fault(
-        path,
-        "History changed during reconciliation. Review the generated migration.",
+          yield* align(
+            desired,
+            yield* asShown(yield* replay.at(latest), desired),
+            latest,
+            "second",
+          ),
+        ).length
+      )
+        return yield* fault(path, "History changed during reconciliation.");
+      // Without its view, a table keeps the UUID that was approved here.
+      const still = new Set(replacedBy(latest).values());
+      const released = [...replacedBy(steps).values()].filter(
+        (table) => !still.has(table),
       );
-    // Without its view, a table keeps the UUID that was approved here.
-    const still = new Set(replacedBy(latest).values());
-    const released = [...replacedBy(steps).values()].filter(
-      (table) => !still.has(table),
-    );
-    const ids = tableIds(
-      identities.filter((row) => released.includes(row.name)),
-    );
-    // A shared project has its history already. Even IF NOT EXISTS would move the
-    // end of the DDL log, if the journal is in this database.
-    if (!shared) yield* journal.prepare;
-    yield* sameDictionaries(
-      `Nothing was recorded. Delete ${path} and preview again.`,
-    );
-    yield* stillGone.pipe(
-      Effect.mapError((error) =>
-        error._tag === "InvalidMigration"
-          ? fault(
-              error.path,
-              `${error.reason} Nothing was recorded. Delete ${path} and preview again.`,
-            )
-          : error,
-      ),
+      const ids = tableIds(
+        identities.filter((row) => released.includes(row.name)),
+      );
+      yield* sameDictionaries("");
+      yield* stillGone;
+      return { appended, step, ids };
+    }).pipe(
+      // Nothing uses the file yet, so say what to do with it.
+      Effect.mapError((error) => {
+        const known = error._tag === "InvalidMigration";
+        const reason = known
+          ? error.reason.trim()
+          : `Clickbox could not check this migration and the target again${error._tag === "DatabaseError" && error.reason ? ` (${error.reason})` : ""}.`;
+        return fault(
+          known ? error.path : path,
+          `${reason} Nothing was recorded. ${remove} and preview again.`,
+        );
+      }),
     );
     yield* append(
       {
@@ -1154,8 +1186,8 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         digest: step.digest,
         attempt: crypto.randomUUID(),
       },
-      `Keep ${path}, and do not run migrate apply yet. Check the replicas of the journal, then look at migrate status: once it lists the migration as applied, it is recorded.`,
-      ` Delete ${path} first.`,
+      `Keep ${path}, and do not run migrate apply yet. ${shared ? "Check the replicas of the journal, then look" : "Look"} at migrate status: once it lists the migration as applied, it is recorded.`,
+      ` ${remove} first.`,
     );
     return {
       ...result,

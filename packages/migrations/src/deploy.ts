@@ -1680,9 +1680,10 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
     // The tables that views on the target replace. Each has another UUID after
     // every refresh, so no approval can depend on it.
     replaced: ReadonlySet<string>,
+    fallback?: string,
   ) {
     const db = yield* Database;
-    const identity = yield* targetIdentity(project);
+    const identity = yield* targetIdentity(project, fallback);
     const objects = yield* db.rows(
       `SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(expected.map((t) => t.name).filter((name) => !replaced.has(name)))} ORDER BY name`,
     );
@@ -1845,6 +1846,7 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
   now: MigrationSteps = pending,
 ) {
   yield* checkDefiners(pending);
+  const cluster = yield* ActiveCluster;
   const applied = steps.slice(0, steps.length - pending.length);
   yield* atomicOnly(pending);
   const unsupported = pending.find((s) => s.kind === "storedView");
@@ -1867,6 +1869,9 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
       project,
       managed,
       new Set(replacedBy(applied).values()),
+      // Without a journal, this would name the server that answered. All replicas
+      // share the approval, so it names them instead.
+      cluster && (cluster.checked() ?? "unknown"),
     );
     for (const row of target.objects)
       if (

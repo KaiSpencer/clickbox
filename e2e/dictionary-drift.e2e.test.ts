@@ -179,7 +179,7 @@ serverTests("Dictionaries that somebody changed", (it) => {
   it.effect.each([
     [1, /while Clickbox read it\. Preview again/, 1],
     [2, /Nothing was written\. Preview again/, 1],
-    [3, /Nothing was recorded\. Delete \S+ and preview again/, 2],
+    [3, /Nothing was recorded\. Delete \S+_accept_drift and preview again/, 2],
   ] as const)(
     "does not accept one that changes before step %i",
     ([n, reason, files]) =>
