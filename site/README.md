@@ -10,6 +10,8 @@ The tabs and query examples hydrate from the static HTML. Search loads when open
 
 `nub run record:demos` records the GIFs in `docs/assets` from the scenes in `recordings/scenes`, in light and dark. Each scene runs the built CLI and the TypeScript compiler in a temporary project, and draws their output on `recordings/stage.html`. Typing speed and pauses are scripted. A scene fails if a command does not do what the clip shows. Run it again after changing CLI output that appears in a clip. It needs the `script` command, which macOS includes and most Linux distributions provide in `util-linux`. The backfill scene also needs Docker. It starts its own ClickHouse on port 18130 and removes it afterwards. Set `CLICKBOX_RECORDINGS_PORT` to use another port. To record one scene after building the tools, run `node recordings/record.ts rename` in `site`.
 
+The `vscode` scene drives the VS Code installed on your machine, with a temporary profile and the extension from `editors/vscode`. A window opens for a few seconds per theme. Leave it focused. Set `CLICKBOX_VSCODE` if the executable is not at the default macOS path. After changing the extension, run `nub run build` in `editors/vscode` before recording this scene alone.
+
 ## Preview deployments
 
 Vercel deploys `main` automatically and ignores pushes to other branches. To preview a change, run `nub run preview:site` at the repository root. It builds the current checkout, including uncommitted changes, uploads the result and prints the URL. Run it again after further changes, and paste the URL into the pull request if reviewers need it.
