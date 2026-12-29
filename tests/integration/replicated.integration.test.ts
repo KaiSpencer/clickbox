@@ -58,6 +58,16 @@ it.live("generates and checks migrations for replicated tables", () =>
       "ALTER TABLE events ADD COLUMN note String;",
     ]);
 
+    // Parentheses around one name mean the same, also for a plain engine.
+    yield* save("events", events("ReplicatedMergeTree"));
+    for (const [from, to] of [
+      ["(n)", "((n))"],
+      ["((n))", "(n)"],
+    ] as const) {
+      yield* edit("totals", `MergeTree${from}`, `MergeTree${to}`);
+      expect((yield* run("migrate generate none --preview")).sql).toEqual([]);
+    }
+
     // What Clickbox will not do for them, with the reason.
     const table = events("ReplicatedMergeTree");
     for (const [sql, reason] of [

@@ -281,7 +281,7 @@ Clickbox refuses:
 
 ClickHouse can create some of these views and then refuse every insert into the source table: those that read an `EPHEMERAL` column, use the source table's stored rows, return a type it cannot convert, or write into their own source. `migrate check` looks for them among the views that exist after the last migration, and `migrate plan` and `migrate apply` among the pending ones. If you already applied such a view, add a migration that drops or replaces it.
 
-Before it applies anything, Clickbox also runs pending `INSERT` statements in the embedded ClickHouse, to find a seed that fails in a view. This uses only the rows that your migrations insert, not the rows on your server.
+Before it applies anything, Clickbox also runs pending `INSERT` statements in the embedded ClickHouse, to find a seed that fails in a view. This uses only the rows that your migrations insert, not the rows on your server. On your server, Clickbox sends each `INSERT` with `materialized_views_ignore_errors = 0`, so a view that fails is an error there too. If your account has another value and may not change it, `apply` stops before it sends anything.
 
 `IF NOT EXISTS` is accepted on tables and views. ClickHouse would keep an existing view with a different query, so Clickbox refuses the statement if your migrations already created that name, or if an unmanaged object on the server has it.
 
@@ -638,7 +638,7 @@ Cloud stores such tables as SharedMergeTree and reports them as `SharedMergeTree
 A Cloud service can route each request to a different replica.
 
 - Confirmation tokens bind to the journal table's UUID, which every replica shares, and the current database. Migration and schema approvals also include the UUIDs of the managed objects, so replacing a table invalidates an earlier approval even when its definition is unchanged.
-- Before the first `apply` creates the journal, tokens fall back to the server UUID. If a confirmation is reported as stale, plan again.
+- Before the first `apply` creates the journal, tokens fall back to the server UUID. If a confirmation is reported as stale, plan again. In a project with [replicated tables](#replicated-tables), they name all replicas instead, so any server accepts them. Two environments that use the same host names and the same Keeper paths then get the same token, so give them different ones.
 - Journal reads, backfill pause checks and the check that a backfill starts with an empty destination use `select_sequential_consistency = 1`, so an acknowledged write is visible from any replica.
 - The single-writer rule still applies. Run one CLI process per target.
 

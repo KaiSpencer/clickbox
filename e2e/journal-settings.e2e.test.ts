@@ -1,3 +1,5 @@
+import { rename } from "node:fs/promises";
+import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { Database, readSettings } from "@clickbox/core";
@@ -83,6 +85,120 @@ serverTests("Reads and user settings", (it) => {
       });
       expect(yield* p.run(url, ["migrate", "apply"])).toEqual({ applied: [] });
       expect(yield* p.rows("SELECT id FROM events")).toEqual([{ id: 1 }]);
+    }));
+
+  test("does not let a seed skip a view that fails", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command(
+        "CREATE TABLE copies (id UInt32) ENGINE=MergeTree ORDER BY id",
+      );
+      // Only the server has this view, so the local check cannot find it.
+      yield* p.command(
+        "CREATE MATERIALIZED VIEW fails TO copies AS SELECT throwIf(id = 1) + id AS id FROM events",
+      );
+      yield* p.addMigration("seed", "INSERT INTO events VALUES (1)");
+      const ignore = "materialized_views_ignore_errors = 1";
+      const history = yield* p.history;
+      // Nothing is recorded if the server does not allow the setting.
+      yield* p.run(
+        yield* p.user(ignore + " CONST"),
+        ["migrate", "apply"],
+        /seed.*Set materialized_views_ignore_errors = 0 for the account.*Nothing was sent/,
+      );
+      expect(yield* p.history).toEqual(history);
+      expect(yield* p.rows("SELECT id FROM events")).toEqual([]);
+      // An account that has the right value needs no right to change it.
+      const strict = yield* p.user(
+        "materialized_views_ignore_errors = 0 CONST",
+      );
+      yield* p.command("DROP VIEW fails SYNC");
+      yield* p.run(strict, ["migrate", "apply"]);
+      yield* p.command(
+        "CREATE MATERIALIZED VIEW fails TO copies AS SELECT throwIf(id = 2) + id AS id FROM events",
+      );
+      yield* p.addMigration("more", "INSERT INTO events VALUES (2)");
+      yield* p.run(
+        yield* p.user(ignore),
+        ["migrate", "apply"],
+        /uncertain|unknown/i,
+      );
+      // As without that setting: the view failed, so nobody knows what is there.
+      expect((yield* p.history).at(-1)).toMatchObject({
+        path: expect.stringContaining("more"),
+        phase: "unknown",
+      });
+    }));
+
+  test("writes no migration if accept cannot prepare the history", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      const url = yield* p.user(undefined, [
+        `ALL ON ${p.database}.*`,
+        "SELECT ON system.*",
+        `SELECT, INSERT ON ${p.journal}`,
+        `SELECT ON ${p.backfills}`,
+      ]);
+      const files = p.fs.readDirectory(p.migrations);
+      const before = yield* files;
+      const { confirmation } = yield* p.run(url, ["schema", "accept"]);
+      const accept = ["schema", "accept", "--confirm", confirmation];
+      yield* p.run(url, accept, /ACCESS_DENIED/);
+      expect(yield* files).toEqual(before);
+      yield* p.run(yield* p.user(), accept);
+      expect(yield* files).toHaveLength(before.length + 1);
+      expect(yield* p.run(p.url, ["schema", "diff"])).toEqual({ changes: [] });
+    }));
+
+  test("says what to do with the migration if accept cannot check it", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      const { confirmation } = yield* p.run(p.url, ["schema", "accept"]);
+      // Someone breaks the history right before accept writes its file.
+      const broken = yield* p.addMigration("broken", "SELECT 1");
+      const inside = join(p.migrations, broken);
+      const outside = join(p.dir, broken);
+      yield* p.fs.rename(inside, outside);
+      const net = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^CREATE TABLE IF NOT EXISTS/,
+            once: true,
+            fault: {
+              holdRequest: () => rename(outside, inside),
+            },
+          },
+        ],
+      });
+      yield* p.run(
+        net.url,
+        ["schema", "accept", "--confirm", confirmation],
+        /broken.*Nothing was recorded\. Delete \S+_accept_drift and preview again/,
+      );
+      expect((yield* p.history).filter((e) => e.phase === "accepted")).toEqual(
+        [],
+      );
+    }));
+
+  test("says what to do if accept gets no answer from the history", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      const { confirmation } = yield* p.run(p.url, ["schema", "accept"]);
+      const net = yield* proxy(p.url, {
+        rules: [{ match: /INSERT INTO[^]*"accepted"/, fault: "loseResponse" }],
+      });
+      yield* p.run(
+        net.url,
+        ["schema", "accept", "--confirm", confirmation],
+        /may be there or still arrive.*Keep .*_accept_drift.*Look at migrate status/,
+      );
+      expect(net.sent(/"accepted"/)).toHaveLength(1);
+      expect(yield* p.run(p.url, ["migrate", "status"])).toMatchObject({
+        pending: 0,
+      });
     }));
 
   test("records the duration and the table", () =>

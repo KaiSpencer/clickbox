@@ -6,6 +6,10 @@ The site is a private workspace. Effect UI’s Vite plugins compile the Markdown
 
 The tabs and query examples hydrate from the static HTML. Search loads when opened. The homepage uses a debounced Effect UI query for type checks. Playground uses separate switch-mode commands for query checks and migration previews, so an older response cannot overwrite a newer edit. The worker and the Node snapshot share an esbuild plugin so they consume the same sample project, compiler declarations and SQL fixtures. The UI dependency is an experimental snapshot pinned to a full commit and lockfile integrity hash. Keep it out of the published packages.
 
+## README clips
+
+`nub run record:demos` records the GIFs in `docs/assets` from the scenes in `recordings/scenes`, in light and dark. Each scene runs the built CLI and the TypeScript compiler in a temporary project, and draws their output on `recordings/stage.html`. Typing speed and pauses are scripted. A scene fails if a command does not do what the clip shows. Run it again after changing CLI output that appears in a clip. It needs the `script` command, which macOS includes and most Linux distributions provide in `util-linux`. The backfill scene also needs Docker. It starts its own ClickHouse on port 18130 and removes it afterwards. Set `CLICKBOX_RECORDINGS_PORT` to use another port. To record one scene after building the tools, run `node recordings/record.ts rename` in `site`.
+
 ## Preview deployments
 
 Vercel deploys `main` automatically and ignores pushes to other branches. To preview a change, run `nub run preview:site` at the repository root. It builds the current checkout, including uncommitted changes, uploads the result and prints the URL. Run it again after further changes, and paste the URL into the pull request if reviewers need it.

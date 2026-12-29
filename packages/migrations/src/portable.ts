@@ -1,4 +1,8 @@
-import { editorTokens, viewTarget } from "@clickbox/core/lexer";
+import {
+  editorTokens,
+  viewTarget,
+  type EditorToken,
+} from "@clickbox/core/lexer";
 import * as Effect from "effect/Effect";
 
 // ClickHouse Cloud stores every MergeTree table as SharedMergeTree with these
@@ -13,6 +17,28 @@ const afterTables = new Set(
     " ",
   ),
 );
+
+// Where an argument of the engine is one name in parentheses. `from` is the
+// first token after the name of the engine.
+function bracketedNames(tokens: readonly EditorToken[], from: number) {
+  const found: number[] = [];
+  if (tokens[from]?.text !== "(") return found;
+  let depth = 0;
+  for (let i = from; i < tokens.length; i++) {
+    const text = tokens[i]!.text;
+    if (text === ")" && !--depth) break;
+    if (text !== "(") continue;
+    if (
+      depth++ === 1 &&
+      /^[(,]$/.test(tokens[i - 1]!.text) &&
+      /^[\w`"]/.test(tokens[i + 1]?.text ?? "") &&
+      tokens[i + 2]?.text === ")" &&
+      /^[),]$/.test(tokens[i + 3]?.text ?? "")
+    )
+      found.push(i);
+  }
+  return found;
+}
 
 // system.tables qualifies the object, the TO target and every table read.
 // Only remove local qualifiers in these positions. Leave literals untouched.
@@ -103,6 +129,16 @@ export const portable = Effect.fn("Adopt.portable")(function* (
         start = rest?.begin ?? args[4]!.end;
         if (engine === name.text) local = logical;
       }
+      // Servers before 26.8 write SummingMergeTree((n)) as SummingMergeTree(n),
+      // which means the same. Around several names the parentheses matter.
+      if (name?.word && name.text.endsWith("MergeTree"))
+        for (const at of bracketedNames(tokens, i + 3)) {
+          const [open, inner, close] = tokens.slice(at, at + 3);
+          result +=
+            bytes.toString("utf8", start, open!.begin) +
+            bytes.toString("utf8", inner!.begin, inner!.end);
+          start = close!.end;
+        }
       continue;
     }
     if (table && depth === 1 && ["(", ","].includes(t.text)) column = i + 1;
