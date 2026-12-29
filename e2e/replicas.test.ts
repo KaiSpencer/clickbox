@@ -658,11 +658,14 @@ DROP TABLE kept;
       "20261203000000_plain",
       "CREATE TABLE plain (id UInt64) ENGINE = MergeTree ORDER BY id;\n",
     );
-    yield* at(
-      0,
-      "migrate apply",
-      /plain has no replicated engine, and applied has 2 replicas/,
-    );
+    const several =
+      /plain has no replicated engine, and applied has 2 replicas/;
+    yield* at(0, "migrate apply", several);
+    // So the plan warns once, and shows no approval.
+    const useless = yield* text(0, "migrate plan --json");
+    expect(useless).toMatchObject({ exitCode: 0 });
+    expect(useless.stderr.split("has no replicated engine")).toHaveLength(2);
+    expect(JSON.parse(useless.stdout)).not.toHaveProperty("token");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -2224,6 +2227,14 @@ it.live("pushes the first replicated table through any server", () =>
     for (const server of [0, 1] as const) yield* replica(server, "unused");
     yield* fs.makeDirectory(join(dir, "schema"), { recursive: true });
     yield* fs.writeFileString(join(dir, "schema", "events.sql"), events);
+    // The same for a plan.
+    const planned = join(dir, "migrations", "20261201000000_planned");
+    yield* fs.makeDirectory(planned);
+    yield* fs.writeFileString(join(planned, "migration.sql"), events);
+    const { token } = yield* at(0, "migrate plan");
+    expect(token).toMatch(/^[0-9a-f]{20}$/);
+    expect((yield* at(1, "migrate plan")).token).toBe(token);
+    yield* fs.remove(planned, { recursive: true });
     const { confirmation } = yield* at(0, "schema push");
     expect((yield* at(1, "schema push")).confirmation).toBe(confirmation);
     yield* at(1, "schema push --confirm " + confirmation);

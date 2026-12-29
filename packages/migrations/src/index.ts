@@ -103,6 +103,7 @@ import {
   onCluster,
   readHistory,
   type Project,
+  warnStop,
 } from "./cluster.ts";
 import * as Result from "effect/Result";
 
@@ -1198,15 +1199,21 @@ function makeMigrator(lock: Semaphore.Semaphore) {
             ? yield* jobsWithoutFiles(root, id, now)
             : [];
           const cluster = yield* ActiveCluster;
-          // A first approval names the replicas. The command itself warns about
-          // what this finds.
-          const first = cluster && preview && !history.length && pending.length;
-          if (first)
+          // Whether apply gets as far as the approval. A first one also names the
+          // replicas that this finds.
+          let approvable = true;
+          if (cluster && preview && pending.length) {
+            approvable = false;
+            // The command itself makes this check too, and warns.
             yield* cluster
-              .checkPlain(pending)
+              .check(pending[0]!.path)
               .pipe(Effect.timeout("8 seconds"), Effect.ignore);
-          // Without them, an approval could never work.
-          const approvable = !first || !!cluster.checked();
+            if (cluster.checked())
+              yield* cluster.checkPlain(pending).pipe(
+                Effect.tap(() => Effect.sync(() => (approvable = true))),
+                warnStop("migrate apply"),
+              );
+          }
           const approved = preview
             ? yield* preflight(
                 root,

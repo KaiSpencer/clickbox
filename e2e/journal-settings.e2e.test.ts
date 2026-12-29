@@ -1,3 +1,5 @@
+import { rename } from "node:fs/promises";
+import { join } from "node:path";
 import { Effect } from "effect";
 import { expect } from "@effect/vitest";
 import { Database, readSettings } from "@clickbox/core";
@@ -147,6 +149,37 @@ serverTests("Reads and user settings", (it) => {
       yield* p.run(yield* p.user(), accept);
       expect(yield* files).toHaveLength(before.length + 1);
       expect(yield* p.run(p.url, ["schema", "diff"])).toEqual({ changes: [] });
+    }));
+
+  test("says what to do with the migration if accept cannot check it", () =>
+    Effect.gen(function* () {
+      const p = yield* project;
+      yield* p.command("ALTER TABLE events ADD COLUMN extra UInt8");
+      const { confirmation } = yield* p.run(p.url, ["schema", "accept"]);
+      // Someone breaks the history right before accept writes its file.
+      const broken = yield* p.addMigration("broken", "SELECT 1");
+      const inside = join(p.migrations, broken);
+      const outside = join(p.dir, broken);
+      yield* p.fs.rename(inside, outside);
+      const net = yield* proxy(p.url, {
+        rules: [
+          {
+            match: /^CREATE TABLE IF NOT EXISTS/,
+            once: true,
+            fault: {
+              holdRequest: () => rename(outside, inside),
+            },
+          },
+        ],
+      });
+      yield* p.run(
+        net.url,
+        ["schema", "accept", "--confirm", confirmation],
+        /broken.*Nothing was recorded\. Delete \S+_accept_drift and preview again/,
+      );
+      expect((yield* p.history).filter((e) => e.phase === "accepted")).toEqual(
+        [],
+      );
     }));
 
   test("says what to do if accept gets no answer from the history", () =>

@@ -4,7 +4,7 @@ import * as Console from "effect/Console";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Schema from "effect/Schema";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   align,
   asShown,
@@ -1126,47 +1126,50 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
       "accept_drift",
       result.sql.join("\n\n") + "\n",
     );
-    const latest = yield* load(root);
-    const appended = latest.slice(steps.length);
-    const step = appended[0]!;
-    if (
-      appended.length !== result.sql.length ||
-      appended.some(
-        (s, i) => s.sql.trim() !== result.sql[i] || s.digest !== step.digest,
-      ) ||
-      differences(
-        desired,
-        yield* align(
+    const remove = `Delete ${dirname(path)}`;
+    const { appended, step, ids } = yield* Effect.gen(function* () {
+      const latest = yield* load(root);
+      const appended = latest.slice(steps.length);
+      const step = appended[0]!;
+      if (
+        appended.length !== result.sql.length ||
+        appended.some(
+          (s, i) => s.sql.trim() !== result.sql[i] || s.digest !== step.digest,
+        ) ||
+        differences(
           desired,
-          yield* asShown(yield* replay.at(latest), desired),
-          latest,
-          "second",
-        ),
-      ).length
-    )
-      return yield* fault(
-        path,
-        "History changed during reconciliation. Review the generated migration.",
+          yield* align(
+            desired,
+            yield* asShown(yield* replay.at(latest), desired),
+            latest,
+            "second",
+          ),
+        ).length
+      )
+        return yield* fault(path, "History changed during reconciliation.");
+      // Without its view, a table keeps the UUID that was approved here.
+      const still = new Set(replacedBy(latest).values());
+      const released = [...replacedBy(steps).values()].filter(
+        (table) => !still.has(table),
       );
-    // Without its view, a table keeps the UUID that was approved here.
-    const still = new Set(replacedBy(latest).values());
-    const released = [...replacedBy(steps).values()].filter(
-      (table) => !still.has(table),
-    );
-    const ids = tableIds(
-      identities.filter((row) => released.includes(row.name)),
-    );
-    const discard = `Nothing was recorded. Delete ${path} and preview again.`;
-    yield* sameDictionaries("").pipe(
-      Effect.andThen(stillGone),
-      Effect.mapError((error) =>
-        error._tag === "InvalidMigration"
-          ? fault(error.path, `${error.reason.trim()} ${discard}`)
-          : fault(
-              path,
-              `Clickbox could not look at the target again${"reason" in error && error.reason ? ` (${error.reason})` : ""}. ${discard}`,
-            ),
-      ),
+      const ids = tableIds(
+        identities.filter((row) => released.includes(row.name)),
+      );
+      yield* sameDictionaries("");
+      yield* stillGone;
+      return { appended, step, ids };
+    }).pipe(
+      // Nothing uses the file yet, so say what to do with it.
+      Effect.mapError((error) => {
+        const known = error._tag === "InvalidMigration";
+        const reason = known
+          ? error.reason.trim()
+          : `Clickbox could not check this migration and the target again${error._tag === "DatabaseError" && error.reason ? ` (${error.reason})` : ""}.`;
+        return fault(
+          known ? error.path : path,
+          `${reason} Nothing was recorded. ${remove} and preview again.`,
+        );
+      }),
     );
     yield* append(
       {
@@ -1177,7 +1180,7 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
         attempt: crypto.randomUUID(),
       },
       `Keep ${path}, and do not run migrate apply yet. ${shared ? "Check the replicas of the journal, then look" : "Look"} at migrate status: once it lists the migration as applied, it is recorded.`,
-      ` Delete ${path} first.`,
+      ` ${remove} first.`,
     );
     return {
       ...result,

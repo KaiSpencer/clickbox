@@ -638,7 +638,7 @@ Cloud stores such tables as SharedMergeTree and reports them as `SharedMergeTree
 A Cloud service can route each request to a different replica.
 
 - Confirmation tokens bind to the journal table's UUID, which every replica shares, and the current database. Migration and schema approvals also include the UUIDs of the managed objects, so replacing a table invalidates an earlier approval even when its definition is unchanged.
-- Before the first `apply` creates the journal, tokens fall back to the server UUID. If a confirmation is reported as stale, plan again. In a project with [replicated tables](#replicated-tables), they name all replicas instead, so any server accepts them.
+- Before the first `apply` creates the journal, tokens fall back to the server UUID. If a confirmation is reported as stale, plan again. In a project with [replicated tables](#replicated-tables), they name all replicas instead, so any server accepts them. Two environments that use the same host names and the same Keeper paths then get the same token, so give them different ones.
 - Journal reads, backfill pause checks and the check that a backfill starts with an empty destination use `select_sequential_consistency = 1`, so an acknowledged write is visible from any replica.
 - The single-writer rule still applies. Run one CLI process per target.
 

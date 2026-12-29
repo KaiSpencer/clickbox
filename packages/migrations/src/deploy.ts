@@ -1680,9 +1680,10 @@ export const deploymentIdentity = Effect.fn("Migration.deploymentIdentity")(
     // The tables that views on the target replace. Each has another UUID after
     // every refresh, so no approval can depend on it.
     replaced: ReadonlySet<string>,
+    fallback?: string,
   ) {
     const db = yield* Database;
-    const identity = yield* targetIdentity(project);
+    const identity = yield* targetIdentity(project, fallback);
     const objects = yield* db.rows(
       `SELECT name,toString(uuid) AS uuid FROM system.tables WHERE database=currentDatabase() AND ${nameFilter(expected.map((t) => t.name).filter((name) => !replaced.has(name)))} ORDER BY name`,
     );
@@ -1864,17 +1865,14 @@ export const preflight = Effect.fn("Migration.preflight")(function* (
     const identities = new Map<string, string>();
     if (!sensitive && !(pin && now.length))
       return { token: undefined, identities, sensitive };
-    const found = yield* deploymentIdentity(
+    const target = yield* deploymentIdentity(
       project,
       managed,
       new Set(replacedBy(applied).values()),
+      // Without a journal, this would name the server that answered. All replicas
+      // share the approval, so it names them instead.
+      cluster && (cluster.checked() ?? "unknown"),
     );
-    // Without a history, this would name the server that answered. All replicas
-    // share the approval, so it names them and the database instead.
-    const target =
-      cluster && !events.length
-        ? { ...found, identity: cluster.checked() ?? "unknown" }
-        : found;
     for (const row of target.objects)
       if (
         Schema.is(Schema.Struct({ name: Schema.String, uuid: Schema.String }))(
