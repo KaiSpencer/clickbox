@@ -292,9 +292,9 @@ const describeChoices = Effect.fn("Analyzer.choices")(function* (
   const isDefinite = ({ reason, cause }: DatabaseError) => {
     if (reason !== "UNKNOWN_IDENTIFIER" || !shaped)
       return definite.has(reason!);
-    const name = unknownName(cause);
-    if (name === undefined) return false;
-    const deciding = fieldParameters(name);
+    const unknown = unknownName(cause);
+    if (!unknown) return false;
+    const deciding = fieldParameters(unknown.name);
     return !sampled.some((parameter) => deciding.has(parameter));
   };
   const retried: { choice: Choice; rows: unknown[] }[] = [];
@@ -444,17 +444,22 @@ function unknownName(cause: unknown) {
     );
   if (!names) return;
   const [, escaped, quoted, compound] = names;
-  if (escaped !== undefined) return escaped.replace(/\\(.)|`(?=`)/gs, "$1");
+  if (escaped !== undefined)
+    return { name: escaped.replace(/\\(.)|`(?=`)/gs, "$1"), certain: true };
   // The other two are not escaped. A name with these words in it could end at
-  // any of them.
+  // any of them. The message also repeats the query, so this can be too strict.
   const end = quoted === undefined ? " nested path " : "' cannot be ";
-  return message.split(end).length === 2 ? (quoted ?? compound) : undefined;
+  return {
+    name: (quoted ?? compound)!,
+    certain: message.split(end).length === 2,
+  };
 }
 // The unknown name, if a message can show it without quotes.
 function plainName({ reason, cause }: DatabaseError) {
-  const name = reason === "UNKNOWN_IDENTIFIER" ? unknownName(cause) : undefined;
-  return name !== undefined && /^[a-z_]\w*(?:\.[a-z_]\w*)*$/i.test(name)
-    ? name
+  const unknown =
+    reason === "UNKNOWN_IDENTIFIER" ? unknownName(cause) : undefined;
+  return unknown?.certain && /^[a-z_]\w*(?:\.[a-z_]\w*)*$/i.test(unknown.name)
+    ? unknown.name
     : undefined;
 }
 // The check itself could not run.

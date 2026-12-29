@@ -230,6 +230,15 @@ layer(Database.chdb, { excludeTestServices: true })(
             message: `UNKNOWN_IDENTIFIER${shown} when b is true`,
           });
         }
+        // A name that can't be shown is still a mistake.
+        expect(
+          yield* fails(
+            "WITH JSONExtract({filters:String}, 'Tuple(status String)') AS f SELECT o.id, 1 AS `foo' cannot be bar` FROM orders o WHERE toString(o.id) = f.status ORDER BY if({b:Bool}, o.miss, o.id)",
+          ),
+        ).toEqual({
+          code: "CB1003",
+          message: "UNKNOWN_IDENTIFIER when b is true",
+        });
       }),
     );
 
