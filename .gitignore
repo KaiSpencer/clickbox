@@ -6,3 +6,4 @@ dist/
 *.vsix
 .clickbox/
 .vercel/
+site/recordings/.work/
