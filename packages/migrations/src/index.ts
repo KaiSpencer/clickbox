@@ -1213,6 +1213,11 @@ function makeMigrator(lock: Semaphore.Semaphore) {
                 Effect.tap(() => Effect.sync(() => (approvable = true))),
                 warnStop("migrate apply"),
               );
+            // The check of the command can have passed, a moment earlier.
+            if (!approvable)
+              yield* Console.error(
+                "Clickbox: This plan shows no approval, because the check of the replicas and tables did not pass. Solve that, then run migrate plan again.",
+              );
           }
           const approved = preview
             ? yield* preflight(

@@ -1,3 +1,4 @@
+import { readdirSync } from "node:fs";
 import { join } from "node:path";
 import { createClient } from "@clickhouse/client";
 import { expect } from "vitest";
@@ -10,7 +11,7 @@ import { proofs } from "@clickbox/migrations/cluster";
 import { JournalName } from "@clickbox/migrations/journal";
 import { parseChanges } from "@clickbox/migrations/generate";
 import { clickbox, clickboxJson } from "./fixtures.ts";
-import { held } from "./proxy.ts";
+import { held, proxy } from "./proxy.ts";
 import {
   columnsOf,
   compose,
@@ -665,6 +666,7 @@ DROP TABLE kept;
     const useless = yield* text(0, "migrate plan --json");
     expect(useless).toMatchObject({ exitCode: 0 });
     expect(useless.stderr.split("has no replicated engine")).toHaveLength(2);
+    expect(useless.stderr).toMatch(/This plan shows no approval, because/);
     expect(JSON.parse(useless.stdout)).not.toHaveProperty("token");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -1581,6 +1583,28 @@ it.live("records existing tables, and changes made by hand", () =>
     expect(yield* files).toEqual(before);
     expect(yield* recorded).toBe(history);
     yield* queue("START");
+    yield* send(1, "SYSTEM SYNC REPLICA taken.events");
+    // The connection breaks at the last look at the replicas, when the file is
+    // there and nothing is recorded.
+    const net = yield* proxy(url(0), {
+      rules: [
+        {
+          match: ({ sql }) =>
+            sql.includes("FROM system.clusters") &&
+            readdirSync(migrations).some((name) => !had.has(name)),
+          fault: "close",
+        },
+      ],
+    });
+    const had = new Set(yield* fs.readDirectory(migrations));
+    const cut = yield* text(net.url, "schema accept --confirm " + confirmation);
+    expect(cut.exitCode).toBe(1);
+    expect(cut.stdout + cut.stderr).toMatch(
+      /could not check the replicas again.*Nothing was recorded\. Delete \S+_accept_drift first/,
+    );
+    expect(yield* recorded).toBe(history);
+    const [left] = (yield* files).filter((name) => !had.has(name));
+    yield* fs.remove(join(migrations, left!), { recursive: true });
     yield* waitFor(at(0, "schema accept --confirm " + confirmation));
     yield* send(1, "SYSTEM SYNC REPLICA taken.events");
     yield* clean;

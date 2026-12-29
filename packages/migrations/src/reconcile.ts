@@ -457,21 +457,28 @@ const reconcileLive = Effect.fn("Schema.reconcileLive")(function* (
   // not show whether the row is there. `undo` is for one that was not sent.
   const append = (event: Event, next: string, undo = "") => {
     const notSent = <E>(error: E) =>
-      shared && error instanceof InvalidMigration
+      (shared || undo) && error instanceof InvalidMigration
         ? fault(action, `${error.reason} Nothing was recorded.${undo}`)
         : error;
     return Effect.andThen(
-      Effect.mapError(unchanged, notSent),
+      Effect.mapError(unchanged, (error) =>
+        error instanceof InvalidMigration
+          ? notSent(error)
+          : fault(
+              action,
+              `Clickbox could not check the replicas again${error._tag === "DatabaseError" && error.reason ? ` (${error.reason})` : ""}. Nothing was recorded.${undo}`,
+            ),
+      ),
       Effect.mapError(journal.append(event), (error) =>
         shared && error._tag === "DatabaseError"
           ? fault(
               event.path,
               `Not every replica confirmed this in the history, so it may be there or still arrive. Clickbox does not write it again. ${next} ${error.message}`,
             )
-          : undo && error._tag === "DatabaseError"
+          : undo && !(error instanceof InvalidMigration)
             ? fault(
                 event.path,
-                `ClickHouse did not confirm this in the history, so it may be there or still arrive${error.reason ? ` (${error.reason})` : ""}. Clickbox does not write it again. ${next}`,
+                `ClickHouse did not confirm this in the history, so it may be there or still arrive${error._tag === "DatabaseError" && error.reason ? ` (${error.reason})` : ""}. Clickbox does not write it again. ${next}`,
               )
             : notSent(error),
       ),
