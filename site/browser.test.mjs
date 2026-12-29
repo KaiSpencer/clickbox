@@ -1509,6 +1509,7 @@ test("a docs example can be edited, rerun, copied and reset", async () => {
     await edited.waitFor();
     await block.locator("input").press("Enter");
     await block.getByText("1 row from sample data").waitFor();
+    assert.equal(await block.locator("input:focus").count(), 1);
     await block.locator(".run-reset").click();
     await block.getByText("3 rows from sample data").waitFor();
     assert.equal(await block.locator("input").inputValue(), "7");

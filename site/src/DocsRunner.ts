@@ -111,6 +111,7 @@ export function createRunner(block: HTMLElement) {
   }
   function showParams(types: Info["types"]) {
     for (const name of inputs.keys()) if (!types.has(name)) inputs.delete(name);
+    const focused = params.querySelector<HTMLInputElement>("input:focus");
     params.replaceChildren();
     for (const [name, type] of types) {
       const label = element("label", "", name);
@@ -126,6 +127,7 @@ export function createRunner(block: HTMLElement) {
       label.append(element("small", "", type), input);
       params.append(label);
     }
+    focused?.focus();
   }
   async function run() {
     const id = ++revision;
