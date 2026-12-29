@@ -149,7 +149,7 @@ LIMIT {size:UInt32}
 ClickHouse ignores the branch of an `if`, `multiIf` or `CASE WHEN` that a parameter rules out, even when it names a column that doesn't exist. When an `Enum` or `Bool` parameter, or a `Nullable` one, decides the branch, Clickbox checks the query with each value. An error names the values that cause it.
 
 ```text
-queries/sort-activity.sql error CB1003 UNKNOWN_IDENTIFIER when sort is "oldest"
+queries/sort-activity.sql error CB1003 UNKNOWN_IDENTIFIER occured_at when sort is "oldest"
 ```
 
 - **Up to 64 combinations.** The number of values for each parameter is multiplied, so six `Bool` parameters that decide branches reach the limit. Names that the query treats alike count once. Above the limit, Clickbox reports an error and checks nothing. Use fewer of these parameters in the query, or split it.

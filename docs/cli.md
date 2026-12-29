@@ -105,7 +105,7 @@ With `--json`, stdout contains exactly one versioned report, including on failur
   "diagnostics": [
     {
       "code": "CB1003",
-      "message": "UNKNOWN_IDENTIFIER",
+      "message": "UNKNOWN_IDENTIFIER nmae",
       "severity": "error",
       "file": "queries/events.sql"
     }

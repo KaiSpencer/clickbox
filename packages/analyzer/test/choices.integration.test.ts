@@ -62,40 +62,40 @@ layer(Database.chdb, { excludeTestServices: true })(
         for (const [sql, message] of [
           [
             `SELECT id FROM orders ORDER BY if(${sort} = 'oldest', att, 0)`,
-            'UNKNOWN_IDENTIFIER when sort is "oldest"',
+            'UNKNOWN_IDENTIFIER att when sort is "oldest"',
           ],
           // The value that analysis uses first is no different.
           [
             `SELECT id FROM orders ORDER BY if(${sort} = 'newest', att, 0)`,
-            'UNKNOWN_IDENTIFIER when sort is "newest"',
+            'UNKNOWN_IDENTIFIER att when sort is "newest"',
           ],
           [
             `WITH ${sort} AS by, {up:Bool} AS up SELECT id FROM orders ORDER BY if(by = 'largest' AND up, total, id)`,
-            'UNKNOWN_IDENTIFIER when sort is "largest" and up is true',
+            'UNKNOWN_IDENTIFIER total when sort is "largest" and up is true',
           ],
           [
             "WITH {up:Bool} AS a, NOT a AS b SELECT id FROM orders ORDER BY b ? id : nope",
-            "UNKNOWN_IDENTIFIER when up is true",
+            "UNKNOWN_IDENTIFIER nope when up is true",
           ],
           [
             "SELECT id FROM orders WHERE CASE WHEN {all:Bool} THEN 1 ELSE nope = 1 END",
-            "UNKNOWN_IDENTIFIER when all is false",
+            "UNKNOWN_IDENTIFIER nope when all is false",
           ],
           [
             "SELECT id FROM orders ORDER BY multiIf({a:Bool}, id, {b:Bool}, nope, 0)",
-            "UNKNOWN_IDENTIFIER when a is false and b is true",
+            "UNKNOWN_IDENTIFIER nope when a is false and b is true",
           ],
           [
             "SELECT id FROM orders ORDER BY if({a:Bool}, if({b:Bool}, nope, id), id)",
-            "UNKNOWN_IDENTIFIER when a is true and b is true",
+            "UNKNOWN_IDENTIFIER nope when a is true and b is true",
           ],
           [
             "SELECT id FROM orders ORDER BY if({a:Nullable(Bool)} IS NULL, nope, id)",
-            "UNKNOWN_IDENTIFIER when a is null",
+            "UNKNOWN_IDENTIFIER nope when a is null",
           ],
           [
             "WITH flags AS (SELECT {a:Bool} AS f) SELECT id FROM orders ORDER BY if((SELECT f FROM flags), nope, id)",
-            "UNKNOWN_IDENTIFIER when a is true",
+            "UNKNOWN_IDENTIFIER nope when a is true",
           ],
           [
             "SELECT if({a:Bool}, name, 'all') AS k, count() AS n FROM orders",
@@ -103,11 +103,11 @@ layer(Database.chdb, { excludeTestServices: true })(
           ],
           [
             "SELECT CASE WHEN NOT {b:Bool} THEN 1 WHEN nope THEN 2 ELSE 3 END AS x",
-            "UNKNOWN_IDENTIFIER when b is true",
+            "UNKNOWN_IDENTIFIER nope when b is true",
           ],
           [
             "WITH x -> if(x, nope, 0) AS f SELECT f({b:Bool}) AS y",
-            "UNKNOWN_IDENTIFIER when b is true",
+            "UNKNOWN_IDENTIFIER nope when b is true",
           ],
           [
             "WITH {p:Enum('a', 'b', 'c')} AS k SELECT if(k = 'a', 1, tupleElement(CAST((1, 2), 'Tuple(a UInt8, b UInt8)'), toString(k))) AS x",
@@ -115,7 +115,7 @@ layer(Database.chdb, { excludeTestServices: true })(
           ],
           [
             "WITH x -> if(x, nope, 0) AS f, f AS g SELECT g({b:Bool}) AS y",
-            "UNKNOWN_IDENTIFIER when b is true",
+            "UNKNOWN_IDENTIFIER nope when b is true",
           ],
           [
             "SELECT if({b:Bool}, (SELECT number FROM numbers(2)), 0) AS x",
@@ -163,7 +163,7 @@ layer(Database.chdb, { excludeTestServices: true })(
           ],
           [
             "SELECT id FROM orders WHERE if({a:Bool}, id = {n:String} AND nope, 1)",
-            "UNKNOWN_IDENTIFIER when a is true",
+            "UNKNOWN_IDENTIFIER nope when a is true",
           ],
           [
             "SELECT id FROM orders WHERE if({a:Bool}, nofunction(id), 1)",
@@ -175,7 +175,7 @@ layer(Database.chdb, { excludeTestServices: true })(
           ],
           [
             "SELECT id FROM orders WHERE if({a:Bool}, name = {n:String} AND nope, 1)",
-            "UNKNOWN_IDENTIFIER when a is true",
+            "UNKNOWN_IDENTIFIER nope when a is true",
           ],
         ] as const)
           expect(yield* fails(sql), sql).toEqual({ code: "CB1003", message });
@@ -189,7 +189,56 @@ layer(Database.chdb, { excludeTestServices: true })(
           yield* fails(
             "SELECT nope FROM orders WHERE if({a:Bool}, id = 1, id = 2)",
           ),
-        ).toEqual({ code: "CB1003", message: "UNKNOWN_IDENTIFIER" });
+        ).toEqual({ code: "CB1003", message: "UNKNOWN_IDENTIFIER nope" });
+        // Each branch has a mistake of its own.
+        expect(
+          yield* fails("SELECT if({b:Bool}, foo, bar) AS x FROM orders"),
+        ).toEqual({
+          code: "CB1003",
+          message: expect.stringMatching(
+            /^UNKNOWN_IDENTIFIER (foo when b is true|bar when b is false)$/,
+          ),
+        });
+      }),
+    );
+
+    it.effect("names an unknown column only if it needs no quotes", () =>
+      Effect.gen(function* () {
+        const { fails } = yield* setup;
+        for (const [name, shown] of [
+          ["nope", " nope"],
+          ["o.nope", " o.nope"],
+          ["`1234`", ""],
+          ["o.`1234`", ""],
+          ["`foo..bar`", ""],
+          ["`foo bar`", ""],
+          ["`a\\\\b`", ""],
+          ["o.`a\\\\b`", ""],
+          ["`foo' cannot be bar`", ""],
+          ["o.`foo' cannot be bar`", ""],
+          ["o.`foo`` bar`", ""],
+        ]) {
+          expect(yield* fails(`SELECT ${name} FROM orders o`), name).toEqual({
+            code: "CB1003",
+            message: "UNKNOWN_IDENTIFIER" + shown,
+          });
+          expect(
+            yield* fails(`SELECT if({b:Bool}, ${name}, 1) AS x FROM orders o`),
+            name,
+          ).toEqual({
+            code: "CB1003",
+            message: `UNKNOWN_IDENTIFIER${shown} when b is true`,
+          });
+        }
+        // A name that can't be shown is still a mistake.
+        expect(
+          yield* fails(
+            "WITH JSONExtract({filters:String}, 'Tuple(status String)') AS f SELECT o.id, 1 AS `foo' cannot be bar` FROM orders o WHERE toString(o.id) = f.status ORDER BY if({b:Bool}, o.miss, o.id)",
+          ),
+        ).toEqual({
+          code: "CB1003",
+          message: "UNKNOWN_IDENTIFIER when b is true",
+        });
       }),
     );
 
@@ -346,7 +395,9 @@ layer(Database.chdb, { excludeTestServices: true })(
               {},
               shorten,
             ).pipe(Effect.flip, Effect.map(diagnostic)),
-          ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
+          ).toMatchObject({
+            message: "UNKNOWN_IDENTIFIER nope when b is true",
+          });
         // Nor does anything decide the columns of a table.
         for (const from of [
           "orders AS o",
@@ -359,7 +410,9 @@ layer(Database.chdb, { excludeTestServices: true })(
                 {},
                 shorten,
               ).pipe(Effect.flip, Effect.map(diagnostic)),
-            ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
+            ).toMatchObject({
+              message: "UNKNOWN_IDENTIFIER o.dya when b is true",
+            });
         for (const sql of [
           "WITH JSONExtract(name, {schema:String}) AS payload, payload.details AS event SELECT id FROM orders WHERE if({b:Bool}, event.status = 'x', 1)",
           "WITH JSONExtract(name, {schema:String}) AS payload, payload.status AS event SELECT id FROM orders WHERE if({b:Bool}, event = 'x', 1)",
@@ -396,7 +449,7 @@ layer(Database.chdb, { excludeTestServices: true })(
           yield* fails(
             "WITH JSONExtract(name, {schema:String}) AS event SELECT id FROM orders WHERE if({b:Bool}, toString(event) = nope, 1)",
           ),
-        ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
+        ).toMatchObject({ message: "UNKNOWN_IDENTIFIER nope when b is true" });
         // Without field names, this is a type that Clickbox can't read.
         expect(
           yield* check(
@@ -416,12 +469,12 @@ layer(Database.chdb, { excludeTestServices: true })(
           yield* fails(
             "SELECT id FROM orders WHERE if({b:Bool}, JSONExtract(name, {key:String}, 'String') = nope, 1)",
           ),
-        ).toMatchObject({ message: "UNKNOWN_IDENTIFIER when b is true" });
+        ).toMatchObject({ message: "UNKNOWN_IDENTIFIER nope when b is true" });
         const schema = "Tuple(status String)";
         yield* check(extracted("event.status"), { schema });
         expect(yield* fails(extracted("event.state"), { schema })).toEqual({
           code: "CB1003",
-          message: "UNKNOWN_IDENTIFIER when b is true",
+          message: "UNKNOWN_IDENTIFIER event.state when b is true",
         });
         // A choice decides in a subquery without an if().
         yield* check(

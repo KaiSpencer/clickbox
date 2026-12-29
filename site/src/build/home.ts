@@ -136,7 +136,7 @@ export const home = (
             <div class="check-terminal">
               <code><em>$</em> npx clickbox check --offline queries</code>
               <code class="error"
-                >queries/events.sql error<br />CB1003 UNKNOWN_IDENTIFIER</code
+                >queries/events.sql error<br />CB1003 UNKNOWN_IDENTIFIER name</code
               >
               <code>1 error, 1 file checked (offline)</code>
               <span class="error">${icon("circle-x")} Failed · exit 1</span>

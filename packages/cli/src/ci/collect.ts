@@ -168,14 +168,14 @@ const describeType = ({ sql, ts }: { sql: string; ts: string }) => {
 const describeError = (sql: string, error: NonNullable<Contract["error"]>) => {
   const at = error.span && range(sql, error.span).start;
   // Only ClickHouse's name for an error is safe to show. The rest can quote the
-  // SQL, or name the values that cause the error.
+  // SQL, name its columns, or name the values that cause the error.
   const [reason] = /^[A-Z][A-Z\d_]+\b/.exec(error.message) ?? [];
   const text =
     error.code === "CB1001"
       ? "Syntax error"
       : error.code === "CB1002" || !reason
         ? "Clickbox does not support this query. Run clickbox check for details."
-        : reason === error.message
+        : /^\w+(?: [\w.]+)?$/.test(error.message)
           ? reason
           : reason +
             " for some parameter values. Run clickbox check for details.";

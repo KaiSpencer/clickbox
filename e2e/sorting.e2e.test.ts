@@ -152,24 +152,24 @@ serverTests("Sorting", (it) => {
       for (const [sql, message] of [
         [
           named.replace("'oldest', occurred_at", "'oldest', occured_at"),
-          'UNKNOWN_IDENTIFIER when sort is "oldest"',
+          'UNKNOWN_IDENTIFIER occured_at when sort is "oldest"',
         ],
         [
           named.replace("'user', user_id", "'newest', usr_id"),
-          'UNKNOWN_IDENTIFIER when sort is "newest"',
+          'UNKNOWN_IDENTIFIER usr_id when sort is "newest"',
         ],
         [
           columns.replace("'desc', user_id", "'desc', usr_id"),
-          'UNKNOWN_IDENTIFIER when sort is "user_id" and dir is "desc"',
+          'UNKNOWN_IDENTIFIER usr_id when sort is "user_id" and dir is "desc"',
         ],
         [
           "SELECT user_id FROM activity WHERE if({all:Nullable(Bool)} IS NULL, nope, 1)",
-          "UNKNOWN_IDENTIFIER when all is null",
+          "UNKNOWN_IDENTIFIER nope when all is null",
         ],
         // Read from the message, which the HTTP client shortens.
         [
           "WITH JSONExtract(action, {key:String}, 'Tuple(status String)') AS event SELECT user_id FROM activity WHERE event.status = 'failed' AND if({b:Bool}, nope, 1)",
-          "UNKNOWN_IDENTIFIER when b is true",
+          "UNKNOWN_IDENTIFIER nope when b is true",
         ],
       ] as const)
         expect(yield* fails(sql)).toEqual({ code: "CB1003", message });

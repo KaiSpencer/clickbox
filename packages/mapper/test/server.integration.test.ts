@@ -73,7 +73,7 @@ it.live("checks every value that decides a branch and keeps exact rows", () =>
     expect(typed.text).not.toContain("Record<string, unknown>");
     const failed = yield* transform("p", sql.replace("up, id", "up, ID"));
     expect(failed.diagnostics?.map((d) => d.messageText)).toEqual([
-      "Clickbox analysis failed: UNKNOWN_IDENTIFIER when up is true",
+      "Clickbox analysis failed: UNKNOWN_IDENTIFIER ID when up is true",
     ]);
   }).pipe(Effect.provide(NodeServices.layer)),
 );

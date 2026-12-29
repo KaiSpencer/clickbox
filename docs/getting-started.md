@@ -39,10 +39,10 @@ npx clickbox check
 0 errors, 1 file checked (offline)
 ```
 
-Now misspell `name` and run the check again. It names the broken file and exits with code 1.
+Now misspell `name` as `nmae` and run the check again. It names the broken file and the unknown column, and exits with code 1.
 
 ```text
-queries/events.sql error CB1003 UNKNOWN_IDENTIFIER
+queries/events.sql error CB1003 UNKNOWN_IDENTIFIER nmae
 1 error, 1 file checked (offline)
 ```
 
