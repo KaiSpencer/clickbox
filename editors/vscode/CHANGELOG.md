@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.1
+
+- Show completion, hover, quick fixes and Go to Definition in a short clip on the Marketplace page.
+
 ## 0.2.0
 
 - Notes under filters that can't use a table's sorting key, and the key on hover. Both need `clickbox-cli` 0.8.0 or later.
